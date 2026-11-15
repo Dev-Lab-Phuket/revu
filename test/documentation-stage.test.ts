@@ -323,6 +323,77 @@ for (const [name, text] of [
   });
 }
 
+test("repairs external source spans without weakening exact UTF-16 correspondence", async () => {
+  const cwd = repo();
+  const body = "😀 Use `parse`\nwith whitespace.";
+  const assertion = "`parse`\nwith whitespace.";
+  const start = body.indexOf(assertion);
+  let calls = 0;
+  let progress: DocumentationInventoryProgress | undefined;
+  try {
+    const result = await runDocumentationInventory({
+      contributors: [contributor("task", finding("a", body))],
+      cwd,
+      approvedPackages: new Set(["zod"]),
+      model: "test",
+      runner: replies(async (prompt, call) => {
+        calls++;
+        if (call === 1) {
+          expect(prompt).toContain("invalid inventory claim schema");
+          expect(prompt).toContain("UTF-16 code units of the decoded field");
+          expect(prompt).toContain("slice(start, end)");
+          expect(prompt).toContain("Omit uncertain `version` rather than returning");
+          expect(prompt).toContain("do not relabel external assertions");
+          expect(prompt).toContain(JSON.stringify(body));
+        }
+        return {
+          ...runResult(
+            JSON.stringify([
+              {
+                candidate_id: "documentation-1",
+                classification: "external",
+                claims: [
+                  {
+                    field: "body",
+                    start: call === 0 ? start - 1 : start,
+                    end: start + assertion.length,
+                    assertion,
+                    library: "zod",
+                    api: "parse",
+                  },
+                ],
+              },
+            ]),
+          ),
+          cost_reported: 0.25,
+          usageComplete: true,
+        };
+      }),
+      onProgress: (event) => {
+        if (event.event === "completed") progress = event;
+      },
+    });
+    expect(calls).toBe(2);
+    expect(result.complete).toBeTrue();
+    expect(result.task_counts).toEqual({ planned: 1, completed: 1, successful: 1, failed: 0 });
+    expect(result.candidates[0]).toMatchObject({ kind: "external", complete: true });
+    expect(result.claims[0]?.span).toMatchObject({ field: "body", start, end: body.length, assertion });
+    expect(result.claims[0]?.package).toBeDefined();
+    // Valid inventory is not evidence qualification; disabled retrieval cannot publish it.
+    expect(qualifyDocumentation(result).findings).toEqual([]);
+    expect(progress?.failure).toBeUndefined();
+    expect(progress?.failed).toBeFalse();
+    expect(progress?.result?.usage).toEqual(result.usage);
+    expect(progress?.result?.attempt_costs).toHaveLength(2);
+    expect(result.usage.input).toBe(2);
+    expect(result.tokens_est).toBe(2);
+    expect(result.cost_reported).toBe(0.5);
+    expect(result.usageComplete).toBeTrue();
+  } finally {
+    rmSync(cwd, { recursive: true, force: true });
+  }
+});
+
 for (const repair of [false, true]) {
   test(`progress consumer errors propagate without phantom attempts (repair=${repair})`, async () => {
     let completedEvents = 0;

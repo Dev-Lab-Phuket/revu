@@ -152,7 +152,7 @@ export async function runRunsInspectCommand(input: {
                 validation_basis:
                   failure.validation_phase === "initial"
                     ? "Initial parse result retained after available repair attempts; this is not a claim about the repair response."
-                    : "Retained repair parse result.",
+                    : "Repair response validation result; valid initial candidate records may be retained independently.",
               }
             : {}),
         },

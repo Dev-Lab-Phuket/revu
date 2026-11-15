@@ -1,6 +1,6 @@
 import { Database } from "bun:sqlite";
 import { afterEach, expect, spyOn, test } from "bun:test";
-import { readFileSync, readdirSync, rmSync, statSync } from "node:fs";
+import { chmodSync, readFileSync, readdirSync, rmSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { withCodexSubscriptionLock } from "../src/runner/codex-auth-lock.ts";
 import { CodexCredentialStore } from "../src/runner/codex-credentials.ts";
@@ -86,6 +86,29 @@ afterEach(async () => {
   }
   for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true });
 });
+
+test("request child admits sandbox fixtures but refuses a writable credential ancestor", async () => {
+  const f = fixture();
+  const safe = child(f, 2);
+  expect(await safe.next()).toBe("waiting");
+  expect(await safe.next()).toBe("admitted");
+  safe.release();
+  expect(await safe.next()).toBe("released");
+  expect(await safe.process.exited).toBe(0);
+
+  // This real fixture ancestor is never part of the sticky host-ancestor view.
+  chmodSync(f.home, 0o777);
+  try {
+    const unsafe = child(f, 2);
+    expect(await unsafe.next()).toBe("waiting");
+    expect(await unsafe.next()).toBe(
+      "Codex auth ancestor is group/world writable; remove unsafe write access or choose a private path",
+    );
+    expect(await unsafe.process.exited).toBe(2);
+  } finally {
+    chmodSync(f.home, 0o700);
+  }
+}, 15000);
 test("failed publication is visible beside a live slot and survives its process death", async () => {
   const f = fixture();
   const holder = child(f, 2, "exhaustion");

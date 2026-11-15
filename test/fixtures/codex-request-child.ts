@@ -1,12 +1,15 @@
 import { Database } from "bun:sqlite";
 import { spyOn } from "bun:test";
 import * as fs from "node:fs";
+import { dirname } from "node:path";
 import { withCodexSubscriptionLock } from "../../src/runner/codex-auth-lock.ts";
 import { CodexCredentialStore } from "../../src/runner/codex-credentials.ts";
 import { SubscriptionCoordinator } from "../../src/state/subscription.ts";
+import { codexFixtureFilesystem } from "../helpers/codex-fixture-filesystem.ts";
 
 const [home, authFile, cap] = process.argv.slice(2);
 if (!home || !authFile || !cap) throw new Error("missing fixture arguments");
+codexFixtureFilesystem(dirname(home));
 const store = new CodexCredentialStore({
   home,
   authFile,

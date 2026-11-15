@@ -7915,7 +7915,7 @@ describe("phase3c orchestration", () => {
               model: "metered",
               reason_code: "invalid_response",
               validation_code: "invalid_json",
-              validation_phase: "initial",
+              validation_phase: "repair",
             },
           });
         } else {

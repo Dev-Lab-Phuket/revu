@@ -370,6 +370,8 @@ describe("TUI themes", () => {
   test("detects terminal capability and NO_COLOR", async () => {
     expect(themeCapability({ COLORTERM: "truecolor" })).toBe("truecolor");
     expect(themeCapability({ TERM: "xterm-256color" })).toBe("ansi256");
+    expect(themeCapability({})).toBe("ansi16");
+    expect(themeCapability({ NO_COLOR: "", COLORTERM: "truecolor" })).toBe("monochrome");
     expect((await loadTheme({ name: "tokyonight", env: { NO_COLOR: "1" } })).name).toBe("monochrome");
   });
   test("monochrome and NO_COLOR keep every token at terminal defaults", async () => {
@@ -397,15 +399,15 @@ describe("TUI themes", () => {
       "monochrome",
     ]) {
       expect(
-        Object.keys((await loadTheme({ name, variant: "dark", capability: "truecolor" })).colors),
+        Object.keys((await loadTheme({ name, variant: "dark", capability: "truecolor", env: {} })).colors),
       ).toHaveLength(21);
     }
   });
   test("rejects traversal", async () => {
-    await expect(loadTheme({ name: "../bad" })).rejects.toThrow("invalid theme name");
+    await expect(loadTheme({ name: "../bad", env: {} })).rejects.toThrow("invalid theme name");
   });
   test("monochrome reports only deduplicated unverifiable diagnostics", async () => {
-    const theme = await loadTheme({ name: "monochrome", capability: "monochrome" });
+    const theme = await loadTheme({ name: "monochrome", capability: "monochrome", env: {} });
     expect(theme.diagnostics.every((diagnostic) => diagnostic.kind === "unverifiable")).toBe(true);
     expect(new Set(theme.diagnostics.map((diagnostic) => diagnostic.token)).size).toBe(
       theme.diagnostics.length,
@@ -444,7 +446,7 @@ describe("TUI themes", () => {
       "github",
     ]) {
       for (const variant of ["dark", "light"] as const) {
-        const theme = await loadTheme({ name, variant, capability: "truecolor" });
+        const theme = await loadTheme({ name, variant, capability: "truecolor", env: {} });
         expect(theme.diagnostics.filter((item) => item.token !== "finding_bg")).toEqual([]);
         for (const token of ["fg", "accent", "success", "warning", "info", "heading", "muted"] as const)
           expect(contrast(theme.colors[token], theme.colors.finding_bg)).toBeGreaterThanOrEqual(
@@ -481,7 +483,7 @@ describe("TUI themes", () => {
       "solarized",
       "github",
     ]) {
-      const theme = await loadTheme({ name, capability: "truecolor" });
+      const theme = await loadTheme({ name, capability: "truecolor", env: {} });
       signatures.add(JSON.stringify(theme.colors));
     }
     expect(signatures.size).toBe(9);
@@ -493,7 +495,7 @@ describe("TUI themes", () => {
         join(dir, "probe.json"),
         JSON.stringify({ theme: { background: "#000000", text: "#ffffff", primary: "#5f5f5f" } }),
       );
-      const theme = await loadTheme({ name: "probe", userDir: dir, capability: "ansi256" });
+      const theme = await loadTheme({ name: "probe", userDir: dir, capability: "ansi256", env: {} });
       expect(theme.colors.bg).toEqual({ kind: "ansi", index: 0 });
       expect(theme.colors.fg).toEqual({ kind: "ansi", index: 15 });
       expect(Object.isFrozen(theme)).toBe(true);
@@ -501,10 +503,10 @@ describe("TUI themes", () => {
       expect(Object.isFrozen(theme.colors.bg)).toBe(true);
       expect(Object.isFrozen(theme.diagnostics)).toBe(true);
       await expect(
-        loadTheme({ name: "probe", userDir: dir, capability: "monochrome" }),
+        loadTheme({ name: "probe", userDir: dir, capability: "monochrome", env: {} }),
       ).resolves.toMatchObject({ capability: "monochrome" });
       await expect(
-        loadTheme({ name: "probe", userDir: dir, capability: "ansi256", strict: true }),
+        loadTheme({ name: "probe", userDir: dir, capability: "ansi256", strict: true, env: {} }),
       ).rejects.toThrow("contrast adjustment required");
     } finally {
       await rm(dir, { recursive: true, force: true });
@@ -526,9 +528,9 @@ describe("TUI themes", () => {
       const names = await listThemes({ userDir, repoDir });
       expect(names).toEqual([...new Set(names)].sort());
       expect(names).toContain("alpha");
-      expect((await loadTheme({ userDir, repoDir })).source).toBe("user");
+      expect((await loadTheme({ userDir, repoDir, env: {} })).source).toBe("user");
       await rm(join(userDir, "default.json"));
-      expect((await loadTheme({ userDir, repoDir })).source).toBe("repo");
+      expect((await loadTheme({ userDir, repoDir, env: {} })).source).toBe("repo");
     } finally {
       await rm(root, { recursive: true, force: true });
     }
@@ -538,16 +540,20 @@ describe("TUI themes", () => {
     const dir = await mkdtemp(join(tmpdir(), "revu-theme-"));
     try {
       await Bun.write(join(dir, "default.json"), "{");
-      await expect(loadTheme({ userDir: dir })).rejects.toThrow("invalid theme default");
+      await expect(loadTheme({ userDir: dir, env: {} })).rejects.toThrow("invalid theme default");
       await Bun.write(join(dir, "default.json"), JSON.stringify({ theme: { background: "bogus" } }));
-      await expect(loadTheme({ userDir: dir })).rejects.toThrow("unknown theme reference");
+      await expect(loadTheme({ userDir: dir, env: {} })).rejects.toThrow("unknown theme reference");
       await Bun.write(join(dir, "default.json"), JSON.stringify({ theme: { background: 1.5 } }));
-      await expect(loadTheme({ userDir: dir })).rejects.toThrow("invalid ANSI color");
+      await expect(loadTheme({ userDir: dir, env: {} })).rejects.toThrow("invalid ANSI color");
       await Bun.write(
         join(dir, "default.json"),
         JSON.stringify({ theme: { background: "#000000", unused: "bogus" } }),
       );
-      expect((await loadTheme({ userDir: dir })).colors.bg).toMatchObject({ r: 0, g: 0, b: 0 });
+      expect((await loadTheme({ userDir: dir, capability: "truecolor", env: {} })).colors.bg).toMatchObject({
+        r: 0,
+        g: 0,
+        b: 0,
+      });
     } finally {
       await rm(dir, { recursive: true, force: true });
     }
@@ -562,21 +568,21 @@ describe("TUI themes", () => {
         theme: { background: "#000000", text: "own", primary: { dark: 15, light: "none" } },
       });
       expect(
-        (await loadTheme({ name: "probe", userDir: dir, variant: "dark", capability: "ansi256" })).colors
-          .accent,
+        (await loadTheme({ name: "probe", userDir: dir, variant: "dark", capability: "ansi256", env: {} }))
+          .colors.accent,
       ).toEqual({ kind: "ansi", index: 15 });
-      expect((await loadTheme({ name: "probe", userDir: dir, variant: "light" })).colors.accent).toEqual({
-        kind: "default",
-      });
+      expect(
+        (await loadTheme({ name: "probe", userDir: dir, variant: "light", env: {} })).colors.accent,
+      ).toEqual({ kind: "default" });
       await write({ defs: { a: "b", b: "a" }, theme: { background: "a" } });
-      await expect(loadTheme({ name: "probe", userDir: dir })).rejects.toThrow("cycle");
+      await expect(loadTheme({ name: "probe", userDir: dir, env: {} })).rejects.toThrow("cycle");
       const defs = Object.fromEntries(
         Array.from({ length: 33 }, (_, i) => [`d${i}`, i === 32 ? "#000000" : `d${i + 1}`]),
       );
       await write({ defs, theme: { background: "d0" } });
-      await expect(loadTheme({ name: "probe", userDir: dir })).rejects.toThrow("depth");
+      await expect(loadTheme({ name: "probe", userDir: dir, env: {} })).rejects.toThrow("depth");
       await write({ theme: { background: 256 } });
-      await expect(loadTheme({ name: "probe", userDir: dir })).rejects.toThrow("invalid ANSI color");
+      await expect(loadTheme({ name: "probe", userDir: dir, env: {} })).rejects.toThrow("invalid ANSI color");
     } finally {
       await rm(dir, { recursive: true, force: true });
     }
@@ -589,7 +595,7 @@ describe("TUI themes", () => {
         join(dir, "contrast.json"),
         JSON.stringify({ theme: { background: "#000000", text: "#111111", primary: "none" } }),
       );
-      const theme = await loadTheme({ name: "contrast", userDir: dir });
+      const theme = await loadTheme({ name: "contrast", userDir: dir, capability: "truecolor", env: {} });
       expect(theme.diagnostics.some((d) => d.token === "fg" && d.kind === "adjusted")).toBe(true);
       expect(theme.diagnostics.some((d) => d.token === "accent" && d.kind === "unverifiable")).toBe(true);
       expect(contrast(theme.colors.fg, theme.colors.bg)).toBeGreaterThanOrEqual(4.5);
@@ -597,7 +603,9 @@ describe("TUI themes", () => {
       expect(() => {
         (theme.colors as Record<string, unknown>).bg = "bad";
       }).toThrow();
-      await expect(loadTheme({ name: "contrast", userDir: dir, strict: true })).rejects.toThrow();
+      await expect(
+        loadTheme({ name: "contrast", userDir: dir, capability: "truecolor", strict: true, env: {} }),
+      ).rejects.toThrow();
     } finally {
       await rm(dir, { recursive: true, force: true });
     }
@@ -618,7 +626,7 @@ describe("TUI themes", () => {
           },
         }),
       );
-      const ansi256 = await loadTheme({ name: "quant", userDir: dir, capability: "ansi256" });
+      const ansi256 = await loadTheme({ name: "quant", userDir: dir, capability: "ansi256", env: {} });
       expect(ansi256.colors.bg).toEqual({ kind: "ansi", index: 0 });
       expect(ansi256.colors.fg).toEqual({ kind: "ansi", index: 15 });
       expect(ansi256.colors.selection_bg).toEqual({ kind: "ansi", index: 59 });
@@ -627,6 +635,7 @@ describe("TUI themes", () => {
         name: "quant",
         userDir: dir,
         capability: "ansi16",
+        env: {},
       });
       expect(ansi16.colors.success).toMatchObject({ kind: "ansi" });
       if (ansi16.colors.success.kind === "ansi") expect(ansi16.colors.success.index).toBeLessThan(16);
@@ -643,17 +652,17 @@ describe("TUI themes", () => {
         JSON.stringify({ theme: { background: "#000000", text: "#111111", primary: 200 } }),
       );
       for (const capability of ["ansi256", "ansi16"] as const) {
-        const theme = await loadTheme({ name: "ansi", userDir: dir, capability });
+        const theme = await loadTheme({ name: "ansi", userDir: dir, capability, env: {} });
         expect(theme.colors.fg.kind).toBe("ansi");
         expect(theme.diagnostics.some((d) => d.token === "fg" && d.kind === "adjusted")).toBe(true);
         if (theme.colors.fg.kind === "ansi")
           expect(theme.colors.fg.index).toBeLessThanOrEqual(capability === "ansi16" ? 15 : 255);
       }
-      const truecolor = await loadTheme({ name: "ansi", userDir: dir, capability: "truecolor" });
+      const truecolor = await loadTheme({ name: "ansi", userDir: dir, capability: "truecolor", env: {} });
       expect(truecolor.colors.accent).toEqual({ kind: "ansi", index: 200 });
-      const ansi256 = await loadTheme({ name: "ansi", userDir: dir, capability: "ansi256" });
+      const ansi256 = await loadTheme({ name: "ansi", userDir: dir, capability: "ansi256", env: {} });
       expect(ansi256.colors.accent.kind).toBe("ansi");
-      const monochrome = await loadTheme({ name: "ansi", userDir: dir, capability: "monochrome" });
+      const monochrome = await loadTheme({ name: "ansi", userDir: dir, capability: "monochrome", env: {} });
       expect(Object.values(monochrome.colors).every((color) => color.kind === "default")).toBe(true);
       expect(monochrome.diagnostics.every((d) => d.kind === "unverifiable")).toBe(true);
     } finally {

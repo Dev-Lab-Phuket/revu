@@ -1,6 +1,6 @@
 import { expect, spyOn, test } from "bun:test";
 import { createHash } from "node:crypto";
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { runLocalReview } from "../src/cli/local.ts";
@@ -395,7 +395,7 @@ test("all-cache duplicate checking is paid, budgeted and matches fresh selection
 });
 
 test("local cache survives diagnostic write failure and all-hit passes a zero cost limit", async () => {
-  const repo = await mkdtemp(join(tmpdir(), "revu-local-cache-"));
+  const repo = await realpath(await mkdtemp(join(tmpdir(), "revu-local-cache-")));
   const testEngine = await engine();
   const state = await StateDb.open(":memory:");
   try {
@@ -466,24 +466,35 @@ test("local cache survives diagnostic write failure and all-hit passes a zero co
     expect(firstResult.findings).toBe(1);
     expect(first.calls.filter((agent) => agent === "reviewer")).toHaveLength(2);
     expect(firstEvents.join("\n")).not.toContain('"write_skipped"');
-    state.startRun({
-      id: "cost-history",
-      repo: `local/${createHash("sha1").update(repo).digest("hex").slice(0, 12)}`,
-      mode: "branch",
-      models: config.models,
-      instances: [
-        {
-          reviewer: "correctness",
-          chunk: 1,
-          sample: 1,
-          tokens_est: 0,
-          model: "costly",
-          usage: { input: 2_000_000, cache_read: 0, cache_write: 0, output: 0, reasoning: 0, turns: 1 },
-          usage_complete: true,
-        },
-      ],
-    });
-    state.finishRun("cost-history", { cost_usd: 2 });
+    expect(
+      state.estimatedReviewCost({
+        repo: `local/${createHash("sha1").update(repo).digest("hex").slice(0, 12)}`,
+        prices: config.prices,
+        reviewers: [{ reviewer: "correctness", model: "costly", instances: 1 }],
+      }),
+    ).toBe(0.000002);
+    // Three $2 observations dominate the two warm-up tasks ($0.000002 each).
+    // Prices are USD per million tokens, and history must share the canonical repo key.
+    for (const id of ["cost-history", "cost-history-2", "cost-history-3"]) {
+      state.startRun({
+        id,
+        repo: `local/${createHash("sha1").update(repo).digest("hex").slice(0, 12)}`,
+        mode: "branch",
+        models: config.models,
+        instances: [
+          {
+            reviewer: "correctness",
+            chunk: 1,
+            sample: 1,
+            tokens_est: 0,
+            model: "costly",
+            usage: { input: 2_000_000, cache_read: 0, cache_write: 0, output: 0, reasoning: 0, turns: 1 },
+            usage_complete: true,
+          },
+        ],
+      });
+      state.finishRun(id, { cost_usd: 2 });
+    }
     expect(
       state.estimatedReviewCost({
         repo: `local/${createHash("sha1").update(repo).digest("hex").slice(0, 12)}`,
@@ -519,26 +530,6 @@ test("local cache survives diagnostic write failure and all-hit passes a zero co
     expect(events.join("\n")).toContain('"cache_run_id":');
     expect(events.join("\n")).toContain('"chunks_reused":1');
     expect(events.join("\n")).toContain('"reused":true');
-    for (const id of ["cost-history-2", "cost-history-3"]) {
-      state.startRun({
-        id,
-        repo: `local/${createHash("sha1").update(repo).digest("hex").slice(0, 12)}`,
-        mode: "branch",
-        models: config.models,
-        instances: [
-          {
-            reviewer: "correctness",
-            chunk: 1,
-            sample: 1,
-            tokens_est: 0,
-            model: "costly",
-            usage: { input: 2_000_000, cache_read: 0, cache_write: 0, output: 0, reasoning: 0, turns: 1 },
-            usage_complete: true,
-          },
-        ],
-      });
-      state.finishRun(id, { cost_usd: 2 });
-    }
     // Let all four planned runs through the size guard so only cost can refuse bypasses.
     const bypassConfig = ConfigSchema.parse({
       ...allHitConfig,
