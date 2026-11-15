@@ -34,6 +34,9 @@ test("G3 docs describe shipped transport and unknown live evidence", async () =>
 });
 
 test("user-facing Codex guides preserve safety guarantees and evidence limits", async () => {
+  const noImplicitPaidFallback =
+    /(?:There is no implicit paid fallback|No mid-task switch, tool replay, auth\/unknown-quota\/transient fallback or implicit paid fallback)\./;
+  expect("Revu supports implicit paid fallback.").not.toMatch(noImplicitPaidFallback);
   for (const path of ["README.md", "docs/openai-subscription-setup.md"]) {
     const text = (await readFile(join(import.meta.dir, "..", path), "utf8")).replace(/\s+/g, " ");
     expect(text).toContain("DirectRunner");
@@ -44,7 +47,7 @@ test("user-facing Codex guides preserve safety guarantees and evidence limits", 
     expect(text).toContain("one-hop");
     expect(text).toContain("admission-only");
     expect(text).toMatch(/(?:No mid-task switch, tool replay|no active-task switch or tool replay)/i);
-    expect(text).toContain("implicit paid fallback");
+    expect(text).toMatch(noImplicitPaidFallback);
     expect(text).toContain("notional");
     expect(text).toMatch(/Missing usage(?:\/prices| or prices) remain incomplete\/unknown/);
   }
