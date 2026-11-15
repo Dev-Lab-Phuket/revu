@@ -345,6 +345,7 @@ async function runDocumentationInventoryInner(
     let batchUsageComplete = true;
     let parsed: ReturnType<typeof parse> | undefined;
     let validationPhase: "initial" | "repair" = "initial";
+    let validationCode: DocumentationValidationCode | undefined;
     let progress: DocumentationInventoryProgress | undefined;
     let fatalError: unknown;
     try {
@@ -371,6 +372,7 @@ async function runDocumentationInventoryInner(
       };
       account(result);
       parsed = parse(result.text, batch, packages, args.approvedPackages);
+      validationCode = inventoryValidationCode(parsed);
       const validationError =
         typeof parsed === "string"
           ? parsed
@@ -388,8 +390,10 @@ async function runDocumentationInventoryInner(
         });
         account(result);
         const repaired = parse(result.text, batch, packages, args.approvedPackages);
+        // Diagnostics describe the latest response, independently of retained valid siblings.
+        validationCode = inventoryValidationCode(repaired);
+        validationPhase = "repair";
         if (typeof repaired !== "string") {
-          validationPhase = "repair";
           const originalById = new Map(
             Array.isArray(parsed) ? parsed.map((record) => [record.candidate_id, record]) : [],
           );
@@ -412,7 +416,6 @@ async function runDocumentationInventoryInner(
         else successful++;
       }
       const { cost_reported: _lastAttemptCost, ...lastAttempt } = result;
-      const validationCode = inventoryValidationCode(parsed);
       progress = {
         index: index + 1,
         total: batches.length,

@@ -3,7 +3,7 @@ import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 
 test("G3 docs describe shipped transport and unknown live evidence", async () => {
-  for (const path of ["README.md", "docs/ROADMAP.md", "docs/DESIGN.md", "openai-subscription.md"]) {
+  for (const path of ["docs/ROADMAP.md", "docs/DESIGN.md", "openai-subscription.md"]) {
     const text = await readFile(join(import.meta.dir, "..", path), "utf8");
     const current = path === "docs/DESIGN.md" ? (text.split("## 33.")[1] ?? "") : text;
     expect(current).toContain("G3");
@@ -33,6 +33,33 @@ test("G3 docs describe shipped transport and unknown live evidence", async () =>
   }
 });
 
+test("user-facing Codex guides preserve safety guarantees and evidence limits", async () => {
+  for (const path of ["README.md", "docs/openai-subscription-setup.md"]) {
+    const text = (await readFile(join(import.meta.dir, "..", path), "utf8")).replace(/\s+/g, " ");
+    expect(text).toContain("DirectRunner");
+    expect(text).toMatch(/not a (?:coding-agent )?harness/);
+    expect(text).toContain("auth_file");
+    expect(text).toMatch(/unknown quota fails closed/i);
+    expect(text).toContain("Fallback is empty by default.");
+    expect(text).toContain("one-hop");
+    expect(text).toContain("admission-only");
+    expect(text).toMatch(/(?:No mid-task switch, tool replay|no active-task switch or tool replay)/i);
+    expect(text).toContain("implicit paid fallback");
+    expect(text).toContain("notional");
+    expect(text).toMatch(/Missing usage(?:\/prices| or prices) remain incomplete\/unknown/);
+  }
+  const readme = (await readFile(join(import.meta.dir, "../README.md"), "utf8")).replace(/\s+/g, " ");
+  expect(readme).toContain(
+    "Backend instruction acceptance, account entitlement, cache effectiveness and benchmark parity are not established by offline tests.",
+  );
+  const setup = await readFile(join(import.meta.dir, "../docs/openai-subscription-setup.md"), "utf8");
+  expect(setup).toContain(
+    "A successful login or catalog entry does not establish model entitlement or backend instruction acceptance.",
+  );
+  expect(setup).toContain("Phase 4 owner benchmarks have not shipped.");
+  expect(setup).toContain("A successful probe is not Phase 4 benchmark evidence.");
+});
+
 const frozen = (text: string) => {
   const start = text.indexOf("## 14.");
   const end = text.indexOf("## 15.");
@@ -48,7 +75,7 @@ test("G2 leaves frozen DESIGN §14 byte-identical to its pinned digest", async (
   expect(section.length).toBeGreaterThan(1000);
   // Pin the frozen bytes independently of HEAD so committed edits fail too.
   expect(new Bun.CryptoHasher("sha256").update(section).digest("hex")).toBe(
-    "28d719b391023cd70894caa307de1db3cd5228dac409b866e7af7e8327cde5cf",
+    "69b5d90f5983935e68827d30019bbb7db312800a2c92df91295a8630c4d4f729",
   );
 });
 

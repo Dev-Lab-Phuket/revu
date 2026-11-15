@@ -74,9 +74,7 @@ for (const code of Object.keys(rejected) as DocumentationValidationCode[]) {
       expect(completed?.failure).toMatchObject({
         reason_code: "invalid_response",
         validation_code: code,
-        validation_phase: ["invalid_json", "invalid_shape_or_count", "invalid_candidate_ids"].includes(code)
-          ? "initial"
-          : "repair",
+        validation_phase: "repair",
       });
       state.startRun({ id: code, repo: "owner/repo", mode: "branch" });
       state.finishRun(code, { status: "partial", planned: 1, completed: 1, failed: 1, successful: 0 });
@@ -100,7 +98,7 @@ for (const code of Object.keys(rejected) as DocumentationValidationCode[]) {
       expect(detail.validation_basis).toContain(
         detail.failure.validation_phase === "initial"
           ? "Initial parse result retained"
-          : "Retained repair parse result",
+          : "Repair response validation result",
       );
     } finally {
       state.close();
@@ -109,33 +107,100 @@ for (const code of Object.keys(rejected) as DocumentationValidationCode[]) {
   });
 }
 
-test("malformed repair retains and labels the initial rejection without changing parse behavior", async () => {
-  const cwd = await mkdtemp(join(tmpdir(), "revu-inventory-phase-"));
-  const events: DocumentationInventoryProgress[] = [];
+for (const repair of ["invalid_json", "invalid_claim_schema"] as const) {
+  test(`repair diagnoses latest ${repair} rejection while retaining initial siblings`, async () => {
+    const cwd = await mkdtemp(join(tmpdir(), "revu-inventory-phase-"));
+    const events: DocumentationInventoryProgress[] = [];
+    let calls = 0;
+    try {
+      const result = await runDocumentationInventory({
+        cwd,
+        contributors: [finding, { ...finding, id: "b", body: "sibling" }].map((item) => ({
+          task_id: "source",
+          raw_id: item.id,
+          finding: item,
+        })),
+        approvedPackages: new Set(),
+        model: "test/model",
+        runner: {
+          name: "fake",
+          check: async () => ({ ok: true, detail: "" }),
+          run: async () => ({
+            text:
+              calls++ === 0
+                ? JSON.stringify([row({ claims: null }), row({ candidate_id: "documentation-2" })])
+                : repair === "invalid_json"
+                  ? rejected.invalid_json
+                  : JSON.stringify([
+                      row({ classification: "external", claims: [{}] }),
+                      row({ candidate_id: "documentation-2", claims: null }),
+                    ]),
+            usage,
+            steps: 1,
+            tokens_est: 2,
+          }),
+        },
+        onProgress: (event) => events.push(event),
+      });
+      expect(result.candidates[0]?.suppression_reason).toBe(
+        repair === "invalid_json" ? "invalid inventory candidate schema" : "invalid inventory claim schema",
+      );
+      expect(result.candidates[1]).toMatchObject({ kind: "repository_only", complete: true });
+      expect(events.at(-1)?.failure).toMatchObject({ validation_code: repair, validation_phase: "repair" });
+      expect(calls).toBe(2);
+      expect(result.complete).toBe(false);
+      expect(result.task_counts).toEqual({ planned: 1, completed: 1, successful: 0, failed: 1 });
+      expect(result.usage.input).toBe(2);
+      expect(events.at(-1)?.result?.attempt_costs).toHaveLength(2);
+    } finally {
+      await rm(cwd, { recursive: true, force: true });
+    }
+  });
+}
+
+test("repair diagnostics are not derived from the merged candidate set", async () => {
+  const cwd = await mkdtemp(join(tmpdir(), "revu-inventory-merged-"));
   let calls = 0;
+  let completed: DocumentationInventoryProgress | undefined;
   try {
     const result = await runDocumentationInventory({
       cwd,
-      contributors: [{ task_id: "source", raw_id: finding.id, finding }],
+      contributors: [finding, { ...finding, id: "b", body: "sibling" }].map((item) => ({
+        task_id: "source",
+        raw_id: item.id,
+        finding: item,
+      })),
       approvedPackages: new Set(),
       model: "test/model",
       runner: {
         name: "fake",
         check: async () => ({ ok: true, detail: "" }),
         run: async () => ({
-          text: calls++ === 0 ? rejected.invalid_candidate_schema : rejected.invalid_json,
+          text: JSON.stringify(
+            calls++ === 0
+              ? [row(), row({ candidate_id: "documentation-2", claims: null })]
+              : [
+                  row({ classification: "external", claims: [{}] }),
+                  row({ candidate_id: "documentation-2", claims: [claim] }),
+                ],
+          ),
           usage,
           steps: 1,
           tokens_est: 2,
         }),
       },
-      onProgress: (event) => events.push(event),
+      onProgress: (event) => {
+        if (event.event === "completed") completed = event;
+      },
     });
-    expect(result.candidates[0]?.suppression_reason).toBe("invalid inventory candidate schema");
-    expect(events.at(-1)?.failure).toMatchObject({
-      validation_code: "invalid_candidate_schema",
-      validation_phase: "initial",
+    expect(result.candidates[0]).toMatchObject({ kind: "repository_only", complete: true });
+    expect(result.candidates[1]?.suppression_reason).toBe("repository-only candidate has claims");
+    expect(completed?.failure).toMatchObject({
+      validation_code: "invalid_claim_schema",
+      validation_phase: "repair",
     });
+    expect(result.complete).toBeFalse();
+    expect(result.task_counts).toEqual({ planned: 1, completed: 1, successful: 0, failed: 1 });
     expect(calls).toBe(2);
   } finally {
     await rm(cwd, { recursive: true, force: true });
