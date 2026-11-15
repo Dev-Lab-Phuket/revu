@@ -1,8 +1,9 @@
 import { Database } from "bun:sqlite";
 import { expect, test } from "bun:test";
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 import type { PredictionSnapshot } from "../src/bench/index.ts";
 import type { RecordedRunInput } from "../src/input/chunk.ts";
 import {
@@ -1023,10 +1024,19 @@ test("state db persists normalized reviewer-instance provenance", async () => {
 test("persists actual runner read/grep telemetry through task protocol", async () => {
   const db = await StateDb.open(":memory:");
   const root = await mkdtemp(join(tmpdir(), "revu-state-runner-"));
+  const previousPath = process.env.PATH;
   try {
     await mkdir(join(root, "src"));
     await writeFile(join(root, "src/a.ts"), "export const value = 1;\n");
     await writeFile(join(root, "src/b.ts"), "export const other = 2;\n");
+    // Exercise the real tool/process/evidence pipeline without requiring host ripgrep.
+    const bin = join(root, "bin");
+    await mkdir(bin);
+    const quote = (value: string) => `'${value.replaceAll("'", "'\\''")}'`;
+    const fixture = fileURLToPath(new URL("./fixtures/state-telemetry-rg.ts", import.meta.url));
+    await writeFile(join(bin, "rg"), `#!/bin/sh\nexec ${quote(process.execPath)} ${quote(fixture)} "$@"\n`);
+    await chmod(join(bin, "rg"), 0o755);
+    process.env.PATH = bin;
     let turns = 0;
     const result = await new DirectRunner({
       endpoints: {
@@ -1128,6 +1138,8 @@ test("persists actual runner read/grep telemetry through task protocol", async (
       },
     });
   } finally {
+    if (previousPath === undefined) delete process.env.PATH;
+    else process.env.PATH = previousPath;
     db.close();
     await rm(root, { recursive: true, force: true });
   }

@@ -8,6 +8,26 @@ import { inspectIsolatedCodexSdk } from "../src/runner/codex-isolation.ts";
 import { codexFixture } from "./helpers/codex-fixture.ts";
 
 const root = join(import.meta.dir, "..");
+
+const filesystem: BunPlugin = {
+  name: "offline-sandbox-metadata",
+  setup(builder) {
+    // Bun 1.4.4 resolves builtins before onResolve. Rewrite only this module's
+    // fs import so compiled tests actually install the narrow fixture view.
+    builder.onLoad({ filter: /[/\\]src[/\\]runner[/\\]codex-credentials\.ts$/ }, async (args) => {
+      const source = await Bun.file(args.path).text();
+      const specifier = 'from "node:fs"';
+      if (source.split(specifier).length !== 2) throw new Error("Expected one credential fs import");
+      return {
+        contents: source.replace(
+          specifier,
+          `from ${JSON.stringify(join(root, "test/fixtures/codex-binary-filesystem.ts"))}`,
+        ),
+        loader: "ts",
+      };
+    });
+  },
+};
 test("same-source compiled Codex owner diagnostics and fake deep transport from unrelated CWD", async () => {
   const home = codexFixture("codex-deep-binary-");
   try {
@@ -30,14 +50,10 @@ test("same-source compiled Codex owner diagnostics and fake deep transport from 
       external: ["@receptron/laya", "onnxruntime-node"],
       compile: { outfile: output },
       plugins: [
+        filesystem,
         {
           name: "offline-owner-probe",
           setup(builder) {
-            builder.onResolve({ filter: /^node:fs$/ }, (args) =>
-              args.importer.endsWith("codex-credentials.ts")
-                ? { path: join(root, "test/fixtures/codex-binary-filesystem.ts") }
-                : undefined,
-            );
             builder.onResolve({ filter: /codex-sdk\.ts$/ }, (args) =>
               args.importer.endsWith("codex-transport-worker.ts")
                 ? { path: join(root, "test/fixtures/codex-doctor-native.ts") }
@@ -218,16 +234,6 @@ test("compiled auth help/status/logout and same-source offline owner login", asy
     const cli = join(home, "revu");
     const login = join(home, "login");
     const external = ["@receptron/laya", "onnxruntime-node"];
-    const filesystem: BunPlugin = {
-      name: "offline-sandbox-metadata",
-      setup(builder) {
-        builder.onResolve({ filter: /^node:fs$/ }, (args) =>
-          args.importer.endsWith("/src/runner/codex-credentials.ts")
-            ? { path: join(root, "test/fixtures/codex-binary-filesystem.ts") }
-            : undefined,
-        );
-      },
-    };
     const build = await Bun.build({
       root,
       entrypoints: [

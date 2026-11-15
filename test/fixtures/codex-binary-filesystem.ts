@@ -1,7 +1,22 @@
 import * as fs from "node:fs";
 import { basename, dirname } from "node:path";
 
-export * from "node:fs";
+export type { Stats } from "node:fs";
+// Explicit re-exports avoid Bun 1.4.4's compiled builtin export-star binding.
+export {
+  closeSync,
+  constants,
+  existsSync,
+  fstatSync,
+  fsyncSync,
+  mkdirSync,
+  openSync,
+  readSync,
+  readdirSync,
+  renameSync,
+  unlinkSync,
+  writeFileSync,
+} from "node:fs";
 
 /** Build-only view of sticky sandbox ancestors, matching codexFixtureFilesystem.
  * Never selected by production flags/environment; credential metadata stays real.
