@@ -1,0 +1,82 @@
+{
+  "$schema": "https://opencode.ai/theme.json",
+  "defs": {
+    "background": "none",
+    "backgroundElement": "none",
+    "text": "none",
+    "textMuted": "none",
+    "border": "none",
+    "borderActive": "none",
+    "primary": "none",
+    "accent": "none",
+    "error": "none",
+    "warning": "none",
+    "success": "none",
+    "info": "none",
+    "diffAdded": "none",
+    "diffRemoved": "none",
+    "diffContext": "none"
+  },
+  "theme": {
+    "background": {
+      "dark": "background",
+      "light": "background"
+    },
+    "backgroundElement": {
+      "dark": "backgroundElement",
+      "light": "backgroundElement"
+    },
+    "text": {
+      "dark": "text",
+      "light": "text"
+    },
+    "textMuted": {
+      "dark": "textMuted",
+      "light": "textMuted"
+    },
+    "border": {
+      "dark": "border",
+      "light": "border"
+    },
+    "borderActive": {
+      "dark": "borderActive",
+      "light": "borderActive"
+    },
+    "primary": {
+      "dark": "primary",
+      "light": "primary"
+    },
+    "accent": {
+      "dark": "accent",
+      "light": "accent"
+    },
+    "error": {
+      "dark": "error",
+      "light": "error"
+    },
+    "warning": {
+      "dark": "warning",
+      "light": "warning"
+    },
+    "success": {
+      "dark": "success",
+      "light": "success"
+    },
+    "info": {
+      "dark": "info",
+      "light": "info"
+    },
+    "diffAdded": {
+      "dark": "diffAdded",
+      "light": "diffAdded"
+    },
+    "diffRemoved": {
+      "dark": "diffRemoved",
+      "light": "diffRemoved"
+    },
+    "diffContext": {
+      "dark": "diffContext",
+      "light": "diffContext"
+    }
+  }
+}

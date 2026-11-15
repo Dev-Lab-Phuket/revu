@@ -1,0 +1,135 @@
+# Copy to ~/.config/revu/config.toml
+
+[retention]
+# Daily bounded saved-input/reviewer-response cleanup; durable history stays.
+enabled = true # false disables automatic artifact/cache maintenance
+days = 30 # integer 1..3650; explicit prune --database remains available
+[engine]
+# DirectRunner is the sole/default runner, including optional G3 Codex transport; no harness.
+# default_backend = "direct"
+task_timeout_ms = 300000
+
+[engine.direct.endpoints.api]
+transport = "openai-compatible"
+base_url = "https://api.openai.com/v1"
+api_key_env = "OPENAI_API_KEY" # environment variable name only; never put a secret here
+prompt_cache_key = true
+reasoning_effort = true
+
+[engine.direct.endpoints.api.model_map]
+"openai/gpt-5.5" = "gpt-5.5"
+"openai/gpt-5.4-mini" = "gpt-5.4-mini"
+"openai/gpt-5.6-luna" = "gpt-5.6-luna"
+
+[engine.direct.models]
+"openai/**" = "api" # map classifier/gate/verifier and enabled fixer models too
+
+# Optional shipped G3 owner-local Codex transport.
+# unofficial subscription access; may change or stop working.
+# Never use hosted/multi-user/on-behalf or CI live calls.
+# No base_url, api_key_env, tokens, hosted context or automatic paid fallback.
+# [engine.direct.endpoints.chatgpt]
+# transport = "openai-codex"
+# auth_file = "~/.config/revu/auth-owner/openai-codex.json"
+# Explicit safe store: the schema default auth/openai-codex.json is reserved for
+# the unlocked G1 checker and is refused by production storage. Never migrate it.
+# max_concurrency = 2        # integer 1–32; native shared slots; change only when quiescent
+# request_timeout_ms = 300000
+# reasoning_effort = false
+# model_map = { "openai/gpt-5.5" = "gpt-5.5", "openai/gpt-5.4-mini" = "gpt-5.4-mini", "openai/gpt-5.6-luna" = "gpt-5.4-mini" }
+# Exact backend IDs, never alias guessing; choose models the account can actually use.
+# Change the existing engine.direct.models openai/** route from api to chatgpt;
+# cover every enabled reviewer/verifier/gate/classifier/fixer model.
+# Share one auth_file across aliases; separate stores do not coordinate account quota.
+# Known exhaustion stops active work; absent reset uses 30-minute cooldown.
+# Optional explicit one-hop admission-only fallback for pre-existing known exhaustion:
+# [engine.direct.fallback]
+# chatgpt = "api" # actual target signatures/API billing; empty by default
+# No active-task replay, auth/unknown-quota/transient fallback; lower availability
+# is intentional. Doctor deep never uses fallback.
+# Configured prices are notional for subscription use; max_cost_usd and daily guards
+# still apply, not an invoice. Missing prices/usage remain incomplete.
+# Owner-only, separately authorized: REVU_LIVE_OPENAI_CODEX=1 revu doctor --deep --endpoint chatgpt
+# Ordinary doctor/status never refresh or infer; live §3 acceptance remains unknown.
+# Catalog membership is not subscription entitlement; unknown aliases fail.
+# revu auth status enumerates distinct stores, with no refresh/network requests.
+# revu auth login/logout openai-codex --endpoint chatgpt selects one store;
+# multiple distinct configured stores require --endpoint for mutations.
+
+# Migration: remove engine.runner, engine.config_dir, engine.mcp, and OpenCode routes.
+# GitNexus uses the existing trusted tool policy; there is no replacement MCP key.
+
+[models]
+correctness = "openai/gpt-5.5"
+correctness_tests = "openai/gpt-5.6-luna"
+guidelines  = "openai/gpt-5.4-mini"
+# maintainability = "openai/gpt-5.4-mini" # optional; falls back to effective guidelines
+security    = "openai/gpt-5.5"
+verifier    = "openai/gpt-5.5"
+classifier  = "openai/gpt-5.4-mini"
+
+[review]
+# Opt in to structural maintainability review (not enabled by any built-in profile).
+# reviewers = ["correctness", "guidelines", "maintainability"]
+# Optional [models].maintainability overrides the effective guidelines model.
+min_severity = "medium"
+max_comments = 10
+reviewers = ["correctness", "guidelines"]
+max_tool_reads = 25
+doc_inline_tokens = 4000
+escalate_fan_in = 5
+review_tests = "cheap" # full | cheap | skip; deep always uses full
+
+[review.reviewer_effort]
+correctness = "medium"
+guidelines = "low"
+security = "medium"
+# maintainability = "medium"
+
+[tui]
+theme = "default"       # --theme, REVU_THEME, then this setting
+variant = "auto"        # auto defaults dark; NO_COLOR forces monochrome
+# Fetch only detected syntax parsers; false keeps built-ins and verified cache offline.
+syntax_downloads = true
+
+# Phase 8 (DESIGN §14e). Default "gh" posts as the logged-in user.
+# "app" posts as <app>[bot] using self-minted installation tokens.
+[github]
+auth = "gh"                                   # "gh" | "app"
+# app_id = 123456
+# private_key_path = "~/.config/revu/app.pem"
+
+[hindsight]
+enabled = true
+url = "http://localhost:8888"
+bank_template = "review::{repo}"
+recall_dev_bank = false
+
+[[repos]]
+path = "~/projects/example"
+poll = true
+post = false          # flip to true once dry-runs look right
+learnings = "user"    # "repo" for the team stage
+
+[[repos.static]]
+name = "rubocop"
+runner = "ci"
+source = "artifact"
+artifact = "revu-static-rubocop"
+format = "rubocop-json"
+
+[[repos.static]]
+name = "tsc"
+runner = "ci"
+source = "annotations"
+check = "typecheck"
+
+[[repos.static]]
+name = "biome"
+runner = "host"
+cmd = "biome check --reporter=json {files}"
+
+[[repos]]
+path = "~/projects/example-client"
+poll = true
+post = false

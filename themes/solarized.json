@@ -1,0 +1,97 @@
+{
+  "$schema": "https://opencode.ai/theme.json",
+  "defs": {
+    "backgroundDark": "#002b36",
+    "backgroundLight": "#fdf6e3",
+    "backgroundElementDark": "#062e39",
+    "backgroundElementLight": "#f8f5ed",
+    "textDark": "#839496",
+    "textLight": "#5f747c",
+    "textMutedDark": "#5d757c",
+    "textMutedLight": "#819292",
+    "borderDark": "#5d757c",
+    "borderLight": "#829292",
+    "borderActiveDark": "#3094da",
+    "borderActiveLight": "#2076b2",
+    "primaryDark": "#3094da",
+    "primaryLight": "#2076b2",
+    "accentDark": "#2aa198",
+    "accentLight": "#217d76",
+    "errorDark": "#e56663",
+    "errorLight": "#da2825",
+    "warningDark": "#b58900",
+    "warningLight": "#8f6c00",
+    "successDark": "#859900",
+    "successLight": "#687800",
+    "infoDark": "#8488cd",
+    "infoLight": "#6368c0",
+    "diffAddedDark": "#859900",
+    "diffAddedLight": "#687800",
+    "diffRemovedDark": "#e56663",
+    "diffRemovedLight": "#da2825",
+    "diffContextDark": "#78929a",
+    "diffContextLight": "#657474"
+  },
+  "theme": {
+    "background": {
+      "dark": "backgroundDark",
+      "light": "backgroundLight"
+    },
+    "backgroundElement": {
+      "dark": "backgroundElementDark",
+      "light": "backgroundElementLight"
+    },
+    "text": {
+      "dark": "textDark",
+      "light": "textLight"
+    },
+    "textMuted": {
+      "dark": "textMutedDark",
+      "light": "textMutedLight"
+    },
+    "border": {
+      "dark": "borderDark",
+      "light": "borderLight"
+    },
+    "borderActive": {
+      "dark": "borderActiveDark",
+      "light": "borderActiveLight"
+    },
+    "primary": {
+      "dark": "primaryDark",
+      "light": "primaryLight"
+    },
+    "accent": {
+      "dark": "accentDark",
+      "light": "accentLight"
+    },
+    "error": {
+      "dark": "errorDark",
+      "light": "errorLight"
+    },
+    "warning": {
+      "dark": "warningDark",
+      "light": "warningLight"
+    },
+    "success": {
+      "dark": "successDark",
+      "light": "successLight"
+    },
+    "info": {
+      "dark": "infoDark",
+      "light": "infoLight"
+    },
+    "diffAdded": {
+      "dark": "diffAddedDark",
+      "light": "diffAddedLight"
+    },
+    "diffRemoved": {
+      "dark": "diffRemovedDark",
+      "light": "diffRemovedLight"
+    },
+    "diffContext": {
+      "dark": "diffContextDark",
+      "light": "diffContextLight"
+    }
+  }
+}

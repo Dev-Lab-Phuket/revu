@@ -1,0 +1,53 @@
+name: Lint
+
+on:
+  pull_request:
+  push:
+
+permissions:
+  contents: read
+
+jobs:
+  lint:
+    name: Lint
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: "1.4.4"
+      - run: bun install --frozen-lockfile
+      - run: bun run lint
+
+  acceptance:
+    name: Test, typecheck and build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      # Live probes are opt-in locally, never part of CI acceptance.
+      REVU_LIVE_POST: "0"
+      REVU_LIVE_GITNEXUS: "0"
+      REVU_LIVE_GITNEXUS_SNAPSHOT: "0"
+      REVU_LIVE_OPENAI_CODEX: "0"
+      LAYA_MODEL_DIR: ""
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: "1.4.4"
+      - run: bun install --frozen-lockfile
+      # The serial script loads test/preload.ts via bunfig.toml, isolating HOME,
+      # XDG_CONFIG_HOME, REVU_STATE_PATH and TMPDIR in disposable test sandboxes.
+      - run: bun run test
+      - run: bun run typecheck
+      - run: bun run build
+      - run: bun run smoke:binary
+      - run: bun run smoke:init

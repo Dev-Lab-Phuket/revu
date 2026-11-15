@@ -1,0 +1,43 @@
+{
+  "request": {
+    "state": {
+      "file": "src/payments/checkout.ts",
+      "reply": "Good catch — fixed in the latest commit.",
+      "thread": "Checkout error handling review thread"
+    },
+    "questions": {
+      "reply": {
+        "type": "choice",
+        "instructions": "Classify this review-thread reply by outcome.",
+        "criteria": {
+          "accepted": "The author accepts the finding.",
+          "fixed": "The finding was fixed.",
+          "instruction": "The reply gives future guidance.",
+          "open": "No outcome is stated.",
+          "question": "The reply asks for clarification.",
+          "rejected": "The author rejects the finding."
+        }
+      }
+    }
+  },
+  "model": "convaiinnovations/laya/typed-decisions",
+  "captured_at": "2026-09-25T16:16:08.409Z",
+  "answers": {
+    "reply": {
+      "type": "choice",
+      "choice": "fixed",
+      "probabilities": {
+        "accepted": 0.1945,
+        "fixed": 0.6315,
+        "instruction": 0.0443,
+        "open": 0.0587,
+        "question": 0.0505,
+        "rejected": 0.0205
+      },
+      "confidence": 0.3617,
+      "action": {
+        "act_probability": 1
+      }
+    }
+  }
+}

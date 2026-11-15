@@ -1,0 +1,4 @@
+[tools]
+# Optional mise-managed code-intelligence tooling.
+# The latest selector intentionally is not a reproducible pin.
+"npm:gitnexus" = "latest"

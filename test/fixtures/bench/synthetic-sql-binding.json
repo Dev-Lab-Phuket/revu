@@ -1,0 +1,30 @@
+{
+  "version": 1,
+  "repo": "example/offline-bench",
+  "pr": 31,
+  "head_sha": "6666666666666666666666666666666666666666",
+  "base_sha": "5555555555555555555555555555555555555555",
+  "captured_at": "2026-01-01T00:00:00Z",
+  "complete": true,
+  "entries": [
+    {
+      "thread_id": "synthetic:discussion_r3101",
+      "comment_id": "3101",
+      "file": "src/ledger.ts",
+      "line": 5,
+      "end_line": 6,
+      "side": "RIGHT",
+      "original_line": 6,
+      "original_commit": "6666666666666666666666666666666666666666",
+      "source": "synthetic-review-bot",
+      "fingerprint": null,
+      "title": "Archive flag and report text use reversed SQL bindings",
+      "body": "The statement expects the archived flag before the report text, but the final arguments pass them in reverse order. Swap the final bindings.",
+      "source_kind": "bot",
+      "resolved": false,
+      "outdated": false,
+      "minimized": false,
+      "verdict": "real"
+    }
+  ]
+}

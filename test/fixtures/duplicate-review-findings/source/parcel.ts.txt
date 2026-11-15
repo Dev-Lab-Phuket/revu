@@ -1,0 +1,54 @@
+// Newly authored synthetic complete file: parcel rendering.
+export function status(parcel: { notes: string[]; failed: boolean }) {
+  if (parcel.notes.length) return "pending";
+  if (parcel.failed) return "failed";
+  return "ready";
+}
+// status context 1
+// status context 2
+// status context 3
+// status context 4
+// status context 5
+// status context 6
+// status context 7
+// status context 8
+// status context 9
+// status context 10
+// status context 11
+// status context 12
+// status context 13
+// status context 14
+// status context 15
+// status context 16
+// status context 17
+// status context 18
+// status context 19
+// status context 20
+// status context 21
+// status context 22
+// status context 23
+// status context 24
+// status context 25
+export function sizes(input: { small: number[]; large: number[] }) {
+  return input.small.map((size) => ({ size }));
+}
+// conversion context 1
+// conversion context 2
+// conversion context 3
+// conversion context 4
+// conversion context 5
+// conversion context 6
+// conversion context 7
+// conversion context 8
+// conversion context 9
+// conversion context 10
+// conversion context 11
+// conversion context 12
+// conversion context 13
+// conversion context 14
+// conversion context 15
+// conversion context 16
+// conversion context 17
+// conversion context 18
+// conversion context 19
+// conversion context 20

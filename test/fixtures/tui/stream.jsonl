@@ -1,0 +1,6 @@
+{"type":"run.started","ts":"2026-09-06T00:00:00.000Z","run_id":"run-1","mode":"branch","repo":"owner/repo","profile":"standard","reason":"selected","plan":{"chunks":1,"reviewers":["correctness"],"samples":{"correctness":1,"guidelines":0,"security":0},"review_runs":1}}
+{"type":"stage.started","ts":"2026-09-06T00:00:01.000Z","run_id":"run-1","stage":"review"}
+{"type":"task.completed","ts":"2026-09-06T00:00:02.000Z","run_id":"run-1","reviewer":"correctness","chunk":1,"sample":1,"duration_ms":100,"findings_n":1,"completed":1,"total":1,"remaining_est_ms":0}
+{"type":"finding.added","ts":"2026-09-06T00:00:03.000Z","run_id":"run-1","finding":{"id":"finding-1","source":"correctness","kind":"bug","severity":"high","file":"src/a.ts","line":7,"title":"Title","body":"Body","confidence":0.9,"fingerprint":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","verdict":"real"}}
+{"type":"stage.completed","ts":"2026-09-06T00:00:04.000Z","run_id":"run-1","stage":"review","duration_ms":100,"counts":{"findings":1}}
+{"type":"run.completed","ts":"2026-09-06T00:00:05.000Z","run_id":"run-1","stats":{"findings_n":1,"tokens_est":2},"exit_code":0}

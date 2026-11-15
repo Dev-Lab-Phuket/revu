@@ -1,0 +1,22 @@
+{
+  "origin": "Newly authored synthetic inputs, not extracted historical records. Revision strings, URLs and comment identities are invented.",
+  "base_binding": {
+    "base_sha": "5555555555555555555555555555555555555555",
+    "merge_base": "5555555555555555555555555555555555555555",
+    "ancestry_commit_parents": "6666666666666666666666666666666666666666 5555555555555555555555555555555555555555"
+  },
+  "cases": [
+    {
+      "comment_id": "3101",
+      "source_url": "https://example.test/offline-bench/blob/6666666666666666666666666666666666666666/src/ledger.ts#L5-L6",
+      "fix_commit_url": "https://example.test/offline-bench/commit/7777777777777777777777777777777777777777",
+      "fix_diff_url": "https://example.test/offline-bench/commit/7777777777777777777777777777777777777777.diff"
+    },
+    {
+      "comment_id": "3102",
+      "source_url": "https://example.test/offline-bench/blob/8888888888888888888888888888888888888888/src/job.ts#L3-L4",
+      "fix_commit_url": "https://example.test/offline-bench/commit/9999999999999999999999999999999999999999",
+      "fix_diff_url": "https://example.test/offline-bench/commit/9999999999999999999999999999999999999999.diff"
+    }
+  ]
+}

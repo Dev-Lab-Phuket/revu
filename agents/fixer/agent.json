@@ -1,0 +1,1 @@
+{"name":"fixer","tools":["read_file","edit_file"],"git_allow":[],"writes":true,"output":"fix","finalizer":"budget exhausted; no more tool calls; output your findings now"}

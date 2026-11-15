@@ -1,0 +1,359 @@
+import { expect, test } from "bun:test";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { runDoctor } from "../src/cli/doctor.ts";
+import { runLocalReview } from "../src/cli/local.ts";
+import { runRunsCommand } from "../src/cli/runs.ts";
+import { ConfigSchema } from "../src/config.ts";
+import { aggregateInstanceCosts, aggregateRunCosts, calculateCost, stageAttemptCost } from "../src/cost.ts";
+import { renderProfile } from "../src/output/summary.ts";
+import { DirectRunner } from "../src/runner/direct.ts";
+import { type ChatCompletionResult, complete } from "../src/runner/openai-compatible.ts";
+import { loadAgentRegistry } from "../src/runner/registry.ts";
+import { runGate } from "../src/stages/gate.ts";
+import { prefixCacheMeasurement } from "../src/stages/review.ts";
+import { StateDb } from "../src/state/db.ts";
+import { normalizeToolPolicy } from "../src/tools/policy.ts";
+import type { ReviewerInstanceStats } from "../src/types.ts";
+import { fakeServer } from "./runner-contract/fake-server.ts";
+
+const totals = { prompt_tokens: 2493, completion_tokens: 5 };
+const prices = { m: { input: 2, cached_input: 0.2, output: 12 } };
+
+test("HTTP 200 gateway usage with only measured totals normalizes without aliases", async () => {
+  const server = fakeServer(() =>
+    Response.json({
+      choices: [{ message: { content: "ok" }, finish_reason: "stop" }],
+      usage: { ...totals, total_tokens: 2498 },
+    }),
+  );
+  try {
+    const response = await complete({ baseUrl: server.baseUrl }, { model: "m", messages: [] });
+    expect(response.usage).toEqual({ ...totals, cached_tokens: undefined, reasoning_tokens: undefined });
+    expect((await execute(response.usage)).usageComplete).toBe(true);
+  } finally {
+    server.stop();
+  }
+});
+function runner(usage: ChatCompletionResult["usage"], content = "[]") {
+  return new DirectRunner({
+    endpoints: {
+      gateway: {
+        transport: "openai-compatible",
+        base_url: "http://127.0.0.1:1",
+        request_timeout_ms: 1000,
+        prompt_cache_key: false,
+        reasoning_effort: false,
+        provider_routing: false,
+      },
+    },
+    models: [["m", "gateway"]],
+    registry: loadAgentRegistry(),
+    policy: normalizeToolPolicy({ ignore: [] }),
+    request: async () => ({ content, finish_reason: "stop", ...(usage ? { usage } : {}) }),
+  });
+}
+const execute = (usage: ChatCompletionResult["usage"]) =>
+  runner(usage).run({ agent: "gate", model: "m", cwd: ".", prompt: "review" });
+
+test("gateway totals are complete billable usage without fabricated detail measurements", async () => {
+  const result = await execute(totals);
+  expect(result.usageComplete).toBe(true);
+  expect(result.usageDetailsComplete).toBe(false);
+  expect(result.usage).toEqual({
+    input: 2493,
+    cache_read: 0,
+    cache_write: 0,
+    output: 5,
+    reasoning: 0,
+    turns: 1,
+  });
+  expect(result.cached_input_tokens).toBeUndefined();
+  expect(result.usage.first_turn_cache_read).toBeUndefined();
+  expect(calculateCost("m", result.usage, prices).cost_usd).toBeCloseTo((2493 * 2 + 5 * 12) / 1e6, 10);
+  const detailed = await execute({ ...totals, cached_tokens: 2000, reasoning_tokens: 3 });
+  expect(detailed.usageComplete).toBe(true);
+  expect(detailed.usageDetailsComplete).toBe(true);
+  expect(detailed.usage).toMatchObject({
+    input: 493,
+    cache_read: 2000,
+    output: 2,
+    reasoning: 3,
+    first_turn_cache_read: 2000,
+  });
+  expect(calculateCost("m", result.usage, prices).cost_usd).toBeGreaterThan(
+    calculateCost("m", detailed.usage, prices).cost_usd,
+  );
+});
+
+test("missing totals and impossible or malformed supplied detail counts fail closed", async () => {
+  for (const usage of [
+    undefined,
+    { prompt_tokens: 2493 },
+    { completion_tokens: 5 },
+    { ...totals, cached_tokens: 2494 },
+    { ...totals, reasoning_tokens: 6 },
+    { ...totals, cached_tokens: -1 },
+    { ...totals, reasoning_tokens: 0.5 },
+  ]) {
+    const result = await execute(usage);
+    expect(result.usageComplete).toBe(false);
+    expect(result.usageDetailsComplete).toBe(false);
+    expect(result.usage.input).toBeGreaterThanOrEqual(0);
+    expect(result.usage.output).toBeGreaterThanOrEqual(0);
+  }
+});
+
+test("cache pricing cannot exceed full input, including built-in defaults", () => {
+  expect(() => ConfigSchema.parse({ prices: { m: { input: 1, cached_input: 2, output: 3 } } })).toThrow(
+    "cached_input must not exceed input",
+  );
+  for (const price of Object.values(ConfigSchema.parse({}).prices))
+    expect(price.cached_input ?? price.input * 0.1).toBeLessThanOrEqual(price.input);
+  const configured: Record<string, { cached_input?: number }> = ConfigSchema.parse({
+    prices: { m: { input: 1, cached_input: 1, output: 3 } },
+  }).prices;
+  expect(configured.m?.cached_input).toBe(1);
+});
+
+test("unchanged gate semantics accept valid totals and reject genuinely missing totals", async () => {
+  for (const usage of [totals, { prompt_tokens: 2493 }]) {
+    const result = await runGate({
+      mode: "on",
+      profile: "standard",
+      repo: "owner/repo",
+      cwd: ".",
+      model: "m",
+      files: [
+        {
+          path: "a.ts",
+          blob_id: "a".repeat(40),
+          diff_hash: "b".repeat(64),
+          classification: "source",
+          added: 1,
+          removed: 0,
+          hunk_headers: ["@@"],
+          changed_lines: ["x"],
+          total_changed_lines: 1,
+          truncated: false,
+          risk: [],
+          rule_ids: [],
+          security: false,
+          open_finding: false,
+          new_source: true,
+        },
+      ],
+      runner: runner(usage, JSON.stringify([{ path: "a.ts", treatment: "light", reason: "local fix" }])),
+      store: { lookupGateVerdict: () => null, upsertGateVerdict: () => {} },
+      engineSignature: "engine",
+    });
+    expect(result.usageComplete).toBe(usage === totals);
+    expect(result.verdicts[0]?.treatment).toBe(usage === totals ? "light" : "full");
+  }
+});
+
+test("unknown details round-trip strictly and remain unavailable in output", async () => {
+  const result = await execute(totals);
+  const instance: ReviewerInstanceStats = {
+    reviewer: "correctness",
+    chunk: 1,
+    sample: 1,
+    tokens_est: result.tokens_est,
+    model: "m",
+    usage: result.usage,
+    usage_complete: true,
+    usage_detail_complete: false,
+  };
+  const state = await StateDb.open(":memory:");
+  try {
+    state.startRun({ id: "gateway", repo: "owner/repo", mode: "branch" });
+    state.finishRun("gateway", {
+      instances: [instance],
+      tokens_input: 2493,
+      cost_usd: 0.005046,
+      cost_complete: true,
+    });
+    expect(state.getRun("gateway")?.instances[0]?.usage_detail_complete).toBe(false);
+    expect(() =>
+      state.finishRun("gateway", { instances: [{ ...instance, usage_detail_complete: "false" } as never] }),
+    ).toThrow("invalid reviewer instance");
+    const output: string[] = [];
+    const runs = await runRunsCommand({ state, stdout: (line) => output.push(line), stderr: () => {} });
+    expect(runs.runs[0]?.tokens_cache_read).toBeNull();
+    expect(output.join("\n")).toContain("unavailable");
+    const profile = { name: "standard", reason: "test" } as Parameters<typeof renderProfile>[0]["profile"];
+    const rendered = renderProfile({
+      profile,
+      instances: [instance],
+      prices,
+      models: { correctness: "m" },
+    }).join("\n");
+    expect(rendered).toContain("Cache hit rate: unavailable");
+    expect(rendered).toContain("conservatively");
+    expect(prefixCacheMeasurement([instance])).toEqual({ hits: 0, measured: 0 });
+    const known = {
+      ...instance,
+      sample: 2,
+      usage_detail_complete: true,
+      usage: { ...result.usage, input: 10, cache_read: 90 },
+    };
+    const mixed = renderProfile({ profile, instances: [instance, known], prices }).join("\n");
+    expect(mixed).toContain("Cache hit rate: 90.0% (known breakdowns only)");
+    const costs = aggregateInstanceCosts([instance], {}, prices);
+    expect(costs.cost_complete).toBe(true);
+    const stage = stageAttemptCost(result);
+    expect(stage.usage_detail_complete).toBe(false);
+    const aggregated = aggregateRunCosts([], {}, prices, [
+      {
+        name: "gate",
+        model: "m",
+        usage: result.usage,
+        attempts: 1,
+        usageComplete: true,
+        attempt_costs: [stage],
+      },
+    ]);
+    expect(aggregated.usage_detail_complete).toBe(false);
+  } finally {
+    state.close();
+  }
+});
+
+test("minimal local review persists totals-only gateway accounting without partial status", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "revu-gateway-"));
+  const state = await StateDb.open(":memory:");
+  const events: string[] = [];
+  const git = async (...args: string[]) => {
+    const proc = Bun.spawn(["git", ...args], { cwd: dir, stdout: "pipe", stderr: "pipe" });
+    const error = await new Response(proc.stderr).text();
+    if (await proc.exited) throw new Error(error);
+  };
+  try {
+    await git("init", "-b", "main");
+    await git("config", "user.name", "Test");
+    await git("config", "user.email", "test@example.com");
+    await writeFile(join(dir, "a.ts"), "export const x = 1;\n");
+    await git("add", ".");
+    await git("commit", "-m", "base");
+    await writeFile(join(dir, "a.ts"), "export const x = 2;\n");
+    await git("commit", "-am", "change");
+    const result = await runLocalReview({
+      mode: "branch",
+      ref: "HEAD~1",
+      repo: dir,
+      runId: "gateway-local",
+      state,
+      outputFormat: "stream-json",
+      stdout: (line) => events.push(line),
+      config: ConfigSchema.parse({
+        hindsight: { enabled: false },
+        models: {
+          correctness: "m",
+          correctness_tests: "m",
+          verifier: "m",
+          guidelines: "m",
+          security: "m",
+          classifier: "m",
+        },
+        review: { profile: "triage", gate: "off" },
+        prices,
+      }),
+      runner: runner(
+        totals,
+        "<!-- lenses -->\ncontracts: checked, none\nlifecycle: checked, none\nerror flow: checked, none\nplaceholders/drift: checked, none\npersistence: checked, none\nconcurrency/ordering: checked, none\ninputs and boundaries: checked, none\n<!-- /lenses -->\n[]",
+      ),
+    });
+    expect(result.exitCode).toBe(0);
+    expect(state.getRun("gateway-local")?.status).toBe("completed");
+    expect(state.getRun("gateway-local")?.instances[0]).toMatchObject({
+      usage_complete: true,
+      usage_detail_complete: false,
+    });
+    expect(
+      state.getRun("gateway-local")?.instances[0]?.provenance?.attempts?.[0]?.usage_detail_complete,
+    ).toBe(false);
+    expect(await readFile(result.reportPath, "utf8")).toContain("unavailable");
+    const task = events
+      .map((line) => JSON.parse(line))
+      .find((event) => event.type === "task.completed" && event.reviewer === "correctness");
+    expect(task).toMatchObject({ usage_detail_complete: false });
+    expect(task.cached_input_tokens).toBeUndefined();
+    expect(
+      state
+        .listOutputEvents("gateway-local")
+        .find(({ event }) => event.type === "task.completed" && event.reviewer === "correctness")?.event,
+    ).toHaveProperty("usage_detail_complete", false);
+  } finally {
+    state.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("doctor probe marks unknown cache and reasoning unavailable", async () => {
+  const state = await StateDb.open(":memory:");
+  const text =
+    "<!-- lenses -->\ncontracts: checked, none\nlifecycle: checked, none\nerror flow: checked, none\nplaceholders/drift: checked, none\npersistence: checked, none\nconcurrency/ordering: checked, none\ninputs and boundaries: checked, none\n<!-- /lenses -->\n[]";
+  try {
+    const result = await runDoctor({
+      modelProbe: "openai/test",
+      loadConfig: async () => ConfigSchema.parse({ prices }),
+      probeRunner: () => {
+        const direct = runner(totals, text);
+        return {
+          name: direct.name,
+          check: () => direct.check(),
+          run: (options) => direct.run({ ...options, model: "m" }),
+        };
+      },
+      runnerCheck: async () => ({ ok: true, detail: "mock" }),
+      gh: async () => ({ ok: true, detail: "mock" }),
+      state,
+    });
+    const detail = result.checks.find((check) => check.name === "model-probe")?.detail;
+    expect(detail).toContain("cache_read:unavailable");
+    expect(detail).toContain("reasoning:unavailable");
+    expect(detail).not.toContain("cache_read:0");
+  } finally {
+    state.close();
+  }
+});
+
+test("multi-turn usage keeps details incomplete and omits unknown first-turn cache", async () => {
+  let calls = 0;
+  const registry = loadAgentRegistry();
+  const direct = new DirectRunner({
+    endpoints: {
+      gateway: {
+        transport: "openai-compatible",
+        base_url: "http://127.0.0.1:1",
+        request_timeout_ms: 1000,
+        prompt_cache_key: false,
+        reasoning_effort: false,
+        provider_routing: false,
+      },
+    },
+    models: [["m", "gateway"]],
+    registry,
+    policy: normalizeToolPolicy({ ignore: [] }),
+    request: async () =>
+      ++calls === 1
+        ? {
+            content: null,
+            finish_reason: "tool_calls",
+            usage: totals,
+            tool_calls: [{ id: "x", function: { name: "unknown", arguments: "{}" } }],
+          }
+        : {
+            content: "[]",
+            finish_reason: "stop",
+            usage: { ...totals, cached_tokens: 10, reasoning_tokens: 1 },
+          },
+  });
+  const result = await direct.run({ agent: "gate", model: "m", cwd: ".", prompt: "review" });
+  expect(result.usageComplete).toBe(true);
+  expect(result.usageDetailsComplete).toBe(false);
+  expect(result.usage.first_turn_cache_read).toBeUndefined();
+  expect(result.usage.cache_read).toBe(10);
+  expect(result.usage.input + result.usage.cache_read).toBe(4986);
+});

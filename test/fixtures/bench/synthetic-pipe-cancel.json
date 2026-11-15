@@ -1,0 +1,30 @@
+{
+  "version": 1,
+  "repo": "example/offline-bench",
+  "pr": 31,
+  "head_sha": "8888888888888888888888888888888888888888",
+  "base_sha": "5555555555555555555555555555555555555555",
+  "captured_at": "2026-01-01T00:00:00Z",
+  "complete": true,
+  "entries": [
+    {
+      "thread_id": "synthetic:discussion_r3102",
+      "comment_id": "3102",
+      "file": "src/job.ts",
+      "line": 3,
+      "end_line": 4,
+      "side": "RIGHT",
+      "original_line": 4,
+      "original_commit": "8888888888888888888888888888888888888888",
+      "source": "synthetic-review-bot",
+      "fingerprint": null,
+      "title": "Cancellation leaves a descendant holding the output pipe",
+      "body": "Stopping only the immediate process leaves its child writer alive, so waiting for output EOF can stall. Stop the process group and bound output drainage.",
+      "source_kind": "bot",
+      "resolved": false,
+      "outdated": false,
+      "minimized": false,
+      "verdict": "real"
+    }
+  ]
+}

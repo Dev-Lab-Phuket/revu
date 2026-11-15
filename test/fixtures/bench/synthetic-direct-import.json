@@ -1,0 +1,29 @@
+{
+  "version": 1,
+  "repo": "example/parcel-worker",
+  "pr": 24,
+  "head_sha": "3333333333333333333333333333333333333333",
+  "base_sha": "2222222222222222222222222222222222222222",
+  "captured_at": "2026-01-01T00:00:00Z",
+  "complete": true,
+  "entries": [
+    {
+      "thread_id": "synthetic:discussion_r2401",
+      "comment_id": "2401",
+      "file": "worker/test/cache_reader.dart",
+      "line": 2,
+      "side": "RIGHT",
+      "original_line": 2,
+      "original_commit": "3333333333333333333333333333333333333333",
+      "source": "synthetic-review-bot",
+      "fingerprint": null,
+      "title": "Test imports an undeclared helper package",
+      "body": "The cache reader directly imports package:sample_codec/codec.dart, but the owning manifest only contains a transitive lock entry. Add sample_codec to dev_dependencies.",
+      "source_kind": "bot",
+      "resolved": false,
+      "outdated": false,
+      "minimized": false,
+      "verdict": "real"
+    }
+  ]
+}

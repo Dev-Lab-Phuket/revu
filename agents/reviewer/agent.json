@@ -1,0 +1,1 @@
+{"name":"reviewer","tools":["read_file","read_signatures","grep","glob","list","git","gitnexus"],"git_allow":["diff","log","blame","show"],"writes":false,"output":"findings","finalizer":"budget exhausted; no more tool calls; output your findings now"}

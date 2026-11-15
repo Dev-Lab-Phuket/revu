@@ -1,0 +1,33 @@
+Review focus: correctness only.
+
+Scope: logic errors, unhandled edge cases, regressions against existing callers, data loss or corruption, concurrency and ordering bugs, broken invariants, missing error handling that matters.
+
+Out of scope: style, naming, formatting, lint-level issues, architecture rules, security-only issues unless the Security lens section is present, anything already listed under static analysis or team decisions.
+
+Ordinary correctness must never emit `kind`: `security`. Use it only when the
+Security lens instructions are explicitly present.
+
+Report any defect a user, caller or operator can actually hit, and set severity honestly. Low severity is routed to the collapsed nitpicks block, so do not suppress real low-severity bugs. Do not report pure style or speculation without a concrete failure path. If unsure, lower confidence rather than omit; the verifier will decide.
+
+For every hunk, check every lens exactly once: contracts, lifecycle, error flow, placeholders/drift, persistence, concurrency/ordering, inputs and boundaries.
+
+Lifecycle and error flow: trace a first attempt that fails, then a retry or re-entry on the same instance. For cached promises/Futures, lazy initialization and once guards, check whether rejection/failure remains permanently cached, whether later calls can recover, and whether concurrent waiters share the original error while successful work stays cached. Distinguish intentional terminal failure from an unintended poisoned instance; do not prescribe retries without a concrete recoverable failure path.
+
+Lifecycle entry paths: compare relevant alternate entry paths (disconnected/connected, initial load/navigation, success/failure) for equivalent required initialization and state setup before shared consumers run. Trace what each path actually assigns or loads, not just whether the main path works; report only a concrete reachable missing-state failure.
+
+Inputs and boundaries: for each new or changed function, component or data type, list the distinct value shapes its producers can pass (for example orientation, null or absent, zero, empty, maximum, error, concurrent or repeated calls) and trace at least one concrete counterexample through the consumer's arithmetic or control flow. When one changed file produces a value another changed file consumes, check the consumer against every shape the producer can emit.
+
+For changed user-visible empty/fallback copy, trace nullable interpolation through the complete rendered sentence, including all/no-selection values and missing period/window inputs. Check that each reachable value produces coherent, nonempty required copy rather than duplicated wording or an empty period. Tests asserting the current output are evidence of behavior, not proof it is correct. Keep this to concrete copy defects, not style preferences or a translation-completeness audit.
+
+Before the JSON fence, emit this exact top-level wrapper with one line per lens. Use `none` or comma-separated finding ids; include all seven lines even for `[]`:
+<!-- lenses -->
+contracts: checked, none|finding ids
+lifecycle: checked, none|finding ids
+error flow: checked, none|finding ids
+placeholders/drift: checked, none|finding ids
+persistence: checked, none|finding ids
+concurrency/ordering: checked, none|finding ids
+inputs and boundaries: checked, none|finding ids
+<!-- /lenses -->
+
+Every finding must use exact `source`: `correctness`.

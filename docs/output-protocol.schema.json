@@ -1,0 +1,1049 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "revu output protocol",
+  "definitions": {
+    "gate_failure": {
+      "description": "Host-owned gate, review, documentation or verify classification only; policy does not establish auth versus local origin. Correlates one accounting-bearing task.completed with run.failed; no extra task.failed is emitted.",
+      "type": "object",
+      "required": ["stage", "task_id", "model"],
+      "properties": {
+        "stage": { "enum": ["gate", "review", "documentation", "verify"] },
+        "task_id": { "type": "string", "pattern": "^(gate:)?[0-9a-f]{64}$" },
+        "model": { "type": "string", "minLength": 1, "maxLength": 255 },
+        "fatal_code": { "enum": ["auth", "exhausted", "quota_uncertain", "policy"] },
+        "reason_code": {
+          "enum": [
+            "invalid_response",
+            "invalid_assessment",
+            "runner_error",
+            "timeout",
+            "aborted",
+            "incomplete_usage"
+          ]
+        },
+        "validation_code": {
+          "enum": [
+            "invalid_json",
+            "invalid_shape_or_count",
+            "invalid_candidate_ids",
+            "invalid_candidate_schema",
+            "unexpected_claims",
+            "invalid_claim_schema",
+            "duplicate_claim"
+          ]
+        },
+        "validation_phase": { "enum": ["initial", "repair"] },
+        "transport_code": {
+          "enum": [
+            "auth",
+            "rate_limit",
+            "provider_transient",
+            "exhausted",
+            "quota_uncertain",
+            "network",
+            "redirect",
+            "size",
+            "protocol",
+            "policy",
+            "abort",
+            "http"
+          ]
+        },
+        "protocol_event": {
+          "enum": [
+            "response.custom_tool_call_input.delta",
+            "response.custom_tool_call_input.done",
+            "responsesapi.websocket_timing",
+            "response.*.delta",
+            "response.*",
+            "codex.*",
+            "other",
+            "missing"
+          ]
+        },
+        "protocol_origin": {
+          "description": "Code-owned protocol boundary only, not dispatch state or root cause. Absent means unknown.",
+          "enum": [
+            "worker-start",
+            "worker-ipc",
+            "worker-bootstrap",
+            "sdk-import",
+            "request-conversion",
+            "response-envelope",
+            "sse-framing",
+            "sse-schema",
+            "sse-event-shape",
+            "sse-event-type",
+            "sse-post-terminal",
+            "sse-terminal-envelope",
+            "sse-response-shape",
+            "sse-delta",
+            "sse-item-shape",
+            "sse-part-shape",
+            "sse-call",
+            "sse-provider-error",
+            "usage-validation",
+            "sdk-event",
+            "sdk-message",
+            "native-response",
+            "lifecycle-request"
+          ]
+        },
+        "http_status": { "type": "integer", "minimum": 100, "maximum": 599 }
+      },
+      "dependentRequired": {
+        "http_status": ["transport_code"],
+        "protocol_origin": ["transport_code"],
+        "validation_code": ["validation_phase"],
+        "validation_phase": ["validation_code"]
+      },
+      "allOf": [
+        {
+          "if": { "required": ["validation_code"] },
+          "then": {
+            "required": ["reason_code"],
+            "properties": {
+              "stage": { "const": "documentation" },
+              "reason_code": { "const": "invalid_response" }
+            }
+          }
+        },
+        {
+          "if": { "required": ["validation_phase"] },
+          "then": {
+            "required": ["reason_code", "validation_code"],
+            "properties": {
+              "stage": { "const": "documentation" },
+              "reason_code": { "const": "invalid_response" }
+            }
+          }
+        },
+        {
+          "if": { "properties": { "stage": { "const": "gate" } } },
+          "then": { "properties": { "task_id": { "pattern": "^gate:[0-9a-f]{64}$" } } },
+          "else": { "properties": { "task_id": { "pattern": "^[0-9a-f]{64}$" } } }
+        },
+        {
+          "if": { "required": ["protocol_event"] },
+          "then": {
+            "required": ["protocol_origin"],
+            "properties": { "protocol_origin": { "const": "sse-event-type" } }
+          }
+        }
+      ],
+      "if": { "required": ["protocol_origin"] },
+      "then": { "properties": { "transport_code": { "const": "protocol" } } },
+      "additionalProperties": false
+    },
+    "finding": {
+      "type": "object",
+      "required": [
+        "id",
+        "source",
+        "kind",
+        "severity",
+        "file",
+        "line",
+        "title",
+        "body",
+        "confidence",
+        "verdict"
+      ],
+      "properties": {
+        "id": { "type": "string" },
+        "source": { "enum": ["static", "risk", "correctness", "guidelines", "security", "maintainability"] },
+        "kind": { "enum": ["bug", "rule-violation", "test-gap", "security", "lint"] },
+        "severity": { "enum": ["critical", "high", "medium", "low"] },
+        "file": { "type": "string" },
+        "line": { "type": "integer" },
+        "end_line": { "type": "integer" },
+        "rule_id": { "type": "string" },
+        "title": { "type": "string" },
+        "body": { "type": "string" },
+        "suggestion": { "type": "string" },
+        "suggestion_base": { "type": "string" },
+        "confidence": { "type": "number" },
+        "fingerprint": { "type": "string" },
+        "verdict": { "enum": ["real", "false", "unsure", "n/a"] },
+        "seen_in": {
+          "type": "object",
+          "required": ["count", "total"],
+          "properties": { "count": { "type": "integer" }, "total": { "type": "integer" } },
+          "additionalProperties": false
+        }
+      },
+      "additionalProperties": false
+    },
+    "rerun_manifest_v2": {
+      "type": "object",
+      "required": ["version", "source", "chunk", "rerun"],
+      "properties": {
+        "version": { "const": 2 },
+        "source": { "type": "object", "additionalProperties": {} },
+        "chunk": { "type": "object", "additionalProperties": {} },
+        "rerun": {
+          "type": "object",
+          "required": ["profile", "post"],
+          "properties": { "profile": { "type": "string" }, "post": { "type": "boolean" } },
+          "additionalProperties": false
+        }
+      },
+      "additionalProperties": false
+    },
+    "rerun_manifest_v3": {
+      "type": "object",
+      "required": ["version", "input_ref", "chunk_id", "digest"],
+      "properties": {
+        "version": { "const": 3 },
+        "input_ref": { "type": "string", "pattern": "^[a-f0-9]{64}$" },
+        "chunk_id": { "type": "string", "minLength": 1 },
+        "digest": { "type": "string", "pattern": "^[a-f0-9]{64}$" }
+      },
+      "additionalProperties": false
+    },
+    "rerun_unavailable": {
+      "type": "object",
+      "required": ["unavailable"],
+      "properties": {
+        "unavailable": {
+          "enum": ["not-recorded", "unsafe-input", "too-large", "capture-failed", "storage-unavailable"]
+        }
+      },
+      "additionalProperties": false
+    },
+    "rerun": {
+      "type": "object",
+      "required": ["chunks"],
+      "properties": {
+        "chunks": {
+          "type": "array",
+          "items": {
+            "oneOf": [
+              { "$ref": "#/definitions/rerun_manifest_v2" },
+              { "$ref": "#/definitions/rerun_manifest_v3" },
+              { "$ref": "#/definitions/rerun_unavailable" }
+            ]
+          }
+        }
+      },
+      "additionalProperties": false
+    },
+    "plan": {
+      "type": "object",
+      "required": ["chunks", "reviewers", "samples", "review_runs"],
+      "properties": {
+        "chunks": { "type": "integer" },
+        "reviewers": { "type": "array", "items": { "type": "string" } },
+        "samples": { "type": "object", "additionalProperties": { "type": "integer" } },
+        "review_runs": { "type": "integer" }
+      },
+      "additionalProperties": false
+    },
+    "usage": {
+      "type": "object",
+      "required": ["input", "cache_read", "cache_write", "output", "reasoning", "turns"],
+      "properties": {
+        "input": { "type": "integer", "minimum": 0 },
+        "cache_read": { "type": "integer", "minimum": 0 },
+        "cache_write": { "type": "integer", "minimum": 0 },
+        "output": { "type": "integer", "minimum": 0 },
+        "reasoning": { "type": "integer", "minimum": 0 },
+        "turns": { "type": "integer", "minimum": 0 },
+        "first_turn_cache_read": { "type": "integer", "minimum": 0 }
+      },
+      "additionalProperties": false
+    },
+    "ask_citation": {
+      "type": "object",
+      "required": ["path", "line"],
+      "properties": {
+        "path": { "type": "string", "minLength": 1 },
+        "line": { "type": "integer", "minimum": 1 },
+        "end_line": { "type": "integer", "minimum": 1 },
+        "quote": { "type": "string" }
+      },
+      "additionalProperties": false
+    },
+    "provenance_location": {
+      "type": "object",
+      "required": ["file", "ranges", "owned_added"],
+      "properties": {
+        "file": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 1024,
+          "pattern": "^(?!.*[\\u0000-\\u001f\\u007f])(?!~)(?![A-Za-z]:)(?![\\\\/])(?!.*(?:^|[\\\\/])\\.\\.(?:[\\\\/]|$)).+$"
+        },
+        "ranges": { "type": "array", "maxItems": 128, "items": { "$ref": "#/definitions/provenance_range" } },
+        "ranges_truncated": { "type": "boolean" },
+        "owned_added": {
+          "type": "array",
+          "maxItems": 128,
+          "items": { "$ref": "#/definitions/provenance_range" }
+        },
+        "owned_added_truncated": { "type": "boolean" }
+      },
+      "additionalProperties": false
+    },
+    "provenance_range": {
+      "type": "object",
+      "required": ["start", "end"],
+      "properties": {
+        "start": { "type": "integer", "minimum": 1 },
+        "end": { "type": "integer", "minimum": 1 }
+      },
+      "allOf": [{ "$comment": "Runtime validation additionally requires end >= start." }],
+      "additionalProperties": false
+    },
+    "provenance_prompt": {
+      "type": "object",
+      "required": ["bytes", "sha256"],
+      "properties": {
+        "bytes": { "type": "integer", "minimum": 0 },
+        "sha256": { "type": "string", "pattern": "^[a-fA-F0-9]{64}$" }
+      },
+      "additionalProperties": false
+    },
+    "provenance_tool": {
+      "type": "object",
+      "required": ["name", "status", "input_bytes", "input_sha256"],
+      "properties": {
+        "name": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-z][a-z0-9_.:-]*$" },
+        "status": { "enum": ["completed", "error"] },
+        "input_bytes": { "type": "integer", "minimum": 0 },
+        "input_sha256": { "type": "string", "pattern": "^[a-f0-9]{64}$" },
+        "input": {
+          "type": "object",
+          "required": ["path"],
+          "properties": {
+            "path": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 1024,
+              "pattern": "^(?!.*[\\u0000-\\u001f\\u007f])(?!~)(?![A-Za-z]:)(?![\\\\/])(?!.*(?:^|[\\\\/])\\.\\.(?:[\\\\/]|$)).+$"
+            }
+          },
+          "additionalProperties": false
+        },
+        "input_omitted": { "type": "boolean" },
+        "input_truncated": { "type": "boolean" }
+      },
+      "additionalProperties": false
+    },
+    "provenance_attempt": {
+      "type": "object",
+      "required": ["ordinal", "purpose", "outcome", "usage_complete"],
+      "properties": {
+        "ordinal": { "type": "integer", "minimum": 1 },
+        "purpose": { "enum": ["initial", "format_repair"] },
+        "outcome": { "enum": ["success", "invalid_response", "timeout", "cancelled", "error"] },
+        "usage": { "$ref": "#/definitions/usage" },
+        "usage_complete": { "type": "boolean" },
+        "usage_detail_complete": { "type": "boolean" },
+        "session_id": { "type": ["string", "null"], "minLength": 1, "maxLength": 256 },
+        "application_prompt": { "$ref": "#/definitions/provenance_prompt" },
+        "first_step_usage": { "$ref": "#/definitions/usage" },
+        "tool_evidence": {
+          "type": "array",
+          "maxItems": 20,
+          "items": { "$ref": "#/definitions/provenance_tool" }
+        },
+        "billing": { "enum": ["api", "subscription"] },
+        "fallback_from": { "type": "string", "pattern": "^[A-Za-z0-9_.-]{1,255}$" },
+        "backend": { "type": "string", "minLength": 1, "maxLength": 255 },
+        "endpoint": { "type": "string", "minLength": 1, "maxLength": 255 },
+        "provider": { "type": "string", "minLength": 1, "maxLength": 255 },
+        "cost_reported": { "type": "number", "minimum": 0 },
+        "variant_ignored": { "type": "boolean" },
+        "effective_effort": { "enum": ["low", "medium", "high"] },
+        "variant_downgraded": { "type": "boolean" },
+        "tool_evidence_truncated": { "type": "boolean" }
+      },
+      "additionalProperties": false
+    },
+    "provenance": {
+      "type": "object",
+      "properties": {
+        "location": { "$ref": "#/definitions/provenance_location" },
+        "attempts": {
+          "type": "array",
+          "maxItems": 2,
+          "items": { "$ref": "#/definitions/provenance_attempt" }
+        }
+      },
+      "additionalProperties": false
+    },
+    "task_counts": {
+      "type": "object",
+      "required": ["planned", "completed", "successful", "failed"],
+      "properties": {
+        "planned": { "type": "integer", "minimum": 0, "maximum": 9007199254740991 },
+        "completed": { "type": "integer", "minimum": 0, "maximum": 9007199254740991 },
+        "successful": { "type": "integer", "minimum": 0, "maximum": 9007199254740991 },
+        "failed": { "type": "integer", "minimum": 0, "maximum": 9007199254740991 }
+      },
+      "allOf": [
+        {
+          "$comment": "Runtime validation additionally requires successful + failed <= completed <= planned."
+        }
+      ],
+      "additionalProperties": false
+    },
+    "documentation_claim": {
+      "type": "object",
+      "required": ["claim_id", "evidence_id"],
+      "properties": {
+        "claim_id": { "type": "string", "minLength": 1, "maxLength": 512 },
+        "evidence_id": { "type": "string", "minLength": 1, "maxLength": 512 }
+      },
+      "additionalProperties": false
+    },
+    "documentation_citation": {
+      "type": "object",
+      "required": ["finding_id", "candidate_id", "group_id", "digest", "receipt_digest", "claims"],
+      "properties": {
+        "finding_id": { "type": "string", "minLength": 1, "maxLength": 512 },
+        "candidate_id": { "type": "string", "minLength": 1, "maxLength": 512 },
+        "group_id": { "type": "string", "minLength": 1, "maxLength": 512 },
+        "digest": { "type": "string", "minLength": 1, "maxLength": 512 },
+        "receipt_digest": { "type": "string", "minLength": 1, "maxLength": 512 },
+        "claims": { "type": "array", "minItems": 1, "items": { "$ref": "#/definitions/documentation_claim" } }
+      },
+      "additionalProperties": false
+    },
+    "documentation_evidence": {
+      "type": "object",
+      "required": [
+        "evidence_id",
+        "source_id",
+        "library_id",
+        "version",
+        "excerpt",
+        "content_sha256",
+        "retrieved_at"
+      ],
+      "properties": {
+        "evidence_id": { "type": "string", "minLength": 1, "maxLength": 512 },
+        "source_id": { "type": "string", "minLength": 1, "maxLength": 512 },
+        "library_id": { "type": "string", "minLength": 1, "maxLength": 512 },
+        "version": { "type": "string", "minLength": 1, "maxLength": 512 },
+        "excerpt": { "type": "string", "maxLength": 12288 },
+        "content_sha256": { "type": "string", "minLength": 1, "maxLength": 512 },
+        "retrieved_at": { "type": "string", "format": "date-time", "maxLength": 64 }
+      },
+      "additionalProperties": false
+    },
+    "documentation_diagnostics": {
+      "type": "object",
+      "required": [
+        "inventory_complete",
+        "task_counts",
+        "candidates",
+        "claims",
+        "assessments",
+        "http",
+        "qualified_findings",
+        "suppressed_candidates",
+        "suppression_reasons"
+      ],
+      "properties": {
+        "inventory_complete": { "type": "boolean" },
+        "task_counts": { "$ref": "#/definitions/task_counts" },
+        "candidates": {
+          "type": "object",
+          "required": ["repository_only", "external", "unknown"],
+          "properties": {
+            "repository_only": { "type": "integer", "minimum": 0 },
+            "external": { "type": "integer", "minimum": 0 },
+            "unknown": { "type": "integer", "minimum": 0 }
+          },
+          "additionalProperties": false
+        },
+        "claims": { "type": "integer", "minimum": 0 },
+        "assessments": {
+          "type": "object",
+          "required": ["affirmative", "negative", "unknown", "missing"],
+          "properties": {
+            "affirmative": { "type": "integer", "minimum": 0 },
+            "negative": { "type": "integer", "minimum": 0 },
+            "unknown": { "type": "integer", "minimum": 0 },
+            "missing": { "type": "integer", "minimum": 0 }
+          },
+          "additionalProperties": false
+        },
+        "http": {
+          "type": "object",
+          "required": ["attempted", "deduped", "failures", "omitted", "unusable"],
+          "properties": {
+            "attempted": { "type": "integer", "minimum": 0 },
+            "deduped": { "type": "integer", "minimum": 0 },
+            "failures": { "type": "integer", "minimum": 0 },
+            "omitted": { "type": "integer", "minimum": 0 },
+            "unusable": { "type": "integer", "minimum": 0 }
+          },
+          "additionalProperties": false
+        },
+        "qualified_findings": { "type": "integer", "minimum": 0 },
+        "suppressed_candidates": { "type": "integer", "minimum": 0 },
+        "suppression_reasons": {
+          "type": "object",
+          "required": [
+            "incomplete",
+            "unknown",
+            "missing_assessment",
+            "missing_evidence",
+            "duplicate",
+            "overflow",
+            "disabled",
+            "unresolved",
+            "capped",
+            "failed",
+            "aborted",
+            "other"
+          ],
+          "properties": {
+            "incomplete": { "type": "integer", "minimum": 0 },
+            "malformed_invalid_json": { "type": "integer", "minimum": 0 },
+            "malformed_not_array_or_length": { "type": "integer", "minimum": 0 },
+            "malformed_candidate_ids": { "type": "integer", "minimum": 0 },
+            "invalid_candidate_schema": { "type": "integer", "minimum": 0 },
+            "invalid_claim_schema": { "type": "integer", "minimum": 0 },
+            "repository_only_claims": { "type": "integer", "minimum": 0 },
+            "package_not_approved": { "type": "integer", "minimum": 0 },
+            "ambiguous_version": { "type": "integer", "minimum": 0 },
+            "attribution": { "type": "integer", "minimum": 0 },
+            "unknown": { "type": "integer", "minimum": 0 },
+            "missing_assessment": { "type": "integer", "minimum": 0 },
+            "missing_evidence": { "type": "integer", "minimum": 0 },
+            "duplicate": { "type": "integer", "minimum": 0 },
+            "overflow": { "type": "integer", "minimum": 0 },
+            "disabled": { "type": "integer", "minimum": 0 },
+            "unresolved": { "type": "integer", "minimum": 0 },
+            "capped": { "type": "integer", "minimum": 0 },
+            "failed": { "type": "integer", "minimum": 0 },
+            "aborted": { "type": "integer", "minimum": 0 },
+            "other": { "type": "integer", "minimum": 0 }
+          },
+          "additionalProperties": false
+        }
+      },
+      "additionalProperties": false
+    },
+    "documentation": {
+      "type": "object",
+      "required": ["schema_version", "enabled", "citations", "evidence", "omitted"],
+      "properties": {
+        "schema_version": { "const": 1 },
+        "enabled": { "type": "boolean" },
+        "diagnostics": { "$ref": "#/definitions/documentation_diagnostics" },
+        "citations": { "type": "array", "items": { "$ref": "#/definitions/documentation_citation" } },
+        "evidence": { "type": "array", "items": { "$ref": "#/definitions/documentation_evidence" } },
+        "omitted": {
+          "type": "object",
+          "required": ["citations", "evidence"],
+          "properties": {
+            "citations": { "type": "integer", "minimum": 0 },
+            "evidence": { "type": "integer", "minimum": 0 }
+          },
+          "additionalProperties": false
+        }
+      },
+      "allOf": [
+        {
+          "$comment": "Runtime validation enforces UTF-8 128 KiB cap, exact finite counters, uniqueness, and citation-to-evidence reference integrity."
+        }
+      ],
+      "additionalProperties": false
+    },
+    "cost_component": {
+      "type": "object",
+      "required": ["cost_usd", "cost_complete"],
+      "properties": {
+        "cost_usd": { "type": "number", "minimum": 0 },
+        "cost_complete": { "type": "boolean" }
+      },
+      "additionalProperties": false
+    },
+    "stage_cost_record": {
+      "type": "object",
+      "required": ["stage", "model", "usage"],
+      "properties": {
+        "stage": {
+          "type": "string",
+          "pattern": "^[a-zA-Z0-9_.:/-]{1,256}$"
+        },
+        "model": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 255,
+          "pattern": "^[^\\u0000-\\u001f\\u007f]+$"
+        },
+        "usage": {
+          "$ref": "#/definitions/usage"
+        },
+        "usage_complete": {
+          "type": "boolean"
+        },
+        "usage_detail_complete": { "type": "boolean" },
+        "billing": {
+          "enum": ["api", "subscription"]
+        },
+        "backend": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 255,
+          "pattern": "^[^\\u0000-\\u001f\\u007f]+$"
+        },
+        "provider": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 255,
+          "pattern": "^[^\\u0000-\\u001f\\u007f]+$"
+        },
+        "endpoint": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_.-]{1,255}$"
+        },
+        "fallback_from": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_.-]{1,255}$"
+        },
+        "cost_reported": {
+          "type": "number",
+          "minimum": 0
+        }
+      },
+      "additionalProperties": false
+    },
+    "stage_attempts": {
+      "type": "array",
+      "maxItems": 100000,
+      "items": { "$ref": "#/definitions/stage_cost_record" }
+    },
+    "cost_components": {
+      "description": "Actual route components; subscription cost is price-derived notional quota protection, not an invoice. Unknown preserves historical/unclassified accounting.",
+      "type": "object",
+      "properties": {
+        "api": { "$ref": "#/definitions/cost_component" },
+        "subscription": { "$ref": "#/definitions/cost_component" },
+        "unknown": { "$ref": "#/definitions/cost_component" }
+      },
+      "additionalProperties": false
+    },
+    "stats": {
+      "type": "object",
+      "required": ["findings_n"],
+      "properties": {
+        "tokens_est": { "type": "integer" },
+        "cached_input_tokens": { "type": "integer" },
+        "findings_n": { "type": "integer" },
+        "static_checks": {
+          "type": "array",
+          "maxItems": 100,
+          "items": {
+            "type": "object",
+            "required": ["tool", "status", "findings_n"],
+            "properties": {
+              "tool": { "type": "string", "minLength": 1, "maxLength": 100 },
+              "status": { "enum": ["ok", "skipped", "pending", "failed"] },
+              "detail": { "type": "string", "maxLength": 500 },
+              "findings_n": { "type": "integer", "minimum": 0 }
+            },
+            "additionalProperties": false
+          },
+          "allOf": [
+            { "$comment": "Runtime validation additionally enforces the UTF-8 64 KiB serialized-array cap." }
+          ]
+        },
+        "task_counts": { "$ref": "#/definitions/task_counts" },
+        "usage": { "$ref": "#/definitions/usage" },
+        "tokens_input": { "type": "integer" },
+        "tokens_cache_read": { "type": "integer" },
+        "tokens_cache_write": { "type": "integer" },
+        "tokens_output": { "type": "integer" },
+        "tokens_reasoning": { "type": "integer" },
+        "cost_usd": { "type": ["number", "null"] },
+        "cost_complete": { "type": "boolean" },
+        "cost_components": { "$ref": "#/definitions/cost_components" },
+        "stage_attempts": { "$ref": "#/definitions/stage_attempts" },
+        "attempts": { "type": "integer" },
+        "steps": { "type": "integer" },
+        "duration_ms": { "type": "integer" },
+        "failures": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["message"],
+            "properties": { "stage": { "type": "string" }, "message": { "type": "string" } },
+            "additionalProperties": false
+          }
+        },
+        "refusal": {
+          "type": "object",
+          "required": ["planned", "max"],
+          "properties": {
+            "planned": { "type": "integer" },
+            "max": { "type": "integer" },
+            "reason": { "enum": ["cost", "size"] }
+          },
+          "additionalProperties": false
+        },
+        "skipped_reason": { "type": "string" },
+        "excluded": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["file", "source"],
+            "properties": { "file": { "type": "string" }, "source": { "type": "string" } },
+            "additionalProperties": false
+          }
+        },
+        "selection_diagnostics": {
+          "type": "array",
+          "items": { "type": "string" }
+        },
+        "verifier_reused": { "type": "integer" },
+        "duplicate_check": {
+          "type": "object",
+          "required": [
+            "enabled",
+            "status",
+            "selected_pairs",
+            "omitted_pairs",
+            "requests",
+            "same",
+            "different",
+            "unsure",
+            "merged"
+          ],
+          "additionalProperties": false,
+          "properties": {
+            "enabled": { "type": "boolean" },
+            "candidate_pairs": { "type": "integer", "minimum": 0, "maximum": 9007199254740991 },
+            "reasons": { "type": "array", "maxItems": 4, "items": { "type": "string", "maxLength": 200 } },
+            "status": { "enum": ["disabled", "not-needed", "complete", "incomplete"] },
+            "selected_pairs": { "type": "integer", "minimum": 0, "maximum": 20 },
+            "omitted_pairs": { "type": "integer", "minimum": 0 },
+            "requests": { "type": "integer", "minimum": 0, "maximum": 4 },
+            "same": { "type": "integer", "minimum": 0, "maximum": 20 },
+            "different": { "type": "integer", "minimum": 0, "maximum": 20 },
+            "unsure": { "type": "integer", "minimum": 0, "maximum": 20 },
+            "merged": { "type": "integer", "minimum": 0 }
+          }
+        },
+        "unsure_downgraded": { "type": "integer", "minimum": 0, "maximum": 9007199254740991 },
+        "invalid_verifier_locations": {
+          "type": "object",
+          "required": ["line_beyond_eof", "end_line_beyond_eof"],
+          "properties": {
+            "line_beyond_eof": { "type": "integer", "minimum": 0 },
+            "end_line_beyond_eof": { "type": "integer", "minimum": 0 }
+          },
+          "additionalProperties": false
+        },
+        "chunks_reused": { "type": "integer" },
+        "cache": {
+          "type": "object",
+          "required": ["status", "reason", "reused", "total"],
+          "properties": {
+            "status": { "enum": ["off", "active", "write_skipped", "written", "partial", "skipped"] },
+            "reason": { "type": ["string", "null"] },
+            "reused": { "type": "integer", "minimum": 0 },
+            "total": { "type": "integer", "minimum": 0 },
+            "written": { "type": "integer", "minimum": 0, "maximum": 9007199254740991 },
+            "rejected": { "type": "integer", "minimum": 0, "maximum": 9007199254740991 },
+            "failure": {
+              "type": "object",
+              "required": ["phase", "cause"],
+              "properties": {
+                "phase": { "enum": ["signature", "group", "pack", "key", "lookup", "rebase", "write"] },
+                "cause": {
+                  "enum": [
+                    "busy",
+                    "locked",
+                    "constraint",
+                    "corrupt",
+                    "readonly",
+                    "io",
+                    "permission",
+                    "unavailable",
+                    "unknown"
+                  ]
+                }
+              },
+              "additionalProperties": false
+            },
+            "miss_components": {
+              "type": "object",
+              "maxProperties": 64,
+              "propertyNames": { "type": "string", "minLength": 1, "maxLength": 200 },
+              "additionalProperties": { "type": "integer", "minimum": 0, "maximum": 9007199254740991 }
+            },
+            "rejections": {
+              "type": "object",
+              "maxProperties": 64,
+              "propertyNames": { "type": "string", "minLength": 1, "maxLength": 200 },
+              "additionalProperties": { "type": "integer", "minimum": 0, "maximum": 9007199254740991 }
+            }
+          },
+          "additionalProperties": false
+        },
+        "tasks_reused": { "type": "integer" },
+        "tasks_total": { "type": "integer" },
+        "models": { "type": "object", "additionalProperties": { "type": "string" } },
+        "fix_checks": { "type": "integer" },
+        "dropped_low": { "type": "integer" },
+        "inline_overflow": { "type": "integer" },
+        "unpriced_models": { "type": "array", "items": { "type": "string" } },
+        "prefix_cache_hits": { "type": "integer", "minimum": 0 },
+        "prefix_cache_measured": { "type": "integer", "minimum": 0 },
+        "timed_out": { "type": "integer", "minimum": 0 },
+        "finalized_after_cap": { "type": "integer", "minimum": 0 },
+        "bench_recall": { "type": ["number", "null"] },
+        "bench_precision": { "type": ["number", "null"] },
+        "bench_coverage": { "type": ["number", "null"] },
+        "bench_golden_digest": { "type": ["string", "null"] },
+        "bench_status": { "enum": ["ok", "unscorable", null] },
+        "reviewers": { "type": "object", "additionalProperties": true },
+        "instances": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["reviewer", "chunk", "sample", "tokens_est"],
+            "properties": {
+              "reviewer": { "enum": ["correctness", "guidelines", "security", "maintainability"] },
+              "chunk": { "type": "integer" },
+              "sample": { "type": "integer" },
+              "tokens_est": { "type": "integer" },
+              "cached_input_tokens": { "type": "integer" },
+              "usage": { "$ref": "#/definitions/usage" },
+              "usage_complete": { "type": "boolean" },
+              "usage_detail_complete": { "type": "boolean" },
+              "session_id": { "type": "string" },
+              "billing": { "enum": ["api", "subscription"] },
+              "fallback_from": { "type": "string", "pattern": "^[A-Za-z0-9_.-]{1,255}$" },
+              "backend": { "type": "string", "minLength": 1, "maxLength": 255 },
+              "endpoint": { "type": "string", "minLength": 1, "maxLength": 255 },
+              "provider": { "type": "string", "minLength": 1, "maxLength": 255 },
+              "cost_reported": { "type": "number", "minimum": 0 },
+              "variant_ignored": { "type": "boolean" },
+              "effective_effort": { "enum": ["low", "medium", "high"] },
+              "variant_downgraded": { "type": "boolean" },
+              "model": { "type": "string" },
+              "variant": { "enum": ["low", "medium", "high"] },
+              "classification": { "type": "string" },
+              "classification_mix": { "type": "array", "items": { "type": "string" } },
+              "kind": { "enum": ["ordinary", "body", "file-level"] },
+              "chunk_id": { "type": "string" },
+              "task_id": { "type": "string" },
+              "provenance": { "$ref": "#/definitions/provenance" },
+              "timed_out": { "type": "boolean" },
+              "finalized_after_cap": { "type": "boolean" }
+            },
+            "additionalProperties": false
+          }
+        }
+      },
+      "allOf": [
+        {
+          "if": { "required": ["prefix_cache_hits"] },
+          "then": { "required": ["prefix_cache_measured"] },
+          "else": { "not": { "required": ["prefix_cache_measured"] } }
+        },
+        {
+          "$comment": "Runtime validation additionally requires prefix_cache_hits <= prefix_cache_measured."
+        }
+      ],
+      "additionalProperties": false
+    }
+  },
+  "oneOf": [
+    {
+      "type": "object",
+      "required": ["run", "profile", "plan", "findings", "skipped", "stats", "exit_code"],
+      "properties": {
+        "run": {
+          "type": "object",
+          "required": ["id", "mode", "repo"],
+          "properties": {
+            "id": { "type": "string" },
+            "mode": { "enum": ["pr", "branch", "staged", "commit", "changes"] },
+            "repo": { "type": "string" },
+            "pr": { "type": "integer" },
+            "base_sha": { "type": "string" },
+            "head_sha": { "type": "string" }
+          },
+          "additionalProperties": false
+        },
+        "profile": {
+          "type": "object",
+          "required": ["name", "reason"],
+          "properties": { "name": { "type": "string" }, "reason": { "type": "string" } },
+          "additionalProperties": false
+        },
+        "plan": { "$ref": "#/definitions/plan" },
+        "findings": { "type": "array", "items": { "$ref": "#/definitions/finding" } },
+        "skipped": { "type": "object", "additionalProperties": { "type": "integer" } },
+        "stats": { "$ref": "#/definitions/stats" },
+        "reviewed_files": { "type": "integer", "minimum": 0 },
+        "nothing_reviewed": { "type": "boolean" },
+        "exit_code": { "type": "integer" },
+        "status": { "enum": ["completed", "partial"] },
+        "documentation": { "$ref": "#/definitions/documentation" }
+      },
+      "additionalProperties": false
+    },
+    {
+      "type": "object",
+      "required": ["type", "ts", "run_id"],
+      "properties": {
+        "type": {
+          "enum": [
+            "run.started",
+            "stage.started",
+            "stage.completed",
+            "task.completed",
+            "task.started",
+            "task.failed",
+            "task.skipped",
+            "task.reused",
+            "finding.added",
+            "retry",
+            "heartbeat",
+            "run.completed",
+            "run.skipped",
+            "run.failed",
+            "documentation.updated",
+            "ask.completed"
+          ]
+        },
+        "ts": { "type": "string" },
+        "run_id": { "type": "string" },
+        "mode": { "enum": ["pr", "branch", "staged", "commit", "changes"] },
+        "repo": { "type": "string" },
+        "pr": { "type": "integer", "minimum": 1 },
+        "profile": { "type": "string" },
+        "reason": { "type": "string" },
+        "plan": { "$ref": "#/definitions/plan" },
+        "base_sha": { "type": "string" },
+        "head_sha": { "type": "string" },
+        "scope": { "enum": ["full", "incremental"] },
+        "scope_reason": { "type": "string" },
+        "rerun": { "$ref": "#/definitions/rerun" },
+        "stage": { "type": "string" },
+        "duration_ms": { "type": "integer" },
+        "counts": { "type": "object", "additionalProperties": { "type": "integer" } },
+        "reviewer": { "type": "string" },
+        "chunk": { "type": "integer" },
+        "sample": { "type": "integer" },
+        "findings_n": { "type": "integer" },
+        "reused": { "type": "boolean" },
+        "failed": {
+          "type": "boolean",
+          "description": "task.completed records accounting, not success; absent on legacy events."
+        },
+        "failure": { "$ref": "#/definitions/gate_failure" },
+        "completed": { "type": "integer" },
+        "total": { "type": "integer" },
+        "tokens_est": { "type": "integer" },
+        "cached_input_tokens": { "type": "integer" },
+        "remaining_est_ms": { "type": "integer" },
+        "usage": { "$ref": "#/definitions/usage" },
+        "usage_detail_complete": { "type": "boolean" },
+        "cost_usd": { "type": ["number", "null"] },
+        "cost_complete": { "type": "boolean" },
+        "cost_components": { "$ref": "#/definitions/cost_components" },
+        "stage_attempts": { "$ref": "#/definitions/stage_attempts" },
+        "model": { "type": "string" },
+        "classification": { "type": "string" },
+        "variant": { "enum": ["low", "medium", "high"] },
+        "effective_effort": { "enum": ["low", "medium", "high"] },
+        "variant_ignored": { "type": "boolean" },
+        "variant_downgraded": { "type": "boolean" },
+        "finding": { "$ref": "#/definitions/finding" },
+        "rule_text": { "type": "string" },
+        "chunk_id": { "type": "string" },
+        "kind": { "enum": ["ordinary", "body", "file-level"] },
+        "task_id": { "type": "string" },
+        "manifest_digest": { "type": "string" },
+        "cache_run_id": { "type": "string" },
+        "attempt": { "type": "integer" },
+        "elapsed_ms": { "type": "integer" },
+        "turns": { "type": "integer", "minimum": 0 },
+        "max_turns": { "type": "integer", "minimum": 1 },
+        "timed_out": { "type": "boolean" },
+        "finalized_after_cap": { "type": "boolean" },
+        "stats": { "$ref": "#/definitions/stats" },
+        "reviewed_files": { "type": "integer", "minimum": 0 },
+        "nothing_reviewed": { "type": "boolean" },
+        "exit_code": { "type": "integer" },
+        "status": { "enum": ["completed", "partial", "refused", "failed", "aborted"] },
+        "error": { "type": "string" },
+        "provenance": { "$ref": "#/definitions/provenance" },
+        "documentation": { "$ref": "#/definitions/documentation" },
+        "answer": { "type": "string", "maxLength": 4000 },
+        "citations": { "type": "array", "items": { "$ref": "#/definitions/ask_citation" } },
+        "dropped_citations": { "type": "integer", "minimum": 0 },
+        "uncited": { "type": "boolean" },
+        "answer_truncated": { "type": "boolean" },
+        "limitations": { "type": "array", "items": { "type": "string" } },
+        "message": { "type": "string" }
+      },
+      "allOf": [
+        {
+          "if": { "properties": { "type": { "const": "run.skipped" } } },
+          "then": { "required": ["reason"] }
+        },
+        {
+          "if": { "properties": { "type": { "const": "run.failed" } } },
+          "then": { "required": ["error", "stats"] }
+        },
+        {
+          "if": {
+            "properties": {
+              "type": { "const": "run.failed" },
+              "status": { "const": "aborted" }
+            },
+            "required": ["type", "status"]
+          },
+          "then": {
+            "required": ["stats"],
+            "properties": {
+              "stats": {
+                "allOf": [{ "$ref": "#/definitions/stats" }, { "required": ["task_counts"] }]
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": { "type": { "const": "documentation.updated" } }
+          },
+          "then": { "required": ["documentation"] }
+        },
+        {
+          "if": { "properties": { "type": { "const": "ask.completed" } } },
+          "then": {
+            "required": [
+              "status",
+              "answer",
+              "citations",
+              "dropped_citations",
+              "uncited",
+              "answer_truncated",
+              "limitations",
+              "usage",
+              "cost_usd",
+              "cost_complete",
+              "exit_code"
+            ],
+            "properties": {
+              "status": { "enum": ["completed", "refused", "aborted", "failed"] }
+            }
+          }
+        }
+      ],
+      "additionalProperties": false
+    }
+  ]
+}

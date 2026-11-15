@@ -1,0 +1,1 @@
+{"name":"ask","tools":["read_file","read_signatures","grep","glob","list","git","gitnexus"],"git_allow":["diff","log","blame","show"],"writes":false,"output":"text","finalizer":"budget exhausted; no more tool calls; return only the Ask JSON object with answer and optional citations now, using only evidence already available; state limitations in the answer"}

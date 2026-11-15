@@ -1,0 +1,16 @@
+node_modules/
+dist/
+.revu/
+engine/opencode/.xdg-data/
+*.log
+.DS_Store
+.env
+.gitnexus/
+.lean-ctx/
+.qmd/
+.codegraph/
+.slim/
+.slim/deepwork/
+.worktrees/
+**/.local/
+.opencode/workflows/runs/

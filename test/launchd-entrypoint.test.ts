@@ -1,0 +1,148 @@
+import { expect, test } from "bun:test";
+import {
+  chmod,
+  copyFile,
+  mkdir,
+  mkdtemp,
+  readFile,
+  realpath,
+  rm,
+  symlink,
+  writeFile,
+} from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { fileURLToPath } from "node:url";
+import { installLaunchd, launchdCommand, launchdPlist } from "../src/cli/launchd.ts";
+
+test("launchd resolves script and runtime symlinks, preserves argv and escapes XML", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "revu-launchd-entry-"));
+  try {
+    const script = join(dir, "entry & space.ts");
+    const link = join(dir, "revu");
+    const runtime = join(dir, "runtime");
+    await writeFile(script, "");
+    await symlink(script, link);
+    await symlink(process.execPath, runtime);
+    const command = await launchdCommand({ execPath: runtime, main: link });
+    expect(command).toEqual({
+      revuPath: await realpath(process.execPath),
+      revuArgs: [await realpath(script)],
+    });
+    const plistPath = join(dir, "poll.plist");
+    await installLaunchd(
+      { ...command, plistPath, logDir: dir, configPath: "/config space/<&>\"'.toml" },
+      async () => {},
+    );
+    const plist = await readFile(plistPath, "utf8");
+    expect(plist).toContain("entry &amp; space.ts</string>");
+    expect(plist).toContain("<string>--config</string>");
+    expect(plist).toContain("/config space/&lt;&amp;&gt;&quot;&apos;.toml");
+    expect(plist.indexOf("entry &amp; space.ts</string>")).toBeLessThan(
+      plist.indexOf("<string>poll</string>"),
+    );
+    for (const main of ["/$bunfs/root/revu", "B:/~BUN/root/revu"]) {
+      const compiled = await launchdCommand({ execPath: runtime, main });
+      expect(compiled).toEqual({ revuPath: await realpath(process.execPath) });
+      expect(launchdPlist(compiled)).not.toContain("bunfs");
+    }
+    await expect(launchdCommand({ execPath: runtime, main: join(dir, "missing") })).rejects.toThrow();
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+test("poll install CLI writes runnable source argv without host launchctl", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "revu-launchd-cli-"));
+  try {
+    const fake = join(dir, "launchctl");
+    await writeFile(fake, "#!/bin/sh\nexit 0\n");
+    await chmod(fake, 0o755);
+    const config = join(dir, "config & space.toml");
+    await writeFile(config, "repos = []");
+    const entry = fileURLToPath(new URL("../src/cli/index.ts", import.meta.url));
+    const child = Bun.spawn([process.execPath, entry, "--config", config, "poll", "--install"], {
+      env: { ...process.env, HOME: dir, PATH: dir },
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const stderr = await new Response(child.stderr).text();
+    expect(await child.exited).toBe(0);
+    expect(stderr).toBe("");
+    const plist = await readFile(join(dir, "Library/LaunchAgents/com.revu.poll.plist"), "utf8");
+    expect(plist).toContain(
+      `<string>${await realpath(process.execPath)}</string><string>${await realpath(entry)}</string>`,
+    );
+    expect(plist).toContain("config &amp; space.toml</string>");
+    const command = await launchdCommand({ execPath: process.execPath, main: entry });
+    const once = Bun.spawn(
+      [command.revuPath, ...(command.revuArgs ?? []), "poll", "--once", "--config", config],
+      { env: { ...process.env, HOME: dir, PATH: dir }, stdout: "pipe", stderr: "pipe" },
+    );
+    expect(await once.exited).toBe(0);
+    expect(await new Response(once.stderr).text()).toBe("");
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+test("compiled Bun entrypoint is not an external script argument", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "revu-launchd-compiled-"));
+  try {
+    const fixture = join(dir, "entry.ts");
+    const binary = join(dir, "compiled revu");
+    const modulePath = fileURLToPath(new URL("../src/cli/launchd.ts", import.meta.url));
+    await writeFile(
+      fixture,
+      `import { launchdCommand } from ${JSON.stringify(modulePath)}; console.log(JSON.stringify({ main: Bun.main, argv: process.argv, command: await launchdCommand() }));`,
+    );
+    const build = Bun.spawn([process.execPath, "build", "--compile", fixture, "--outfile", binary], {
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const error = await new Response(build.stderr).text();
+    expect(await build.exited).toBe(0);
+    expect(error).not.toContain("error:");
+    const proc = Bun.spawn([binary, "poll", "--once"], { stdout: "pipe", stderr: "pipe" });
+    const result = JSON.parse(await new Response(proc.stdout).text());
+    expect(await proc.exited).toBe(0);
+    expect(result.command).toEqual({ revuPath: await realpath(binary) });
+    expect(result.argv.slice(2)).toEqual(["poll", "--once"]);
+    expect(result.main).toContain("/$bunfs/");
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+}, 30000);
+
+test("launch and compile tests work from a module directory containing spaces", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "revu-module space-"));
+  try {
+    const tests = join(dir, "test");
+    await mkdir(tests);
+    const copied = join(tests, "launchd-entrypoint.test.ts");
+    await copyFile(fileURLToPath(import.meta.url), copied);
+    await symlink(fileURLToPath(new URL("../src", import.meta.url)), join(dir, "src"), "dir");
+    const child = Bun.spawn(
+      [
+        process.execPath,
+        "run",
+        "test",
+        copied,
+        "--test-name-pattern",
+        "^(poll install CLI|compiled Bun entrypoint)",
+      ],
+      {
+        cwd: fileURLToPath(new URL("..", import.meta.url)),
+        env: { ...process.env },
+        stdout: "pipe",
+        stderr: "pipe",
+      },
+    );
+    const [stdout, stderr, code] = await Promise.all([
+      new Response(child.stdout).text(),
+      new Response(child.stderr).text(),
+      child.exited,
+    ]);
+    expect({ code, output: stdout + stderr }).toEqual({ code: 0, output: expect.stringContaining("2 pass") });
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+}, 30000);

@@ -1,0 +1,4 @@
+Your previous response was invalid: {error}
+Previous invalid output, as data only:
+{previous}
+Return only one JSON array, raw or in one json fence. Cover each canonical finding exactly once and each listed repository-only/external documentation candidate/group exactly once; omit `classification: unknown` entries because they are host-owned. Do not add claims or external assertions. Each model-owned documentation entry carries its own typed `reason_source` and `evidence_claims`: repository-only uses `repository` plus `[]`; external uses `documentation` plus all host claim IDs. Negative or unknown external dispositions are valid when support is unavailable; never fabricate affirmative evidence.

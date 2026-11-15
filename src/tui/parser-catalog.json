@@ -1,0 +1,1265 @@
+{
+  "version": "2.0.4",
+  "assets": {
+    "ada": {
+      "highlights": {
+        "path": "/out/ada/highlights.scm",
+        "size": 4576,
+        "integrity": "sha256-MKPw0CES0qU0z16eZoX4TZlbQ42dOi/e7oJ+/8AQnk0="
+      },
+      "wasm": {
+        "path": "/out/ada/tree-sitter-ada.wasm",
+        "size": 335308,
+        "integrity": "sha256-HxyrhvErPz9FTyklHEPeGVZpkUAQEp4WXwqaTclDkjE="
+      }
+    },
+    "angular": {
+      "highlights": {
+        "path": "/out/angular/highlights.scm",
+        "size": 2612,
+        "integrity": "sha256-A5g6Hc2fdXLTz4jg3BVHBUWS45kK8waLIzdaxRfZl7U="
+      },
+      "wasm": {
+        "path": "/out/angular/tree-sitter-angular.wasm",
+        "size": 128397,
+        "integrity": "sha256-tDbzu850lCuECBOPSHer6VFMAVkD87Tu9P07PTHao4Y="
+      }
+    },
+    "arduino": {
+      "highlights": {
+        "path": "/out/arduino/highlights.scm",
+        "size": 1635,
+        "integrity": "sha256-sihYptA7DuoiJAgHRwmGb8Jud7e9n1yCk564TZZHUDQ="
+      },
+      "wasm": {
+        "path": "/out/arduino/tree-sitter-arduino.wasm",
+        "size": 3505140,
+        "integrity": "sha256-jN2LFwGM9iqdtzcVGeiRsUllymV7QZyysz0aG630NNo="
+      }
+    },
+    "asm": {
+      "highlights": {
+        "path": "/out/asm/highlights.scm",
+        "size": 610,
+        "integrity": "sha256-RkvsQL3nYyCC7ffSMD4JvGxAQLRaL/pgLnpF8qfuSdM="
+      },
+      "wasm": {
+        "path": "/out/asm/tree-sitter-asm.wasm",
+        "size": 27870,
+        "integrity": "sha256-4aydcJNwWDiRQhJIW6o12mAG2e12DYzWahkLaGsTjbk="
+      }
+    },
+    "astro": {
+      "highlights": {
+        "path": "/out/astro/highlights.scm",
+        "size": 190,
+        "integrity": "sha256-9uUQKO2Y7uiHiP2VEOSjzXZNdK7jq5OvgW3zo3MC/RY="
+      },
+      "wasm": {
+        "path": "/out/astro/tree-sitter-astro.wasm",
+        "size": 25239,
+        "integrity": "sha256-e2R2VVH2tOjv7riXdU+nH4fGM2lGAW71Q1PqCov5qfA="
+      }
+    },
+    "bash": {
+      "highlights": {
+        "path": "/out/bash/highlights.scm",
+        "size": 577,
+        "integrity": "sha256-t0Ig2VT0hbdibSsrYfN7Ui4S6xgwgD44jlfdeX3JnxE="
+      },
+      "wasm": {
+        "path": "/out/bash/tree-sitter-bash.wasm",
+        "size": 1358633,
+        "integrity": "sha256-Xa8/KsHOoBpkz9aHjvfSRzEJJaTGIjjrS4wf613ONVo="
+      }
+    },
+    "bibtex": {
+      "highlights": {
+        "path": "/out/bibtex/highlights.scm",
+        "size": 469,
+        "integrity": "sha256-hTFPQKzGMKKmklue9ZBzi197U/BUiL7wZOKl42RaJng="
+      },
+      "wasm": {
+        "path": "/out/bibtex/tree-sitter-bibtex.wasm",
+        "size": 13718,
+        "integrity": "sha256-/JDJxQk2ezp84IfeddtUoFTViAYSqSI78LUq/nOmXDo="
+      }
+    },
+    "c": {
+      "highlights": {
+        "path": "/out/c/highlights.scm",
+        "size": 1432,
+        "integrity": "sha256-M3jYVN2mlbKygrlGgkdSTtQnHvdK9pEDPS42iDN5QJw="
+      },
+      "wasm": {
+        "path": "/out/c/tree-sitter-c.wasm",
+        "size": 625921,
+        "integrity": "sha256-e4CmQAPo74zeGXMp7gFn6ScPZ2Y/Lmxu99Z7VCWZiqw="
+      }
+    },
+    "c_sharp": {
+      "highlights": {
+        "path": "/out/c_sharp/highlights.scm",
+        "size": 2783,
+        "integrity": "sha256-q4qZMK7u5w+i2/3oLkdjFwt+gmvGQjOK0Gg3csIMBg8="
+      },
+      "wasm": {
+        "path": "/out/c_sharp/tree-sitter-c_sharp.wasm",
+        "size": 5334256,
+        "integrity": "sha256-YIIIhhtcrO44BcSGEJ4Fzfz1CJiMMDGZy7pGKLjtQVE="
+      }
+    },
+    "clojure": {
+      "highlights": {
+        "path": "/out/clojure/highlights.scm",
+        "size": 281,
+        "integrity": "sha256-Qks7YPQ8uwCMjYdzCEWFXgwd3mV/Gm8uFAjK9PFpFN4="
+      },
+      "wasm": {
+        "path": "/out/clojure/tree-sitter-clojure.wasm",
+        "size": 89438,
+        "integrity": "sha256-lJl1jAYcksmKxjhRqiYmm7zvu1EsWnAzc5cYftrj2oI="
+      }
+    },
+    "cmake": {
+      "highlights": {
+        "path": "/out/cmake/highlights.scm",
+        "size": 10554,
+        "integrity": "sha256-k1FhCYv54zXUmESWYmpG0TplDfkUWHGpV4/g4lo+mmw="
+      },
+      "wasm": {
+        "path": "/out/cmake/tree-sitter-cmake.wasm",
+        "size": 77209,
+        "integrity": "sha256-VdiVS0h5leZx22cUo7gqaf0TKbLpUaihBt+bIEpPW2Y="
+      }
+    },
+    "comment": {
+      "highlights": {
+        "path": "/out/comment/highlights.scm",
+        "size": 1287,
+        "integrity": "sha256-6G8l0jVQU8T/j+hzlZdxnEM9Lq9ZUdArWrUuaRY4j+o="
+      },
+      "wasm": {
+        "path": "/out/comment/tree-sitter-comment.wasm",
+        "size": 6325,
+        "integrity": "sha256-SYFaDyvqhxELS0l0eKeInNHDm2GGjoLE1HF8cc8k62E="
+      }
+    },
+    "commonlisp": {
+      "highlights": {
+        "path": "/out/commonlisp/highlights.scm",
+        "size": 15070,
+        "integrity": "sha256-D8xePsR98uTYmEkgojSIBQF60s2iMIP/sgk0HiLJDF8="
+      },
+      "wasm": {
+        "path": "/out/commonlisp/tree-sitter-commonlisp.wasm",
+        "size": 756925,
+        "integrity": "sha256-MELFZ4d5ju6JdMvou0lLjOPcYUCNJ8616+9IFKs4o6Y="
+      }
+    },
+    "cpp": {
+      "highlights": {
+        "path": "/out/cpp/highlights.scm",
+        "size": 939,
+        "integrity": "sha256-UhNldqmp2s2elajeDzUWib9GFAc4Vyq06fJMknjmtFg="
+      },
+      "wasm": {
+        "path": "/out/cpp/tree-sitter-cpp.wasm",
+        "size": 3454741,
+        "integrity": "sha256-KFoNHakObN6mOd3xuSXrylZ9JLaNE8QY6pL1prfAmd0="
+      }
+    },
+    "css": {
+      "highlights": {
+        "path": "/out/css/highlights.scm",
+        "size": 1177,
+        "integrity": "sha256-I/eUijgXoNBtcSAVjDvuTsW1jap35SSYWkc4s2TbF7I="
+      },
+      "wasm": {
+        "path": "/out/css/tree-sitter-css.wasm",
+        "size": 128781,
+        "integrity": "sha256-DsQ2vgobz0d2o4dB4ND2AERaGZt12OelWEgMB65rM/s="
+      }
+    },
+    "csv": {
+      "highlights": {
+        "path": "/out/csv/highlights.scm",
+        "size": 93,
+        "integrity": "sha256-kXxvHzu68881s+x2dcfAFhTpcp8ny3q1e7qHVht29kg="
+      },
+      "wasm": {
+        "path": "/out/csv/tree-sitter-csv.wasm",
+        "size": 5971,
+        "integrity": "sha256-QYuSMX5/TlLxtYEwUYopErBVWFV7Zh4M/B3l5ND5Sg8="
+      }
+    },
+    "cuda": {
+      "highlights": {
+        "path": "/out/cuda/highlights.scm",
+        "size": 216,
+        "integrity": "sha256-dVVeCKzMwxcKdbBuYMvTE898v8QzoUQ0ob0p8XXl8Fo="
+      },
+      "wasm": {
+        "path": "/out/cuda/tree-sitter-cuda.wasm",
+        "size": 4084099,
+        "integrity": "sha256-U0ecLOJ93WvKr5pw163d326J5OaMjqFwq0YeB99oT3g="
+      }
+    },
+    "d": {
+      "highlights": {
+        "path": "/out/d/highlights.scm",
+        "size": 4053,
+        "integrity": "sha256-e1bRdxS/h6ferPnQgcXhzwBapCwoXod7bpBp2iwQJDc="
+      },
+      "wasm": {
+        "path": "/out/d/tree-sitter-d.wasm",
+        "size": 3759272,
+        "integrity": "sha256-z9jnAY+UcmqUeyHqzu6ZZKfOhOoRgBkfKjo3xVDhg74="
+      }
+    },
+    "dart": {
+      "highlights": {
+        "path": "/out/dart/highlights.scm",
+        "size": 4622,
+        "integrity": "sha256-kAxlPE9rpIbd8pFLaZe4A7vUBmMX7F7vxeIjdf9iZ2I="
+      },
+      "wasm": {
+        "path": "/out/dart/tree-sitter-dart.wasm",
+        "size": 1156490,
+        "integrity": "sha256-LDXYCiKg+hojOIZ5sasU63KYFW6JHYKJMwGnzEur/V0="
+      }
+    },
+    "desktop": {
+      "highlights": {
+        "path": "/out/desktop/highlights.scm",
+        "size": 2949,
+        "integrity": "sha256-X7Bi3YRHOV99e+iH7JXn/7BSCcSP7Tv/WKJzXxhkmR4="
+      },
+      "wasm": {
+        "path": "/out/desktop/tree-sitter-desktop.wasm",
+        "size": 9747,
+        "integrity": "sha256-BQmx9YYn2mnpycQ/XROnBPvEYEtKXymTyGyeQt9VfAk="
+      }
+    },
+    "diff": {
+      "highlights": {
+        "path": "/out/diff/highlights.scm",
+        "size": 915,
+        "integrity": "sha256-bnrCMzM4htYfoM1BhsNrerNPqVqGrqYY7Ye2D56qTks="
+      },
+      "wasm": {
+        "path": "/out/diff/tree-sitter-diff.wasm",
+        "size": 49108,
+        "integrity": "sha256-d2DVbt/WfHWIjBNwstA7FQr9NYwdXzgZk2AtjEWy5ow="
+      }
+    },
+    "dockerfile": {
+      "highlights": {
+        "path": "/out/dockerfile/highlights.scm",
+        "size": 609,
+        "integrity": "sha256-ZlRE+3yAmWAsePlWNSXe3CO7In+wpjI4IOsQviWSsxg="
+      },
+      "wasm": {
+        "path": "/out/dockerfile/tree-sitter-dockerfile.wasm",
+        "size": 50236,
+        "integrity": "sha256-OZ6Vk9cbV3B0RfY8JVclWrhmE1sZeijLDLzYOEWT7Kk="
+      }
+    },
+    "dtd": {
+      "highlights": {
+        "path": "/out/dtd/highlights.scm",
+        "size": 1829,
+        "integrity": "sha256-alhL50YcR3gU5SLlKx6lcLHKyZInw3+5AKbH6WH+TR4="
+      },
+      "wasm": {
+        "path": "/out/dtd/tree-sitter-dtd.wasm",
+        "size": 35153,
+        "integrity": "sha256-3h2jC0B0O2bXz+4UL7wQ44yfLzLpb4yJzf+BQLBkdf8="
+      }
+    },
+    "editorconfig": {
+      "highlights": {
+        "path": "/out/editorconfig/highlights.scm",
+        "size": 345,
+        "integrity": "sha256-NydWkfQtqgD8T0cIOuhX87czpxOVyMr+bHpIBjkr7jc="
+      },
+      "wasm": {
+        "path": "/out/editorconfig/tree-sitter-editorconfig.wasm",
+        "size": 9866,
+        "integrity": "sha256-jnPLJdhxqxYgrm5v48BMQmRvRS9d1H7lnr/tobW1cPE="
+      }
+    },
+    "elisp": {
+      "highlights": {
+        "path": "/out/elisp/highlights.scm",
+        "size": 1399,
+        "integrity": "sha256-dzr0MJxrCNi1sy/WFrRYf70uXZUdnumR957LNLU1jJY="
+      },
+      "wasm": {
+        "path": "/out/elisp/tree-sitter-elisp.wasm",
+        "size": 54343,
+        "integrity": "sha256-h1bhFeBcShmauYHP7ZjvscTpTJPI7eApEYC1pZ87INA="
+      }
+    },
+    "elixir": {
+      "highlights": {
+        "path": "/out/elixir/highlights.scm",
+        "size": 4230,
+        "integrity": "sha256-XumVKpnOLww9zfRHja848lndjfTn+aiS6fHAPM32HqY="
+      },
+      "wasm": {
+        "path": "/out/elixir/tree-sitter-elixir.wasm",
+        "size": 1579864,
+        "integrity": "sha256-EFnPD+hmbwoM49SWouVFHXNtBAEYa+eiD8lv2jIf624="
+      }
+    },
+    "elm": {
+      "highlights": {
+        "path": "/out/elm/highlights.scm",
+        "size": 1710,
+        "integrity": "sha256-qRLmxtoXfAUvnRCxNdMb867iiGeDdPQhdjjKTztxhF4="
+      },
+      "wasm": {
+        "path": "/out/elm/tree-sitter-elm.wasm",
+        "size": 182494,
+        "integrity": "sha256-Ouej2gwHhNHRIZzVVqNLTDB3yCvB8Zu9iIyOLmLNjO8="
+      }
+    },
+    "embedded_template": {
+      "highlights": {
+        "path": "/out/embedded_template/highlights.scm",
+        "size": 105,
+        "integrity": "sha256-FUAiAJsQIQrtDe9kzy260MLrXLD+hVgkjhvQ5aGZIeE="
+      },
+      "wasm": {
+        "path": "/out/embedded_template/tree-sitter-embedded_template.wasm",
+        "size": 5708,
+        "integrity": "sha256-zwiAvvAN1At6POwYhUmXO1toNR8zU20zzM0a+eclqEU="
+      }
+    },
+    "erlang": {
+      "highlights": {
+        "path": "/out/erlang/highlights.scm",
+        "size": 4390,
+        "integrity": "sha256-8sS61Hz/b3pxRoEmmtPSNLyEb7L/+wwuQHokhFZdom8="
+      },
+      "wasm": {
+        "path": "/out/erlang/tree-sitter-erlang.wasm",
+        "size": 426704,
+        "integrity": "sha256-WNG676gTNBQYGrgzgk3D1T1fReR6WHJswyVaExBwRgM="
+      }
+    },
+    "fortran": {
+      "highlights": {
+        "path": "/out/fortran/highlights.scm",
+        "size": 3529,
+        "integrity": "sha256-3KaH8EYzeKcwJQ2+/UXedfySRthtx9RKVnj2vmK0UqE="
+      },
+      "wasm": {
+        "path": "/out/fortran/tree-sitter-fortran.wasm",
+        "size": 6591076,
+        "integrity": "sha256-BrJEGbcMYnDfNKoa5BSpWpSvvSRZ22G+HAypYbPtz7U="
+      }
+    },
+    "gdscript": {
+      "highlights": {
+        "path": "/out/gdscript/highlights.scm",
+        "size": 36077,
+        "integrity": "sha256-6pqL8Y1EJ3ImgprNZ5EQaum/61dYdDmIaaQn57C1hP8="
+      },
+      "wasm": {
+        "path": "/out/gdscript/tree-sitter-gdscript.wasm",
+        "size": 295369,
+        "integrity": "sha256-WSC7baozDJPTIJ9TNGo5lR4FAAQJYBqGg1qYMbpw0Vw="
+      }
+    },
+    "gdshader": {
+      "highlights": {
+        "path": "/out/gdshader/highlights.scm",
+        "size": 6111,
+        "integrity": "sha256-shTaAm6EeIWnmu3OsYaCp+cVDYy/2S+XlIWs9N7H+uc="
+      },
+      "wasm": {
+        "path": "/out/gdshader/tree-sitter-gdshader.wasm",
+        "size": 108125,
+        "integrity": "sha256-ZadhYp8VWWW16zvMUNX7jqFERIXcFxhzKvqaKkZy//w="
+      }
+    },
+    "git_config": {
+      "highlights": {
+        "path": "/out/git_config/highlights.scm",
+        "size": 497,
+        "integrity": "sha256-DemmJtVrVrPE5DrIRLPTT162q3hN34YFAFgKQ8uxVOY="
+      },
+      "wasm": {
+        "path": "/out/git_config/tree-sitter-git_config.wasm",
+        "size": 13425,
+        "integrity": "sha256-gKNMHOEkROFdtnduhtLXFH18wswbeGxkqI/32FNtwfI="
+      }
+    },
+    "git_rebase": {
+      "highlights": {
+        "path": "/out/git_rebase/highlights.scm",
+        "size": 983,
+        "integrity": "sha256-tM0FoBbqpvYEb8Y0N0M9QDNSDyWlq762TI4vKBpgyQA="
+      },
+      "wasm": {
+        "path": "/out/git_rebase/tree-sitter-git_rebase.wasm",
+        "size": 5612,
+        "integrity": "sha256-fQst1JEIr+HMjpcPFWgKlHK3zvwEpusOCCLIxzQ6DKk="
+      }
+    },
+    "gitattributes": {
+      "highlights": {
+        "path": "/out/gitattributes/highlights.scm",
+        "size": 704,
+        "integrity": "sha256-siSDMiVrIveUDMzUEgtCurSCvtkwZOjFNkLIhcwoxww="
+      },
+      "wasm": {
+        "path": "/out/gitattributes/tree-sitter-gitattributes.wasm",
+        "size": 20697,
+        "integrity": "sha256-BDOF5bC2uxSo9uCjqvYTbiw08Wov2n0nYeIWqP/zVHU="
+      }
+    },
+    "gitignore": {
+      "highlights": {
+        "path": "/out/gitignore/highlights.scm",
+        "size": 538,
+        "integrity": "sha256-h8gGVVPfKL1fuuDPef8guDYjVMloS93OSBdVsk7pj8c="
+      },
+      "wasm": {
+        "path": "/out/gitignore/tree-sitter-gitignore.wasm",
+        "size": 11429,
+        "integrity": "sha256-da3Tfi4pjiCGVArJ7aXnSAeOSR9j8T4ExxV3M0AG7Qo="
+      }
+    },
+    "gleam": {
+      "highlights": {
+        "path": "/out/gleam/highlights.scm",
+        "size": 3096,
+        "integrity": "sha256-5mdVRppLnRHpTrD40oEQGvnKWoWb3NHtrrozgp9G3gM="
+      },
+      "wasm": {
+        "path": "/out/gleam/tree-sitter-gleam.wasm",
+        "size": 421665,
+        "integrity": "sha256-GcsLa4RekCoC4FbbEVXks1UuNRvQeqtTfZOgpBgVGnY="
+      }
+    },
+    "glsl": {
+      "highlights": {
+        "path": "/out/glsl/highlights.scm",
+        "size": 1896,
+        "integrity": "sha256-5D/+UX2IENup49uxlctl6n5rV1u69RPdYDJBYDSwYhE="
+      },
+      "wasm": {
+        "path": "/out/glsl/tree-sitter-glsl.wasm",
+        "size": 867646,
+        "integrity": "sha256-aSC4nojOfayahnyNTFHH98U+ySbtWaofkAa9NVYOKQE="
+      }
+    },
+    "go": {
+      "highlights": {
+        "path": "/out/go/highlights.scm",
+        "size": 1421,
+        "integrity": "sha256-gRgsmGVH66f6YxboLf1iH7E7j8ie+shUMq7lGkjtCJY="
+      },
+      "wasm": {
+        "path": "/out/go/tree-sitter-go.wasm",
+        "size": 217720,
+        "integrity": "sha256-/Zry2k2oiyU31KM85HOd1HjMWxQf3OTNz5oORkuRthQ="
+      }
+    },
+    "godot_resource": {
+      "highlights": {
+        "path": "/out/godot_resource/highlights.scm",
+        "size": 486,
+        "integrity": "sha256-09SIYbTqvwvwHk/dk8v4o/fB47cCt1RF/fgSmIeHwM0="
+      },
+      "wasm": {
+        "path": "/out/godot_resource/tree-sitter-godot_resource.wasm",
+        "size": 10948,
+        "integrity": "sha256-N8eU1F2BKKjrpFh06N9tMLgYWSlqgrg3zuuhSsa/x/Q="
+      }
+    },
+    "graphql": {
+      "highlights": {
+        "path": "/out/graphql/highlights.scm",
+        "size": 2200,
+        "integrity": "sha256-ion59oid2MsRVEdW62I3srEYajSdCngoHBtvzcVqEhw="
+      },
+      "wasm": {
+        "path": "/out/graphql/tree-sitter-graphql.wasm",
+        "size": 52419,
+        "integrity": "sha256-X7foYQNp5YLnWSzATD+mbgpaAiNdidroh+av6xr4vgc="
+      }
+    },
+    "groovy": {
+      "highlights": {
+        "path": "/out/groovy/highlights.scm",
+        "size": 3791,
+        "integrity": "sha256-uNXqaQdZYQJHepbGjfvnrtT7k6boBwVcQKn4TaL+YJs="
+      },
+      "wasm": {
+        "path": "/out/groovy/tree-sitter-groovy.wasm",
+        "size": 856231,
+        "integrity": "sha256-LAcMj/drYHX8O945Ht1KsXfRK1KBxl4HsfumnawB39U="
+      }
+    },
+    "haskell": {
+      "highlights": {
+        "path": "/out/haskell/highlights.scm",
+        "size": 8296,
+        "integrity": "sha256-+CMrLJt5yjA4wIwLE2AndgGQOdjnZoxgwY3Lw3PDLhY="
+      },
+      "wasm": {
+        "path": "/out/haskell/tree-sitter-haskell.wasm",
+        "size": 3840615,
+        "integrity": "sha256-HXSb2Iz8bZPyjXd0Ub4So//+k7dfwrjc3W6NjqmlRMc="
+      }
+    },
+    "hcl": {
+      "highlights": {
+        "path": "/out/hcl/highlights.scm",
+        "size": 1528,
+        "integrity": "sha256-VTKQZmhwr4FlEhogkU1dO1SfXjuiUHc/BqDzMdz5/P8="
+      },
+      "wasm": {
+        "path": "/out/hcl/tree-sitter-hcl.wasm",
+        "size": 94447,
+        "integrity": "sha256-UkwdnFvhpP7qQq/cy7hKO7dinphHCxiOnAIuBna1zCQ="
+      }
+    },
+    "html": {
+      "highlights": {
+        "path": "/out/html/highlights.scm",
+        "size": 197,
+        "integrity": "sha256-Hrs4EajNwFQ4W4R6Oqxvv3B5+u/Vs9+rW7rSVs1a/c8="
+      },
+      "wasm": {
+        "path": "/out/html/tree-sitter-html.wasm",
+        "size": 18868,
+        "integrity": "sha256-WG9wL3n7KXv20ECAfJx7MVAj3E5lYzqe1UhnaiN3cVE="
+      }
+    },
+    "ini": {
+      "highlights": {
+        "path": "/out/ini/highlights.scm",
+        "size": 233,
+        "integrity": "sha256-k6Zuq8ds08HjUy4zSOI08vL8XTjmea1fSmHnzVY1qB8="
+      },
+      "wasm": {
+        "path": "/out/ini/tree-sitter-ini.wasm",
+        "size": 4938,
+        "integrity": "sha256-lbqjw7kjexKKwCXOeghNF6hTHGLHpZ7hQJCHIC2TUfw="
+      }
+    },
+    "java": {
+      "highlights": {
+        "path": "/out/java/highlights.scm",
+        "size": 2064,
+        "integrity": "sha256-V2wN+N8LEWzWQhQN3FCMAfnTKDWCr9hYHB81yvTXE4Y="
+      },
+      "wasm": {
+        "path": "/out/java/tree-sitter-java.wasm",
+        "size": 419586,
+        "integrity": "sha256-5DCho0Q4jW07yfhxRN7A0gT8o3+v5fSrI8UQYJcqKsU="
+      }
+    },
+    "javascript": {
+      "highlights": {
+        "path": "/out/javascript/highlights.scm",
+        "size": 2739,
+        "integrity": "sha256-02MK5tybKyeyMLX4u5KwXNSR+xK/81Pa5ioKbXgEYe4="
+      },
+      "wasm": {
+        "path": "/out/javascript/tree-sitter-javascript.wasm",
+        "size": 413013,
+        "integrity": "sha256-/FNi3pysv9bG7hHlvxRMetu/Jq43A+qrqRbUsNeNp28="
+      }
+    },
+    "json": {
+      "highlights": {
+        "path": "/out/json/highlights.scm",
+        "size": 172,
+        "integrity": "sha256-BRFSRGW1au0SJYB5IlTmi2q7v95xGfHQKxNay+J4Iz8="
+      },
+      "wasm": {
+        "path": "/out/json/tree-sitter-json.wasm",
+        "size": 6188,
+        "integrity": "sha256-9gJwkFz6JIPoREVZYgFQwKGisjaEqdS4t5tFKIh4Y7s="
+      }
+    },
+    "julia": {
+      "highlights": {
+        "path": "/out/julia/highlights.scm",
+        "size": 6788,
+        "integrity": "sha256-tGu7puz0xCeKOP3Z45fg3tT/ISfJozOnsOPrNZ4hR/0="
+      },
+      "wasm": {
+        "path": "/out/julia/tree-sitter-julia.wasm",
+        "size": 2636477,
+        "integrity": "sha256-BPGn7+zOePUU99wn7842/bpD74uzKB+vQyB/nFvrk7w="
+      }
+    },
+    "just": {
+      "highlights": {
+        "path": "/out/just/highlights.scm",
+        "size": 2117,
+        "integrity": "sha256-2oNvdOzeIsRxGcCZQoTQa2vrkCGL85u77b+ObMM4RFE="
+      },
+      "wasm": {
+        "path": "/out/just/tree-sitter-just.wasm",
+        "size": 45212,
+        "integrity": "sha256-C9yCGesNkT8l9/wZFgZu9YiYrq0N7zMOPB9lNtreMBw="
+      }
+    },
+    "kdl": {
+      "highlights": {
+        "path": "/out/kdl/highlights.scm",
+        "size": 1384,
+        "integrity": "sha256-aMJsd4KAOvfnLndCv5NMo95x1/pOFNTegj5OfzB/o2M="
+      },
+      "wasm": {
+        "path": "/out/kdl/tree-sitter-kdl.wasm",
+        "size": 71890,
+        "integrity": "sha256-oCzcUL97HYOfLedpnhbMARo8bldlGF+5HRq3oeWxx3A="
+      }
+    },
+    "kotlin": {
+      "highlights": {
+        "path": "/out/kotlin/highlights.scm",
+        "size": 6312,
+        "integrity": "sha256-LXS7MIvFicLa3ZpZlhP3UPUUcKiXQZDgniTsR4a6uYc="
+      },
+      "wasm": {
+        "path": "/out/kotlin/tree-sitter-kotlin.wasm",
+        "size": 4086561,
+        "integrity": "sha256-gvZYxtbgfwwqQhq34TCHY//6FmJ8fRDp3Z9vmk+f8lo="
+      }
+    },
+    "latex": {
+      "highlights": {
+        "path": "/out/latex/highlights.scm",
+        "size": 8460,
+        "integrity": "sha256-aZDCH97i5H7ukxycPEgvDK364DymUg9LTsnMg0Qae5o="
+      },
+      "wasm": {
+        "path": "/out/latex/tree-sitter-latex.wasm",
+        "size": 3632285,
+        "integrity": "sha256-vLXdwEVkAPWB9VWRfzHdJkd9AWSKx85Xb9RgvV2uRm4="
+      }
+    },
+    "liquid": {
+      "highlights": {
+        "path": "/out/liquid/highlights.scm",
+        "size": 1878,
+        "integrity": "sha256-lDhLJoo/rhxtRKcm94N+IjMxF15T35wBVHXYlHZAaUY="
+      },
+      "wasm": {
+        "path": "/out/liquid/tree-sitter-liquid.wasm",
+        "size": 136865,
+        "integrity": "sha256-4rrZ+h8QQXvxi57Im8vZNIrGkWFHRLKg2nqkYVMGjVM="
+      }
+    },
+    "lua": {
+      "highlights": {
+        "path": "/out/lua/highlights.scm",
+        "size": 2893,
+        "integrity": "sha256-Ddt0ueR20LGDo5onXcmmo3Cmn7lLyffm+sTCy+ZPe3U="
+      },
+      "wasm": {
+        "path": "/out/lua/tree-sitter-lua.wasm",
+        "size": 49530,
+        "integrity": "sha256-rttp2+HSfAMd3kTkDk67PHCa3FEJe+n0EUxg1r0CYqQ="
+      }
+    },
+    "make": {
+      "highlights": {
+        "path": "/out/make/highlights.scm",
+        "size": 2611,
+        "integrity": "sha256-HbvZeO4JuNdSd51YYm1/EbYh0tPMw6HQQbNG3cNORQg="
+      },
+      "wasm": {
+        "path": "/out/make/tree-sitter-make.wasm",
+        "size": 145345,
+        "integrity": "sha256-iWUYkZhSEXu7PS0WZqKPcYZXYoAsbs7N/ZYMypNmUzQ="
+      }
+    },
+    "markdown": {
+      "highlights": {
+        "path": "/out/markdown/highlights.scm",
+        "size": 787,
+        "integrity": "sha256-LrBudmzNZy1JWZ0U85jwf09ffyIIJimT082SB8EHji8="
+      },
+      "wasm": {
+        "path": "/out/markdown/tree-sitter-markdown.wasm",
+        "size": 380223,
+        "integrity": "sha256-nxEeiz8FCUi7CWzw294k8TDsd/PS5TzeSwE5OqcEfWI="
+      }
+    },
+    "markdown_inline": {
+      "highlights": {
+        "path": "/out/markdown_inline/highlights.scm",
+        "size": 721,
+        "integrity": "sha256-mogHLwzlSXLDL+eVLMstKSVLanIovaHHurwY3xXLp5c="
+      },
+      "wasm": {
+        "path": "/out/markdown_inline/tree-sitter-markdown_inline.wasm",
+        "size": 378836,
+        "integrity": "sha256-dgoI4FfL3SJkeUew00Dh3j3SA8WiWY4iI9C+CUVQrps="
+      }
+    },
+    "matlab": {
+      "highlights": {
+        "path": "/out/matlab/highlights.scm",
+        "size": 2797,
+        "integrity": "sha256-GmCxbPsOi2yRiGlB8wJg77GX82osRQURVZVskfK/Gxc="
+      },
+      "wasm": {
+        "path": "/out/matlab/tree-sitter-matlab.wasm",
+        "size": 422956,
+        "integrity": "sha256-mhKwDKZg9aQ6nyxBOxOen1J3jk3eomWHKZbLosuNMts="
+      }
+    },
+    "nginx": {
+      "highlights": {
+        "path": "/out/nginx/highlights.scm",
+        "size": 701,
+        "integrity": "sha256-x6Z/KqgPFG0xsNBUXz3t6l1iN/hgwVW8W8/21W+TimU="
+      },
+      "wasm": {
+        "path": "/out/nginx/tree-sitter-nginx.wasm",
+        "size": 99064,
+        "integrity": "sha256-LXE4Bop/lEsevNvDiIZObF+hiBomqux27d+TWtPv9LU="
+      }
+    },
+    "nim": {
+      "highlights": {
+        "path": "/out/nim/highlights.scm",
+        "size": 3011,
+        "integrity": "sha256-/toYmTrmUQFqNqPZ6TZxXmvDFibsrZrikAaZbVlyVqg="
+      },
+      "wasm": {
+        "path": "/out/nim/tree-sitter-nim.wasm",
+        "size": 5823362,
+        "integrity": "sha256-noxaj++OWuGIukEP1NJvJbktwnz5mP6ax3vjYE5Bys4="
+      }
+    },
+    "nix": {
+      "highlights": {
+        "path": "/out/nix/highlights.scm",
+        "size": 4180,
+        "integrity": "sha256-tjTq8LKX5DR8fRRqRpf/Dh1eRY+hHzx8J7+YClesyCg="
+      },
+      "wasm": {
+        "path": "/out/nix/tree-sitter-nix.wasm",
+        "size": 81411,
+        "integrity": "sha256-7jMkZrdmfAzdvuFiG4m0o/2DoOg8k4oVAggUQOA7pqI="
+      }
+    },
+    "objc": {
+      "highlights": {
+        "path": "/out/objc/highlights.scm",
+        "size": 4248,
+        "integrity": "sha256-zn4wtaqz1lmgloEtjCJ+g82bu2BHDrRN70W9XLdzc4Y="
+      },
+      "wasm": {
+        "path": "/out/objc/tree-sitter-objc.wasm",
+        "size": 5320685,
+        "integrity": "sha256-2uSlsvw6DowFswS4LE/oMNl/CIrW4+O4MTquJ3ZwCTo="
+      }
+    },
+    "ocaml": {
+      "highlights": {
+        "path": "/out/ocaml/highlights.scm",
+        "size": 3698,
+        "integrity": "sha256-Dk4zQWxy/soLnHl7+WFahdwxvYO8M2HhyK2xJLDutU4="
+      },
+      "wasm": {
+        "path": "/out/ocaml/tree-sitter-ocaml.wasm",
+        "size": 4808243,
+        "integrity": "sha256-H/9DCbQ/fhIgmYz8Dz0AJ8pcjWjMsKZ6uwuUgPTsKTU="
+      }
+    },
+    "ocaml_interface": {
+      "highlights": {
+        "path": "/out/ocaml_interface/highlights.scm",
+        "size": 3698,
+        "integrity": "sha256-Dk4zQWxy/soLnHl7+WFahdwxvYO8M2HhyK2xJLDutU4="
+      },
+      "wasm": {
+        "path": "/out/ocaml_interface/tree-sitter-ocaml_interface.wasm",
+        "size": 4067220,
+        "integrity": "sha256-SUUQQmZuccSBwYV1keeXqVAeAPs+gwzqwIAi1w5WKs8="
+      }
+    },
+    "ocaml_type": {
+      "highlights": {
+        "path": "/out/ocaml_type/highlights.scm",
+        "size": 3698,
+        "integrity": "sha256-Dk4zQWxy/soLnHl7+WFahdwxvYO8M2HhyK2xJLDutU4="
+      },
+      "wasm": {
+        "path": "/out/ocaml_type/tree-sitter-ocaml_type.wasm",
+        "size": 3951350,
+        "integrity": "sha256-CXaf6IvruGRoeejJYn671UONHippJ0cDlK09xy55xxo="
+      }
+    },
+    "perl": {
+      "highlights": {
+        "path": "/out/perl/highlights.scm",
+        "size": 4005,
+        "integrity": "sha256-37gtLP8M9us+Ip2pzqPC+F0J8IOXHigi5jIbwV++S/I="
+      },
+      "wasm": {
+        "path": "/out/perl/tree-sitter-perl.wasm",
+        "size": 4338383,
+        "integrity": "sha256-rQqtFVjSfCOrZgO3Rsuj5qTMzFNU1DMFpzgl5rtC9Y0="
+      }
+    },
+    "php": {
+      "highlights": {
+        "path": "/out/php/highlights.scm",
+        "size": 3207,
+        "integrity": "sha256-oqc2dlnP87S+CZYcgRfWmpuHA7/CZvgJLgibF2Dxl+k="
+      },
+      "wasm": {
+        "path": "/out/php/tree-sitter-php.wasm",
+        "size": 1074644,
+        "integrity": "sha256-0uaVGJnrXfngS/v2cpKnCMph1ZU4e8Bk/IN4Kd4tpFM="
+      }
+    },
+    "powershell": {
+      "highlights": {
+        "path": "/out/powershell/highlights.scm",
+        "size": 2184,
+        "integrity": "sha256-yn+9NyWDIIJ5NRD9R47v647hWIrbv40f8tywZiSbNaw="
+      },
+      "wasm": {
+        "path": "/out/powershell/tree-sitter-powershell.wasm",
+        "size": 990529,
+        "integrity": "sha256-Vrg5MK/yB2ZO5k6TQeeb1EhkX0PI83zS+rhh4Oa5ysE="
+      }
+    },
+    "prisma": {
+      "highlights": {
+        "path": "/out/prisma/highlights.scm",
+        "size": 878,
+        "integrity": "sha256-+XV/7VxhkFEzdATLbVLzy72MO9+PoD4wonp3zi8tmAc="
+      },
+      "wasm": {
+        "path": "/out/prisma/tree-sitter-prisma.wasm",
+        "size": 36578,
+        "integrity": "sha256-3HLn3TeHws6Evik4J2rvKMKCwSSFBYvJbU8XUHzMm4Q="
+      }
+    },
+    "proto": {
+      "highlights": {
+        "path": "/out/proto/highlights.scm",
+        "size": 2804,
+        "integrity": "sha256-kNkY2tmfB2aBqgNbaHnww9Pcoge4SQqd3WcCAK9oaJ0="
+      },
+      "wasm": {
+        "path": "/out/proto/tree-sitter-proto.wasm",
+        "size": 81742,
+        "integrity": "sha256-uIUF4RcZB5yI7gWZtf151mazOW3vCxxdu22TfM44eOk="
+      }
+    },
+    "psv": {
+      "highlights": {
+        "path": "/out/psv/highlights.scm",
+        "size": 93,
+        "integrity": "sha256-ECykvxjiIElR70G+FWwWh5/UUl1tdcs7mRYjK0yEfqA="
+      },
+      "wasm": {
+        "path": "/out/psv/tree-sitter-psv.wasm",
+        "size": 5942,
+        "integrity": "sha256-5C04hPvrMBIgLa4S3pveRQ1B8lux+nlpurxPp45WcGM="
+      }
+    },
+    "python": {
+      "highlights": {
+        "path": "/out/python/highlights.scm",
+        "size": 1957,
+        "integrity": "sha256-pnCPIJOBYY4rOYlyyPHM2JLwwGTqs1oqP5EcPiLnmn4="
+      },
+      "wasm": {
+        "path": "/out/python/tree-sitter-python.wasm",
+        "size": 456587,
+        "integrity": "sha256-IJHREqKYnFTCFXoKmmLAbUGl7z5A/XHxnN57RmO90Cg="
+      }
+    },
+    "qmljs": {
+      "highlights": {
+        "path": "/out/qmljs/highlights.scm",
+        "size": 1035,
+        "integrity": "sha256-Sf2Dgnxur0pZsQWv4kvTwcyB2ZjO4wLHbjn0ssR1cyc="
+      },
+      "wasm": {
+        "path": "/out/qmljs/tree-sitter-qmljs.wasm",
+        "size": 1654648,
+        "integrity": "sha256-CEJlaf/7JJFooGGu8o4ia0LCxUskSTN1mutpenyiRh4="
+      }
+    },
+    "query": {
+      "highlights": {
+        "path": "/out/query/highlights.scm",
+        "size": 1667,
+        "integrity": "sha256-PCvVqkHQzNFf0cOfV8vqCCH5EtRrw04lgUXAvp+2s+o="
+      },
+      "wasm": {
+        "path": "/out/query/tree-sitter-query.wasm",
+        "size": 17616,
+        "integrity": "sha256-9Yuqj9PTm3YtdL1My5Whq7w0JPuztHrO0ntTrCqPNIA="
+      }
+    },
+    "r": {
+      "highlights": {
+        "path": "/out/r/highlights.scm",
+        "size": 1453,
+        "integrity": "sha256-NsDdmVVTtNwdfQsyDWfYzAo6NSDiTJqi1pZA60QtLx4="
+      },
+      "wasm": {
+        "path": "/out/r/tree-sitter-r.wasm",
+        "size": 495964,
+        "integrity": "sha256-Qr47NqslXQaDhLkiGjS+znYBln/4u2kRPMWhHVSJU9E="
+      }
+    },
+    "racket": {
+      "highlights": {
+        "path": "/out/racket/highlights.scm",
+        "size": 42852,
+        "integrity": "sha256-AXks10LJHU8Kk6uOFiFOpHWHZHtoJCBwNPEYIQUEwH4="
+      },
+      "wasm": {
+        "path": "/out/racket/tree-sitter-racket.wasm",
+        "size": 105398,
+        "integrity": "sha256-vCdGJegGq5D9BnvEGTATDl3MkYIzvo7jYT53HT2Qiw8="
+      }
+    },
+    "razor": {
+      "highlights": {
+        "path": "/out/razor/highlights.scm",
+        "size": 891,
+        "integrity": "sha256-asa8Qh/rNFKqfwimbyG550FkBrXwIRNeAWh4/aaKfyA="
+      },
+      "wasm": {
+        "path": "/out/razor/tree-sitter-razor.wasm",
+        "size": 10682429,
+        "integrity": "sha256-VriGifA4fFPnw5c7cQsvO4rhimISMRkCuo3id+Pm7Yk="
+      }
+    },
+    "regex": {
+      "highlights": {
+        "path": "/out/regex/highlights.scm",
+        "size": 747,
+        "integrity": "sha256-reKPVMU8/omoVtIqPYQ408LkbK+qqgiyyeq+6p8Lc94="
+      },
+      "wasm": {
+        "path": "/out/regex/tree-sitter-regex.wasm",
+        "size": 21405,
+        "integrity": "sha256-iqByJPcbUttYh8DpbzNiYYmxTpu1M5c1Jj/MrnTYtAM="
+      }
+    },
+    "requirements": {
+      "highlights": {
+        "path": "/out/requirements/highlights.scm",
+        "size": 510,
+        "integrity": "sha256-HzOzEhE3Ni+gG/2XmfSayYYmsiQb7jRMyH/cO3sHnng="
+      },
+      "wasm": {
+        "path": "/out/requirements/tree-sitter-requirements.wasm",
+        "size": 31362,
+        "integrity": "sha256-AaaLGxW08hS1JyJH+lm1ONBJtBW5Ri4cvplnGAl5VQw="
+      }
+    },
+    "rescript": {
+      "highlights": {
+        "path": "/out/rescript/highlights.scm",
+        "size": 5185,
+        "integrity": "sha256-8lDufuSrs0n5yh8tY10NVeWtba2r4GlU8i6PP4KFx4k="
+      },
+      "wasm": {
+        "path": "/out/rescript/tree-sitter-rescript.wasm",
+        "size": 1053525,
+        "integrity": "sha256-kpiT81euyLyuUeNAtc9/7CPYwkTVZHbggJk3LvhKAY4="
+      }
+    },
+    "ruby": {
+      "highlights": {
+        "path": "/out/ruby/highlights.scm",
+        "size": 2377,
+        "integrity": "sha256-CFjen+7Obc00CKVB+ZWjSRjVh6wsVSCWAmsOR+KzMuY="
+      },
+      "wasm": {
+        "path": "/out/ruby/tree-sitter-ruby.wasm",
+        "size": 2120601,
+        "integrity": "sha256-22s1dBjUFUQC5ItJffqRKNWSz5xVm/8eoeP8/jo7jVY="
+      }
+    },
+    "rust": {
+      "highlights": {
+        "path": "/out/rust/highlights.scm",
+        "size": 3527,
+        "integrity": "sha256-DwNDEH8Up2kBV/UQkKl564+L/k6tp8YXY920xUsTEdE="
+      },
+      "wasm": {
+        "path": "/out/rust/tree-sitter-rust.wasm",
+        "size": 1113104,
+        "integrity": "sha256-3H+bTRgq9rgzK0TPuNJMCyWJKQCwBq9c5+r974yXbVo="
+      }
+    },
+    "scala": {
+      "highlights": {
+        "path": "/out/scala/highlights.scm",
+        "size": 4345,
+        "integrity": "sha256-iz3DvSDgURKFTT9L2aVk/lO3YtuJ25dg2D1Pjjgo0Ks="
+      },
+      "wasm": {
+        "path": "/out/scala/tree-sitter-scala.wasm",
+        "size": 3850225,
+        "integrity": "sha256-t3urWtyPg4F4ukadsGX6ShqiUMQZUw6F/S5HDAgFFeE="
+      }
+    },
+    "scheme": {
+      "highlights": {
+        "path": "/out/scheme/highlights.scm",
+        "size": 3340,
+        "integrity": "sha256-mcTwTuWCa9MT1EkYdS1YeaQoPf+oeE/bHQh2mDf+5+M="
+      },
+      "wasm": {
+        "path": "/out/scheme/tree-sitter-scheme.wasm",
+        "size": 102502,
+        "integrity": "sha256-hXiZUJcVgLatybggHiKrj4mF/ZEAlxqUPG+q2x+xrgE="
+      }
+    },
+    "sln": {
+      "highlights": {
+        "path": "/out/sln/highlights.scm",
+        "size": 640,
+        "integrity": "sha256-45tk7sLmJ67n/Cqf1dvUQYeAbbZo6FB/lVHCxsRcCUU="
+      },
+      "wasm": {
+        "path": "/out/sln/tree-sitter-sln.wasm",
+        "size": 51583,
+        "integrity": "sha256-2Whnr/2gyZrT9rigRBr15DPy3SG+41GvoQozhAhUp08="
+      }
+    },
+    "solidity": {
+      "highlights": {
+        "path": "/out/solidity/highlights.scm",
+        "size": 3308,
+        "integrity": "sha256-NSqsbz9bJTDevSivZ6UoE7Xdtq9gMvB8297nxrx69IE="
+      },
+      "wasm": {
+        "path": "/out/solidity/tree-sitter-solidity.wasm",
+        "size": 511141,
+        "integrity": "sha256-bD9tVWVKLuxS68X2MeGLZOxrQaXUE+Xak3WjJ8eaCXc="
+      }
+    },
+    "sql": {
+      "highlights": {
+        "path": "/out/sql/highlights.scm",
+        "size": 7775,
+        "integrity": "sha256-gOcmkDtn++RxvxJypEeramdY6VZU+enI9cLkr3Ka+N4="
+      },
+      "wasm": {
+        "path": "/out/sql/tree-sitter-sql.wasm",
+        "size": 2472235,
+        "integrity": "sha256-t3UwiTsd1tHUgU6s800lvL5KEuyaJajEWzINRHJl9Cs="
+      }
+    },
+    "ssh_config": {
+      "highlights": {
+        "path": "/out/ssh_config/highlights.scm",
+        "size": 1378,
+        "integrity": "sha256-FIq0fc2lgbHwvsghwTb9n31VMjaut3N7lXbj4h+Tc08="
+      },
+      "wasm": {
+        "path": "/out/ssh_config/tree-sitter-ssh_config.wasm",
+        "size": 274800,
+        "integrity": "sha256-Mr565h+U/wxczyGP5I3c8y8ZLKLpoXhIavBHH95uOKY="
+      }
+    },
+    "svelte": {
+      "highlights": {
+        "path": "/out/svelte/highlights.scm",
+        "size": 1184,
+        "integrity": "sha256-FN53XtGy30j1tiLaUtFNgDN60rQGF3scyg4hE0+bDSU="
+      },
+      "wasm": {
+        "path": "/out/svelte/tree-sitter-svelte.wasm",
+        "size": 38418,
+        "integrity": "sha256-RnYl2PMAD8CRBkKSZXit7c6jEKlYZ4WE1udDGUPOaxo="
+      }
+    },
+    "swift": {
+      "highlights": {
+        "path": "/out/swift/highlights.scm",
+        "size": 4929,
+        "integrity": "sha256-sLvrkYkEslLovTYfSvtHVmRyMjkREKZ97sv3InRkr/g="
+      },
+      "wasm": {
+        "path": "/out/swift/tree-sitter-swift.wasm",
+        "size": 3317127,
+        "integrity": "sha256-NVO7QliyD+NRTBKm5o2ZADa5RG5SgoPsaree3ohU55E="
+      }
+    },
+    "templ": {
+      "highlights": {
+        "path": "/out/templ/highlights.scm",
+        "size": 795,
+        "integrity": "sha256-XjYcK8OCK31Qg6usF+tdlVsGi91YIaL9oKcWhCSWpu8="
+      },
+      "wasm": {
+        "path": "/out/templ/tree-sitter-templ.wasm",
+        "size": 472804,
+        "integrity": "sha256-FJbDHY1WQid9IzwzI0nwkVUhAu3kL30S4fh/OyMz2bA="
+      }
+    },
+    "terraform": {
+      "highlights": {
+        "path": "/out/terraform/highlights.scm",
+        "size": 1132,
+        "integrity": "sha256-ew80gQUYMtAtQMkzqVzbDIKB3+Kp03r3gd87847JyII="
+      },
+      "wasm": {
+        "path": "/out/terraform/tree-sitter-terraform.wasm",
+        "size": 94469,
+        "integrity": "sha256-t+tGCoKCcAvQW45K9ylZ9/MaiMONkE6RL3qUVpYssrs="
+      }
+    },
+    "toml": {
+      "highlights": {
+        "path": "/out/toml/highlights.scm",
+        "size": 501,
+        "integrity": "sha256-L7XGHTOnA4kxIlTJw5Lixd1jE9lY1uX490yt1eCBFwc="
+      },
+      "wasm": {
+        "path": "/out/toml/tree-sitter-toml.wasm",
+        "size": 25055,
+        "integrity": "sha256-LDIFzdep6NhVR6KprRP6dgzBAS96bmX4mKWuXZGccXU="
+      }
+    },
+    "tsv": {
+      "highlights": {
+        "path": "/out/tsv/highlights.scm",
+        "size": 66,
+        "integrity": "sha256-hyt3iDNShsdDKHHAqQSpdwTxeuvxLPzjYpeeKdiTuSA="
+      },
+      "wasm": {
+        "path": "/out/tsv/tree-sitter-tsv.wasm",
+        "size": 5245,
+        "integrity": "sha256-WJANkISLvvH6RCWea5tBbdq3oqWlG2fRsCvAbHCKZh4="
+      }
+    },
+    "tsx": {
+      "highlights": {
+        "path": "/out/tsx/highlights.scm",
+        "size": 515,
+        "integrity": "sha256-4MNa24GRJ7/U+FP6xUGefYukR2AkYgHQSkpc4CKKEMU="
+      },
+      "wasm": {
+        "path": "/out/tsx/tree-sitter-tsx.wasm",
+        "size": 1461283,
+        "integrity": "sha256-NtlH2fGQQ8EQjz+PXPqCwl/9aBaU52oWTYs1Ai3tHUA="
+      }
+    },
+    "typescript": {
+      "highlights": {
+        "path": "/out/typescript/highlights.scm",
+        "size": 515,
+        "integrity": "sha256-4MNa24GRJ7/U+FP6xUGefYukR2AkYgHQSkpc4CKKEMU="
+      },
+      "wasm": {
+        "path": "/out/typescript/tree-sitter-typescript.wasm",
+        "size": 1429139,
+        "integrity": "sha256-eKJxCn0PYKjJq5LMbpYfds+As9aWkBQO7KiinrqRhds="
+      }
+    },
+    "typst": {
+      "highlights": {
+        "path": "/out/typst/highlights.scm",
+        "size": 1718,
+        "integrity": "sha256-aNqlPrvrzvwOWM9hZgzTi7xiyMjboruBA5WQ6DyZkJs="
+      },
+      "wasm": {
+        "path": "/out/typst/tree-sitter-typst.wasm",
+        "size": 769236,
+        "integrity": "sha256-i33iTCcTPPHM7MOSucMhTv5Y0FtQbd3FbYM2Mcqo1H4="
+      }
+    },
+    "vim": {
+      "highlights": {
+        "path": "/out/vim/highlights.scm",
+        "size": 4531,
+        "integrity": "sha256-uu2BEpDi4VY51tu9FaytfE127uJN09WaX/qePjbf3go="
+      },
+      "wasm": {
+        "path": "/out/vim/tree-sitter-vim.wasm",
+        "size": 1233303,
+        "integrity": "sha256-3zkGoJAbVJ/bda3wRrSZi3tS0YOkZNYPjGWYKcZU36E="
+      }
+    },
+    "vimdoc": {
+      "highlights": {
+        "path": "/out/vimdoc/highlights.scm",
+        "size": 1188,
+        "integrity": "sha256-x7TkmVCwhhp0Lx9orIQmT2C+72Z8TEToWjP0WlCqVLU="
+      },
+      "wasm": {
+        "path": "/out/vimdoc/tree-sitter-vimdoc.wasm",
+        "size": 214527,
+        "integrity": "sha256-roPSRqjk4UXjggGooSGs54mhxpaWBlll/IuUNW2FNAc="
+      }
+    },
+    "vue": {
+      "highlights": {
+        "path": "/out/vue/highlights.scm",
+        "size": 848,
+        "integrity": "sha256-W6pChEbODYkwSNPlm7TN2yLGJsiG9qjCHnfdLehLrEI="
+      },
+      "wasm": {
+        "path": "/out/vue/tree-sitter-vue.wasm",
+        "size": 28678,
+        "integrity": "sha256-A7s87G4PZ0+GSOtLnXVu8Y94ADbNpWk6wlp/I468CMU="
+      }
+    },
+    "xml": {
+      "highlights": {
+        "path": "/out/xml/highlights.scm",
+        "size": 2447,
+        "integrity": "sha256-4/si6IQOCZG2mM2HdW7ijcuzIsllfwBDBwqUucyTz8k="
+      },
+      "wasm": {
+        "path": "/out/xml/tree-sitter-xml.wasm",
+        "size": 49206,
+        "integrity": "sha256-kaX0bUmqazGYuECxsTocQFf0JOUAZ4aTnbPTjKHwaUc="
+      }
+    },
+    "yaml": {
+      "highlights": {
+        "path": "/out/yaml/highlights.scm",
+        "size": 962,
+        "integrity": "sha256-L7+71coJKNCn4J5Z+PKWSxSjKKfuDOeZJw2QE9zOSaA="
+      },
+      "wasm": {
+        "path": "/out/yaml/tree-sitter-yaml.wasm",
+        "size": 192300,
+        "integrity": "sha256-gd1W7PrdNLYhgfmW5Sz/bTxMAm1/v/aiATI6mr6LJYA="
+      }
+    },
+    "zig": {
+      "highlights": {
+        "path": "/out/zig/highlights.scm",
+        "size": 3345,
+        "integrity": "sha256-J6f/x3CG7GOUwE5ZtC8NpMnTwpSgIlvBVcgDBe5UyoY="
+      },
+      "wasm": {
+        "path": "/out/zig/tree-sitter-zig.wasm",
+        "size": 696929,
+        "integrity": "sha256-wjk0TOJhLIeTdEXesnr1CDR2/qeEK3utbPNMTbRGxIo="
+      }
+    }
+  }
+}

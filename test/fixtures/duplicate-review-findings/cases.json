@@ -1,0 +1,59 @@
+{
+  "provenance": "Newly authored synthetic source and findings with synthetic eligibility; existing generic synthetic negative cases retained. No recovered runtime facts.",
+  "assumptions": {
+    "kind": "bug",
+    "rule_id": null,
+    "severity": "medium",
+    "confidence": 1,
+    "verdict": "real",
+    "verification": "successful runner real",
+    "suggestion": null,
+    "contributors": "unknown"
+  },
+  "positivePairs": [[101, 102], [104, 105]],
+  "independent": 103,
+  "negativeCases": [
+    {
+      "name": "same-line/different-cause",
+      "lines": [30, 30],
+      "bodies": ["Missing permission permits read", "Missing input check crashes"],
+      "verdict": "different",
+      "distinctAttributionLanes": true
+    },
+    {
+      "name": "nearby/different-remedy",
+      "lines": [30, 32],
+      "bodies": ["Retry on transport failure", "Reject malformed user input"],
+      "verdict": "different"
+    },
+    {
+      "name": "incompatible-suggestion",
+      "lines": [30, 32],
+      "bodies": ["Keep snapshot", "Reload immediately"],
+      "suggestions": ["snapshot", "reload"],
+      "verdict": "different"
+    },
+    {
+      "name": "independent-object",
+      "lines": [30, 32],
+      "bodies": ["Validate account A", "Validate account B"],
+      "verdict": "different"
+    }
+  ],
+  "sources": [
+    {
+      "path": "src/basket.ts",
+      "sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "start": 1,
+      "sha256": "9585a61313b6a36f5192fd755edc5b4a00bf6fdaeb19e058b7d193e00f6a1b84",
+      "artifact": "source/basket.ts.txt"
+    },
+    {
+      "path": "src/parcel.ts",
+      "sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "start": 1,
+      "sha256": "c2cc74430bdced2c6ab075b1a100f093ec4acaa63efb48f5667fbef38af3ad3d",
+      "artifact": "source/parcel.ts.txt"
+    }
+  ]
+}

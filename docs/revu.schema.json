@@ -1,0 +1,87 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://raw.githubusercontent.com/Dev-Lab-Phuket/revu/main/docs/revu.schema.json",
+  "$comment": "CodeRabbit subset based on https://www.coderabbit.ai/integrations/schema.v2.json; upstream schema is not vendored.",
+  "title": "revu repository configuration",
+  "type": "object",
+  "not": { "required": ["checks"] },
+  "properties": {
+    "$schema": {
+      "const": "https://raw.githubusercontent.com/Dev-Lab-Phuket/revu/main/docs/revu.schema.json"
+    },
+    "reviews": {
+      "type": "object",
+      "properties": {
+        "path_instructions": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "path": { "type": "string" },
+              "instructions": { "type": "string" }
+            },
+            "required": ["path", "instructions"],
+            "additionalProperties": true
+          }
+        },
+        "path_filters": {
+          "type": "array",
+          "items": { "type": "string" }
+        },
+        "profile": {
+          "enum": ["chill", "assertive"]
+        },
+        "request_changes_workflow": {
+          "type": "boolean"
+        }
+      },
+      "additionalProperties": true
+    },
+    "revu": {
+      "type": "object",
+      "properties": {
+        "profile": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_-]+$"
+        },
+        "nitpicks": {
+          "type": "boolean"
+        },
+        "ignore": {
+          "type": "array",
+          "items": { "type": "string" }
+        },
+        "learnings": {
+          "enum": ["user", "repo"]
+        },
+        "agents": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "name": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 64,
+                "pattern": "^[A-Za-z0-9][A-Za-z0-9 _.\\-]*$"
+              },
+              "instructions": { "type": "string", "minLength": 1 },
+              "file": { "type": "string", "minLength": 1 },
+              "include": { "type": "array", "items": { "type": "string", "minLength": 1 } },
+              "exclude": { "type": "array", "items": { "type": "string", "minLength": 1 } }
+            },
+            "required": ["name"],
+            "oneOf": [
+              { "required": ["instructions"], "not": { "required": ["file"] } },
+              { "required": ["file"], "not": { "required": ["instructions"] } }
+            ],
+            "additionalProperties": false,
+            "$comment": "include/exclude use picomatch { dot: true, strictBrackets: true }; runtime rejects malformed brackets."
+          }
+        }
+      },
+      "additionalProperties": false
+    }
+  },
+  "additionalProperties": true
+}

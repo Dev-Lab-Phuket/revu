@@ -1,0 +1,67 @@
+{
+  "name": "revu",
+  "version": "0.1.0",
+  "description": "Local code and PR review with bounded DirectRunner execution for OpenAI-compatible, Anthropic and owner-local Codex transports, repository rules and feedback learning.",
+  "private": false,
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Dev-Lab-Phuket/revu.git"
+  },
+  "type": "module",
+  "engines": {
+    "bun": ">=1.4.4"
+  },
+  "files": [
+    "src",
+    "agents",
+    "themes",
+    "prompts",
+    "skills",
+    "docs",
+    "config.example.toml",
+    "CONTRIBUTING.md",
+    "SECURITY.md",
+    "openai-subscription.md",
+    "runner-architecture.md",
+    "README.md",
+    "LICENSE",
+    "THIRD_PARTY_NOTICES.md"
+  ],
+  "bin": {
+    "revu": "./src/cli/index.ts"
+  },
+  "scripts": {
+    "dev": "bun run src/cli/index.ts",
+    "build": "bun build --compile --root . --external @receptron/laya --external onnxruntime-node --outfile dist/revu src/cli/index.ts src/runner/codex-oauth-worker.ts src/runner/codex-transport-worker.ts",
+    "smoke:binary": "./dist/revu --help >/dev/null",
+    "smoke:init": "sh -c 'tmp=$(mktemp -d \"${TMPDIR:-/tmp}/revu-smoke.XXXXXX\") || exit 1; cleanup() { rm -rf -- \"$tmp\"; }; trap cleanup EXIT; trap \"exit 130\" INT; trap \"exit 143\" TERM; HOME=\"$tmp\" XDG_CONFIG_HOME=\"$tmp/.config\" XDG_DATA_HOME=\"$tmp/.local/share\" REVU_STATE_PATH=\"$tmp/state.db\" ./dist/revu init >/dev/null'",
+    "test": "bun test --parallel=1 --max-concurrency=1",
+    "typecheck": "tsc --noEmit",
+    "lint": "biome check src test"
+  },
+  "dependencies": {
+    "@mariozechner/pi-ai": "0.73.1",
+    "@opentui/core": "^0.8.0",
+    "commander": "^15.0.0",
+    "linguist-languages": "9.5.0",
+    "picomatch": "^4.0.2",
+    "smol-toml": "^1.9.1",
+    "yaml": "^2.9.1",
+    "zod": "^4.6.7"
+  },
+  "devDependencies": {
+    "@biomejs/biome": "^2.6.4",
+    "@types/bun": "latest",
+    "@types/picomatch": "^4.0.3",
+    "typescript": "^7.0.2",
+    "web-tree-sitter": "0.25.10"
+  },
+  "trustedDependencies": [
+    "@biomejs/biome"
+  ],
+  "optionalDependencies": {
+    "@receptron/laya": "0.2.0",
+    "onnxruntime-node": "1.31.1"
+  }
+}
