@@ -2394,6 +2394,91 @@ describe("phase3c orchestration", () => {
     expect(selectCostGuard({ planned: 1, maxPlannedRuns: 1, estimatedCost: 0.5, maxCost: 1 })).toBeNull();
     expect(selectCostGuard({ planned: 1, maxPlannedRuns: 1, estimatedCost: null, maxCost: 1 })).toBeNull();
   });
+  for (const mode of ["branch", "pr"] as const) {
+    test(`${mode} terminal legacy cache subtotal survives unknown reviewer cache evidence`, async () => {
+      const repo = await repoWithChange();
+      const state = await StateDb.open(":memory:");
+      const stdout: string[] = [];
+      const usage = { input: 3000, cache_read: 2000, cache_write: 0, output: 1, reasoning: 0, turns: 1 };
+      const runner = new FakeRunner([
+        {
+          text: "[]",
+          tokens_est: 3001,
+          steps: 1,
+          usage,
+          usageComplete: true,
+          cached_input_tokens: 2000,
+          cacheReadComplete: true,
+        },
+        {
+          text: "[]",
+          tokens_est: 1,
+          steps: 1,
+          usage: { ...usage, input: 0, cache_read: 0 },
+          usageComplete: true,
+          usageDetailsComplete: false,
+          cacheReadComplete: false,
+        },
+      ]);
+      const config = ConfigSchema.parse({
+        hindsight: { enabled: false },
+        documentation: { enabled: false },
+        review: { gate: "off", walkthrough: false, reviewers: ["correctness"], samples: { correctness: 2 } },
+        review_explicit_overrides: ["reviewers", "samples"],
+      });
+      try {
+        const common = {
+          repo,
+          state,
+          runner,
+          config,
+          context: ctx(),
+          noCache: true,
+          runId: `cache-subtotal-${mode}`,
+          outputFormat: "json" as const,
+          stdout: (line: string) => stdout.push(line),
+        };
+        if (mode === "branch") await runLocalReview({ ...common, mode, ref: "HEAD~1" });
+        else
+          await runPrReview({
+            ...common,
+            number: 1,
+            dryRun: true,
+            provider: new FakeVcs(repo),
+            preparedInput: await preparedPr(repo),
+          });
+        const final = JSON.parse(stdout[0] as string);
+        expect(final.stats.cached_input_tokens).toBe(2000);
+        expect(final.stats.usage_detail_complete).toBe(false);
+        expect(final.stats.tokens_cache_read).toBe(2000);
+        expect(state.getRun(`cache-subtotal-${mode}`)).toMatchObject({
+          status: "completed",
+          tokens_cache_read: 2000,
+          successful: 2,
+          failed: 0,
+        });
+        const completed = state
+          .listOutputEvents(`cache-subtotal-${mode}`)
+          .map(({ event }) => event)
+          .find((event) => event.type === "run.completed");
+        expect(completed?.type).toBe("run.completed");
+        if (completed?.type !== "run.completed") throw new Error("missing completion");
+        expect(completed.stats.cached_input_tokens).toBe(2000);
+        expect(completed.stats.tokens_cache_read).toBe(2000);
+        const instances = state.getRun(`cache-subtotal-${mode}`)?.instances ?? [];
+        expect(instances.filter((instance) => instance.cached_input_tokens !== undefined)).toHaveLength(1);
+        expect(
+          instances.some(
+            (instance) =>
+              instance.usage_detail_complete === false && instance.cached_input_tokens === undefined,
+          ),
+        ).toBe(true);
+      } finally {
+        state.close();
+        await rm(repo, { recursive: true, force: true });
+      }
+    }, 15_000);
+  }
   test("local plan reports derived default and configured caps", async () => {
     const repo = await repoWithChange();
     try {

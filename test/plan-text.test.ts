@@ -25,7 +25,7 @@ const runner: Runner = {
   signature: async () => "b".repeat(64),
   check: async () => ({ ok: true, detail: "offline" }),
   run: async () => ({
-    text: "[]",
+    text: "```json\n[]\n```",
     tokens_est: 0,
     steps: 1,
     usage: { input: 0, cache_read: 0, cache_write: 0, output: 0, reasoning: 0, turns: 1 },
@@ -96,6 +96,11 @@ for (const [mode, classification] of [
       expect(text).toContain("routed tasks: correctness 2");
       expect(text).not.toContain("sample(s)");
       expect(text).toContain("→ 2 review runs + verify");
+      expect(state.getRun(`plan-text-${mode}-${classification}`)).toMatchObject({
+        status: "completed",
+        successful: 2,
+        failed: 0,
+      });
       const started = state
         .listOutputEvents(`plan-text-${mode}-${classification}`)
         .map(({ event }) => event)

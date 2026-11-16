@@ -2920,7 +2920,7 @@ export async function runLocalReview(opts: LocalReviewOptions): Promise<LocalRev
       ...finalCache,
       ...accounting,
       cached_input_tokens:
-        (review.cached_input_tokens ?? 0) +
+        (review.cached_input_tokens ?? review.usage?.cache_read ?? 0) +
         (verified.cached_input_tokens ?? 0) +
         (documentation?.usage.cache_read ?? 0) +
         (walkthrough?.usage.cache_read ?? 0) +

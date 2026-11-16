@@ -3290,7 +3290,7 @@ export async function runPrReview(opts: PrReviewOptions): Promise<PrReviewResult
       ...cacheAccounting,
       cost_usd: accounting.unpriced_models.length ? null : accounting.cost_usd,
       cached_input_tokens:
-        (review.cached_input_tokens ?? 0) +
+        (review.cached_input_tokens ?? review.usage?.cache_read ?? 0) +
         (verified.cached_input_tokens ?? 0) +
         (documentation?.usage.cache_read ?? 0) +
         (fixDocumentation?.usage.cache_read ?? 0) +
