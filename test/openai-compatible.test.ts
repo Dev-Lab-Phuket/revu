@@ -43,6 +43,13 @@ describe("openai-compatible transport", () => {
         content: "ok",
         finish_reason: "stop",
         usage: { prompt_tokens: 3, completion_tokens: 2, cached_tokens: 1, reasoning_tokens: 4 },
+        usage_fields: [
+          "completion_tokens",
+          "completion_tokens_details.reasoning_tokens",
+          "prompt_cache_hit_tokens",
+          "prompt_tokens",
+        ],
+        usage_fields_other: 0,
         provider: "provider?name",
         cost_reported: 0.25,
       });

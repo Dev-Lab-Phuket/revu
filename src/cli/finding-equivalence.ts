@@ -104,7 +104,7 @@ export function createEquivalenceExecution(options: {
   taskCounts: TaskCounts;
   base: Readonly<{
     tokens_est: number;
-    cached_input_tokens: number;
+    cached_input_tokens?: number;
     attempts: number;
     steps: number;
     chargeable: number;
@@ -120,7 +120,7 @@ export function createEquivalenceExecution(options: {
   human?: ((message: string) => void) | undefined;
   observed(): UsageCostTotals;
   checkpoint(value: {
-    stats: UsageCostTotals & TaskCounts & { tokens_est: number; cached_input_tokens: number };
+    stats: UsageCostTotals & TaskCounts & { tokens_est: number; cached_input_tokens?: number };
     attempts: number;
     steps: number;
   }): void;
@@ -130,17 +130,21 @@ export function createEquivalenceExecution(options: {
   const initialVerifierPlanned = verified.task_counts?.planned ?? 0;
   let verifierCompleted = verified.task_counts?.completed ?? 0;
   let verifierTotal = initialVerifierPlanned;
-  const checkpointEquivalence = () =>
+  const checkpointEquivalence = () => {
+    const accounting = options.observed();
     options.checkpoint({
       stats: {
-        ...options.observed(),
+        ...accounting,
         ...taskCounts,
         tokens_est: base.tokens_est + verified.tokens_est,
-        cached_input_tokens: base.cached_input_tokens + (verified.cached_input_tokens ?? 0),
+        ...(accounting.cache_detail_complete === false
+          ? {}
+          : { cached_input_tokens: accounting.tokens_cache_read }),
       },
       attempts: base.attempts + verified.attempts,
       steps: base.steps + verified.steps,
     });
+  };
   checkpointEquivalence();
   const execution: EquivalenceExecution = {
     plan: (requests) => {

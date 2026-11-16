@@ -24,6 +24,14 @@ export async function runRunsCommand(
       const detailsUnknown =
         detail?.instances.some((instance) => instance.usage_detail_complete === false) ||
         detail?.stage_attempts?.some((attempt) => attempt.usage_detail_complete === false);
+      const cacheUnknown =
+        detail?.instances.some(
+          (instance) =>
+            instance.cache_read_complete === false ||
+            (instance.cache_read_complete === undefined &&
+              instance.usage_detail_complete === false &&
+              instance.cached_input_tokens === undefined),
+        ) || detail?.stage_attempts?.some((attempt) => attempt.usage_detail_complete === false);
       const fallbacks = new Map<string, { from: string; endpoint: string }>();
       for (const instance of detail?.instances ?? [])
         for (const route of [instance, ...(instance.provenance?.attempts ?? [])])
@@ -55,14 +63,14 @@ export async function runRunsCommand(
         tasks_reused: run.tasks_reused ?? null,
         tasks_total: run.tasks_total ?? null,
         findings_n: run.findings_n,
-        tokens_input: detailsUnknown ? null : run.tokens_input,
-        tokens_cache_read: detailsUnknown ? null : run.tokens_cache_read,
+        tokens_input: cacheUnknown ? null : run.tokens_input,
+        tokens_cache_read: cacheUnknown ? null : run.tokens_cache_read,
         tokens_output: run.tokens_output,
         cost_usd: run.cost_usd,
         cost_complete: run.cost_complete,
-        ...(detailsUnknown
+        ...(detailsUnknown ? { usage_detail_complete: false } : {}),
+        ...(cacheUnknown
           ? {
-              usage_detail_complete: false,
               cost_note:
                 "Conservative configured-price cost; unknown cache charged at full input rate, not an exact invoice",
             }

@@ -624,15 +624,19 @@ export function renderProfile(options: ProfileOptions): string[] {
       : billingMoney(value, complete, components);
   for (const [reviewer, stats] of [...totals.reviewers].sort(([a], [b]) => a.localeCompare(b)))
     lines.push(
-      `| ${cell(reviewer)} | ${cell(stats.model)} | ${stats.variant ?? "historical"} | ${stats.runs} | ${stats.usage_detail_complete === false ? "unavailable" : stats.tokens_input} | ${stats.usage_detail_complete === false ? "unavailable" : stats.tokens_cache_read} | ${stats.tokens_output + stats.tokens_reasoning} | ${profileMoney(stats.cost_usd, stats.cost_complete, stats.cost_components)} |`,
+      `| ${cell(reviewer)} | ${cell(stats.model)} | ${stats.variant ?? "historical"} | ${stats.runs} | ${stats.cache_detail_complete === false ? "unavailable" : stats.tokens_input} | ${stats.cache_detail_complete === false ? "unavailable" : stats.tokens_cache_read} | ${stats.tokens_output + stats.tokens_reasoning} | ${profileMoney(stats.cost_usd, stats.cost_complete, stats.cost_components)} |`,
     );
   lines.push(
-    `| **TOTAL** |  |  | ${[...totals.reviewers.values()].reduce((sum, row) => sum + row.runs, 0)} | ${totals.usage_detail_complete === false ? "unavailable" : totals.tokens_input} | ${totals.usage_detail_complete === false ? "unavailable" : totals.tokens_cache_read} | ${totals.tokens_output + totals.tokens_reasoning} | ${profileMoney(totals.cost_usd, totals.cost_complete, totals.cost_components)} |`,
-    `Cache hit rate: ${(totals.measured_cache_input ?? 0) + (totals.measured_cache_read ?? 0) > 0 ? percent(totals.measured_cache_read ?? 0, (totals.measured_cache_input ?? 0) + (totals.measured_cache_read ?? 0)) : totals.usage_detail_complete === false ? "unavailable" : percent(totals.tokens_cache_read, totals.tokens_input + totals.tokens_cache_read)}${totals.usage_detail_complete === false ? " (known breakdowns only)" : ""}`,
+    `| **TOTAL** |  |  | ${[...totals.reviewers.values()].reduce((sum, row) => sum + row.runs, 0)} | ${totals.cache_detail_complete === false ? "unavailable" : totals.tokens_input} | ${totals.cache_detail_complete === false ? "unavailable" : totals.tokens_cache_read} | ${totals.tokens_output + totals.tokens_reasoning} | ${profileMoney(totals.cost_usd, totals.cost_complete, totals.cost_components)} |`,
+    `Cache hit rate: ${(totals.measured_cache_input ?? 0) + (totals.measured_cache_read ?? 0) > 0 ? percent(totals.measured_cache_read ?? 0, (totals.measured_cache_input ?? 0) + (totals.measured_cache_read ?? 0)) : totals.cache_detail_complete === false ? "unavailable" : percent(totals.tokens_cache_read, totals.tokens_input + totals.tokens_cache_read)}${totals.cache_detail_complete === false ? " (known breakdowns only)" : ""}`,
   );
-  if (totals.usage_detail_complete === false)
+  if (totals.cache_detail_complete === false)
     lines.push(
       "Optional token breakdowns unavailable; configured-price costs conservatively charge unknown cache at full input rate, not exact invoices.",
+    );
+  if (totals.cache_detail_complete !== false && totals.usage_detail_complete === false)
+    lines.push(
+      "Reasoning token breakdown unavailable; output totals and configured-price costs retain measured billable usage.",
     );
   if (options.unclassifiedCostLabels === "note" && totals.cost_components?.unknown)
     lines.push(

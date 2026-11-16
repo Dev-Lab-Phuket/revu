@@ -318,8 +318,8 @@ test.each(localCases)(
         cost_complete,
         unpriced_models,
         tokens_est: 8,
-        cached_input_tokens: 20,
       });
+      expect(stats).not.toHaveProperty("cached_input_tokens");
       expect(state.getRun(`local-gate-${model}`)).toMatchObject({
         tokens_input: 20,
         tokens_cache_read: 40,
@@ -329,7 +329,6 @@ test.each(localCases)(
         cost_usd: cost,
         cost_complete: cost_complete ? 1 : 0,
         tokens_est: 8,
-        cached_input_tokens: 20,
       });
       expect(state.listOutputEvents(`local-gate-${model}`).at(-1)?.event).toMatchObject({
         type: "run.completed",
@@ -343,7 +342,6 @@ test.each(localCases)(
           cost_complete,
           unpriced_models,
           tokens_est: 8,
-          cached_input_tokens: 20,
         },
       });
     } finally {
@@ -407,7 +405,6 @@ test.each(prGateCases)(
           }
         : {
             tokens_est: 8,
-            cached_input_tokens: 20,
             tokens_input: 20,
             tokens_cache_read: 40,
             tokens_cache_write: 60,
@@ -416,6 +413,10 @@ test.each(prGateCases)(
           };
       const cost = gateComplete ? 0.00015 : 0.0003;
       expect(runner.calls).toEqual(gateComplete ? ["gate"] : ["gate", "reviewer"]);
+      expect(run?.stage_attempts?.[0]?.usage.cache_read).toBe(20);
+      expect(run?.instances.reduce((sum, instance) => sum + (instance.usage?.cache_read ?? 0), 0)).toBe(
+        gateComplete ? 0 : 20,
+      );
       expect(run).toMatchObject({
         planned: 2,
         completed: 2,
@@ -488,7 +489,6 @@ test.each([
           }
         : {
             tokens_est: 8,
-            cached_input_tokens: 20,
             tokens_input: 20,
             tokens_cache_read: 40,
             tokens_cache_write: 60,
@@ -497,6 +497,11 @@ test.each([
           };
       const cost = gateComplete ? 0.00015 : 0.0003;
       expect(runner.calls).toEqual(gateComplete ? ["gate"] : ["gate", "reviewer"]);
+      const run = state.getRun(runId);
+      expect(run?.stage_attempts?.[0]?.usage.cache_read).toBe(20);
+      expect(run?.instances.reduce((sum, instance) => sum + (instance.usage?.cache_read ?? 0), 0)).toBe(
+        gateComplete ? 0 : 20,
+      );
       expect(state.getRun(runId)).toMatchObject({
         status,
         ...accounting,
@@ -671,6 +676,8 @@ test.each(refusalCases)(
       const started = events.filter((event) => event.type === "run.started");
       expect(result.exitCode).toBe(2);
       expect(runner.calls).toEqual(["gate", "reviewer"]);
+      expect(run?.stage_attempts?.[0]?.usage.cache_read).toBe(20);
+      expect(run?.instances.reduce((sum, instance) => sum + (instance.usage?.cache_read ?? 0), 0)).toBe(20);
       expect(run).toMatchObject({
         status: "refused",
         planned,
@@ -678,14 +685,15 @@ test.each(refusalCases)(
         successful: 2,
         failed: 0,
         tokens_est: 8,
-        cached_input_tokens: 20,
+        tokens_cache_read: 40, // Measured subtotal remains available without a complete alias.
       });
       expect(run?.completed).toBe((run?.successful ?? 0) + (run?.failed ?? 0));
       expect(terminal).toMatchObject({
         type: "run.completed",
-        stats: { tokens_est: 8, cached_input_tokens: 20, attempts: 2, steps: 2 },
+        stats: { tokens_est: 8, tokens_cache_read: 40, attempts: 2, steps: 2 },
       });
       if (terminal?.type !== "run.completed") throw new Error("missing terminal");
+      expect(terminal.stats).not.toHaveProperty("cached_input_tokens");
       if (terminal.stats.usage) expect(terminal.stats.usage.turns).toBe(2);
       expect(started).toHaveLength(1);
       expect(started[0]).toMatchObject({ type: "run.started", plan: { review_runs: 2 } });
@@ -1067,12 +1075,11 @@ test("review failure retains successful gate accounting once", async () => {
       tokens_output: 40,
       tokens_reasoning: 50,
       tokens_est: 7,
-      cached_input_tokens: 20,
     });
     expect(run?.completed).toBe((run?.successful ?? 0) + (run?.failed ?? 0));
     expect(terminal).toMatchObject({
       type: "run.completed",
-      stats: { tokens_est: 7, cached_input_tokens: 20 },
+      stats: { tokens_est: 7, tokens_cache_read: 20 },
     });
   } finally {
     state.close();

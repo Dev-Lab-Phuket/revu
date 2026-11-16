@@ -2300,7 +2300,12 @@ describe("phase3c orchestration", () => {
       planText(
         "standard",
         "default",
-        { chunks: 2, reviewers: ["correctness"], samples: { correctness: 1 }, reviewRuns: 2 },
+        {
+          chunks: 2,
+          reviewers: ["correctness"],
+          runnable: [{ reviewer: "correctness" }, { reviewer: "correctness" }],
+          reviewRuns: 2,
+        },
         {
           kind: "incremental",
           reason: "tree diff, history rewritten",
@@ -2309,13 +2314,13 @@ describe("phase3c orchestration", () => {
         },
       ),
     ).toBe(
-      "Plan: profile standard (default), scope incremental (tree diff, history rewritten): 2 of 4 files, 2 chunks, 1 reviewers, 1 sample(s), cap: varies → 2 review runs + verify",
+      "Plan: profile standard (default), scope incremental (tree diff, history rewritten): 2 of 4 files, 2 chunks, 1 reviewers, routed tasks: correctness 2, cap: varies → 2 review runs + verify",
     );
     expect(
       planText(
         "triage",
         "default",
-        { chunks: 1, reviewers: ["correctness"], samples: { correctness: 1 }, reviewRuns: 1 },
+        { chunks: 1, reviewers: ["correctness"], runnable: [{ reviewer: "correctness" }], reviewRuns: 1 },
         undefined,
         undefined,
         false,
@@ -2325,7 +2330,7 @@ describe("phase3c orchestration", () => {
       planText(
         "triage",
         "default",
-        { chunks: 1, reviewers: ["correctness"], samples: { correctness: 1 }, reviewRuns: 1 },
+        { chunks: 1, reviewers: ["correctness"], runnable: [{ reviewer: "correctness" }], reviewRuns: 1 },
         undefined,
         undefined,
         true,
@@ -2389,6 +2394,155 @@ describe("phase3c orchestration", () => {
     expect(selectCostGuard({ planned: 1, maxPlannedRuns: 1, estimatedCost: 0.5, maxCost: 1 })).toBeNull();
     expect(selectCostGuard({ planned: 1, maxPlannedRuns: 1, estimatedCost: null, maxCost: 1 })).toBeNull();
   });
+  for (const mode of ["branch", "pr"] as const) {
+    test(`${mode} terminal omits cache alias for incomplete evidence but retains measured subtotal`, async () => {
+      const repo = await repoWithChange();
+      const state = await StateDb.open(":memory:");
+      const stdout: string[] = [];
+      const usage = { input: 3000, cache_read: 2000, cache_write: 0, output: 1, reasoning: 0, turns: 1 };
+      const runner = new FakeRunner([
+        {
+          text: "[]",
+          tokens_est: 3001,
+          steps: 1,
+          usage,
+          usageComplete: true,
+          cached_input_tokens: 2000,
+          cacheReadComplete: true,
+        },
+        {
+          text: "[]",
+          tokens_est: 1,
+          steps: 1,
+          usage: { ...usage, input: 0, cache_read: 0 },
+          usageComplete: true,
+          usageDetailsComplete: false,
+          cacheReadComplete: false,
+        },
+      ]);
+      const config = ConfigSchema.parse({
+        hindsight: { enabled: false },
+        documentation: { enabled: false },
+        review: { gate: "off", walkthrough: false, reviewers: ["correctness"], samples: { correctness: 2 } },
+        review_explicit_overrides: ["reviewers", "samples"],
+      });
+      try {
+        const common = {
+          repo,
+          state,
+          runner,
+          config,
+          context: ctx(),
+          noCache: true,
+          runId: `cache-subtotal-${mode}`,
+          outputFormat: "json" as const,
+          stdout: (line: string) => stdout.push(line),
+        };
+        if (mode === "branch") await runLocalReview({ ...common, mode, ref: "HEAD~1" });
+        else
+          await runPrReview({
+            ...common,
+            number: 1,
+            dryRun: true,
+            provider: new FakeVcs(repo),
+            preparedInput: await preparedPr(repo),
+          });
+        const final = JSON.parse(stdout[0] as string);
+        expect(final.stats).not.toHaveProperty("cached_input_tokens");
+        expect(final.stats.usage_detail_complete).toBe(false);
+        expect(final.stats.tokens_cache_read).toBe(2000);
+        expect(state.getRun(`cache-subtotal-${mode}`)).toMatchObject({
+          status: "completed",
+          tokens_cache_read: 2000,
+          successful: 2,
+          failed: 0,
+        });
+        const completed = state
+          .listOutputEvents(`cache-subtotal-${mode}`)
+          .map(({ event }) => event)
+          .find((event) => event.type === "run.completed");
+        expect(completed?.type).toBe("run.completed");
+        if (completed?.type !== "run.completed") throw new Error("missing completion");
+        expect(completed.stats).not.toHaveProperty("cached_input_tokens");
+        expect(completed.stats.tokens_cache_read).toBe(2000);
+        const instances = state.getRun(`cache-subtotal-${mode}`)?.instances ?? [];
+        expect(instances.filter((instance) => instance.cached_input_tokens !== undefined)).toHaveLength(1);
+        expect(
+          instances.some(
+            (instance) =>
+              instance.usage_detail_complete === false && instance.cached_input_tokens === undefined,
+          ),
+        ).toBe(true);
+      } finally {
+        state.close();
+        await rm(repo, { recursive: true, force: true });
+      }
+    }, 15_000);
+  }
+  for (const mode of ["branch", "pr"] as const) {
+    test(`${mode} failed review checkpoint preserves measured cache subtotal`, async () => {
+      const repo = await repoWithChange();
+      const state = await StateDb.open(":memory:");
+      const usage = { input: 100, cache_read: 10, cache_write: 0, output: 1, reasoning: 0, turns: 1 };
+      const runner = new FakeRunner([
+        new RunFailure(
+          "malformed continuation",
+          {
+            usage,
+            steps: 2,
+            usageComplete: false,
+            usageDetailsComplete: false,
+            cacheReadComplete: false,
+          },
+          undefined,
+          "auth",
+        ),
+      ]);
+      const config = ConfigSchema.parse({
+        hindsight: { enabled: false },
+        documentation: { enabled: false },
+        review: { gate: "off", walkthrough: false, reviewers: ["correctness"], samples: { correctness: 1 } },
+        review_explicit_overrides: ["reviewers", "samples"],
+      });
+      const runId = `failed-cache-subtotal-${mode}`;
+      try {
+        const common = { repo, state, runner, config, context: ctx(), noCache: true, runId };
+        const run =
+          mode === "branch"
+            ? runLocalReview({ ...common, mode, ref: "HEAD~1" })
+            : runPrReview({
+                ...common,
+                number: 1,
+                dryRun: true,
+                provider: new FakeVcs(repo),
+                preparedInput: await preparedPr(repo),
+              });
+        await expect(run).rejects.toThrow("ChatGPT login expired");
+        expect(state.getRun(runId)).toMatchObject({
+          status: "failed",
+          cached_input_tokens: 0,
+          tokens_cache_read: 10,
+          cost_complete: 0,
+        });
+        const events = state.listOutputEvents(runId).map(({ event }) => event);
+        const terminal = events.find((event) => event.type === "run.failed");
+        expect(terminal?.type).toBe("run.failed");
+        if (terminal?.type !== "run.failed") throw new Error("missing failed terminal");
+        expect(terminal.stats).toMatchObject({
+          // The alias is absent; tokens_cache_read retains the measured lower bound.
+          tokens_cache_read: 10,
+          cost_complete: false,
+        });
+        expect(terminal.stats).not.toHaveProperty("cached_input_tokens");
+        expect(state.getRun(runId)?.instances[0]).toMatchObject({ usage_detail_complete: false });
+        expect(state.getRun(runId)?.instances[0]?.cache_read_complete).toBe(false);
+        expect(state.getRun(runId)?.instances[0]?.cached_input_tokens).toBeUndefined();
+      } finally {
+        state.close();
+        await rm(repo, { recursive: true, force: true });
+      }
+    }, 15_000);
+  }
   test("local plan reports derived default and configured caps", async () => {
     const repo = await repoWithChange();
     try {
@@ -2415,7 +2569,7 @@ describe("phase3c orchestration", () => {
         return out.find((line) => line.startsWith("Plan: profile"));
       };
       expect(await plan()).toBe(
-        "Plan: profile standard (selected by global: standard; high risk entries: 0), 1 chunks, 1 reviewers, 1 sample(s), cap: 45 turns / 300 s → 1 review runs + verify",
+        "Plan: profile standard (selected by global: standard; high risk entries: 0), 1 chunks, 1 reviewers, routed tasks: correctness 1, cap: 45 turns / 300 s → 1 review runs + verify",
       );
       expect(await plan(17)).toContain("cap: 17 turns / 300 s");
     } finally {
@@ -2445,7 +2599,7 @@ describe("phase3c orchestration", () => {
         stdout: (line) => out.push(line),
       });
       expect(out.find((line) => line.startsWith("Plan: profile"))).toBe(
-        "Plan: profile standard (selected by global: standard; high risk entries: 0), scope full (no prior head): 1 of 1 files, 1 chunks, 1 reviewers, 1 sample(s), cap: 45 turns / 300 s → 1 review runs + verify",
+        "Plan: profile standard (selected by global: standard; high risk entries: 0), scope full (no prior head): 1 of 1 files, 1 chunks, 1 reviewers, routed tasks: correctness 1, cap: 45 turns / 300 s → 1 review runs + verify",
       );
     } finally {
       state.close();
@@ -4780,6 +4934,7 @@ describe("phase3c orchestration", () => {
       });
       const provider = new FakeVcs(repo);
       const prRunner = new FakeRunner(["[]"]);
+      const human: string[] = [];
       const pr = await runPrReview({
         number: 1,
         repo,
@@ -4790,6 +4945,7 @@ describe("phase3c orchestration", () => {
         context: ctx("none"),
         staticRunner: staticResolver(),
         state,
+        stdout: (line) => human.push(line),
       });
       expect(local.exitCode).toBe(0);
       expect(pr.exitCode).toBe(0);
@@ -4799,6 +4955,10 @@ describe("phase3c orchestration", () => {
       expect(localRunner.calls).toHaveLength(0);
       expect(prRunner.calls).toHaveLength(0);
       expect(provider.postCalls).toHaveLength(0);
+      const plan = human.find((line) => line.startsWith("Plan: profile"));
+      expect(plan).toContain("0 chunks");
+      expect(plan).toContain("routed tasks: none");
+      expect(plan).toContain("→ 0 review runs");
     } finally {
       state.close();
       await rm(repo, { recursive: true, force: true });
@@ -6523,14 +6683,21 @@ describe("phase3c orchestration", () => {
               const stats = document?.stats;
               const run = state.getRun(runId);
               expect(result).toMatchObject({ exitCode: 2, plannedRuns: 5, maxPlannedRuns: 3 });
+              expect(run?.instances).toHaveLength(1);
+              expect(
+                run?.instances.reduce((sum, instance) => sum + (instance.usage?.cache_read ?? 0), 0),
+              ).toBe(usage.cache_read);
+              expect(
+                run?.stage_attempts?.reduce((sum, attempt) => sum + attempt.usage.cache_read, 0) ?? 0,
+              ).toBe(0);
               expect(stats).toMatchObject({
                 usage,
                 cost_usd: cost,
                 cost_complete: costComplete,
                 unpriced_models: unpriced,
-                cached_input_tokens: 0,
                 task_counts: { planned: 5, completed: 1, successful: 1, failed: 0 },
               });
+              expect(stats).not.toHaveProperty("cached_input_tokens");
               expect(run).toMatchObject({
                 status: "refused",
                 planned: stats.task_counts.planned,
@@ -6544,7 +6711,6 @@ describe("phase3c orchestration", () => {
                 tokens_reasoning: usage.reasoning,
                 cost_usd: stats.cost_usd,
                 cost_complete: costComplete ? 1 : 0,
-                cached_input_tokens: stats.cached_input_tokens,
               });
             } finally {
               state.close();
@@ -6834,9 +7000,9 @@ describe("phase3c orchestration", () => {
       }
       const report = await Bun.file(local.reportPath).text();
       expect(report).toContain(
-        "| correctness/cheap/medium/test | cheap | medium | 1 | 1000000 | 0 | 0 | $1.00 |",
+        "| correctness/cheap/medium/test | cheap | medium | 1 | unavailable | unavailable | 0 | $1.00 |",
       );
-      expect(report).toContain("| **TOTAL** |  |  | 3 | 3000000 | 0 | 0 | $5.00 |");
+      expect(report).toContain("| **TOTAL** |  |  | 3 | unavailable | unavailable | 0 | $5.00 |");
 
       const overrideLocal = new FakeRunner(outputs(), usage, 2, {}, true);
       const overridePr = new FakeRunner(outputs(), usage, 2, {}, true);
@@ -8830,6 +8996,7 @@ test("PR gate uses executed treatments for routing and persists gate usage", asy
   const repo = await repoWithChange();
   const engine = await cacheEngine();
   const state = await StateDb.open(":memory:");
+  const human: string[] = [];
   try {
     const runner = new FakeRunner(['[{"path":"a.ts","treatment":"skip","reason":"small"}]'], {
       input: 7,
@@ -8855,9 +9022,17 @@ test("PR gate uses executed treatments for routing and persists gate usage", asy
       staticRunner: staticResolver(),
       state,
       preparedInput: await cachePrInput(repo),
+      stdout: (line) => human.push(line),
     });
     expect(result.exitCode).toBe(0);
     expect(runner.calls.map((call) => call.agent)).toEqual(["gate"]);
+    const plans = human.filter((line) => line.startsWith("Plan: profile"));
+    expect(plans).toHaveLength(1);
+    expect(plans[0]).toContain("0 reviewers, routed tasks: none");
+    expect(plans[0]).toContain("→ 1 review runs + verify");
+    expect(human.findIndex((line) => line.startsWith("gate 1/1"))).toBeLessThan(
+      human.indexOf(plans[0] as string),
+    );
     expect(state.getRun("gate-executed-routing")).toMatchObject({
       status: "completed",
       tokens_input: 7,
@@ -8871,6 +9046,45 @@ test("PR gate uses executed treatments for routing and persists gate usage", asy
     state.close();
     await rm(repo, { recursive: true, force: true });
     await rm(engine, { recursive: true, force: true });
+  }
+}, 15_000);
+
+test("PR human plan reflects executed light gate sample reduction", async () => {
+  const repo = await repoWithChange();
+  const state = await StateDb.open(":memory:");
+  const human: string[] = [];
+  try {
+    const runner = new FakeRunner(['[{"path":"a.ts","treatment":"light","reason":"small"}]', "[]"]);
+    const result = await runPrReview({
+      number: 1,
+      repo,
+      dryRun: true,
+      runId: "gate-human-light",
+      config: ConfigSchema.parse({
+        hindsight: { enabled: false },
+        review: { gate: "on", reviewers: ["correctness"] },
+        review_explicit_overrides: ["reviewers"],
+      }),
+      runner,
+      provider: new FakeVcs(repo),
+      context: ctx(),
+      staticRunner: staticResolver(),
+      state,
+      preparedInput: await cachePrInput(repo),
+      stdout: (line) => human.push(line),
+    });
+    expect(result.exitCode).toBe(0);
+    expect(runner.calls.map((call) => call.agent)).toEqual(["gate", "reviewer"]);
+    const plans = human.filter((line) => line.startsWith("Plan: profile"));
+    expect(plans).toHaveLength(1);
+    expect(plans[0]).toContain("1 reviewers, routed tasks: correctness 1");
+    expect(plans[0]).toContain("→ 2 review runs + verify");
+    expect(human.findIndex((line) => line.startsWith("gate 1/1"))).toBeLessThan(
+      human.indexOf(plans[0] as string),
+    );
+  } finally {
+    state.close();
+    await rm(repo, { recursive: true, force: true });
   }
 }, 15_000);
 

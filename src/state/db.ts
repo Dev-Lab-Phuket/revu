@@ -6094,7 +6094,7 @@ function validEvidence(value: unknown): boolean {
 
 // biome-ignore format: strict decoder stays compact.
 function validInstance(item: unknown): item is ReviewerInstanceStats {
-  if (!cacheRecord(item, ["reviewer", "chunk", "sample", "tokens_est", "cached_input_tokens", "usage", "usage_complete", "usage_detail_complete", "session_id", "model", "variant", "classification", "classification_mix", "kind", "chunk_id", "task_id", "provenance", "evidence", "redundant_searches", "read_targets", "read_targets_incomplete", "timed_out", "finalized_after_cap", "backend", "endpoint", "provider", "billing", "fallback_from", "cost_reported", "variant_ignored", "effective_effort", "variant_downgraded"])) return false;
+  if (!cacheRecord(item, ["reviewer", "chunk", "sample", "tokens_est", "cached_input_tokens", "usage", "usage_complete", "usage_detail_complete", "cache_read_complete", "session_id", "model", "variant", "classification", "classification_mix", "kind", "chunk_id", "task_id", "provenance", "evidence", "redundant_searches", "read_targets", "read_targets_incomplete", "timed_out", "finalized_after_cap", "backend", "endpoint", "provider", "billing", "fallback_from", "cost_reported", "variant_ignored", "effective_effort", "variant_downgraded"])) return false;
   const value = item as Record<string, unknown>;
   try {
     if (value.provenance !== undefined) validateReviewerTaskProvenance(value.provenance as Parameters<typeof validateReviewerTaskProvenance>[0]);
@@ -6107,6 +6107,7 @@ function validInstance(item: unknown): item is ReviewerInstanceStats {
       (value.usage === undefined || validUsage(value.usage)) &&
       (value.usage_complete === undefined || typeof value.usage_complete === "boolean") &&
       (value.usage_detail_complete === undefined || typeof value.usage_detail_complete === "boolean") &&
+      (value.cache_read_complete === undefined || typeof value.cache_read_complete === "boolean") &&
       (value.session_id === undefined || (typeof value.session_id === "string" && providerId(value.session_id, "session_id") === value.session_id)) &&
       (value.model === undefined || (typeof value.model === "string" && modelId(value.model) === value.model)) &&
       (value.variant === undefined || ["low", "medium", "high"].includes(value.variant as string)) &&
@@ -6148,6 +6149,7 @@ function instanceStatsJson(value: ReviewerInstanceStats[]): string {
     ...(item.usage ? { usage: checkedUsage(item.usage) } : {}),
     ...(item.usage_complete == null ? {} : { usage_complete: item.usage_complete }),
     ...(item.usage_detail_complete === undefined ? {} : { usage_detail_complete: item.usage_detail_complete }),
+    ...(item.cache_read_complete === undefined ? {} : { cache_read_complete: item.cache_read_complete }),
     ...(item.session_id ? { session_id: providerId(item.session_id, "session_id") } : {}),
     ...(item.model === undefined ? {} : { model: modelId(item.model) }),
     ...(item.variant === undefined ? {} : { variant: item.variant }),

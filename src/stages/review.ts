@@ -85,6 +85,7 @@ export interface ReviewStageResult {
   usage: RunResult["usage"];
   usageComplete: boolean;
   usageDetailsComplete?: boolean | undefined;
+  cacheReadComplete?: boolean;
   sessionId?: string;
   backend?: RunResult["backend"];
   endpoint?: RunResult["endpoint"];
@@ -668,14 +669,13 @@ export async function runConfiguredReviews(
       ...(task.chunk.chunk.classification_mix
         ? { classification_mix: task.chunk.chunk.classification_mix }
         : {}),
-      ...(result.usageDetailsComplete === false || result.cached_input_tokens === undefined
-        ? {}
-        : { cached_input_tokens: result.cached_input_tokens }),
+      ...(!cacheKnown(result) ? {} : { cached_input_tokens: result.cached_input_tokens }),
       ...(result.usage ? { usage: result.usage } : {}),
       usage_complete: result.usageComplete,
       ...(result.usageDetailsComplete === undefined
         ? {}
         : { usage_detail_complete: result.usageDetailsComplete }),
+      ...(result.cacheReadComplete === undefined ? {} : { cache_read_complete: result.cacheReadComplete }),
       ...(result.sessionId ? { session_id: result.sessionId } : {}),
       ...(result.backend ? { backend: result.backend } : {}),
       ...(result.endpoint ? { endpoint: result.endpoint } : {}),
@@ -719,9 +719,7 @@ export async function runConfiguredReviews(
         ...(instance.variant_ignored ? { variant_ignored: true } : {}),
         ...(instance.variant_downgraded ? { variant_downgraded: true } : {}),
         ...(task.chunk.chunk.classification ? { classification: task.chunk.chunk.classification } : {}),
-        ...(result.usageDetailsComplete === false || result.cached_input_tokens === undefined
-          ? {}
-          : { cached_input_tokens: result.cached_input_tokens }),
+        ...(!cacheKnown(result) ? {} : { cached_input_tokens: result.cached_input_tokens }),
         ...(instance.provenance ? { provenance: instance.provenance } : {}),
         ...(instance.timed_out ? { timed_out: true } : {}),
         ...(instance.finalized_after_cap ? { finalized_after_cap: true } : {}),
@@ -773,7 +771,7 @@ export async function runConfiguredReviews(
         attributions: acc.attributions,
         attempts: acc.attempts + item.result.attempts,
         tokens_est: acc.tokens_est + item.result.tokens_est,
-        cached_input_tokens: (acc.cached_input_tokens ?? 0) + (item.result.cached_input_tokens ?? 0),
+        ...cacheStats(...(acc.attempts ? [acc] : []), item.result),
         usage: acc.attempts ? addUsage(acc.usage, item.result.usage) : item.result.usage,
         usageComplete: acc.usageComplete && item.result.usageComplete,
         usageDetailsComplete:
@@ -1160,7 +1158,7 @@ async function runReviewWithPack(
       const failed = {
         attempts: repairAttempted ? 2 : 1,
         tokens_est: first.tokens_est,
-        cached_input_tokens: (first.cached_input_tokens ?? 0) + (partial?.cached_input_tokens ?? 0),
+        ...cacheStats(first, ...(repairAttempted ? [partial] : [])),
         usage: addUsage(first.usage, partial?.usage ?? zeroUsage()),
         steps: first.steps + (partial?.steps ?? 0),
         usageComplete: first.usageComplete === true && (!repairAttempted || partial?.usageComplete === true),
@@ -1214,7 +1212,7 @@ async function runReviewWithPack(
       const failed = {
         attempts: 2,
         tokens_est: first.tokens_est + second.tokens_est,
-        cached_input_tokens: (first.cached_input_tokens ?? 0) + (second.cached_input_tokens ?? 0),
+        ...cacheStats(first, second),
         usage: addUsage(first.usage, second.usage),
         steps: first.steps + second.steps,
         usageComplete: first.usageComplete === true && second.usageComplete === true,
@@ -1276,6 +1274,29 @@ export function repairPrompt(
       : []),
   ].join("\n");
 }
+type CacheResult = {
+  cached_input_tokens?: number;
+  cacheReadComplete?: boolean;
+  usageDetailsComplete?: boolean | undefined;
+};
+
+function cacheKnown(value: CacheResult | undefined): value is CacheResult & { cached_input_tokens: number } {
+  return (
+    value?.cached_input_tokens !== undefined &&
+    (value.cacheReadComplete ?? value.usageDetailsComplete !== false)
+  );
+}
+
+/** Missing cache evidence in any executed attempt taints only the aggregate cache count. */
+function cacheStats(...values: (CacheResult | undefined)[]) {
+  const known = values.every(cacheKnown);
+  return {
+    cacheReadComplete: known,
+    ...(known
+      ? { cached_input_tokens: values.reduce((sum, value) => sum + (value?.cached_input_tokens ?? 0), 0) }
+      : {}),
+  };
+}
 function finish(
   result: RunResult,
   source: ReviewerSource,
@@ -1297,7 +1318,7 @@ function finish(
     attributions: new Map(),
     attempts,
     tokens_est: result.tokens_est + (previous?.tokens_est ?? 0),
-    cached_input_tokens: (result.cached_input_tokens ?? 0) + (previous?.cached_input_tokens ?? 0),
+    ...cacheStats(...(previous ? [previous] : []), result),
     steps: result.steps + (previous?.steps ?? 0),
     usage: addUsage(previous?.usage, result.usage),
     usageComplete:
@@ -1342,7 +1363,7 @@ function failure(source: ReviewerSource, error: unknown, attempted = false): Rev
     ...emptyResult(),
     attempts: attempted ? 1 : 0,
     steps: partial?.steps ?? 0,
-    cached_input_tokens: partial?.cached_input_tokens ?? 0,
+    ...cacheStats(partial),
     usage: partial?.usage ?? zeroUsage(),
     usageComplete: false,
     ...(partial?.usageDetailsComplete === undefined

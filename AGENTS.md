@@ -1,6 +1,6 @@
 # AGENTS.md — build guide for revu
 
-Read `docs/DESIGN.md` in full before writing code. It is the spec. This file
+Read the relevant current specifications before writing code. This file
 only says how to work in this repo.
 
 Revu self-review is a blocking PR gate. Immediately after opening a PR—and after every push that changes its head—run `revu pr <number> --dry-run` (or `bun run dev pr <number> --dry-run` in this checkout). Triage and fix valid findings, rerun until the review completes, and record the run ID and result. Refused, partial, failed, aborted, or timed-out runs do not count. Other tests and reviews do not replace this self-review. Respect configured cost/run guards; never use `--force` or post without explicit authorization. Never call a PR ready while this gate is unsatisfied.
@@ -29,7 +29,7 @@ Implemented review, feedback, scanning, fixer, and TUI pipelines. Direct is the 
 
 ## Specification and compatibility
 
-`docs/DESIGN.md` records the historical rollout and subsequent specifications. Historical OpenCode references are not the current runtime: DirectRunner is the sole runner. DESIGN §14 numbering and behavioral contracts remain frozen; do not add new work there. Use `docs/ROADMAP.md` and the relevant later specification for new work.
+Historical DESIGN references describe the removed rollout document, not the current runtime: DirectRunner is the sole runner. Preserve existing behavioral contracts; use `docs/ROADMAP.md` and the relevant current specification for new work.
 
 Preserve finding/fingerprint identities, filtered incremental scope, cache correspondence, unknown/partial risk semantics, deterministic chunk bounds, and measured usage/cost provenance. Synthetic fixtures establish offline contracts, not live review recall or backend acceptance. Keep status claims tied to reproducible evidence rather than historical operational logs.
 

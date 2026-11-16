@@ -99,6 +99,8 @@ export interface ReviewerInstanceStats {
   usage?: RunResult["usage"];
   usage_complete?: boolean;
   usage_detail_complete?: boolean;
+  /** Independent cache-read evidence; absent on historical instances. */
+  cache_read_complete?: boolean;
   session_id?: string;
   /** Actual planned model; absent on historical instances. */
   model?: string;

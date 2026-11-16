@@ -416,3 +416,108 @@ test("read-target stats round-trip historical rows and size truncation retains c
     state.close();
   }
 });
+
+for (const cache of [0, 25, "historical", "stage"] as const) {
+  test(`runs cache availability preserves ${cache} evidence independently of reasoning`, async () => {
+    const state = await StateDb.open(":memory:");
+    const known = typeof cache === "number";
+    const usage = {
+      input: known ? 100 - cache : 100,
+      cache_read: known ? cache : 0,
+      cache_write: 0,
+      output: 5,
+      reasoning: 0,
+      turns: 1,
+    };
+    try {
+      state.startRun({ id: "cache-detail", repo: "owner/repo", mode: "branch" });
+      state.finishRun("cache-detail", {
+        instances:
+          cache === "stage"
+            ? []
+            : [
+                {
+                  reviewer: "correctness",
+                  chunk: 1,
+                  sample: 1,
+                  tokens_est: 105,
+                  usage,
+                  usage_complete: true,
+                  usage_detail_complete: false,
+                  ...(known ? { cached_input_tokens: cache } : {}),
+                },
+              ],
+        ...(cache === "stage"
+          ? {
+              stage_attempts: [
+                {
+                  stage: "gate",
+                  model: "m",
+                  usage,
+                  usage_complete: true,
+                  usage_detail_complete: false,
+                },
+              ],
+            }
+          : {}),
+        tokens_input: usage.input,
+        tokens_cache_read: usage.cache_read,
+        tokens_output: usage.output,
+        cost_usd: 0.123,
+        cost_complete: true,
+      });
+      const stdout: string[] = [];
+      const result = await runRunsCommand({ state, stdout: (line) => stdout.push(line), stderr: () => {} });
+      const run = result.runs[0];
+      expect(run?.tokens_input).toBe(known ? usage.input : null);
+      expect(run?.tokens_cache_read).toBe(known ? cache : null);
+      expect(run?.cost_usd).toBe(0.123);
+      expect(run?.cost_complete).toBe(true);
+      expect(run?.usage_detail_complete).toBe(false);
+      if (known) {
+        expect(run).not.toHaveProperty("cost_note");
+        expect(stdout.join("\n")).not.toContain("unavailable");
+      } else {
+        expect(run?.cost_note).toContain("unknown cache charged at full input rate");
+        expect(stdout.join("\n")).toContain("unavailable");
+      }
+      const json: string[] = [];
+      await runRunsCommand({ state, json: true, stdout: (line) => json.push(line), stderr: () => {} });
+      expect(JSON.parse(json[0] ?? "{}").runs[0]).toEqual(run);
+    } finally {
+      state.close();
+    }
+  });
+}
+
+for (const complete of [false, true] as const) {
+  test(`runs honors explicit cache completeness ${complete} after instance JSON round-trip`, async () => {
+    const state = await StateDb.open(":memory:");
+    try {
+      state.startRun({ id: "explicit-cache", repo: "owner/repo", mode: "branch" });
+      state.finishRun("explicit-cache", {
+        tokens_input: 100,
+        tokens_cache_read: 10,
+        instances: [
+          {
+            reviewer: "correctness",
+            chunk: 1,
+            sample: 1,
+            tokens_est: 100,
+            cache_read_complete: complete,
+            usage_detail_complete: true,
+            cached_input_tokens: 10,
+            usage: { input: 100, cache_read: 10, cache_write: 0, output: 0, reasoning: 0, turns: 1 },
+          },
+        ],
+      });
+      expect(state.getRun("explicit-cache")?.instances[0]?.cache_read_complete).toBe(complete);
+      expect(state.getRun("explicit-cache")?.tokens_cache_read).toBe(10);
+      const result = await runRunsCommand({ state, stderr: () => {} });
+      expect(result.runs[0]?.tokens_cache_read).toBe(complete ? 10 : null);
+      expect(result.runs[0]?.tokens_input).toBe(complete ? 100 : null);
+    } finally {
+      state.close();
+    }
+  });
+}
