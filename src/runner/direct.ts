@@ -534,6 +534,8 @@ export class DirectRunner implements Runner {
             },
             () => {
               cacheReadComplete = false;
+              // The persisted combined flag must not contradict missing cache evidence.
+              usageDetailsComplete = false;
             },
           );
         } catch (error) {

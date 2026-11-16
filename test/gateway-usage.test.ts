@@ -610,7 +610,11 @@ for (const failure of ["malformed", "429-retry", "429-terminal"] as const) {
             finish_reason: first ? "tool_calls" : "stop",
           },
         ],
-        usage: { ...totals, prompt_tokens_details: { cached_tokens: 10 } },
+        usage: {
+          ...totals,
+          prompt_tokens_details: { cached_tokens: 10 },
+          completion_tokens_details: { reasoning_tokens: 0 },
+        },
         cost_reported: 0.1,
       });
     });
@@ -642,6 +646,7 @@ for (const failure of ["malformed", "429-retry", "429-terminal"] as const) {
         const result = await direct.run(options);
         expect(calls).toBe(3);
         expect(result.cacheReadComplete).toBe(true);
+        expect(result.usageDetailsComplete).toBe(true);
         expect(result.cached_input_tokens).toBe(20);
         expect(result.usageComplete).toBe(true);
         expect(result.cost_reported).toBeCloseTo(0.2, 10);
@@ -657,6 +662,7 @@ for (const failure of ["malformed", "429-retry", "429-terminal"] as const) {
         const partial = (caught as RunFailure).partial;
         expect(calls).toBe(2);
         expect(partial.cacheReadComplete).toBe(failure === "429-terminal");
+        expect(partial.usageDetailsComplete).toBe(failure === "429-terminal");
         expect(partial.cached_input_tokens).toBe(failure === "429-terminal" ? 10 : undefined);
         expect(partial.usage).toMatchObject({ input: 2483, cache_read: 10, output: 5, turns: 1 });
         expect(partial.cost_reported).toBeCloseTo(0.1, 10);
@@ -694,7 +700,7 @@ test("undispatched continuation failure does not invalidate measured cache evide
         content: null,
         finish_reason: "tool_calls",
         tool_calls: [{ id: "x", function: { name: "unknown", arguments: "{}" } }],
-        usage: { ...totals, cached_tokens: 10 },
+        usage: { ...totals, cached_tokens: 10, reasoning_tokens: 0 },
         cost_reported: 0.1,
       };
     },
@@ -708,7 +714,89 @@ test("undispatched continuation failure does not invalidate measured cache evide
   expect(caught).toBeInstanceOf(RunFailure);
   const partial = (caught as RunFailure).partial;
   expect(partial.cacheReadComplete).toBe(true);
+  expect(partial.usageDetailsComplete).toBe(true);
   expect(partial.cached_input_tokens).toBe(10);
   expect(partial.cost_reported).toBeCloseTo(0.1, 10);
   expect(partial.usage).toMatchObject({ input: 2483, cache_read: 10, output: 5, turns: 1 });
 });
+
+for (const malformed of [false, true]) {
+  test(`persisted cache remains ${malformed ? "unknown after malformed continuation" : "known without reasoning"}`, async () => {
+    let calls = 0;
+    const server = fakeServer(() => {
+      if (++calls === 2) return new Response("not json");
+      return Response.json({
+        choices: [
+          {
+            message: malformed
+              ? {
+                  content: null,
+                  tool_calls: [{ id: "x", type: "function", function: { name: "unknown", arguments: "{}" } }],
+                }
+              : {
+                  content:
+                    "<!-- lenses -->\ncontracts: checked, none\nlifecycle: checked, none\nerror flow: checked, none\nplaceholders/drift: checked, none\npersistence: checked, none\nconcurrency/ordering: checked, none\ninputs and boundaries: checked, none\n<!-- /lenses -->\n[]",
+                },
+            finish_reason: malformed ? "tool_calls" : "stop",
+          },
+        ],
+        usage: {
+          ...totals,
+          prompt_tokens_details: { cached_tokens: 10 },
+          ...(malformed ? { completion_tokens_details: { reasoning_tokens: 1 } } : {}),
+        },
+      });
+    });
+    const state = await StateDb.open(":memory:");
+    try {
+      const direct = new DirectRunner({
+        endpoints: {
+          gateway: {
+            transport: "openai-compatible",
+            base_url: server.baseUrl,
+            request_timeout_ms: 1000,
+            prompt_cache_key: false,
+            reasoning_effort: false,
+            provider_routing: false,
+          },
+        },
+        models: [["m", "gateway"]],
+        registry: loadAgentRegistry(),
+        policy: normalizeToolPolicy({ ignore: [] }),
+      });
+      const result = await runConfiguredReviews(
+        {
+          cwd: ".",
+          repo: "owner/repo",
+          mode: "branch",
+          base_sha: "a",
+          head_sha: "b",
+          changed_files: ["a.ts"],
+          hunks: [{ file: "a.ts", text: "@@ -1 +1 @@\n+x", new_start: 1, new_lines: 1, added_lines: [1] }],
+        },
+        new Map(),
+        direct,
+        [{ source: "correctness", model: "m", variant: "medium" }],
+        undefined,
+        { routing: { reviewTests: "full", correctnessTestsModel: "m" } },
+      );
+      const instances = result.instances ?? [];
+      expect(instances).toHaveLength(1);
+      expect(instances[0]?.usage_detail_complete).toBe(false);
+      expect(instances[0]?.cached_input_tokens).toBe(malformed ? undefined : 10);
+      state.startRun({ id: "persisted-cache", repo: "owner/repo", mode: "branch" });
+      state.finishRun("persisted-cache", { instances, tokens_input: 2483, tokens_cache_read: 10 });
+      const persisted = state.getRun("persisted-cache")?.instances ?? [];
+      const costs = aggregateInstanceCosts(persisted, {}, prices);
+      expect(costs.cache_detail_complete === false).toBe(malformed);
+      expect(costs.tokens_cache_read).toBe(10);
+      expect(costs.cost_usd).toBeCloseTo((2483 * 2 + 10 * 0.2 + 5 * 12) / 1e6, 10);
+      const runs = await runRunsCommand({ state, stderr: () => {} });
+      expect(runs.runs[0]?.tokens_input).toBe(malformed ? null : 2483);
+      expect(runs.runs[0]?.tokens_cache_read).toBe(malformed ? null : 10);
+    } finally {
+      state.close();
+      server.stop();
+    }
+  });
+}
