@@ -7,6 +7,40 @@ import {
   reportedCostAccumulator,
 } from "../src/cost.ts";
 
+for (const cacheReadComplete of [undefined, false, true] as const) {
+  for (const usageDetailsComplete of [undefined, false, true] as const) {
+    for (const cached of [0, 10]) {
+      test(`instance cache evidence ${cacheReadComplete}/${usageDetailsComplete}/${cached} preserves measured usage and pricing`, () => {
+        const usage = { input: 100, cache_read: cached, cache_write: 0, output: 5, reasoning: 0, turns: 1 };
+        const totals = aggregateInstanceCosts(
+          [
+            {
+              reviewer: "correctness",
+              chunk: 1,
+              sample: 1,
+              tokens_est: 105,
+              usage,
+              usage_complete: true,
+              cached_input_tokens: cached,
+              ...(cacheReadComplete === undefined ? {} : { cache_read_complete: cacheReadComplete }),
+              ...(usageDetailsComplete === undefined ? {} : { usage_detail_complete: usageDetailsComplete }),
+            },
+          ],
+          { correctness: "m" },
+          { m: { input: 2, cached_input: 0.2, output: 12 } },
+        );
+        expect(totals.cache_detail_complete === false).toBe(cacheReadComplete === false);
+        expect(totals.reviewers.get("correctness")?.cache_detail_complete === false).toBe(
+          cacheReadComplete === false,
+        );
+        expect(totals.tokens_cache_read).toBe(cached);
+        expect(totals.cost_usd).toBeCloseTo((100 * 2 + cached * 0.2 + 5 * 12) / 1e6, 10);
+        expect(totals.cost_complete).toBe(true);
+        expect(totals.measured_cache_read).toBe(cacheReadComplete === false ? undefined : cached);
+      });
+    }
+  }
+}
 test("calculateCost applies defaults and explicit cache prices", () => {
   const million = {
     input: 1_000_000,

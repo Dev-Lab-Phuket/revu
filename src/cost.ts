@@ -394,7 +394,8 @@ export function aggregateInstanceCosts(
       runs: 0,
     };
     const detailsKnown = instance.usage_detail_complete !== false;
-    const cacheKnown = detailsKnown || instance.cached_input_tokens !== undefined;
+    const cacheKnown =
+      instance.cache_read_complete ?? (detailsKnown || instance.cached_input_tokens !== undefined);
     if (!cacheKnown) {
       total.cache_detail_complete = false;
       reviewer.cache_detail_complete = false;

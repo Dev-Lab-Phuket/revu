@@ -802,6 +802,7 @@ describe("review core", () => {
         classification_mix: ["source"],
         usage,
         usage_complete: true,
+        cache_read_complete: false,
         session_id: "ses_review",
         provenance: {
           location: {

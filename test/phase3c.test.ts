@@ -2395,7 +2395,7 @@ describe("phase3c orchestration", () => {
     expect(selectCostGuard({ planned: 1, maxPlannedRuns: 1, estimatedCost: null, maxCost: 1 })).toBeNull();
   });
   for (const mode of ["branch", "pr"] as const) {
-    test(`${mode} terminal legacy cache subtotal survives unknown reviewer cache evidence`, async () => {
+    test(`${mode} terminal omits cache alias for incomplete evidence but retains measured subtotal`, async () => {
       const repo = await repoWithChange();
       const state = await StateDb.open(":memory:");
       const stdout: string[] = [];
@@ -2448,7 +2448,7 @@ describe("phase3c orchestration", () => {
             preparedInput: await preparedPr(repo),
           });
         const final = JSON.parse(stdout[0] as string);
-        expect(final.stats.cached_input_tokens).toBe(2000);
+        expect(final.stats).not.toHaveProperty("cached_input_tokens");
         expect(final.stats.usage_detail_complete).toBe(false);
         expect(final.stats.tokens_cache_read).toBe(2000);
         expect(state.getRun(`cache-subtotal-${mode}`)).toMatchObject({
@@ -2463,7 +2463,7 @@ describe("phase3c orchestration", () => {
           .find((event) => event.type === "run.completed");
         expect(completed?.type).toBe("run.completed");
         if (completed?.type !== "run.completed") throw new Error("missing completion");
-        expect(completed.stats.cached_input_tokens).toBe(2000);
+        expect(completed.stats).not.toHaveProperty("cached_input_tokens");
         expect(completed.stats.tokens_cache_read).toBe(2000);
         const instances = state.getRun(`cache-subtotal-${mode}`)?.instances ?? [];
         expect(instances.filter((instance) => instance.cached_input_tokens !== undefined)).toHaveLength(1);
@@ -2520,7 +2520,7 @@ describe("phase3c orchestration", () => {
         await expect(run).rejects.toThrow("ChatGPT login expired");
         expect(state.getRun(runId)).toMatchObject({
           status: "failed",
-          cached_input_tokens: 10,
+          cached_input_tokens: 0,
           tokens_cache_read: 10,
           cost_complete: 0,
         });
@@ -2529,11 +2529,13 @@ describe("phase3c orchestration", () => {
         expect(terminal?.type).toBe("run.failed");
         if (terminal?.type !== "run.failed") throw new Error("missing failed terminal");
         expect(terminal.stats).toMatchObject({
-          cached_input_tokens: 10,
+          // The alias is absent; tokens_cache_read retains the measured lower bound.
           tokens_cache_read: 10,
           cost_complete: false,
         });
+        expect(terminal.stats).not.toHaveProperty("cached_input_tokens");
         expect(state.getRun(runId)?.instances[0]).toMatchObject({ usage_detail_complete: false });
+        expect(state.getRun(runId)?.instances[0]?.cache_read_complete).toBe(false);
         expect(state.getRun(runId)?.instances[0]?.cached_input_tokens).toBeUndefined();
       } finally {
         state.close();
@@ -6513,9 +6515,9 @@ describe("phase3c orchestration", () => {
                 cost_usd: cost,
                 cost_complete: costComplete,
                 unpriced_models: unpriced,
-                cached_input_tokens: usage.cache_read,
                 task_counts: { planned: 5, completed: 1, successful: 1, failed: 0 },
               });
+              expect(stats).not.toHaveProperty("cached_input_tokens");
               expect(run).toMatchObject({
                 status: "refused",
                 planned: stats.task_counts.planned,
@@ -6529,7 +6531,6 @@ describe("phase3c orchestration", () => {
                 tokens_reasoning: usage.reasoning,
                 cost_usd: stats.cost_usd,
                 cost_complete: costComplete ? 1 : 0,
-                cached_input_tokens: stats.cached_input_tokens,
               });
             } finally {
               state.close();
@@ -6819,9 +6820,9 @@ describe("phase3c orchestration", () => {
       }
       const report = await Bun.file(local.reportPath).text();
       expect(report).toContain(
-        "| correctness/cheap/medium/test | cheap | medium | 1 | 1000000 | 0 | 0 | $1.00 |",
+        "| correctness/cheap/medium/test | cheap | medium | 1 | unavailable | unavailable | 0 | $1.00 |",
       );
-      expect(report).toContain("| **TOTAL** |  |  | 3 | 3000000 | 0 | 0 | $5.00 |");
+      expect(report).toContain("| **TOTAL** |  |  | 3 | unavailable | unavailable | 0 | $5.00 |");
 
       const overrideLocal = new FakeRunner(outputs(), usage, 2, {}, true);
       const overridePr = new FakeRunner(outputs(), usage, 2, {}, true);

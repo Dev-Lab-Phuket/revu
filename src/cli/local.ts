@@ -876,6 +876,9 @@ export async function runLocalReview(opts: LocalReviewOptions): Promise<LocalRev
       const stats = {
         ...checkpoint,
         ...accounting,
+        ...(accounting.cache_detail_complete === false
+          ? {}
+          : { cached_input_tokens: accounting.tokens_cache_read }),
         ...cacheAccounting,
         chunks_reused: cacheAccounting.cache.reused,
         ...task_counts,
@@ -888,6 +891,8 @@ export async function runLocalReview(opts: LocalReviewOptions): Promise<LocalRev
         models,
         static_checks: staticChecks,
       };
+      // biome-ignore lint/performance/noDelete: unknown cache aliases must be absent, including inherited checkpoints.
+      if (accounting.cache_detail_complete === false) delete stats.cached_input_tokens;
       human?.(decision.text);
       state?.updateRunPlan(runId, {
         planned: logical,
@@ -965,7 +970,9 @@ export async function runLocalReview(opts: LocalReviewOptions): Promise<LocalRev
             ...partial.task_counts,
             ...accounting,
             tokens_est: partial.tokens_est,
-            cached_input_tokens: partial.usage.cache_read,
+            ...(accounting.cache_detail_complete === false
+              ? {}
+              : { cached_input_tokens: accounting.tokens_cache_read }),
             models,
           };
           failureAttempts = partial.task_counts.completed;
@@ -996,7 +1003,9 @@ export async function runLocalReview(opts: LocalReviewOptions): Promise<LocalRev
         planned: plan.reviewRuns,
         ...gateAccounting,
         tokens_est: gate.tokens_est,
-        cached_input_tokens: gate.usage.cache_read,
+        ...(gateAccounting.cache_detail_complete === false
+          ? {}
+          : { cached_input_tokens: gateAccounting.tokens_cache_read }),
         models,
       };
       failureAttempts = gateAttempts();
@@ -1513,7 +1522,9 @@ export async function runLocalReview(opts: LocalReviewOptions): Promise<LocalRev
             ...partial.task_counts,
             ...accounting,
             tokens_est: partial.tokens_est,
-            cached_input_tokens: partial.usage.cache_read,
+            ...(accounting.cache_detail_complete === false
+              ? {}
+              : { cached_input_tokens: accounting.tokens_cache_read }),
             models,
           };
           failureAttempts = partial.task_counts.completed;
@@ -1544,7 +1555,9 @@ export async function runLocalReview(opts: LocalReviewOptions): Promise<LocalRev
         planned: plan.reviewRuns,
         ...gateAccounting,
         tokens_est: gate.tokens_est,
-        cached_input_tokens: gate.usage.cache_read,
+        ...(gateAccounting.cache_detail_complete === false
+          ? {}
+          : { cached_input_tokens: gateAccounting.tokens_cache_read }),
         models,
       };
       failureAttempts = gateAttempts();
@@ -1700,7 +1713,9 @@ export async function runLocalReview(opts: LocalReviewOptions): Promise<LocalRev
         status: "refused",
         ...gateAccounting,
         tokens_est: gate.tokens_est,
-        cached_input_tokens: gate.usage.cache_read,
+        ...(gateAccounting?.cache_detail_complete === false
+          ? {}
+          : { cached_input_tokens: gateAccounting?.tokens_cache_read ?? 0 }),
         profile: profile.name,
         models,
         skipped: { refusal: { reason: finalGuard.reason } } as ReviewerSkippedStats,
@@ -1710,7 +1725,9 @@ export async function runLocalReview(opts: LocalReviewOptions): Promise<LocalRev
       const stats = {
         ...gateAccounting,
         tokens_est: gate.tokens_est,
-        cached_input_tokens: gate.usage.cache_read,
+        ...(gateAccounting?.cache_detail_complete === false
+          ? {}
+          : { cached_input_tokens: gateAccounting?.tokens_cache_read ?? 0 }),
         chunks_reused: cacheAccounting.cache.reused,
         ...cacheAccounting,
         findings_n: 0,
@@ -1833,10 +1850,9 @@ export async function runLocalReview(opts: LocalReviewOptions): Promise<LocalRev
       failureSteps = partial.steps + gateSteps();
       failureStats = {
         tokens_est: partial.tokens_est + (documentation?.tokens_est ?? 0) + gate.tokens_est,
-        cached_input_tokens:
-          (partial.cached_input_tokens ?? partial.usage?.cache_read ?? 0) +
-          (documentation?.usage.cache_read ?? 0) +
-          gate.usage.cache_read,
+        ...(accounting.cache_detail_complete === false
+          ? {}
+          : { cached_input_tokens: accounting.tokens_cache_read }),
         ...mergeGateTaskCounts(
           {
             planned: (partial.task_counts?.planned ?? 0) + documentationTasks.planned,
@@ -2088,8 +2104,9 @@ export async function runLocalReview(opts: LocalReviewOptions): Promise<LocalRev
         tokens_est: review.tokens_est + gate.tokens_est,
         chunks_reused: cacheAccounting.cache.reused,
         ...reviewAccounting,
-        cached_input_tokens:
-          (review.cached_input_tokens ?? review.usage?.cache_read ?? 0) + gate.usage.cache_read,
+        ...(reviewAccounting.cache_detail_complete === false
+          ? {}
+          : { cached_input_tokens: reviewAccounting.tokens_cache_read }),
         usage: {
           input: reviewAccounting.tokens_input,
           cache_read: reviewAccounting.tokens_cache_read,
@@ -2364,14 +2381,14 @@ export async function runLocalReview(opts: LocalReviewOptions): Promise<LocalRev
           tokens_est:
             review.tokens_est + partial.tokens_est + (documentation?.tokens_est ?? 0) + gate.tokens_est,
           ...accounting,
-          cached_input_tokens:
-            (review.cached_input_tokens ?? review.usage?.cache_read ?? 0) +
-            (partial.cached_input_tokens ?? 0) +
-            (documentation?.usage.cache_read ?? 0) +
-            gate.usage.cache_read,
+          ...(accounting.cache_detail_complete === false
+            ? {}
+            : { cached_input_tokens: accounting.tokens_cache_read }),
           cost_usd: accounting.unpriced_models.length ? null : accounting.cost_usd,
           cost_complete: accounting.cost_complete,
         };
+        // biome-ignore lint/performance/noDelete: unknown cache aliases must be absent, including inherited checkpoints.
+        if (accounting.cache_detail_complete === false) delete failureStats.cached_input_tokens;
         throw error;
       }
     } else {
@@ -2402,7 +2419,6 @@ export async function runLocalReview(opts: LocalReviewOptions): Promise<LocalRev
         ...failureStats,
         ...taskCounts,
         tokens_est: (failureStats?.tokens_est ?? 0) + verified.tokens_est,
-        cached_input_tokens: (failureStats?.cached_input_tokens ?? 0) + (verified.cached_input_tokens ?? 0),
         verifier_reused: verified.reused,
       },
       postReviewChargeable,
@@ -2567,6 +2583,7 @@ export async function runLocalReview(opts: LocalReviewOptions): Promise<LocalRev
       (documentation?.attempt_costs?.length ?? documentationTasks.completed) +
       gateAttempts() +
       (opts.config.review.walkthrough ? 1 : 0);
+    const equivalenceBaseAccounting = cumulativeReviewAccounting();
     const equivalenceAdapter = createEquivalenceExecution({
       runner,
       verified,
@@ -2574,10 +2591,9 @@ export async function runLocalReview(opts: LocalReviewOptions): Promise<LocalRev
       base: {
         chargeable: equivalenceBaseChargeable,
         tokens_est: review.tokens_est + (documentation?.tokens_est ?? 0) + gate.tokens_est,
-        cached_input_tokens:
-          (review.cached_input_tokens ?? review.usage?.cache_read ?? 0) +
-          (documentation?.usage.cache_read ?? 0) +
-          gate.usage.cache_read,
+        ...(equivalenceBaseAccounting.cache_detail_complete === false
+          ? {}
+          : { cached_input_tokens: equivalenceBaseAccounting.tokens_cache_read }),
         attempts: review.attempts + (documentation?.attempt_costs?.length ?? 0) + gateAttempts(),
         steps: review.steps + gateSteps() + (documentation?.usage.turns ?? 0),
       },
@@ -2598,6 +2614,8 @@ export async function runLocalReview(opts: LocalReviewOptions): Promise<LocalRev
       observed: () => cumulativeReviewAccounting(verified),
       checkpoint: (value) => {
         failureStats = { ...failureStats, ...value.stats };
+        // biome-ignore lint/performance/noDelete: unknown cache aliases must be absent, including inherited checkpoints.
+        if (value.stats.cache_detail_complete === false) delete failureStats.cached_input_tokens;
         failureAttempts = value.attempts;
         failureSteps = value.steps;
       },
@@ -2783,15 +2801,14 @@ export async function runLocalReview(opts: LocalReviewOptions): Promise<LocalRev
         failed: taskCounts.failed + 1,
         tokens_est:
           review.tokens_est + verified.tokens_est + (documentation?.tokens_est ?? 0) + gate.tokens_est,
-        cached_input_tokens:
-          (review.cached_input_tokens ?? review.usage?.cache_read ?? 0) +
-          (verified.cached_input_tokens ?? 0) +
-          (documentation?.usage.cache_read ?? 0) +
-          gate.usage.cache_read +
-          (walkthrough?.usage.cache_read ?? 0),
+        ...(accounting.cache_detail_complete === false
+          ? {}
+          : { cached_input_tokens: accounting.tokens_cache_read }),
         cost_usd: accounting.unpriced_models.length ? null : accounting.cost_usd,
         models,
       };
+      // biome-ignore lint/performance/noDelete: unknown cache aliases must be absent, including inherited checkpoints.
+      if (accounting.cache_detail_complete === false) delete failureStats.cached_input_tokens;
       throw walkthroughAbort;
     }
     const finalDocumentation = documentationOutput({
@@ -2924,12 +2941,9 @@ export async function runLocalReview(opts: LocalReviewOptions): Promise<LocalRev
       chunks_reused: finalCache.cache.reused,
       ...finalCache,
       ...accounting,
-      cached_input_tokens:
-        (review.cached_input_tokens ?? review.usage?.cache_read ?? 0) +
-        (verified.cached_input_tokens ?? 0) +
-        (documentation?.usage.cache_read ?? 0) +
-        (walkthrough?.usage.cache_read ?? 0) +
-        gate.usage.cache_read,
+      ...(accounting.cache_detail_complete === false
+        ? {}
+        : { cached_input_tokens: accounting.tokens_cache_read }),
       cost_usd: accounting.unpriced_models.length ? null : accounting.cost_usd,
       findings_n: filtered.findings.length,
       static_checks: staticChecks,
@@ -3018,8 +3032,10 @@ export async function runLocalReview(opts: LocalReviewOptions): Promise<LocalRev
         status: effectiveStatus,
         ...taskCounts,
         tokens_est: stats.tokens_est,
-        cached_input_tokens: stats.cached_input_tokens,
         ...accounting,
+        ...(stats.cached_input_tokens === undefined
+          ? {}
+          : { cached_input_tokens: stats.cached_input_tokens }),
         findings_n: stats.findings_n,
         profile: profile.name,
         chunks: plan.chunks,

@@ -22,6 +22,53 @@ import { fakeServer } from "./runner-contract/fake-server.ts";
 const totals = { prompt_tokens: 2493, completion_tokens: 5 };
 const prices = { m: { input: 2, cached_input: 0.2, output: 12 } };
 
+for (const repaired of [false, true]) {
+  test(`explicit false cache evidence overrides a supplied count and complete details${repaired ? " after repair" : ""}`, async () => {
+    let calls = 0;
+    const result = await runConfiguredReviews(
+      {
+        cwd: ".",
+        repo: "test/repo",
+        mode: "branch",
+        base_sha: "a",
+        head_sha: "b",
+        changed_files: ["a.ts"],
+        hunks: [{ file: "a.ts", text: "@@ -1 +1 @@\n+x", new_start: 1, new_lines: 1, added_lines: [1] }],
+      },
+      new Map(),
+      {
+        name: "fake",
+        check: async () => ({ ok: true, detail: "fake" }),
+        run: async () => {
+          calls++;
+          return {
+            text:
+              repaired && calls === 1
+                ? "invalid"
+                : "<!-- lenses -->\ncontracts: checked, none\nlifecycle: checked, none\nerror flow: checked, none\nplaceholders/drift: checked, none\npersistence: checked, none\nconcurrency/ordering: checked, none\ninputs and boundaries: checked, none\n<!-- /lenses -->\n[]",
+            tokens_est: 1,
+            steps: 1,
+            usage: { input: 100, cache_read: 10, cache_write: 0, output: 1, reasoning: 0, turns: 1 },
+            usageComplete: true,
+            usageDetailsComplete: true,
+            cached_input_tokens: 10,
+            cacheReadComplete: false,
+          };
+        },
+      },
+      [{ source: "correctness", model: "m", variant: "medium" }],
+      undefined,
+      { routing: { reviewTests: "full", correctnessTestsModel: "m" } },
+    );
+    expect(calls).toBe(repaired ? 2 : 1);
+    expect(result.cacheReadComplete).toBe(false);
+    expect(result).not.toHaveProperty("cached_input_tokens");
+    expect(result.instances?.[0]?.cache_read_complete).toBe(false);
+    expect(result.instances?.[0]).not.toHaveProperty("cached_input_tokens");
+    expect(result.usage.cache_read).toBe(repaired ? 20 : 10);
+    expect(aggregateInstanceCosts(result.instances ?? [], {}, prices).cache_detail_complete).toBe(false);
+  });
+}
 test("HTTP 200 gateway usage with only measured totals normalizes without aliases", async () => {
   const server = fakeServer(() =>
     Response.json({
@@ -784,6 +831,7 @@ for (const malformed of [false, true]) {
       expect(instances).toHaveLength(1);
       expect(instances[0]?.usage_detail_complete).toBe(false);
       expect(instances[0]?.cached_input_tokens).toBe(malformed ? undefined : 10);
+      expect(instances[0]?.cache_read_complete).toBe(!malformed);
       state.startRun({ id: "persisted-cache", repo: "owner/repo", mode: "branch" });
       state.finishRun("persisted-cache", { instances, tokens_input: 2483, tokens_cache_read: 10 });
       const persisted = state.getRun("persisted-cache")?.instances ?? [];

@@ -318,8 +318,8 @@ test.each(localCases)(
         cost_complete,
         unpriced_models,
         tokens_est: 8,
-        cached_input_tokens: 40,
       });
+      expect(stats).not.toHaveProperty("cached_input_tokens");
       expect(state.getRun(`local-gate-${model}`)).toMatchObject({
         tokens_input: 20,
         tokens_cache_read: 40,
@@ -329,7 +329,6 @@ test.each(localCases)(
         cost_usd: cost,
         cost_complete: cost_complete ? 1 : 0,
         tokens_est: 8,
-        cached_input_tokens: 40,
       });
       expect(state.listOutputEvents(`local-gate-${model}`).at(-1)?.event).toMatchObject({
         type: "run.completed",
@@ -343,7 +342,6 @@ test.each(localCases)(
           cost_complete,
           unpriced_models,
           tokens_est: 8,
-          cached_input_tokens: 40,
         },
       });
     } finally {
@@ -407,7 +405,6 @@ test.each(prGateCases)(
           }
         : {
             tokens_est: 8,
-            cached_input_tokens: 40, // Measured gate 20 + reviewer 20; completeness remains false.
             tokens_input: 20,
             tokens_cache_read: 40,
             tokens_cache_write: 60,
@@ -492,7 +489,6 @@ test.each([
           }
         : {
             tokens_est: 8,
-            cached_input_tokens: 40, // Measured gate 20 + reviewer 20; completeness remains false.
             tokens_input: 20,
             tokens_cache_read: 40,
             tokens_cache_write: 60,
@@ -689,14 +685,15 @@ test.each(refusalCases)(
         successful: 2,
         failed: 0,
         tokens_est: 8,
-        cached_input_tokens: 40, // Gate 20 + measured reviewer subtotal 20.
+        tokens_cache_read: 40, // Measured subtotal remains available without a complete alias.
       });
       expect(run?.completed).toBe((run?.successful ?? 0) + (run?.failed ?? 0));
       expect(terminal).toMatchObject({
         type: "run.completed",
-        stats: { tokens_est: 8, cached_input_tokens: 40, attempts: 2, steps: 2 },
+        stats: { tokens_est: 8, tokens_cache_read: 40, attempts: 2, steps: 2 },
       });
       if (terminal?.type !== "run.completed") throw new Error("missing terminal");
+      expect(terminal.stats).not.toHaveProperty("cached_input_tokens");
       if (terminal.stats.usage) expect(terminal.stats.usage.turns).toBe(2);
       expect(started).toHaveLength(1);
       expect(started[0]).toMatchObject({ type: "run.started", plan: { review_runs: 2 } });
@@ -1078,12 +1075,11 @@ test("review failure retains successful gate accounting once", async () => {
       tokens_output: 40,
       tokens_reasoning: 50,
       tokens_est: 7,
-      cached_input_tokens: 20,
     });
     expect(run?.completed).toBe((run?.successful ?? 0) + (run?.failed ?? 0));
     expect(terminal).toMatchObject({
       type: "run.completed",
-      stats: { tokens_est: 7, cached_input_tokens: 20 },
+      stats: { tokens_est: 7, tokens_cache_read: 20 },
     });
   } finally {
     state.close();

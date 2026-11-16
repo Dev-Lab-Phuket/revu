@@ -675,6 +675,7 @@ export async function runConfiguredReviews(
       ...(result.usageDetailsComplete === undefined
         ? {}
         : { usage_detail_complete: result.usageDetailsComplete }),
+      ...(result.cacheReadComplete === undefined ? {} : { cache_read_complete: result.cacheReadComplete }),
       ...(result.sessionId ? { session_id: result.sessionId } : {}),
       ...(result.backend ? { backend: result.backend } : {}),
       ...(result.endpoint ? { endpoint: result.endpoint } : {}),
@@ -1282,7 +1283,7 @@ type CacheResult = {
 function cacheKnown(value: CacheResult | undefined): value is CacheResult & { cached_input_tokens: number } {
   return (
     value?.cached_input_tokens !== undefined &&
-    (value.cacheReadComplete === true || value.usageDetailsComplete !== false)
+    (value.cacheReadComplete ?? value.usageDetailsComplete !== false)
   );
 }
 

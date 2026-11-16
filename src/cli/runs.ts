@@ -27,7 +27,10 @@ export async function runRunsCommand(
       const cacheUnknown =
         detail?.instances.some(
           (instance) =>
-            instance.usage_detail_complete === false && instance.cached_input_tokens === undefined,
+            instance.cache_read_complete === false ||
+            (instance.cache_read_complete === undefined &&
+              instance.usage_detail_complete === false &&
+              instance.cached_input_tokens === undefined),
         ) || detail?.stage_attempts?.some((attempt) => attempt.usage_detail_complete === false);
       const fallbacks = new Map<string, { from: string; endpoint: string }>();
       for (const instance of detail?.instances ?? [])

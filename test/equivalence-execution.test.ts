@@ -57,7 +57,10 @@ function fixture(extra = false) {
     review: ConfigSchema.parse({}).review,
     state,
     sink,
-    observed: () => aggregateRunCosts([], {}, {}, []),
+    observed: () => ({
+      ...aggregateRunCosts([], {}, {}, []),
+      tokens_cache_read: (options.base.cached_input_tokens ?? 0) + (verified.cached_input_tokens ?? 0),
+    }),
     checkpoint: (value) => checkpoints.push(structuredClone(value)),
     human: (message) => messages.push(message),
   };
@@ -288,6 +291,11 @@ test("PR baseline deltas affect checkpoint and live admission without replay", (
   const prCheckpoint = pr.checkpoints[0];
   const localCheckpoint = local.checkpoints[0];
   if (!prCheckpoint || !localCheckpoint) throw new Error("missing initial checkpoint");
+  if (
+    prCheckpoint.stats.cached_input_tokens === undefined ||
+    localCheckpoint.stats.cached_input_tokens === undefined
+  )
+    throw new Error("missing complete cache evidence");
   expect(prCheckpoint.stats.tokens_est - localCheckpoint.stats.tokens_est).toBe(304);
   expect(prCheckpoint.stats.cached_input_tokens - localCheckpoint.stats.cached_input_tokens).toBe(28);
   expect(prCheckpoint.attempts - localCheckpoint.attempts).toBe(6);

@@ -489,3 +489,35 @@ for (const cache of [0, 25, "historical", "stage"] as const) {
     }
   });
 }
+
+for (const complete of [false, true] as const) {
+  test(`runs honors explicit cache completeness ${complete} after instance JSON round-trip`, async () => {
+    const state = await StateDb.open(":memory:");
+    try {
+      state.startRun({ id: "explicit-cache", repo: "owner/repo", mode: "branch" });
+      state.finishRun("explicit-cache", {
+        tokens_input: 100,
+        tokens_cache_read: 10,
+        instances: [
+          {
+            reviewer: "correctness",
+            chunk: 1,
+            sample: 1,
+            tokens_est: 100,
+            cache_read_complete: complete,
+            usage_detail_complete: true,
+            cached_input_tokens: 10,
+            usage: { input: 100, cache_read: 10, cache_write: 0, output: 0, reasoning: 0, turns: 1 },
+          },
+        ],
+      });
+      expect(state.getRun("explicit-cache")?.instances[0]?.cache_read_complete).toBe(complete);
+      expect(state.getRun("explicit-cache")?.tokens_cache_read).toBe(10);
+      const result = await runRunsCommand({ state, stderr: () => {} });
+      expect(result.runs[0]?.tokens_cache_read).toBe(complete ? 10 : null);
+      expect(result.runs[0]?.tokens_input).toBe(complete ? 100 : null);
+    } finally {
+      state.close();
+    }
+  });
+}

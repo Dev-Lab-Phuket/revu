@@ -1046,12 +1046,12 @@ export async function runPrReview(opts: PrReviewOptions): Promise<PrReviewResult
     for (const name of ["risk", "recall"] as const) emit({ type: "stage.completed", stage: name });
     logRecall(recall, human);
     human?.(selectionText(selection.excluded, diagnostics));
-    const emitHumanPlan = (runnable: readonly { reviewer: string }[]) =>
+    const emitHumanPlan = (runnable: readonly { reviewer: string }[], reviewers = reviewPlan.reviewers) =>
       human?.(
         planText(
           profile.name,
           profile.reason,
-          { ...reviewPlan, runnable },
+          { ...reviewPlan, runnable, reviewers },
           {
             kind: input.scope,
             reason: input.scope_reason,
@@ -1273,7 +1273,9 @@ export async function runPrReview(opts: PrReviewOptions): Promise<PrReviewResult
           ...partial.task_counts,
           ...accounting,
           tokens_est: partial.tokens_est,
-          cached_input_tokens: partial.usage.cache_read,
+          ...(accounting.cache_detail_complete === false
+            ? {}
+            : { cached_input_tokens: accounting.tokens_cache_read }),
           models,
         };
         failureAttempts = partial.task_counts.completed;
@@ -1305,7 +1307,9 @@ export async function runPrReview(opts: PrReviewOptions): Promise<PrReviewResult
       ...gateAccounting,
       ...gate.task_counts,
       tokens_est: gate.tokens_est,
-      cached_input_tokens: gate.usage.cache_read,
+      ...(gateAccounting.cache_detail_complete === false
+        ? {}
+        : { cached_input_tokens: gateAccounting.tokens_cache_read }),
       models,
     };
     failureAttempts = gateAttempts();
@@ -1396,7 +1400,7 @@ export async function runPrReview(opts: PrReviewOptions): Promise<PrReviewResult
       chunks = 0;
     }
     const reusableTasks = !opts.force && trivial.reason ? [] : routingPlan.runnable;
-    emitHumanPlan(reusableTasks);
+    emitHumanPlan(reusableTasks, reusableTasks.length ? reviewPlan.reviewers : []);
     const cacheRoutingPlan = reusableTasks.length === 0 ? { ...routingPlan, runnable: [] } : routingPlan;
     const cachePlan = await prepareLocalCache({
       input,
@@ -1515,6 +1519,9 @@ export async function runPrReview(opts: PrReviewOptions): Promise<PrReviewResult
       const stats = {
         ...checkpoint,
         ...accounting,
+        ...(accounting.cache_detail_complete === false
+          ? {}
+          : { cached_input_tokens: accounting.tokens_cache_read }),
         ...cacheAccounting,
         ...task_counts,
         task_counts,
@@ -1526,6 +1533,8 @@ export async function runPrReview(opts: PrReviewOptions): Promise<PrReviewResult
         models,
         static_checks: staticChecks,
       };
+      // biome-ignore lint/performance/noDelete: unknown cache aliases must be absent, including inherited checkpoints.
+      if (accounting.cache_detail_complete === false) delete stats.cached_input_tokens;
       human?.(decision.text);
       state.updateRunPlan(persistedRunId, {
         planned: logical,
@@ -1583,7 +1592,9 @@ export async function runPrReview(opts: PrReviewOptions): Promise<PrReviewResult
       {
         ...gate.task_counts,
         tokens_est: gate.tokens_est,
-        cached_input_tokens: gate.usage.cache_read,
+        ...(gateAccounting.cache_detail_complete === false
+          ? {}
+          : { cached_input_tokens: gateAccounting.tokens_cache_read }),
       },
       finalPlannedChargeable,
       finalPlannedLogical,
@@ -1610,7 +1621,9 @@ export async function runPrReview(opts: PrReviewOptions): Promise<PrReviewResult
         planned: finalPlannedLogical,
         task_counts: { ...gate.task_counts, planned: finalPlannedLogical },
         tokens_est: gate.tokens_est,
-        cached_input_tokens: gate.usage.cache_read,
+        ...(gateAccounting.cache_detail_complete === false
+          ? {}
+          : { cached_input_tokens: gateAccounting.tokens_cache_read }),
         chunks_reused: cacheAccounting.cache.reused,
         ...cacheAccounting,
         findings_n: 0,
@@ -1629,7 +1642,9 @@ export async function runPrReview(opts: PrReviewOptions): Promise<PrReviewResult
       state.finishRun(runId, {
         ...stats,
         tokens_est: gate.tokens_est,
-        cached_input_tokens: gate.usage.cache_read,
+        ...(gateAccounting.cache_detail_complete === false
+          ? {}
+          : { cached_input_tokens: gateAccounting.tokens_cache_read }),
         ...cacheAccounting,
         chunks_reused: cacheAccounting.cache.reused,
         findings_n: 0,
@@ -1690,7 +1705,9 @@ export async function runPrReview(opts: PrReviewOptions): Promise<PrReviewResult
       ...gateTaskCounts(),
       ...aggregateRunCosts([], models, opts.config.prices, gateStages()),
       tokens_est: gate.tokens_est,
-      cached_input_tokens: gate.usage.cache_read,
+      ...(gateAccounting.cache_detail_complete === false
+        ? {}
+        : { cached_input_tokens: gateAccounting.tokens_cache_read }),
       models,
     };
     failureAttempts = gateAttempts();
@@ -1755,8 +1772,9 @@ export async function runPrReview(opts: PrReviewOptions): Promise<PrReviewResult
       failureStats = {
         ...mergeGateTaskCounts(taskCounts, gate),
         tokens_est: inventory.tokens_est + (fixCheck?.tokens_est ?? 0) + gate.tokens_est,
-        cached_input_tokens:
-          inventory.usage.cache_read + (fixCheck?.cached_input_tokens ?? 0) + gate.usage.cache_read,
+        ...(accounting.cache_detail_complete === false
+          ? {}
+          : { cached_input_tokens: accounting.tokens_cache_read }),
         ...accounting,
         cost_usd: accounting.unpriced_models.length ? null : accounting.cost_usd,
         fix_checks: fixCheck?.fix_checks ?? plannedFixChecks,
@@ -1966,7 +1984,9 @@ export async function runPrReview(opts: PrReviewOptions): Promise<PrReviewResult
         ...fixTaskCounts,
         tokens_est: (fixDocumentation?.tokens_est ?? 0) + (fixCheck?.tokens_est ?? 0),
         chunks_reused: 0,
-        cached_input_tokens: (fixDocumentation?.usage.cache_read ?? 0) + (fixCheck?.cached_input_tokens ?? 0),
+        ...(fixCheckAccounting.cache_detail_complete === false
+          ? {}
+          : { cached_input_tokens: fixCheckAccounting.tokens_cache_read }),
         findings_n: filtered.findings.length,
         attempts: (fixDocumentation?.attempt_costs?.length ?? 0) + (fixCheck?.attempts ?? 0),
         steps: fixCheck?.steps ?? 0,
@@ -2105,8 +2125,9 @@ export async function runPrReview(opts: PrReviewOptions): Promise<PrReviewResult
           findings: postedFindings,
           findings_n: filtered.findings.length,
           tokens_est: (fixDocumentation?.tokens_est ?? 0) + (fixCheck?.tokens_est ?? 0),
-          cached_input_tokens:
-            (fixDocumentation?.usage.cache_read ?? 0) + (fixCheck?.cached_input_tokens ?? 0),
+          ...(fixCheckAccounting.cache_detail_complete === false
+            ? {}
+            : { cached_input_tokens: fixCheckAccounting.tokens_cache_read }),
           ...fixCheckAccounting,
           status: fixOnlyStatus,
           profile: emptyProfile.name,
@@ -2121,8 +2142,9 @@ export async function runPrReview(opts: PrReviewOptions): Promise<PrReviewResult
         state.finishRun(runId, {
           ...fixTaskCounts,
           tokens_est: (fixDocumentation?.tokens_est ?? 0) + (fixCheck?.tokens_est ?? 0),
-          cached_input_tokens:
-            (fixDocumentation?.usage.cache_read ?? 0) + (fixCheck?.cached_input_tokens ?? 0),
+          ...(fixCheckAccounting.cache_detail_complete === false
+            ? {}
+            : { cached_input_tokens: fixCheckAccounting.tokens_cache_read }),
           ...fixCheckAccounting,
           status: fixOnlyStatus,
           findings_n: filtered.findings.length,
@@ -2246,12 +2268,9 @@ export async function runPrReview(opts: PrReviewOptions): Promise<PrReviewResult
           (fixDocumentation?.tokens_est ?? 0) +
           (fixCheck?.tokens_est ?? 0) +
           gate.tokens_est,
-        cached_input_tokens:
-          (partial.cached_input_tokens ?? partial.usage?.cache_read ?? 0) +
-          (inventory?.usage.cache_read ?? 0) +
-          (fixDocumentation?.usage.cache_read ?? 0) +
-          (fixCheck?.cached_input_tokens ?? 0) +
-          gate.usage.cache_read,
+        ...(accounting.cache_detail_complete === false
+          ? {}
+          : { cached_input_tokens: accounting.tokens_cache_read }),
         ...mergeGateTaskCounts(
           {
             planned: (partial.task_counts?.planned ?? 0) + documentationTasks.planned + fixTaskCounts.planned,
@@ -2534,11 +2553,10 @@ export async function runPrReview(opts: PrReviewOptions): Promise<PrReviewResult
           (fixDocumentation?.tokens_est ?? 0) +
           (fixCheck?.tokens_est ?? 0) +
           gate.tokens_est,
-        cached_input_tokens:
-          (review.cached_input_tokens ?? review.usage?.cache_read ?? 0) +
-          (fixDocumentation?.usage.cache_read ?? 0) +
-          (fixCheck?.cached_input_tokens ?? 0) +
-          gate.usage.cache_read,
+        ...reviewAccounting,
+        ...(reviewAccounting.cache_detail_complete === false
+          ? {}
+          : { cached_input_tokens: reviewAccounting.tokens_cache_read }),
         chunks_reused: cacheAccounting.cache.reused,
         ...cacheAccounting,
         usage: {
@@ -2821,19 +2839,17 @@ export async function runPrReview(opts: PrReviewOptions): Promise<PrReviewResult
             (fixDocumentation?.tokens_est ?? 0) +
             (fixCheck?.tokens_est ?? 0) +
             gate.tokens_est,
-          cached_input_tokens:
-            (review.cached_input_tokens ?? review.usage?.cache_read ?? 0) +
-            (partial.cached_input_tokens ?? 0) +
-            (documentation?.usage.cache_read ?? 0) +
-            (fixDocumentation?.usage.cache_read ?? 0) +
-            (fixCheck?.cached_input_tokens ?? 0) +
-            gate.usage.cache_read,
+          ...(accounting.cache_detail_complete === false
+            ? {}
+            : { cached_input_tokens: accounting.tokens_cache_read }),
           ...accounting,
           cost_usd: accounting.unpriced_models.length ? null : accounting.cost_usd,
           cost_complete: accounting.cost_complete,
           fix_checks: fixCheck?.fix_checks ?? 0,
           instances: review.instances ?? [],
         };
+        // biome-ignore lint/performance/noDelete: unknown cache aliases must be absent, including inherited checkpoints.
+        if (accounting.cache_detail_complete === false) delete failureStats.cached_input_tokens;
         failureStats = {
           ...failureStats,
           chunks_reused: cacheAccounting.cache.reused,
@@ -2872,7 +2888,6 @@ export async function runPrReview(opts: PrReviewOptions): Promise<PrReviewResult
         ...failureStats,
         ...taskCounts,
         tokens_est: (failureStats?.tokens_est ?? 0) + verified.tokens_est,
-        cached_input_tokens: (failureStats?.cached_input_tokens ?? 0) + (verified.cached_input_tokens ?? 0),
         verifier_reused: verified.reused,
       },
       postReviewChargeable,
@@ -3054,6 +3069,7 @@ export async function runPrReview(opts: PrReviewOptions): Promise<PrReviewResult
       (fixDocumentation?.attempt_costs?.length ?? 0) +
       (fixCheck?.attempts ?? 0) +
       (opts.config.review.walkthrough ? 1 : 0);
+    const equivalenceBaseAccounting = cumulativeReviewAccounting();
     const equivalenceAdapter = createEquivalenceExecution({
       runner,
       verified,
@@ -3066,12 +3082,9 @@ export async function runPrReview(opts: PrReviewOptions): Promise<PrReviewResult
           gate.tokens_est +
           (fixDocumentation?.tokens_est ?? 0) +
           (fixCheck?.tokens_est ?? 0),
-        cached_input_tokens:
-          (review.cached_input_tokens ?? review.usage?.cache_read ?? 0) +
-          (documentation?.usage.cache_read ?? 0) +
-          gate.usage.cache_read +
-          (fixDocumentation?.usage.cache_read ?? 0) +
-          (fixCheck?.cached_input_tokens ?? 0),
+        ...(equivalenceBaseAccounting.cache_detail_complete === false
+          ? {}
+          : { cached_input_tokens: equivalenceBaseAccounting.tokens_cache_read }),
         attempts:
           review.attempts +
           (documentation?.attempt_costs?.length ?? 0) +
@@ -3102,6 +3115,8 @@ export async function runPrReview(opts: PrReviewOptions): Promise<PrReviewResult
       observed: () => cumulativeReviewAccounting(verified),
       checkpoint: (value) => {
         failureStats = { ...failureStats, ...value.stats };
+        // biome-ignore lint/performance/noDelete: unknown cache aliases must be absent, including inherited checkpoints.
+        if (value.stats.cache_detail_complete === false) delete failureStats.cached_input_tokens;
         failureAttempts = value.attempts;
         failureSteps = value.steps;
       },
@@ -3289,14 +3304,9 @@ export async function runPrReview(opts: PrReviewOptions): Promise<PrReviewResult
       ...accounting,
       ...cacheAccounting,
       cost_usd: accounting.unpriced_models.length ? null : accounting.cost_usd,
-      cached_input_tokens:
-        (review.cached_input_tokens ?? review.usage?.cache_read ?? 0) +
-        (verified.cached_input_tokens ?? 0) +
-        (documentation?.usage.cache_read ?? 0) +
-        (fixDocumentation?.usage.cache_read ?? 0) +
-        (fixCheck?.cached_input_tokens ?? 0) +
-        gate.usage.cache_read +
-        (walkthrough?.usage.cache_read ?? 0),
+      ...(accounting.cache_detail_complete === false
+        ? {}
+        : { cached_input_tokens: accounting.tokens_cache_read }),
       findings_n: filtered.findings.length,
       task_counts: taskCounts,
       attempts:
@@ -3341,7 +3351,7 @@ export async function runPrReview(opts: PrReviewOptions): Promise<PrReviewResult
     failureSteps = stats.steps;
     failureStats = {
       tokens_est: tokens,
-      cached_input_tokens: stats.cached_input_tokens,
+      ...(stats.cached_input_tokens === undefined ? {} : { cached_input_tokens: stats.cached_input_tokens }),
       ...accounting,
       findings_n: filtered.findings.length,
       profile: profile.name,
@@ -3564,8 +3574,10 @@ export async function runPrReview(opts: PrReviewOptions): Promise<PrReviewResult
         timed_out: stats.timed_out,
         finalized_after_cap: stats.finalized_after_cap,
         tokens_est: tokens,
-        cached_input_tokens: stats.cached_input_tokens,
         ...accounting,
+        ...(stats.cached_input_tokens === undefined
+          ? {}
+          : { cached_input_tokens: stats.cached_input_tokens }),
         findings_n: filtered.findings.length,
         profile: profile.name,
         chunks,
@@ -3696,7 +3708,7 @@ export async function runPrReview(opts: PrReviewOptions): Promise<PrReviewResult
       finalized_after_cap: stats.finalized_after_cap,
       findings: postedFindings,
       tokens_est: tokens,
-      cached_input_tokens: stats.cached_input_tokens,
+      ...(stats.cached_input_tokens === undefined ? {} : { cached_input_tokens: stats.cached_input_tokens }),
       ...accounting,
       static_pending: staticPending,
       profile: profile.name,
