@@ -2479,6 +2479,68 @@ describe("phase3c orchestration", () => {
       }
     }, 15_000);
   }
+  for (const mode of ["branch", "pr"] as const) {
+    test(`${mode} failed review checkpoint preserves measured cache subtotal`, async () => {
+      const repo = await repoWithChange();
+      const state = await StateDb.open(":memory:");
+      const usage = { input: 100, cache_read: 10, cache_write: 0, output: 1, reasoning: 0, turns: 1 };
+      const runner = new FakeRunner([
+        new RunFailure(
+          "malformed continuation",
+          {
+            usage,
+            steps: 2,
+            usageComplete: false,
+            usageDetailsComplete: false,
+            cacheReadComplete: false,
+          },
+          undefined,
+          "auth",
+        ),
+      ]);
+      const config = ConfigSchema.parse({
+        hindsight: { enabled: false },
+        documentation: { enabled: false },
+        review: { gate: "off", walkthrough: false, reviewers: ["correctness"], samples: { correctness: 1 } },
+        review_explicit_overrides: ["reviewers", "samples"],
+      });
+      const runId = `failed-cache-subtotal-${mode}`;
+      try {
+        const common = { repo, state, runner, config, context: ctx(), noCache: true, runId };
+        const run =
+          mode === "branch"
+            ? runLocalReview({ ...common, mode, ref: "HEAD~1" })
+            : runPrReview({
+                ...common,
+                number: 1,
+                dryRun: true,
+                provider: new FakeVcs(repo),
+                preparedInput: await preparedPr(repo),
+              });
+        await expect(run).rejects.toThrow("ChatGPT login expired");
+        expect(state.getRun(runId)).toMatchObject({
+          status: "failed",
+          cached_input_tokens: 10,
+          tokens_cache_read: 10,
+          cost_complete: 0,
+        });
+        const events = state.listOutputEvents(runId).map(({ event }) => event);
+        const terminal = events.find((event) => event.type === "run.failed");
+        expect(terminal?.type).toBe("run.failed");
+        if (terminal?.type !== "run.failed") throw new Error("missing failed terminal");
+        expect(terminal.stats).toMatchObject({
+          cached_input_tokens: 10,
+          tokens_cache_read: 10,
+          cost_complete: false,
+        });
+        expect(state.getRun(runId)?.instances[0]).toMatchObject({ usage_detail_complete: false });
+        expect(state.getRun(runId)?.instances[0]?.cached_input_tokens).toBeUndefined();
+      } finally {
+        state.close();
+        await rm(repo, { recursive: true, force: true });
+      }
+    }, 15_000);
+  }
   test("local plan reports derived default and configured caps", async () => {
     const repo = await repoWithChange();
     try {
@@ -6439,12 +6501,19 @@ describe("phase3c orchestration", () => {
               const stats = document?.stats;
               const run = state.getRun(runId);
               expect(result).toMatchObject({ exitCode: 2, plannedRuns: 5, maxPlannedRuns: 3 });
+              expect(run?.instances).toHaveLength(1);
+              expect(
+                run?.instances.reduce((sum, instance) => sum + (instance.usage?.cache_read ?? 0), 0),
+              ).toBe(usage.cache_read);
+              expect(
+                run?.stage_attempts?.reduce((sum, attempt) => sum + attempt.usage.cache_read, 0) ?? 0,
+              ).toBe(0);
               expect(stats).toMatchObject({
                 usage,
                 cost_usd: cost,
                 cost_complete: costComplete,
                 unpriced_models: unpriced,
-                cached_input_tokens: 0,
+                cached_input_tokens: usage.cache_read,
                 task_counts: { planned: 5, completed: 1, successful: 1, failed: 0 },
               });
               expect(run).toMatchObject({

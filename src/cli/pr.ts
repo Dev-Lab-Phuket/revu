@@ -2247,7 +2247,7 @@ export async function runPrReview(opts: PrReviewOptions): Promise<PrReviewResult
           (fixCheck?.tokens_est ?? 0) +
           gate.tokens_est,
         cached_input_tokens:
-          (partial.cached_input_tokens ?? 0) +
+          (partial.cached_input_tokens ?? partial.usage?.cache_read ?? 0) +
           (inventory?.usage.cache_read ?? 0) +
           (fixDocumentation?.usage.cache_read ?? 0) +
           (fixCheck?.cached_input_tokens ?? 0) +
@@ -2535,7 +2535,7 @@ export async function runPrReview(opts: PrReviewOptions): Promise<PrReviewResult
           (fixCheck?.tokens_est ?? 0) +
           gate.tokens_est,
         cached_input_tokens:
-          (review.cached_input_tokens ?? 0) +
+          (review.cached_input_tokens ?? review.usage?.cache_read ?? 0) +
           (fixDocumentation?.usage.cache_read ?? 0) +
           (fixCheck?.cached_input_tokens ?? 0) +
           gate.usage.cache_read,
@@ -2822,7 +2822,7 @@ export async function runPrReview(opts: PrReviewOptions): Promise<PrReviewResult
             (fixCheck?.tokens_est ?? 0) +
             gate.tokens_est,
           cached_input_tokens:
-            (review.cached_input_tokens ?? 0) +
+            (review.cached_input_tokens ?? review.usage?.cache_read ?? 0) +
             (partial.cached_input_tokens ?? 0) +
             (documentation?.usage.cache_read ?? 0) +
             (fixDocumentation?.usage.cache_read ?? 0) +
@@ -3067,7 +3067,7 @@ export async function runPrReview(opts: PrReviewOptions): Promise<PrReviewResult
           (fixDocumentation?.tokens_est ?? 0) +
           (fixCheck?.tokens_est ?? 0),
         cached_input_tokens:
-          (review.cached_input_tokens ?? 0) +
+          (review.cached_input_tokens ?? review.usage?.cache_read ?? 0) +
           (documentation?.usage.cache_read ?? 0) +
           gate.usage.cache_read +
           (fixDocumentation?.usage.cache_read ?? 0) +

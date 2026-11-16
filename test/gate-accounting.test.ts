@@ -318,7 +318,7 @@ test.each(localCases)(
         cost_complete,
         unpriced_models,
         tokens_est: 8,
-        cached_input_tokens: 20,
+        cached_input_tokens: 40,
       });
       expect(state.getRun(`local-gate-${model}`)).toMatchObject({
         tokens_input: 20,
@@ -329,7 +329,7 @@ test.each(localCases)(
         cost_usd: cost,
         cost_complete: cost_complete ? 1 : 0,
         tokens_est: 8,
-        cached_input_tokens: 20,
+        cached_input_tokens: 40,
       });
       expect(state.listOutputEvents(`local-gate-${model}`).at(-1)?.event).toMatchObject({
         type: "run.completed",
@@ -343,7 +343,7 @@ test.each(localCases)(
           cost_complete,
           unpriced_models,
           tokens_est: 8,
-          cached_input_tokens: 20,
+          cached_input_tokens: 40,
         },
       });
     } finally {
@@ -680,6 +680,8 @@ test.each(refusalCases)(
       const started = events.filter((event) => event.type === "run.started");
       expect(result.exitCode).toBe(2);
       expect(runner.calls).toEqual(["gate", "reviewer"]);
+      expect(run?.stage_attempts?.[0]?.usage.cache_read).toBe(20);
+      expect(run?.instances.reduce((sum, instance) => sum + (instance.usage?.cache_read ?? 0), 0)).toBe(20);
       expect(run).toMatchObject({
         status: "refused",
         planned,
@@ -687,12 +689,12 @@ test.each(refusalCases)(
         successful: 2,
         failed: 0,
         tokens_est: 8,
-        cached_input_tokens: 20,
+        cached_input_tokens: 40, // Gate 20 + measured reviewer subtotal 20.
       });
       expect(run?.completed).toBe((run?.successful ?? 0) + (run?.failed ?? 0));
       expect(terminal).toMatchObject({
         type: "run.completed",
-        stats: { tokens_est: 8, cached_input_tokens: 20, attempts: 2, steps: 2 },
+        stats: { tokens_est: 8, cached_input_tokens: 40, attempts: 2, steps: 2 },
       });
       if (terminal?.type !== "run.completed") throw new Error("missing terminal");
       if (terminal.stats.usage) expect(terminal.stats.usage.turns).toBe(2);

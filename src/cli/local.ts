@@ -1834,7 +1834,9 @@ export async function runLocalReview(opts: LocalReviewOptions): Promise<LocalRev
       failureStats = {
         tokens_est: partial.tokens_est + (documentation?.tokens_est ?? 0) + gate.tokens_est,
         cached_input_tokens:
-          (partial.cached_input_tokens ?? 0) + (documentation?.usage.cache_read ?? 0) + gate.usage.cache_read,
+          (partial.cached_input_tokens ?? partial.usage?.cache_read ?? 0) +
+          (documentation?.usage.cache_read ?? 0) +
+          gate.usage.cache_read,
         ...mergeGateTaskCounts(
           {
             planned: (partial.task_counts?.planned ?? 0) + documentationTasks.planned,
@@ -2086,7 +2088,8 @@ export async function runLocalReview(opts: LocalReviewOptions): Promise<LocalRev
         tokens_est: review.tokens_est + gate.tokens_est,
         chunks_reused: cacheAccounting.cache.reused,
         ...reviewAccounting,
-        cached_input_tokens: (review.cached_input_tokens ?? 0) + gate.usage.cache_read,
+        cached_input_tokens:
+          (review.cached_input_tokens ?? review.usage?.cache_read ?? 0) + gate.usage.cache_read,
         usage: {
           input: reviewAccounting.tokens_input,
           cache_read: reviewAccounting.tokens_cache_read,
@@ -2362,7 +2365,7 @@ export async function runLocalReview(opts: LocalReviewOptions): Promise<LocalRev
             review.tokens_est + partial.tokens_est + (documentation?.tokens_est ?? 0) + gate.tokens_est,
           ...accounting,
           cached_input_tokens:
-            (review.cached_input_tokens ?? 0) +
+            (review.cached_input_tokens ?? review.usage?.cache_read ?? 0) +
             (partial.cached_input_tokens ?? 0) +
             (documentation?.usage.cache_read ?? 0) +
             gate.usage.cache_read,
@@ -2572,7 +2575,9 @@ export async function runLocalReview(opts: LocalReviewOptions): Promise<LocalRev
         chargeable: equivalenceBaseChargeable,
         tokens_est: review.tokens_est + (documentation?.tokens_est ?? 0) + gate.tokens_est,
         cached_input_tokens:
-          (review.cached_input_tokens ?? 0) + (documentation?.usage.cache_read ?? 0) + gate.usage.cache_read,
+          (review.cached_input_tokens ?? review.usage?.cache_read ?? 0) +
+          (documentation?.usage.cache_read ?? 0) +
+          gate.usage.cache_read,
         attempts: review.attempts + (documentation?.attempt_costs?.length ?? 0) + gateAttempts(),
         steps: review.steps + gateSteps() + (documentation?.usage.turns ?? 0),
       },
@@ -2779,7 +2784,7 @@ export async function runLocalReview(opts: LocalReviewOptions): Promise<LocalRev
         tokens_est:
           review.tokens_est + verified.tokens_est + (documentation?.tokens_est ?? 0) + gate.tokens_est,
         cached_input_tokens:
-          (review.cached_input_tokens ?? 0) +
+          (review.cached_input_tokens ?? review.usage?.cache_read ?? 0) +
           (verified.cached_input_tokens ?? 0) +
           (documentation?.usage.cache_read ?? 0) +
           gate.usage.cache_read +
