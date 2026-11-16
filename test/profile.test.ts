@@ -1,12 +1,15 @@
 import { expect, test } from "bun:test";
 import { ConfigSchema } from "../src/config.ts";
+import { parseUnifiedDiff } from "../src/input/git.ts";
 import {
   DEEP_PROFILE,
   QUICK_PROFILE,
   STANDARD_PROFILE,
   TRIAGE_PROFILE,
+  exceedsSourceSampleThreshold,
   explicitReviewOverrides,
   resolveProfile,
+  reviewInputSize,
 } from "../src/profile.ts";
 import type { RiskReport } from "../src/types.ts";
 
@@ -41,6 +44,83 @@ const sizedInput = (files: number, diffLines: number) => ({
       added_lines: [1],
     },
   ],
+});
+
+test("reviewInputSize counts every added and deleted hunk body record", () => {
+  const hunks = parseUnifiedDiff(
+    [
+      "diff --git a/a.ts b/a.ts",
+      "--- a/a.ts",
+      "+++ b/a.ts",
+      "@@ -1,4 +1,4 @@",
+      " context",
+      "-old",
+      "--old",
+      "---old",
+      "+new",
+      "++new",
+      "+++new",
+      "\\ No newline at end of file",
+    ].join("\n"),
+  );
+  expect(reviewInputSize({ changed_files: ["a.ts"], hunks })).toEqual({ files: 1, diffLines: 6 });
+});
+
+test.each(["+", "++", "+++", "-", "--", "---"])(
+  "source sample threshold counts %s body records at 800 and 801 lines",
+  (prefix) => {
+    for (const count of [800, 801]) {
+      const additions = prefix.startsWith("+") ? count : 0;
+      const deletions = prefix.startsWith("-") ? count : 0;
+      const hunks = parseUnifiedDiff(
+        [
+          "diff --git a/a.ts b/a.ts",
+          "--- a/a.ts",
+          "+++ b/a.ts",
+          `@@ -1,${deletions} +1,${additions} @@`,
+          ...Array.from({ length: count }, () => `${prefix}value`),
+        ].join("\n"),
+      );
+      expect(
+        exceedsSourceSampleThreshold(
+          { changed_files: ["a.ts"], hunks },
+          { "a.ts": "source" },
+          STANDARD_PROFILE,
+        ),
+      ).toBe(count > 800);
+    }
+  },
+);
+
+test("source sample threshold shares strict scoped file/line accounting (§39/§55)", () => {
+  const input = {
+    changed_files: ["a.ts", "b.ts", "docs.md"],
+    hunks: [
+      { file: "a.ts", text: "@@ -1 +1 @@\n-old\n+new", new_start: 1, new_lines: 1, added_lines: [1] },
+      { file: "docs.md", text: "+doc\n".repeat(1000), new_start: 1, new_lines: 1000, added_lines: [1] },
+    ],
+  };
+  const classifications = { "a.ts": "source", "b.ts": "source", "docs.md": "docs" };
+  const limits = { chunk_max_files: 2, chunk_max_lines: 2 };
+  expect(exceedsSourceSampleThreshold(input, classifications, limits)).toBe(false);
+  expect(exceedsSourceSampleThreshold(input, classifications, { ...limits, chunk_max_files: 1 })).toBe(true);
+  expect(exceedsSourceSampleThreshold(input, classifications, { ...limits, chunk_max_lines: 1 })).toBe(true);
+  expect(
+    exceedsSourceSampleThreshold(
+      input,
+      classifications,
+      { ...limits, chunk_max_files: 1 },
+      new Set(["a.ts"]),
+    ),
+  ).toBe(false);
+  expect(
+    exceedsSourceSampleThreshold(
+      input,
+      classifications,
+      { ...limits, chunk_max_files: 1 },
+      new Set(["a.ts", "b.ts"]),
+    ),
+  ).toBe(true);
 });
 
 test("built-in profiles match design values", () => {

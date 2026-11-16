@@ -2607,7 +2607,7 @@ describe("phase3c orchestration", () => {
     }
   }, 15_000);
 
-  test("PR size thresholds use filtered input while local keeps two source samples", async () => {
+  test("PR and local size thresholds use filtered source input (§55)", async () => {
     const repo = await repoWithChange();
     const state = await StateDb.open(":memory:");
     try {
@@ -2687,22 +2687,22 @@ describe("phase3c orchestration", () => {
       expect(
         (await run(fileLarge, ["b.ts"], 10)).runner.calls.filter((call) => call.agent === "reviewer"),
       ).toHaveLength(2);
-      const localRunner = new FakeRunner(["[]", "[]"]);
+      const localRunner = new FakeRunner(["[]"]);
       await runIsolatedLocalReview({
         mode: "branch",
         ref: "HEAD~1",
         repo,
-        config: config(),
+        config: config([], 1),
         runner: localRunner,
         context: ctx(),
         staticRunner: staticResolver(),
       });
-      expect(localRunner.calls.filter((call) => call.agent === "reviewer")).toHaveLength(2);
+      expect(localRunner.calls.filter((call) => call.agent === "reviewer")).toHaveLength(1);
     } finally {
       state.close();
       await rm(repo, { recursive: true, force: true });
     }
-  }, 15_000);
+  }, 60_000);
   test("PR sample threshold counts source files and lines, not non-source churn", async () => {
     const repo = await repoWithChange();
     const state = await StateDb.open(":memory:");
@@ -2793,6 +2793,186 @@ describe("phase3c orchestration", () => {
       await rm(repo, { recursive: true, force: true });
     }
   }, 15_000);
+
+  test("§55 local source sampling preserves precedence, scans, routed guards and cache safety", async () => {
+    const repo = await repoWithChange();
+    const state = await StateDb.open(":memory:");
+    try {
+      const base = await preparedPr(repo);
+      // Keep staged/changes fixtures nontrivial under the real whitespace-only guard.
+      await writeFile(join(repo, "a.ts"), "one\ntwo\nthree\nfour\n");
+      await git(repo, ["add", "a.ts"]);
+      let sequence = 0;
+      const run = async (
+        options: {
+          sourceCount?: number;
+          sourceLines?: number;
+          maxFiles?: number;
+          maxLines?: number;
+          ignore?: string[];
+          samples?: number;
+          profile?: string;
+          mode?: "branch" | "staged" | "commit" | "changes" | "scan";
+          work?: "body" | "file-level";
+          light?: boolean;
+          security?: boolean;
+          maxRuns?: number;
+          cache?: boolean;
+        } = {},
+      ) => {
+        const { sourceCount = 9, sourceLines = 1, mode = "branch" } = options;
+        const files = [
+          "a.ts",
+          ...Array.from({ length: sourceCount - 1 }, (_, i) => `src/file-${i}.ts`),
+          ...Array.from({ length: 9 }, (_, i) => `docs/file-${i}.md`),
+          ...Array.from({ length: 5 }, (_, i) => `test/file-${i}.test.ts`),
+          ...Array.from({ length: 5 }, (_, i) => `.github/workflows/file-${i}.yaml`),
+        ];
+        const hunks = files.map((file, index) => ({
+          file,
+          text: `@@ -0,0 +1,${index < sourceCount ? sourceLines : 100} @@\n${"+new\n".repeat(index < sourceCount ? sourceLines : 100)}`,
+          new_start: 1,
+          new_lines: index < sourceCount ? sourceLines : 100,
+          added_lines: [1],
+        }));
+        const input = {
+          ...base,
+          // Producers materialize changes as staged and commit reviews as branch snapshots.
+          mode: mode === "changes" ? "staged" : mode === "commit" ? "branch" : mode,
+          changed_files: files,
+          hunks,
+          prepared_changes: [],
+          ...(mode === "scan" ? { files: [], exclusions: [] } : {}),
+        };
+        const chunks = chunkReviewInput(
+          { ...base, changed_files: ["a.ts"], hunks: hunks.slice(0, 1) },
+          new Map(),
+          { maxFiles: 12, maxDiffLines: 800 },
+        ).map((chunk) => ({
+          ...chunk,
+          ...(options.light ? { chunk: { ...chunk.chunk, gate_treatment: "light" as const } } : {}),
+          ...(options.work === "body"
+            ? {
+                work: {
+                  kind: "body" as const,
+                  semantic_id: "body",
+                  file: "a.ts",
+                  file_end: 1,
+                  declarations: [],
+                  ranges: [{ start: 1, end: 1 }],
+                  owned_added: [{ start: 1, end: 1 }],
+                  header: { file: "a.ts", start: 1, end: 1, text: "new" },
+                },
+              }
+            : options.work === "file-level"
+              ? {
+                  work: {
+                    kind: "file-level" as const,
+                    semantic_id: "file",
+                    file: "a.ts",
+                    file_end: 1,
+                    exports: [],
+                    callers: { status: "unavailable" as const, callers: [] as [] },
+                  },
+                }
+              : {}),
+        }));
+        const runner = new FakeRunner(["[]", "[]", "[]"], undefined, undefined, undefined, true);
+        const runId = `local-source-threshold-${++sequence}`;
+        const events: string[] = [];
+        const estimates = spyOn(state, "estimatedReviewCost");
+        const result = await runIsolatedLocalReview({
+          repo,
+          mode,
+          preparedInput: input,
+          exactChunks: chunks,
+          runner,
+          state,
+          runId,
+          noCache: !options.cache,
+          outputFormat: "json",
+          stdout: (line) => events.push(line),
+          ...(options.profile ? { profile: options.profile } : {}),
+          config: ConfigSchema.parse({
+            hindsight: { enabled: false },
+            review: {
+              reviewers: ["correctness"],
+              gate: "off",
+              walkthrough: false,
+              second_sample: options.security ? "risk" : "all",
+              ignore: options.ignore ?? [],
+              chunk_max_files: options.maxFiles ?? 12,
+              chunk_max_lines: options.maxLines ?? 800,
+              max_planned_runs: options.maxRuns ?? 40,
+              max_cost_usd: 100,
+              ...(options.samples === undefined ? {} : { samples: { correctness: options.samples } }),
+            },
+            review_explicit_overrides: [
+              "reviewers",
+              "chunk_max_files",
+              "chunk_max_lines",
+              ...(options.samples === undefined ? [] : ["samples"]),
+            ],
+            ...(options.security ? { repos: [{ path: repo, security_paths: ["a.ts"] }] } : {}),
+          }),
+          context: ctx("none"),
+          staticRunner: staticResolver(),
+        });
+        const estimatedInstances = estimates.mock.calls.flatMap(([input]) =>
+          input.reviewers
+            .filter(({ reviewer }) => reviewer === "correctness")
+            .map(({ instances }) => instances),
+        );
+        estimates.mockRestore();
+        return {
+          result,
+          row: state.getRun(runId),
+          calls: runner.calls.filter((call) => call.agent === "reviewer"),
+          estimatedInstances,
+        };
+      };
+      const small = await run();
+      expect(small.calls).toHaveLength(2); // 9 source + 19 non-source is small.
+      expect(small.row).toMatchObject({ samples: 2, planned: 2, status: "completed" });
+      expect(small.estimatedInstances).toContain(2);
+      expect((await run({ sourceCount: 12 })).calls).toHaveLength(2);
+      expect((await run({ sourceCount: 1, sourceLines: 800 })).calls).toHaveLength(2);
+      const large = await run({ sourceCount: 13 });
+      expect(large.calls).toHaveLength(1);
+      expect(large.row).toMatchObject({ samples: 1, planned: 1, status: "completed" });
+      expect(large.estimatedInstances).toContain(1);
+      expect((await run({ sourceCount: 1, sourceLines: 801 })).calls).toHaveLength(1);
+      expect((await run({ sourceCount: 13, ignore: ["src/file-11.ts"] })).calls).toHaveLength(2);
+      for (const mode of ["staged", "commit", "changes"] as const)
+        expect((await run({ sourceCount: 13, mode })).calls).toHaveLength(1);
+      expect((await run({ sourceCount: 13, samples: 3 })).calls).toHaveLength(3);
+      expect((await run({ sourceCount: 13, profile: "deep" })).calls).toHaveLength(2);
+      expect((await run({ sourceCount: 13, work: "file-level", samples: 3 })).calls).toHaveLength(1);
+      expect((await run({ light: true })).calls).toHaveLength(1);
+      expect((await run({ sourceCount: 13, light: true, samples: 3 })).calls).toHaveLength(3);
+      expect((await run({ work: "body" })).calls).toHaveLength(2);
+      expect((await run({ sourceCount: 13, work: "body" })).calls).toHaveLength(1);
+      // Like §39 PR routing, size reduction precedes risk/security second-sample selection.
+      expect((await run({ sourceCount: 13, security: true })).calls).toHaveLength(1);
+      expect((await run({ sourceCount: 13, mode: "scan", work: "body" })).calls).toHaveLength(2);
+      expect((await run({ sourceCount: 13, mode: "scan" })).calls).toHaveLength(1);
+      const refused = await run({ maxRuns: 1 });
+      expect(refused.result).toMatchObject({ exitCode: 2, maxPlannedRuns: 1, plannedRuns: 4 });
+      expect(refused.calls).toHaveLength(0);
+      expect((await run({ sourceCount: 13, maxRuns: 3 })).result.exitCode).toBe(0);
+      // Existing cache groups are per-task: retain sample 0 across size changes,
+      // but a newly required sample 1 must run when returning to small.
+      const cachedLarge = await run({ cache: true, maxFiles: 8 });
+      expect(cachedLarge.calls).toHaveLength(1);
+      expect((await run({ cache: true, maxFiles: 8 })).calls).toHaveLength(0);
+      expect((await run({ cache: true })).calls).toHaveLength(1);
+      expect((await run({ cache: true })).calls).toHaveLength(0);
+      expect((await run({ cache: true, maxFiles: 8 })).calls).toHaveLength(0);
+    } finally {
+      state.close();
+      await rm(repo, { recursive: true, force: true });
+    }
+  }, 180_000);
 
   test("local verifies, merges static/risk, reports corrected line", async () => {
     const repo = await repoWithChange();

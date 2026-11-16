@@ -53,7 +53,7 @@ import { prepareInlineSuggestions } from "../output/suggestion-source.ts";
 import { renderPrSummary } from "../output/summary.ts";
 import { canonicalPath, expandPath, parseGithubOrigin } from "../path.ts";
 import { optionalEquivalenceReservation, postReviewRunCount } from "../plan-guard.ts";
-import { matchingSecurityPaths, resolveProfile, reviewInputSize } from "../profile.ts";
+import { exceedsSourceSampleThreshold, matchingSecurityPaths, resolveProfile } from "../profile.ts";
 import {
   buildContextProvider,
   buildGithubVcsProvider,
@@ -698,17 +698,12 @@ export async function runPrReview(opts: PrReviewOptions): Promise<PrReviewResult
     const schedulingInput = schedulingPaths
       ? { ...input, changed_files: input.changed_files.filter((file) => schedulingPaths.has(file)) }
       : input;
-    const sourceFiles = new Set(
-      input.changed_files.filter(
-        (file) => selection.classifications[file] === "source" && (!scopedPaths || scopedPaths.has(file)),
-      ),
+    const singleSampleCorrectness = exceedsSourceSampleThreshold(
+      input,
+      selection.classifications,
+      profile,
+      scopedPaths,
     );
-    const size = reviewInputSize({
-      changed_files: [...sourceFiles],
-      hunks: input.hunks.filter((hunk) => sourceFiles.has(hunk.file)),
-    });
-    const singleSampleCorrectness =
-      size.files > profile.chunk_max_files || size.diffLines > profile.chunk_max_lines;
     const gateOpenFindings = state.listOpenFindings(repoKey, opts.number);
     const decisionEnabled =
       opts.config.decisions.backend !== "off" &&

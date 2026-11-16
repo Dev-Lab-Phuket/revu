@@ -56,7 +56,7 @@ import { hasAtOrAbove, renderTerminal, writeMarkdownReport } from "../output/rep
 import { renderCacheDiagnostic, renderPrefixCacheDiagnostic } from "../output/summary.ts";
 import { canonicalPath, expandPath, parseGithubOrigin } from "../path.ts";
 import { optionalEquivalenceReservation, postReviewRunCount } from "../plan-guard.ts";
-import { matchingSecurityPaths, resolveProfile } from "../profile.ts";
+import { exceedsSourceSampleThreshold, matchingSecurityPaths, resolveProfile } from "../profile.ts";
 import { buildContextProvider, buildMemoryProvider, buildTuiHitFilter } from "../providers.ts";
 import { coderabbitNitpicks, matchRulesWithDiagnostics } from "../rules/coderabbit.ts";
 import { resolveCustomAgents } from "../rules/custom-agents.ts";
@@ -464,13 +464,16 @@ export async function runLocalReview(opts: LocalReviewOptions): Promise<LocalRev
           },
         }
       : undefined;
+    const largeSourceReview =
+      opts.mode !== "scan" && exceedsSourceSampleThreshold(input, selection.classifications, profile);
     const reviewRouting = {
       reviewTests: profile.review_tests ?? "cheap",
       correctnessTestsModel:
         profile.correctness_model === "correctness_tests"
           ? modelForReviewer("correctness", models, profile, opts.modelOverrides ?? {})
           : (models.correctness_tests as string),
-      singleSampleCorrectness: opts.mode === "scan",
+      singleSampleCorrectness: opts.mode === "scan" || largeSourceReview,
+      largePr: largeSourceReview,
       secondSample: opts.config.review.second_sample,
       risk: trivial.reason ? undefined : risk.report,
       securityPaths: matchingSecurityPaths(repoConfig?.security_paths ?? [], input.changed_files),
