@@ -256,13 +256,7 @@ export function exceedsSourceSampleThreshold(
   return size.files > profile.chunk_max_files || size.diffLines > profile.chunk_max_lines;
 }
 function changedLines(text: string): number {
-  return text
-    .split(/\r?\n/)
-    .filter(
-      (line) =>
-        (line.startsWith("+") && !line.startsWith("+++")) ||
-        (line.startsWith("-") && !line.startsWith("---")),
-    ).length;
+  return text.split(/\r?\n/).filter((line) => line.startsWith("+") || line.startsWith("-")).length;
 }
 
 function matchingSecurityPath(

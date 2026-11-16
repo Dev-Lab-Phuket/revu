@@ -1,5 +1,6 @@
 import { expect, test } from "bun:test";
 import { ConfigSchema } from "../src/config.ts";
+import { parseUnifiedDiff } from "../src/input/git.ts";
 import {
   DEEP_PROFILE,
   QUICK_PROFILE,
@@ -8,6 +9,7 @@ import {
   exceedsSourceSampleThreshold,
   explicitReviewOverrides,
   resolveProfile,
+  reviewInputSize,
 } from "../src/profile.ts";
 import type { RiskReport } from "../src/types.ts";
 
@@ -43,6 +45,52 @@ const sizedInput = (files: number, diffLines: number) => ({
     },
   ],
 });
+
+test("reviewInputSize counts every added and deleted hunk body record", () => {
+  const hunks = parseUnifiedDiff(
+    [
+      "diff --git a/a.ts b/a.ts",
+      "--- a/a.ts",
+      "+++ b/a.ts",
+      "@@ -1,4 +1,4 @@",
+      " context",
+      "-old",
+      "--old",
+      "---old",
+      "+new",
+      "++new",
+      "+++new",
+      "\\ No newline at end of file",
+    ].join("\n"),
+  );
+  expect(reviewInputSize({ changed_files: ["a.ts"], hunks })).toEqual({ files: 1, diffLines: 6 });
+});
+
+test.each(["+", "++", "+++", "-", "--", "---"])(
+  "source sample threshold counts %s body records at 800 and 801 lines",
+  (prefix) => {
+    for (const count of [800, 801]) {
+      const additions = prefix.startsWith("+") ? count : 0;
+      const deletions = prefix.startsWith("-") ? count : 0;
+      const hunks = parseUnifiedDiff(
+        [
+          "diff --git a/a.ts b/a.ts",
+          "--- a/a.ts",
+          "+++ b/a.ts",
+          `@@ -1,${deletions} +1,${additions} @@`,
+          ...Array.from({ length: count }, () => `${prefix}value`),
+        ].join("\n"),
+      );
+      expect(
+        exceedsSourceSampleThreshold(
+          { changed_files: ["a.ts"], hunks },
+          { "a.ts": "source" },
+          STANDARD_PROFILE,
+        ),
+      ).toBe(count > 800);
+    }
+  },
+);
 
 test("source sample threshold shares strict scoped file/line accounting (§39/§55)", () => {
   const input = {
