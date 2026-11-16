@@ -407,7 +407,7 @@ test.each(prGateCases)(
           }
         : {
             tokens_est: 8,
-            cached_input_tokens: 20,
+            cached_input_tokens: 40, // Measured gate 20 + reviewer 20; completeness remains false.
             tokens_input: 20,
             tokens_cache_read: 40,
             tokens_cache_write: 60,
@@ -416,6 +416,10 @@ test.each(prGateCases)(
           };
       const cost = gateComplete ? 0.00015 : 0.0003;
       expect(runner.calls).toEqual(gateComplete ? ["gate"] : ["gate", "reviewer"]);
+      expect(run?.stage_attempts?.[0]?.usage.cache_read).toBe(20);
+      expect(run?.instances.reduce((sum, instance) => sum + (instance.usage?.cache_read ?? 0), 0)).toBe(
+        gateComplete ? 0 : 20,
+      );
       expect(run).toMatchObject({
         planned: 2,
         completed: 2,
@@ -488,7 +492,7 @@ test.each([
           }
         : {
             tokens_est: 8,
-            cached_input_tokens: 20,
+            cached_input_tokens: 40, // Measured gate 20 + reviewer 20; completeness remains false.
             tokens_input: 20,
             tokens_cache_read: 40,
             tokens_cache_write: 60,
@@ -497,6 +501,11 @@ test.each([
           };
       const cost = gateComplete ? 0.00015 : 0.0003;
       expect(runner.calls).toEqual(gateComplete ? ["gate"] : ["gate", "reviewer"]);
+      const run = state.getRun(runId);
+      expect(run?.stage_attempts?.[0]?.usage.cache_read).toBe(20);
+      expect(run?.instances.reduce((sum, instance) => sum + (instance.usage?.cache_read ?? 0), 0)).toBe(
+        gateComplete ? 0 : 20,
+      );
       expect(state.getRun(runId)).toMatchObject({
         status,
         ...accounting,
