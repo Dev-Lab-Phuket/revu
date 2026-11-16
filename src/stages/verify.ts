@@ -255,7 +255,7 @@ async function runVerifyStageInner(
       if (accepted.kind === "valid") {
         reused.push(...accepted.findings);
         memoHits += 1;
-      } else {
+      } else if (accepted.kind !== "invalid-location") {
         memoFailures.push({ ids: [finding.id], message: accepted.reason ?? "memo assessment failed" });
       }
       if (accepted.kind === "valid" && options.documentation) {
@@ -761,6 +761,8 @@ function accept(
   reportedCost.add(result.cost_reported);
   const byId = new Map(verdicts.map((verdict) => [verdict.id, verdict]));
   const accepted = batch.map((finding) => acceptFinding(finding, byId.get(finding.id), sources));
+  // Deterministic location drops are resolved, but never validated verdicts.
+  const failed = accepted.filter((item) => item.kind !== "valid" && item.kind !== "invalid-location");
   const valid = new Map<string, VerifyVerdict>();
   for (const item of accepted) if (item.kind === "valid" && item.verdict) valid.set(item.id, item.verdict);
   if (memo) storeVerdicts(memo, memoBatch, valid);
@@ -774,17 +776,18 @@ function accept(
     usage: addUsage(previous?.usage, result.usage),
     usageComplete:
       (previous === undefined || previous.usageComplete === true) && result.usageComplete === true,
-    failures: accepted.flatMap((item) =>
-      item.kind === "valid" ? [] : [{ ids: [item.id], message: item.reason ?? "verifier assessment failed" }],
-    ),
+    failures: failed.map((item) => ({
+      ids: [item.id],
+      message: item.reason ?? "verifier assessment failed",
+    })),
     reused: 0,
     task_counts: {
       planned: 1,
       completed: 1,
-      successful: accepted.every((item) => item.kind === "valid") ? 1 : 0,
-      failed: accepted.every((item) => item.kind === "valid") ? 0 : 1,
+      successful: failed.length === 0 ? 1 : 0,
+      failed: failed.length === 0 ? 0 : 1,
     },
-    complete: accepted.every((item) => item.kind === "valid"),
+    complete: failed.length === 0,
     ...(captureDispositions
       ? { dispositions: Object.fromEntries(accepted.map((item) => [item.id, disposition("runner", item)])) }
       : {}),
@@ -980,7 +983,7 @@ interface MemoCandidate {
 type SourceFiles = Map<string, { lines?: string[]; failure?: string }>;
 type AcceptedFinding = {
   id: string;
-  kind: "valid" | "invalid" | "failure";
+  kind: "valid" | "invalid-location" | "invalid" | "failure";
   findings: Finding[];
   verdict?: VerifyVerdict;
   reason?: string;
@@ -1087,14 +1090,19 @@ function acceptFinding(
       : endLine > lines.length
         ? "invalid verifier location: end_line beyond EOF"
         : undefined;
-  if (reason) return { id: finding.id, kind: "invalid", findings: [], reason };
+  if (reason) return { id: finding.id, kind: "invalid-location", findings: [], reason };
   return { id: finding.id, kind: "valid", findings: applyVerdict(finding, verdict), verdict };
 }
 function disposition(source: VerifyDisposition["source"], item: AcceptedFinding): VerifyDisposition {
   const reason = item.reason ?? item.verdict?.reason;
   return {
     source,
-    kind: item.kind === "valid" ? (item.verdict?.verdict ?? "invalid") : item.kind,
+    kind:
+      item.kind === "valid"
+        ? (item.verdict?.verdict ?? "invalid")
+        : item.kind === "invalid-location"
+          ? "invalid"
+          : item.kind,
     ...(item.verdict ? { verdict: item.verdict.verdict, line: item.verdict.line } : {}),
     ...(reason ? { reason } : {}),
     successful: item.kind !== "failure",

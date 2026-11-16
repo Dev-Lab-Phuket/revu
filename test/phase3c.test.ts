@@ -4087,7 +4087,7 @@ describe("phase3c orchestration", () => {
     }
   }, 15_000);
 
-  test("PR selection filters static, risk, and review inputs", async () => {
+  test("PR selection filters static, risk, and review inputs and completes after an EOF drop", async () => {
     const repo = await repoWithIgnoredChange();
     const state = await StateDb.open(":memory:");
     const staticInputs: string[][] = [];
@@ -4116,7 +4116,8 @@ describe("phase3c orchestration", () => {
         staticRunner: inputSpyStatic(staticInputs),
         state,
       });
-      expect(result.exitCode).toBe(2);
+      expect(result.exitCode).toBe(0);
+      expect(result.findings).toBe(2); // Static and risk findings survive the LLM location drop.
       expect(staticInputs).toEqual([["a.ts"]]);
       expect(riskInputs).toEqual([["a.ts"]]);
       expect(runner.calls.every((call) => !call.prompt.includes("ignored.ts"))).toBe(true);
@@ -6723,20 +6724,24 @@ describe("phase3c orchestration", () => {
     },
     15_000,
   );
-  test("partial snapshots publish valid findings while retaining EOF-unsure raw observations", async () => {
+  test("completed snapshots publish valid findings while retaining EOF candidates in raw diagnostics only", async () => {
     const repo = await repoWithChange();
     const state = await StateDb.open(":memory:");
     const provider = new FakeVcs(repo);
+    const memoWrites = spyOn(state, "upsertVerdict");
     const config = ConfigSchema.parse({
       hindsight: { enabled: false },
       review: { reviewers: ["correctness"], samples: { correctness: 1 } },
       review_explicit_overrides: ["reviewers", "samples"],
     });
+    let runnerInstance = 0;
     const eofRunner = (): Runner => {
+      const signature = String(++runnerInstance).repeat(64);
       const valid = { ...finding("correctness", 2), title: "valid" };
       const eof = { ...finding("correctness", 999), title: "EOF unsure" };
       return {
         name: "eof-runner",
+        signature: async () => signature,
         check: async () => ({ ok: true, detail: "ok" }),
         run: async (opts) => {
           if (opts.agent !== "verifier")
@@ -6814,15 +6819,14 @@ describe("phase3c orchestration", () => {
         staticRunner: staticResolver(),
         state,
       });
-      expect(local).toMatchObject({ exitCode: 2, findings: 1, runStatus: "partial" });
+      expect(local).toMatchObject({ exitCode: 0, findings: 1 });
+      expect(local.runStatus).not.toBe("partial");
       const localReport = await readFile(local.reportPath, "utf8");
       expect(localReport).toContain("valid");
       expect(localReport).not.toContain("EOF unsure");
       const localSnapshot = state.getBenchmarkSnapshot("eof-local-snapshot")?.snapshot;
-      expect(localSnapshot?.complete).toBeFalse();
-      expect(localSnapshot?.predictions.map(({ title }) => title)).toEqual(
-        expect.arrayContaining(["valid", "EOF unsure"]),
-      );
+      expect(localSnapshot?.complete).toBeTrue();
+      expect(localSnapshot?.predictions.map(({ title }) => title)).toEqual(["valid"]);
 
       const pr = await runPrReview({
         number: 1,
@@ -6836,14 +6840,13 @@ describe("phase3c orchestration", () => {
         staticRunner: staticResolver(),
         state,
       });
-      expect(pr).toMatchObject({ exitCode: 2, posted: true, findings: 1, inline: 1, runStatus: "partial" });
+      expect(pr).toMatchObject({ exitCode: 0, posted: true, findings: 1, inline: 1 });
+      expect(pr.runStatus).not.toBe("partial");
       expect(provider.postCalls).toHaveLength(1);
       expect(provider.postCalls[0]?.summaryMarkdown).not.toContain("EOF unsure");
       const prSnapshot = state.getBenchmarkSnapshot("eof-pr-snapshot")?.snapshot;
-      expect(prSnapshot?.complete).toBeFalse();
-      expect(prSnapshot?.predictions.map(({ title }) => title)).toEqual(
-        expect.arrayContaining(["valid", "EOF unsure"]),
-      );
+      expect(prSnapshot?.complete).toBeTrue();
+      expect(prSnapshot?.predictions.map(({ title }) => title)).toEqual(["valid"]);
       if (!prSnapshot) throw new Error("missing PR snapshot");
       const validFingerprint = prSnapshot.predictions.find(({ title }) => title === "valid")?.fingerprint;
       if (!validFingerprint) throw new Error("missing valid prediction fingerprint");
@@ -6852,9 +6855,25 @@ describe("phase3c orchestration", () => {
       ]);
       expect(state.getRun("eof-pr-snapshot")?.bench_status).toBeNull();
       expect(state.getPrState("owner/name", 1)).toMatchObject({
-        last_reviewed_sha: null,
+        last_reviewed_sha: await gitOut(repo, ["rev-parse", "HEAD"]),
         summary_comment_id: "s1",
       });
+      for (const runId of ["eof-local-snapshot", "eof-pr-snapshot"]) {
+        expect(state.getRun(runId)).toMatchObject({ status: "completed", failed: 0 });
+        const terminal = state.listOutputEvents(runId).at(-1)?.event;
+        expect(terminal).toMatchObject({ type: "run.completed", exit_code: 0 });
+        expect(terminal).not.toHaveProperty("status", "partial");
+        expect(terminal).toMatchObject({
+          stats: { invalid_verifier_locations: { line_beyond_eof: 1, end_line_beyond_eof: 0 } },
+        });
+        const raw = state.listReviewerOutputs(runId);
+        expect(raw).toHaveLength(1);
+        expect(raw[0]?.text).toContain("EOF unsure");
+        expect(raw[0]?.candidate_count).toBe(2);
+      }
+      // Invalid locations are diagnostics, never reusable verifier verdicts.
+      expect(memoWrites.mock.calls).toHaveLength(2);
+      expect(memoWrites.mock.calls.every(([verdict]) => verdict.reason === "valid")).toBe(true);
     } finally {
       state.close();
       await rm(repo, { recursive: true, force: true });
