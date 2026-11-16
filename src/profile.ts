@@ -236,14 +236,27 @@ export function reviewInputSize(input: Pick<ReviewInput, "changed_files" | "hunk
     diffLines: input.hunks.reduce((sum, hunk) => sum + changedLines(hunk.text), 0),
   };
 }
+
+/** §39/§55: measure only selected, scoped source changes before chunking. */
+export function exceedsSourceSampleThreshold(
+  input: Pick<ReviewInput, "changed_files" | "hunks">,
+  classifications: Record<string, string>,
+  profile: Pick<EffectiveProfile, "chunk_max_files" | "chunk_max_lines">,
+  scopedPaths?: ReadonlySet<string>,
+): boolean {
+  const sourceFiles = new Set(
+    input.changed_files.filter(
+      (file) => classifications[file] === "source" && (!scopedPaths || scopedPaths.has(file)),
+    ),
+  );
+  const size = reviewInputSize({
+    changed_files: [...sourceFiles],
+    hunks: input.hunks.filter((hunk) => sourceFiles.has(hunk.file)),
+  });
+  return size.files > profile.chunk_max_files || size.diffLines > profile.chunk_max_lines;
+}
 function changedLines(text: string): number {
-  return text
-    .split(/\r?\n/)
-    .filter(
-      (line) =>
-        (line.startsWith("+") && !line.startsWith("+++")) ||
-        (line.startsWith("-") && !line.startsWith("---")),
-    ).length;
+  return text.split(/\r?\n/).filter((line) => line.startsWith("+") || line.startsWith("-")).length;
 }
 
 function matchingSecurityPath(
