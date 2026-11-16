@@ -800,7 +800,6 @@ describe("review core", () => {
         variant: "medium",
         classification: "source",
         classification_mix: ["source"],
-        cached_input_tokens: 0,
         usage,
         usage_complete: true,
         session_id: "ses_review",
@@ -1579,7 +1578,8 @@ describe("review core", () => {
     expect(out.failures?.[0]?.source).toBe("guidelines");
     expect(out.attempts).toBe(3);
     expect(out.tokens_est).toBe(4);
-    expect(out.cached_input_tokens).toBe(3);
+    expect(out.cached_input_tokens).toBeUndefined();
+    expect(out.cacheReadComplete).toBe(false);
     expect(out.steps).toBe(11);
     expect(out.usage).toMatchObject({
       input: 7,
@@ -1628,7 +1628,8 @@ describe("review core", () => {
     expect(out.failures?.[0]?.source).toBe("guidelines");
     expect(out.attempts).toBe(2);
     expect(out.tokens_est).toBe(7);
-    expect(out.cached_input_tokens).toBe(7);
+    expect(out.cached_input_tokens).toBeUndefined();
+    expect(out.cacheReadComplete).toBe(false);
     expect(out.steps).toBe(14);
   });
 

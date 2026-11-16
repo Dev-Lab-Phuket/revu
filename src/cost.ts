@@ -329,6 +329,8 @@ function addComponents(target: CostComponents, source: CostComponents): void {
 export interface ReviewerUsageCostTotals {
   cost_components?: CostComponents;
   usage_detail_complete?: boolean;
+  /** In-memory cache availability; persisted evidence is cached_input_tokens. */
+  cache_detail_complete?: boolean;
   measured_cache_input?: number;
   measured_cache_read?: number;
   tokens_input: number;
@@ -392,11 +394,16 @@ export function aggregateInstanceCosts(
       runs: 0,
     };
     const detailsKnown = instance.usage_detail_complete !== false;
+    const cacheKnown = detailsKnown || instance.cached_input_tokens !== undefined;
+    if (!cacheKnown) {
+      total.cache_detail_complete = false;
+      reviewer.cache_detail_complete = false;
+    }
     if (!detailsKnown) {
       total.usage_detail_complete = false;
       reviewer.usage_detail_complete = false;
     }
-    if (detailsKnown && instance.usage_complete !== false) {
+    if (cacheKnown && instance.usage_complete !== false) {
       for (const row of [total, reviewer]) {
         row.measured_cache_input = (row.measured_cache_input ?? 0) + usage.input;
         row.measured_cache_read = (row.measured_cache_read ?? 0) + usage.cache_read;
@@ -480,9 +487,14 @@ export function aggregateRunCosts(
       model: stage.model,
       runs: stage.attempts,
     };
+    // StageAttemptCost has only combined detail availability: unlike reviewer instances,
+    // it cannot retain independent cache evidence. Keep stage cache conservative until
+    // a separately scoped telemetry contract supports it; do not infer known zero.
     if (stage.attempt_costs?.some((attempt) => attempt.usage_detail_complete === false)) {
       row.usage_detail_complete = false;
       total.usage_detail_complete = false;
+      row.cache_detail_complete = false;
+      total.cache_detail_complete = false;
     }
     const measured = stage.attempt_costs?.filter(
       (attempt) => attempt.usage_detail_complete !== false && attempt.usage_complete !== false,

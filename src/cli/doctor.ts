@@ -501,7 +501,7 @@ async function checkModelProbe(
     checks.push({
       name: "model-probe",
       status: "fail",
-      detail: `failed: ${bound(message(error))}${partial ? `; ${probeUsage(partial.usage, partial.timed_out, partial.finalized_after_cap, partial.usageDetailsComplete)}` : ""}`,
+      detail: `failed: ${bound(message(error))}${partial ? `; ${probeUsage(partial.usage, partial.timed_out, partial.finalized_after_cap, partial.usageDetailsComplete, partial.cacheReadComplete)}` : ""}`,
     });
   }
 }
@@ -522,6 +522,9 @@ function probeDetail(
     timed_out?: boolean;
     finalized_after_cap?: boolean;
     usageDetailsComplete?: boolean;
+    cacheReadComplete?: boolean;
+    usage_fields?: string[];
+    usage_fields_other?: number;
   },
   findings: number,
   cost: { cost_usd: number; priced: boolean },
@@ -530,7 +533,16 @@ function probeDetail(
     `model=${model}`,
     `cap=${maxTurns} turns / 100 s`,
     `wall=${(wallMs / 1000).toFixed(3)}s`,
-    probeUsage(result.usage, result.timed_out, result.finalized_after_cap, result.usageDetailsComplete),
+    probeUsage(
+      result.usage,
+      result.timed_out,
+      result.finalized_after_cap,
+      result.usageDetailsComplete,
+      result.cacheReadComplete,
+    ),
+    ...(result.usage_fields
+      ? [`usage_fields=${result.usage_fields.join(",")}; other=${result.usage_fields_other ?? 0}`]
+      : []),
     `cost=${cost.priced ? `$${cost.cost_usd.toFixed(8)}` : "unknown"}`,
     "parsed_array=yes",
     `findings=${findings}`,
@@ -549,10 +561,14 @@ function probeUsage(
   timedOut: boolean | undefined,
   finalizedAfterCap: boolean | undefined,
   detailsComplete?: boolean,
+  cacheComplete?: boolean,
 ): string {
-  return detailsComplete === false
-    ? `tokens=prompt:${usage.input + usage.cache_read},completion:${usage.output + usage.reasoning},cache_read:unavailable,cache_write:unavailable,reasoning:unavailable,turns:${usage.turns}; configured-price cost conservative, not an exact invoice; timed_out=${timedOut === true}; finalized_after_cap=${finalizedAfterCap === true}`
-    : `tokens=input:${usage.input},cache_read:${usage.cache_read},cache_write:${usage.cache_write},output:${usage.output},reasoning:${usage.reasoning},turns:${usage.turns}; timed_out=${timedOut === true}; finalized_after_cap=${finalizedAfterCap === true}`;
+  const cacheKnown = (cacheComplete ?? detailsComplete) !== false;
+  const tokens =
+    detailsComplete === false
+      ? `prompt:${usage.input + usage.cache_read},completion:${usage.output + usage.reasoning},cache_read:${cacheKnown ? usage.cache_read : "unavailable"},cache_write:${cacheKnown ? usage.cache_write : "unavailable"},reasoning:unavailable,turns:${usage.turns}; configured-price cost conservative, not an exact invoice`
+      : `input:${usage.input},cache_read:${cacheKnown ? usage.cache_read : "unavailable"},cache_write:${cacheKnown ? usage.cache_write : "unavailable"},output:${usage.output},reasoning:${usage.reasoning},turns:${usage.turns}`;
+  return `tokens=${tokens}; timed_out=${timedOut === true}; finalized_after_cap=${finalizedAfterCap === true}`;
 }
 
 async function checkConfig(checks: DoctorCheck[], deps: DoctorDeps): Promise<Config | null> {

@@ -11,8 +11,9 @@ import { renderProfile } from "../src/output/summary.ts";
 import { DirectRunner } from "../src/runner/direct.ts";
 import { type ChatCompletionResult, complete } from "../src/runner/openai-compatible.ts";
 import { loadAgentRegistry } from "../src/runner/registry.ts";
+import { RunFailure } from "../src/runner/runner.ts";
 import { runGate } from "../src/stages/gate.ts";
-import { prefixCacheMeasurement } from "../src/stages/review.ts";
+import { prefixCacheMeasurement, runConfiguredReviews } from "../src/stages/review.ts";
 import { StateDb } from "../src/state/db.ts";
 import { normalizeToolPolicy } from "../src/tools/policy.ts";
 import type { ReviewerInstanceStats } from "../src/types.ts";
@@ -356,4 +357,233 @@ test("multi-turn usage keeps details incomplete and omits unknown first-turn cac
   expect(result.usage.first_turn_cache_read).toBeUndefined();
   expect(result.usage.cache_read).toBe(10);
   expect(result.usage.input + result.usage.cache_read).toBe(4986);
+});
+
+for (const cached of [0, 2000]) {
+  test(`nested cache ${cached} stays known without reasoning and diagnostics reveal only allowlisted paths`, async () => {
+    const server = fakeServer(() =>
+      Response.json({
+        choices: [{ message: { content: "[]" }, finish_reason: "stop" }],
+        usage: {
+          ...totals,
+          total_tokens: 2498,
+          cached_tokens: 999,
+          prompt_tokens_details: { cached_tokens: cached, private_name: "private_value" },
+          extra_field: "secret_value",
+        },
+      }),
+    );
+    try {
+      const response = await complete({ baseUrl: server.baseUrl }, {});
+      expect(response.usage_fields).toEqual([
+        "cached_tokens",
+        "completion_tokens",
+        "prompt_tokens",
+        "prompt_tokens_details.cached_tokens",
+        "total_tokens",
+      ]);
+      expect(response.usage_fields_other).toBe(2);
+      expect(JSON.stringify(response)).not.toContain("private_");
+      expect(JSON.stringify(response)).not.toContain("secret_value");
+      const result = await execute(response.usage);
+      expect(result.cacheReadComplete).toBe(true);
+      expect(result.usageDetailsComplete).toBe(false);
+      expect(result.cached_input_tokens).toBe(cached);
+      expect(result.usage.first_turn_cache_read).toBe(cached);
+      const instance: ReviewerInstanceStats = {
+        reviewer: "correctness",
+        chunk: 1,
+        sample: 1,
+        tokens_est: result.tokens_est,
+        model: "m",
+        usage: result.usage,
+        usage_complete: true,
+        usage_detail_complete: false,
+        cached_input_tokens: cached,
+      };
+      const accounting = aggregateInstanceCosts([instance], {}, prices);
+      expect(accounting.cache_detail_complete).not.toBe(false);
+      expect(accounting.usage_detail_complete).toBe(false);
+      const rendered = renderProfile({
+        profile: { name: "standard", reason: "test" } as never,
+        instances: [instance],
+        prices,
+      }).join("\n");
+      expect(rendered).not.toContain("known breakdowns only");
+      expect(rendered).toContain(`| ${2493 - cached} | ${cached} |`);
+      expect(rendered).toContain("Reasoning token breakdown unavailable");
+      expect(accounting.cost_usd).toBeCloseTo(((2493 - cached) * 2 + cached * 0.2 + 5 * 12) / 1e6, 10);
+    } finally {
+      server.stop();
+    }
+  });
+}
+
+test("reasoning-only usage does not fabricate cache evidence", async () => {
+  const result = await execute({ ...totals, reasoning_tokens: 3 });
+  expect(result.cacheReadComplete).toBe(false);
+  expect(result.cached_input_tokens).toBeUndefined();
+});
+
+test("repair attempts require cache evidence from every executed attempt", async () => {
+  for (const failed of [false, true]) {
+    let calls = 0;
+    const first = await execute({ ...totals, cached_tokens: 0 });
+    const unknown = await execute(totals);
+    const output = await runConfiguredReviews(
+      {
+        cwd: ".",
+        repo: "test/repo",
+        mode: "branch",
+        base_sha: "a",
+        head_sha: "b",
+        changed_files: ["a.ts"],
+        hunks: [{ file: "a.ts", text: "@@ -1 +1 @@\n+x", new_start: 1, new_lines: 1, added_lines: [1] }],
+      },
+      new Map(),
+      {
+        name: "fake",
+        check: async () => ({ ok: true, detail: "fake" }),
+        run: async () => {
+          if (++calls === 1) return { ...first, text: "invalid" };
+          if (failed) throw new RunFailure("failed", unknown);
+          return { ...unknown, text: "[]" };
+        },
+      },
+      [{ source: "correctness", model: "m", variant: "medium" }],
+      undefined,
+      { routing: { reviewTests: "full", correctnessTestsModel: "m" } },
+    );
+    expect(calls).toBe(2);
+    expect(output.cacheReadComplete).toBe(false);
+    expect(output.cached_input_tokens).toBeUndefined();
+    expect(output.usage.input).toBe(4986);
+  }
+});
+
+test("doctor unions allowlisted fields across turns while keeping cache independent of reasoning", async () => {
+  let calls = 0;
+  const server = fakeServer(() => {
+    const first = ++calls === 1;
+    return Response.json({
+      choices: [
+        {
+          message: first
+            ? {
+                content: null,
+                tool_calls: [{ id: "x", type: "function", function: { name: "unknown", arguments: "{}" } }],
+              }
+            : {
+                content:
+                  "<!-- lenses -->\ncontracts: checked, none\nlifecycle: checked, none\nerror flow: checked, none\nplaceholders/drift: checked, none\npersistence: checked, none\nconcurrency/ordering: checked, none\ninputs and boundaries: checked, none\n<!-- /lenses -->\n[]",
+              },
+          finish_reason: first ? "tool_calls" : "stop",
+        },
+      ],
+      usage: {
+        ...totals,
+        prompt_tokens_details: { cached_tokens: 0 },
+        ...(first ? { total_tokens: 2498 } : { cache_creation_input_tokens: 0 }),
+        hidden_field: { nested_name: "hidden_value" },
+      },
+    });
+  });
+  const state = await StateDb.open(":memory:");
+  try {
+    const direct = new DirectRunner({
+      endpoints: {
+        gateway: {
+          transport: "openai-compatible",
+          base_url: server.baseUrl,
+          request_timeout_ms: 1000,
+          prompt_cache_key: false,
+          reasoning_effort: false,
+          provider_routing: false,
+        },
+      },
+      models: [["m", "gateway"]],
+      registry: loadAgentRegistry(),
+      policy: normalizeToolPolicy({ ignore: [] }),
+    });
+    const report = await runDoctor({
+      modelProbe: "openai/test",
+      loadConfig: async () => ConfigSchema.parse({ prices }),
+      probeRunner: () => ({
+        name: direct.name,
+        check: () => direct.check(),
+        run: (options) => direct.run({ ...options, model: "m" }),
+      }),
+      runnerCheck: async () => ({ ok: true, detail: "mock" }),
+      gh: async () => ({ ok: true, detail: "mock" }),
+      state,
+    });
+    const detail = report.checks.find((check) => check.name === "model-probe")?.detail ?? "";
+    expect(calls).toBe(2);
+    expect(detail).toContain("cache_read:0");
+    expect(detail).toContain("reasoning:unavailable");
+    expect(detail).toContain(
+      "usage_fields=cache_creation_input_tokens,completion_tokens,prompt_tokens,prompt_tokens_details.cached_tokens,total_tokens; other=2",
+    );
+    expect(detail).not.toContain("hidden_");
+    expect(detail).not.toContain("nested_name");
+  } finally {
+    state.close();
+    server.stop();
+  }
+});
+
+test("known reasoning with unknown cache does not claim reasoning is unavailable", async () => {
+  const result = await execute({ ...totals, reasoning_tokens: 3 });
+  const rendered = renderProfile({
+    profile: { name: "standard", reason: "test" } as never,
+    instances: [
+      {
+        reviewer: "correctness",
+        chunk: 1,
+        sample: 1,
+        tokens_est: result.tokens_est,
+        model: "m",
+        usage: result.usage,
+        usage_complete: true,
+        usage_detail_complete: false,
+      },
+    ],
+    prices,
+  }).join("\n");
+  expect(rendered).toContain("Cache hit rate: unavailable");
+  expect(rendered).toContain(
+    "Optional token breakdowns unavailable; configured-price costs conservatively charge unknown cache at full input rate, not exact invoices.",
+  );
+  expect(rendered).not.toContain("Reasoning token breakdown unavailable");
+});
+
+test("stage-only combined detail telemetry conservatively omits independent known cache", async () => {
+  const result = await execute({ ...totals, cached_tokens: 0 });
+  expect(result.cacheReadComplete).toBe(true);
+  expect(result.usageDetailsComplete).toBe(false);
+  const attempt = stageAttemptCost(result);
+  expect(attempt).not.toHaveProperty("cacheReadComplete");
+  expect(attempt).not.toHaveProperty("cached_input_tokens");
+  const accounting = aggregateRunCosts([], {}, prices, [
+    {
+      name: "gate",
+      model: "m",
+      usage: result.usage,
+      attempts: 1,
+      usageComplete: true,
+      attempt_costs: [attempt],
+    },
+  ]);
+  expect(accounting.cache_detail_complete).toBe(false);
+  expect(accounting.reviewers.get("gate")?.cache_detail_complete).toBe(false);
+  expect(accounting.measured_cache_input).toBe(0);
+  expect(accounting.measured_cache_read).toBe(0);
+  const rendered = renderProfile({
+    profile: { name: "standard", reason: "test" } as never,
+    accounting,
+  }).join("\n");
+  expect(rendered).toContain("Cache hit rate: unavailable");
+  expect(rendered).not.toContain("Reasoning token breakdown unavailable");
+  expect(accounting.cost_complete).toBe(true);
+  expect(accounting.cost_usd).toBeCloseTo(calculateCost("m", result.usage, prices).cost_usd, 10);
 });

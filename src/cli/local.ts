@@ -1283,7 +1283,7 @@ export async function runLocalReview(opts: LocalReviewOptions): Promise<LocalRev
       planText(
         profile.name,
         profile.reason,
-        plan,
+        { ...plan, runnable: routingPlan.runnable },
         planCapText(input, scheduledChunks, profile, selection.classifications),
       ),
     );
@@ -3197,11 +3197,18 @@ function selectionText(excluded: Array<{ file: string; source: string }>, diagno
 function planText(
   profile: string,
   reason: string,
-  plan: { chunks: number; reviewers: string[]; samples: Record<string, number>; reviewRuns: number },
+  plan: {
+    chunks: number;
+    reviewers: string[];
+    runnable: readonly { reviewer: string }[];
+    reviewRuns: number;
+  },
   cap: string,
 ): string {
-  const samples = plan.reviewers.reduce((sum, reviewer) => sum + (plan.samples[reviewer] ?? 0), 0);
-  return `Plan: profile ${profile} (${reason}), ${plan.chunks} chunks, ${plan.reviewers.length} reviewers, ${samples} sample(s), ${cap} → ${plan.reviewRuns} review runs + verify`;
+  const taskCounts = new Map<string, number>();
+  for (const task of plan.runnable) taskCounts.set(task.reviewer, (taskCounts.get(task.reviewer) ?? 0) + 1);
+  const tasks = [...taskCounts].map(([reviewer, count]) => `${reviewer} ${count}`).join(", ") || "none";
+  return `Plan: profile ${profile} (${reason}), ${plan.chunks} chunks, ${plan.reviewers.length} reviewers, routed tasks: ${tasks}, ${cap} → ${plan.reviewRuns} review runs + verify`;
 }
 
 export function planCapText(

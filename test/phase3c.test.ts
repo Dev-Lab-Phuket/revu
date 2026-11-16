@@ -2300,7 +2300,12 @@ describe("phase3c orchestration", () => {
       planText(
         "standard",
         "default",
-        { chunks: 2, reviewers: ["correctness"], samples: { correctness: 1 }, reviewRuns: 2 },
+        {
+          chunks: 2,
+          reviewers: ["correctness"],
+          runnable: [{ reviewer: "correctness" }, { reviewer: "correctness" }],
+          reviewRuns: 2,
+        },
         {
           kind: "incremental",
           reason: "tree diff, history rewritten",
@@ -2309,13 +2314,13 @@ describe("phase3c orchestration", () => {
         },
       ),
     ).toBe(
-      "Plan: profile standard (default), scope incremental (tree diff, history rewritten): 2 of 4 files, 2 chunks, 1 reviewers, 1 sample(s), cap: varies → 2 review runs + verify",
+      "Plan: profile standard (default), scope incremental (tree diff, history rewritten): 2 of 4 files, 2 chunks, 1 reviewers, routed tasks: correctness 2, cap: varies → 2 review runs + verify",
     );
     expect(
       planText(
         "triage",
         "default",
-        { chunks: 1, reviewers: ["correctness"], samples: { correctness: 1 }, reviewRuns: 1 },
+        { chunks: 1, reviewers: ["correctness"], runnable: [{ reviewer: "correctness" }], reviewRuns: 1 },
         undefined,
         undefined,
         false,
@@ -2325,7 +2330,7 @@ describe("phase3c orchestration", () => {
       planText(
         "triage",
         "default",
-        { chunks: 1, reviewers: ["correctness"], samples: { correctness: 1 }, reviewRuns: 1 },
+        { chunks: 1, reviewers: ["correctness"], runnable: [{ reviewer: "correctness" }], reviewRuns: 1 },
         undefined,
         undefined,
         true,
@@ -2415,7 +2420,7 @@ describe("phase3c orchestration", () => {
         return out.find((line) => line.startsWith("Plan: profile"));
       };
       expect(await plan()).toBe(
-        "Plan: profile standard (selected by global: standard; high risk entries: 0), 1 chunks, 1 reviewers, 1 sample(s), cap: 45 turns / 300 s → 1 review runs + verify",
+        "Plan: profile standard (selected by global: standard; high risk entries: 0), 1 chunks, 1 reviewers, routed tasks: correctness 1, cap: 45 turns / 300 s → 1 review runs + verify",
       );
       expect(await plan(17)).toContain("cap: 17 turns / 300 s");
     } finally {
@@ -2445,7 +2450,7 @@ describe("phase3c orchestration", () => {
         stdout: (line) => out.push(line),
       });
       expect(out.find((line) => line.startsWith("Plan: profile"))).toBe(
-        "Plan: profile standard (selected by global: standard; high risk entries: 0), scope full (no prior head): 1 of 1 files, 1 chunks, 1 reviewers, 1 sample(s), cap: 45 turns / 300 s → 1 review runs + verify",
+        "Plan: profile standard (selected by global: standard; high risk entries: 0), scope full (no prior head): 1 of 1 files, 1 chunks, 1 reviewers, routed tasks: correctness 1, cap: 45 turns / 300 s → 1 review runs + verify",
       );
     } finally {
       state.close();

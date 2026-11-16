@@ -71,6 +71,7 @@ open there until closed; nothing new is added to §14.
 
 ## Cost
 
+- **Usage telemetry completeness ([§54](DESIGN.md#54-usage-telemetry-completeness)).** Independent cache availability, bounded usage-field presence diagnostics and effective routed plan counts; conservative pricing and sampling policy unchanged. Dedicated branch `fix/review-cost-cache-diagnostics`.
 - **Automatic database artifact retention ([§53](DESIGN.md#53-automatic-database-artifact-retention)).** Daily bounded 30-day saved-input/response expiry, workflow protection, durable summaries/events/benchmarks preserved, database dry-run and explicit idle-only compaction. Dedicated branch `feat/database-artifact-retention`; no fixture-name cleanup or automatic VACUUM.
 - **Opaque 9Router gateway (§47, current feature/9router-gateway).** OpenAI-compatible API/subscription upstreams and gateway fallback, explicit metered/subscription billing, bounded model discovery and setup examples; native Codex safeguards stay separate.
 - **OpenAI subscription support (G2/G3 shipped).** Owner-local auth and Phase 3

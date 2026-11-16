@@ -6308,3 +6308,39 @@ cache TTL, nonfatal failures, CLI mode validation and confirmed idle compaction.
 Parent owns full-suite, graph analysis, publication and required PR self-review;
 focused tests never access owner state or live inference/OAuth.
 
+
+## 54. Usage telemetry completeness
+
+Cache-read availability is independent of reasoning-token availability. For the
+OpenAI-compatible DirectRunner, track whether every executed turn reported a
+valid cache count; a verified zero is known, while an absent or invalid count is
+unknown. Missing reasoning details must not suppress a known cache count. Preserve
+initial, repair, failed-attempt and partial usage, and combine cache completeness
+conservatively across every attempt that incurred usage. Runners without the new
+optional completeness signal retain their existing compatibility behavior.
+
+Existing persisted cached-input fields carry known counts without a database
+migration. Historical incomplete rows remain unknown; never reinterpret an old
+zero as proof of a reported zero. Cost calculations continue using measured usage
+and trusted prices, with unknown cache charged at the full input rate. No changes
+to billing labels, real-spend guards, cache identity or endpoint signatures.
+Stage-only attempt cost/provenance schemas have no independent persisted cache
+signal; their breakdowns remain conservative when combined details are incomplete.
+This delivery does not infer stage cache completeness from reviewer metadata.
+
+Doctor model-probe diagnostics may show only the presence of a fixed allowlist of
+usage-field paths and a count of other fields. Aggregate this metadata across
+turns without retaining arbitrary key names, values, response text, prompts,
+source, credentials or URLs. The metadata is ephemeral, not a new state artifact
+or protocol field, and does not prove upstream cache residency or savings.
+
+Human plan text reports effective routed task counts by reviewer rather than a
+profile-level sample sum that can hide chunk-specific second samples. The public
+plan/run.started protocol and the underlying sampling policy remain unchanged.
+
+Offline acceptance covers independently missing cache/reasoning details, valid
+zero, invalid counts, multi-turn and repair completeness, historical rows, pricing
+parity, allowlist privacy, unchanged native transports and routed plan text.
+History compaction, prompt changes, owner configuration and live acceptance are
+not part of this bug-fix delivery. Local sampling policy is specified separately.
+

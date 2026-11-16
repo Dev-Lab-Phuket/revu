@@ -744,7 +744,7 @@ test("PR cheap test plan uses routed models and sample count", async () => {
     });
     expect(result.exitCode).toBe(0);
     expect(plan).toContain(
-      "Plan: profile standard (selected by global: standard; high risk entries: 0), scope full (no prior head): 1 of 1 files, 1 chunks, 3 reviewers, 9 sample(s), cap: 30 turns / 300 s → 9 review runs + verify",
+      "Plan: profile standard (selected by global: standard; high risk entries: 0), scope full (no prior head): 1 of 1 files, 1 chunks, 3 reviewers, routed tasks: correctness 2, guidelines 3, security 4, cap: 30 turns / 300 s → 9 review runs + verify",
     );
     expect(
       runner.calls.map(({ agent, model, variant }) => `${agent}:${model}:${variant}`).toSorted(),
@@ -793,7 +793,7 @@ test("PR policy-skipped test reviewers are absent from routed plan", async () =>
     });
     expect(result.exitCode).toBe(0);
     expect(plan).toContain(
-      "Plan: profile standard (selected by global: standard; high risk entries: 0), scope full (no prior head): 1 of 1 files, 1 chunks, 1 reviewers, 3 sample(s), cap: 30 turns / 300 s → 3 review runs + verify",
+      "Plan: profile standard (selected by global: standard; high risk entries: 0), scope full (no prior head): 1 of 1 files, 1 chunks, 1 reviewers, routed tasks: guidelines 3, cap: 30 turns / 300 s → 3 review runs + verify",
     );
     expect(runner.calls).toHaveLength(3);
     expect(runner.calls.map((call) => call.model)).toEqual([

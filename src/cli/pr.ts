@@ -1050,7 +1050,7 @@ export async function runPrReview(opts: PrReviewOptions): Promise<PrReviewResult
       planText(
         profile.name,
         profile.reason,
-        reviewPlan,
+        { ...reviewPlan, runnable: routingPlan.runnable },
         {
           kind: input.scope,
           reason: input.scope_reason,
@@ -3895,7 +3895,12 @@ export async function runPrReview(opts: PrReviewOptions): Promise<PrReviewResult
 export function planText(
   profile: string,
   reason: string,
-  plan: { chunks: number; reviewers: string[]; samples: Record<string, number>; reviewRuns: number },
+  plan: {
+    chunks: number;
+    reviewers: string[];
+    runnable: readonly { reviewer: string }[];
+    reviewRuns: number;
+  },
   scope:
     | {
         kind: "full" | "incremental";
@@ -3907,11 +3912,13 @@ export function planText(
   cap = "cap: varies",
   verify = true,
 ): string {
-  const samples = plan.reviewers.reduce((sum, reviewer) => sum + (plan.samples[reviewer] ?? 0), 0);
+  const taskCounts = new Map<string, number>();
+  for (const task of plan.runnable) taskCounts.set(task.reviewer, (taskCounts.get(task.reviewer) ?? 0) + 1);
+  const tasks = [...taskCounts].map(([reviewer, count]) => `${reviewer} ${count}`).join(", ") || "none";
   const scopeText = scope
     ? `, scope ${scope.kind} (${scope.reason ?? "unknown"}): ${scope.scopedFiles} of ${scope.totalFiles} files`
     : "";
-  return `Plan: profile ${profile} (${reason})${scopeText}, ${plan.chunks} chunks, ${plan.reviewers.length} reviewers, ${samples} sample(s), ${cap} → ${plan.reviewRuns} review runs${verify ? " + verify" : ""}`;
+  return `Plan: profile ${profile} (${reason})${scopeText}, ${plan.chunks} chunks, ${plan.reviewers.length} reviewers, routed tasks: ${tasks}, ${cap} → ${plan.reviewRuns} review runs${verify ? " + verify" : ""}`;
 }
 
 export function plannedPollTip(chunks: number): string | undefined {

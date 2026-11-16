@@ -84,6 +84,8 @@ type DirectResponse = {
   usageComplete: boolean;
   usageDetailsComplete?: boolean;
   cacheReadComplete?: boolean;
+  usage_fields?: string[];
+  usage_fields_other?: number;
   provider?: string;
   cost_reported?: number;
 };
@@ -378,6 +380,9 @@ export class DirectRunner implements Runner {
     let initialTurnReported = false;
     let usageComplete = true;
     let usageDetailsComplete = resolved?.endpoint.transport === "openai-compatible" ? true : undefined;
+    let cacheReadComplete: boolean | undefined = usageDetailsComplete;
+    const usageFields = new Set<string>();
+    let usageFieldsOther = 0;
     let limit: Limit | undefined;
     let firstStep: RunUsage | undefined;
     let provider: string | undefined;
@@ -410,6 +415,7 @@ export class DirectRunner implements Runner {
           steps,
           usageComplete,
           usageDetailsComplete,
+          cacheReadComplete,
           evidence,
           resolved,
           applicationPrompt,
@@ -503,6 +509,7 @@ export class DirectRunner implements Runner {
             (failedUsage) => {
               usageComplete = false;
               if (usageDetailsComplete !== undefined) usageDetailsComplete = false;
+              if (cacheReadComplete !== undefined) cacheReadComplete = false;
               if (failedUsage) {
                 const measured =
                   failedUsage.input +
@@ -543,6 +550,10 @@ export class DirectRunner implements Runner {
         usageComplete &&= !called.usageIncomplete && called.response.usageComplete;
         if (called.response.usageDetailsComplete !== undefined)
           usageDetailsComplete &&= !called.usageIncomplete && called.response.usageDetailsComplete;
+        if (cacheReadComplete !== undefined)
+          cacheReadComplete &&= !called.usageIncomplete && called.response.cacheReadComplete === true;
+        for (const field of called.response.usage_fields ?? []) usageFields.add(field);
+        usageFieldsOther += called.response.usage_fields_other ?? 0;
         costComplete &&= !called.usageIncomplete;
         addUsage(usage, called.response.usage);
         if (!firstStep) {
@@ -598,6 +609,7 @@ export class DirectRunner implements Runner {
               steps,
               usageComplete,
               usageDetailsComplete,
+              cacheReadComplete,
               evidence,
               resolved,
               applicationPrompt,
@@ -611,6 +623,9 @@ export class DirectRunner implements Runner {
               variantIgnored,
             ),
             ...dispatchedEffort,
+            ...(usageFields.size || usageFieldsOther
+              ? { usage_fields: [...usageFields].sort(), usage_fields_other: usageFieldsOther }
+              : {}),
           };
         }
         const outputs: Array<{ id: string; name: string; content: string; isError: boolean }> = [];
@@ -669,6 +684,7 @@ export class DirectRunner implements Runner {
             steps,
             usageComplete,
             usageDetailsComplete,
+            cacheReadComplete,
             evidence,
             resolved,
             applicationPrompt,
@@ -683,6 +699,9 @@ export class DirectRunner implements Runner {
             timedOut,
           ),
           ...dispatchedEffort,
+          ...(usageFields.size || usageFieldsOther
+            ? { usage_fields: [...usageFields].sort(), usage_fields_other: usageFieldsOther }
+            : {}),
         },
         resolved.endpoint.transport === "openai-codex"
           ? error instanceof CodexTransportError
@@ -1202,6 +1221,8 @@ function normalizeOpenAI(response: ChatCompletionResult): DirectResponse {
     usageComplete: mapped.complete,
     usageDetailsComplete: mapped.detailsComplete,
     cacheReadComplete: mapped.cacheReadComplete,
+    ...(response.usage_fields ? { usage_fields: response.usage_fields } : {}),
+    ...(response.usage_fields_other === undefined ? {} : { usage_fields_other: response.usage_fields_other }),
     ...(response.provider ? { provider: response.provider } : {}),
     ...(finiteCost(response.cost_reported) ? { cost_reported: response.cost_reported } : {}),
   };
@@ -1419,6 +1440,7 @@ function meta(
   steps: number,
   usageComplete: boolean,
   usageDetailsComplete: boolean | undefined,
+  cacheReadComplete: boolean | undefined,
   evidence: EvidenceRecorder,
   resolved: Resolved | undefined,
   applicationPrompt: RunInputDigest,
@@ -1434,8 +1456,11 @@ function meta(
     usage,
     steps,
     usageComplete,
-    ...(usageDetailsComplete === false ? {} : { cached_input_tokens: usage.cache_read }),
+    ...((cacheReadComplete ?? usageDetailsComplete) === false
+      ? {}
+      : { cached_input_tokens: usage.cache_read }),
     ...(usageDetailsComplete === undefined ? {} : { usageDetailsComplete }),
+    ...(cacheReadComplete === undefined ? {} : { cacheReadComplete }),
     application_prompt: applicationPrompt,
     sessionId,
     ...(firstStep ? { first_step_usage: firstStep } : {}),
@@ -1468,6 +1493,7 @@ function result(
   steps: number,
   usageComplete: boolean,
   usageDetailsComplete: boolean | undefined,
+  cacheReadComplete: boolean | undefined,
   evidence: EvidenceRecorder,
   resolved: Resolved,
   applicationPrompt: RunInputDigest,
@@ -1486,6 +1512,7 @@ function result(
       steps,
       usageComplete,
       usageDetailsComplete,
+      cacheReadComplete,
       evidence,
       resolved,
       applicationPrompt,
@@ -1504,6 +1531,7 @@ function partial(
   steps: number,
   usageComplete: boolean,
   usageDetailsComplete: boolean | undefined,
+  cacheReadComplete: boolean | undefined,
   evidence: EvidenceRecorder,
   resolved: Resolved | undefined,
   applicationPrompt: RunInputDigest,
@@ -1520,6 +1548,7 @@ function partial(
     steps,
     usageComplete,
     usageDetailsComplete,
+    cacheReadComplete,
     evidence,
     resolved,
     applicationPrompt,

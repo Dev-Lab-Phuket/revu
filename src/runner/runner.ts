@@ -105,6 +105,11 @@ export interface PartialRunResult {
   usageComplete?: boolean;
   /** False when optional cache/reasoning breakdowns are unavailable; totals may still be complete. */
   usageDetailsComplete?: boolean;
+  /** Ephemeral cache-read availability, independent of reasoning details. */
+  cacheReadComplete?: boolean;
+  /** Ephemeral allowlisted wire-field names; only doctor may display these. */
+  usage_fields?: string[];
+  usage_fields_other?: number;
   application_prompt?: RunInputDigest;
   first_step_usage?: RunUsage;
   tool_evidence?: ToolEvidence[];
@@ -325,6 +330,11 @@ export interface RunResult {
   usageComplete?: boolean;
   /** Optional breakdown availability, separate from measured billable totals. */
   usageDetailsComplete?: boolean;
+  /** Ephemeral cache-read availability, independent of reasoning details. */
+  cacheReadComplete?: boolean;
+  /** Ephemeral allowlisted wire-field names; only doctor may display these. */
+  usage_fields?: string[];
+  usage_fields_other?: number;
   timed_out?: boolean;
   finalized_after_cap?: boolean;
   backend?: string;
