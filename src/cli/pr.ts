@@ -1046,21 +1046,22 @@ export async function runPrReview(opts: PrReviewOptions): Promise<PrReviewResult
     for (const name of ["risk", "recall"] as const) emit({ type: "stage.completed", stage: name });
     logRecall(recall, human);
     human?.(selectionText(selection.excluded, diagnostics));
-    human?.(
-      planText(
-        profile.name,
-        profile.reason,
-        { ...reviewPlan, runnable: routingPlan.runnable },
-        {
-          kind: input.scope,
-          reason: input.scope_reason,
-          scopedFiles: new Set(input.hunks.map((hunk) => hunk.file)).size,
-          totalFiles: input.changed_files.length,
-        },
-        planCapText(input, scheduledChunks, profile, selection.classifications),
-        profile.verify,
-      ),
-    );
+    const emitHumanPlan = (runnable: readonly { reviewer: string }[]) =>
+      human?.(
+        planText(
+          profile.name,
+          profile.reason,
+          { ...reviewPlan, runnable },
+          {
+            kind: input.scope,
+            reason: input.scope_reason,
+            scopedFiles: new Set(input.hunks.map((hunk) => hunk.file)).size,
+            totalFiles: input.changed_files.length,
+          },
+          planCapText(input, scheduledChunks, profile, selection.classifications),
+          profile.verify,
+        ),
+      );
     const qmd = opts.config.context.qmd
       ? await qmdEvidence(input, {
           ...(human ? { warn: human } : {}),
@@ -1135,6 +1136,7 @@ export async function runPrReview(opts: PrReviewOptions): Promise<PrReviewResult
       ...(maxCost === undefined ? {} : { maxCost }),
     });
     if (guard) {
+      emitHumanPlan(guardTasks);
       const taskCounts = { planned: preGatePlanned, completed: 0, successful: 0, failed: 0 };
       const stats = {
         ...noModelAccounting,
@@ -1394,6 +1396,7 @@ export async function runPrReview(opts: PrReviewOptions): Promise<PrReviewResult
       chunks = 0;
     }
     const reusableTasks = !opts.force && trivial.reason ? [] : routingPlan.runnable;
+    emitHumanPlan(reusableTasks);
     const cacheRoutingPlan = reusableTasks.length === 0 ? { ...routingPlan, runnable: [] } : routingPlan;
     const cachePlan = await prepareLocalCache({
       input,

@@ -4605,6 +4605,7 @@ describe("phase3c orchestration", () => {
       });
       const provider = new FakeVcs(repo);
       const prRunner = new FakeRunner(["[]"]);
+      const human: string[] = [];
       const pr = await runPrReview({
         number: 1,
         repo,
@@ -4615,6 +4616,7 @@ describe("phase3c orchestration", () => {
         context: ctx("none"),
         staticRunner: staticResolver(),
         state,
+        stdout: (line) => human.push(line),
       });
       expect(local.exitCode).toBe(0);
       expect(pr.exitCode).toBe(0);
@@ -4624,6 +4626,10 @@ describe("phase3c orchestration", () => {
       expect(localRunner.calls).toHaveLength(0);
       expect(prRunner.calls).toHaveLength(0);
       expect(provider.postCalls).toHaveLength(0);
+      const plan = human.find((line) => line.startsWith("Plan: profile"));
+      expect(plan).toContain("0 chunks");
+      expect(plan).toContain("routed tasks: none");
+      expect(plan).toContain("→ 0 review runs");
     } finally {
       state.close();
       await rm(repo, { recursive: true, force: true });
@@ -8655,6 +8661,7 @@ test("PR gate uses executed treatments for routing and persists gate usage", asy
   const repo = await repoWithChange();
   const engine = await cacheEngine();
   const state = await StateDb.open(":memory:");
+  const human: string[] = [];
   try {
     const runner = new FakeRunner(['[{"path":"a.ts","treatment":"skip","reason":"small"}]'], {
       input: 7,
@@ -8680,9 +8687,17 @@ test("PR gate uses executed treatments for routing and persists gate usage", asy
       staticRunner: staticResolver(),
       state,
       preparedInput: await cachePrInput(repo),
+      stdout: (line) => human.push(line),
     });
     expect(result.exitCode).toBe(0);
     expect(runner.calls.map((call) => call.agent)).toEqual(["gate"]);
+    const plans = human.filter((line) => line.startsWith("Plan: profile"));
+    expect(plans).toHaveLength(1);
+    expect(plans[0]).toContain("0 reviewers, routed tasks: none");
+    expect(plans[0]).toContain("→ 1 review runs + verify");
+    expect(human.findIndex((line) => line.startsWith("gate 1/1"))).toBeLessThan(
+      human.indexOf(plans[0] as string),
+    );
     expect(state.getRun("gate-executed-routing")).toMatchObject({
       status: "completed",
       tokens_input: 7,
@@ -8696,6 +8711,45 @@ test("PR gate uses executed treatments for routing and persists gate usage", asy
     state.close();
     await rm(repo, { recursive: true, force: true });
     await rm(engine, { recursive: true, force: true });
+  }
+}, 15_000);
+
+test("PR human plan reflects executed light gate sample reduction", async () => {
+  const repo = await repoWithChange();
+  const state = await StateDb.open(":memory:");
+  const human: string[] = [];
+  try {
+    const runner = new FakeRunner(['[{"path":"a.ts","treatment":"light","reason":"small"}]', "[]"]);
+    const result = await runPrReview({
+      number: 1,
+      repo,
+      dryRun: true,
+      runId: "gate-human-light",
+      config: ConfigSchema.parse({
+        hindsight: { enabled: false },
+        review: { gate: "on", reviewers: ["correctness"] },
+        review_explicit_overrides: ["reviewers"],
+      }),
+      runner,
+      provider: new FakeVcs(repo),
+      context: ctx(),
+      staticRunner: staticResolver(),
+      state,
+      preparedInput: await cachePrInput(repo),
+      stdout: (line) => human.push(line),
+    });
+    expect(result.exitCode).toBe(0);
+    expect(runner.calls.map((call) => call.agent)).toEqual(["gate", "reviewer"]);
+    const plans = human.filter((line) => line.startsWith("Plan: profile"));
+    expect(plans).toHaveLength(1);
+    expect(plans[0]).toContain("1 reviewers, routed tasks: correctness 1");
+    expect(plans[0]).toContain("→ 2 review runs + verify");
+    expect(human.findIndex((line) => line.startsWith("gate 1/1"))).toBeLessThan(
+      human.indexOf(plans[0] as string),
+    );
+  } finally {
+    state.close();
+    await rm(repo, { recursive: true, force: true });
   }
 }, 15_000);
 

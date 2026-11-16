@@ -532,6 +532,9 @@ export class DirectRunner implements Runner {
               if (limit === undefined && steps >= (options.maxTurns ?? this.options.defaultMaxTurns ?? 45))
                 throw new LimitError("cap");
             },
+            () => {
+              cacheReadComplete = false;
+            },
           );
         } catch (error) {
           if (error instanceof LimitError && limit === undefined) {
@@ -778,6 +781,7 @@ export class DirectRunner implements Runner {
     sessionId: string,
     onDispatch: () => void,
     checkTurnCap: () => void,
+    markCacheIncomplete: () => void,
   ): Promise<{ response: DirectResponse; usageIncomplete: boolean }> {
     let usageIncomplete = false;
     for (let retry = 0; ; retry++) {
@@ -807,6 +811,11 @@ export class DirectRunner implements Runner {
         if (!heartbeatActive) return;
         heartbeatActive = false;
         clearInterval(heartbeat);
+      };
+      let dispatched = false;
+      const compatibleDispatch = () => {
+        dispatched = true;
+        onDispatch();
       };
       try {
         if (resolved.endpoint.transport === "openai-codex") {
@@ -911,11 +920,19 @@ export class DirectRunner implements Runner {
                   endpoint,
                   requestBody(resolved, messages, tools, finalizing, options, variantIgnored, agent),
                   requestSignal.signal,
-                  onDispatch,
+                  compatibleDispatch,
                 ),
               );
         return { response, usageIncomplete };
       } catch (error) {
+        // A dispatched malformed/failed response can conceal cache usage. A rejected
+        // 429 establishes no usage; keep billing totals and native transport policy unchanged.
+        if (
+          resolved.endpoint.transport === "openai-compatible" &&
+          dispatched &&
+          !(error instanceof OpenAICompatibleHttpError && error.status === 429)
+        )
+          markCacheIncomplete();
         if (codexFatalCode(error)) throw error;
         if (options.signal?.aborted) throw new Error("aborted");
         const requestTimedOut =

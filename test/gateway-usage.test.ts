@@ -587,3 +587,128 @@ test("stage-only combined detail telemetry conservatively omits independent know
   expect(accounting.cost_complete).toBe(true);
   expect(accounting.cost_usd).toBeCloseTo(calculateCost("m", result.usage, prices).cost_usd, 10);
 });
+
+for (const failure of ["malformed", "429-retry", "429-terminal"] as const) {
+  test(`continuation ${failure} preserves measured usage and truthful cache completeness`, async () => {
+    let calls = 0;
+    const server = fakeServer(() => {
+      calls++;
+      if (calls === 2) {
+        if (failure === "malformed") return new Response("not json");
+        return new Response("rate limited", { status: 429 });
+      }
+      const first = calls === 1;
+      return Response.json({
+        choices: [
+          {
+            message: first
+              ? {
+                  content: null,
+                  tool_calls: [{ id: "x", type: "function", function: { name: "unknown", arguments: "{}" } }],
+                }
+              : { content: "[]" },
+            finish_reason: first ? "tool_calls" : "stop",
+          },
+        ],
+        usage: { ...totals, prompt_tokens_details: { cached_tokens: 10 } },
+        cost_reported: 0.1,
+      });
+    });
+    try {
+      const direct = new DirectRunner({
+        endpoints: {
+          gateway: {
+            transport: "openai-compatible",
+            base_url: server.baseUrl,
+            request_timeout_ms: 1000,
+            prompt_cache_key: false,
+            reasoning_effort: false,
+            provider_routing: false,
+          },
+        },
+        models: [["m", "gateway"]],
+        registry: loadAgentRegistry(),
+        policy: normalizeToolPolicy({ ignore: [] }),
+        random: () => 0,
+      });
+      const options = {
+        agent: "gate",
+        model: "m",
+        cwd: ".",
+        prompt: "review",
+        transportRetries: failure === "429-retry",
+      };
+      if (failure === "429-retry") {
+        const result = await direct.run(options);
+        expect(calls).toBe(3);
+        expect(result.cacheReadComplete).toBe(true);
+        expect(result.cached_input_tokens).toBe(20);
+        expect(result.usageComplete).toBe(true);
+        expect(result.cost_reported).toBeCloseTo(0.2, 10);
+        expect(result.usage.input).toBe(4966);
+      } else {
+        let caught: unknown;
+        try {
+          await direct.run(options);
+        } catch (error) {
+          caught = error;
+        }
+        expect(caught).toBeInstanceOf(RunFailure);
+        const partial = (caught as RunFailure).partial;
+        expect(calls).toBe(2);
+        expect(partial.cacheReadComplete).toBe(failure === "429-terminal");
+        expect(partial.cached_input_tokens).toBe(failure === "429-terminal" ? 10 : undefined);
+        expect(partial.usage).toMatchObject({ input: 2483, cache_read: 10, output: 5, turns: 1 });
+        expect(partial.cost_reported).toBeCloseTo(0.1, 10);
+        expect(calculateCost("m", partial.usage, prices).cost_usd).toBeCloseTo(
+          (2483 * 2 + 10 * 0.2 + 5 * 12) / 1e6,
+          10,
+        );
+      }
+    } finally {
+      server.stop();
+    }
+  });
+}
+
+test("undispatched continuation failure does not invalidate measured cache evidence", async () => {
+  let calls = 0;
+  const direct = new DirectRunner({
+    endpoints: {
+      gateway: {
+        transport: "openai-compatible",
+        base_url: "http://127.0.0.1:1",
+        request_timeout_ms: 1000,
+        prompt_cache_key: false,
+        reasoning_effort: false,
+        provider_routing: false,
+      },
+    },
+    models: [["m", "gateway"]],
+    registry: loadAgentRegistry(),
+    policy: normalizeToolPolicy({ ignore: [] }),
+    request: async (_endpoint, _body, _signal, onDispatch) => {
+      if (++calls === 2) throw new Error("pre-dispatch refusal");
+      onDispatch?.();
+      return {
+        content: null,
+        finish_reason: "tool_calls",
+        tool_calls: [{ id: "x", function: { name: "unknown", arguments: "{}" } }],
+        usage: { ...totals, cached_tokens: 10 },
+        cost_reported: 0.1,
+      };
+    },
+  });
+  let caught: unknown;
+  try {
+    await direct.run({ agent: "gate", model: "m", cwd: ".", prompt: "review" });
+  } catch (error) {
+    caught = error;
+  }
+  expect(caught).toBeInstanceOf(RunFailure);
+  const partial = (caught as RunFailure).partial;
+  expect(partial.cacheReadComplete).toBe(true);
+  expect(partial.cached_input_tokens).toBe(10);
+  expect(partial.cost_reported).toBeCloseTo(0.1, 10);
+  expect(partial.usage).toMatchObject({ input: 2483, cache_read: 10, output: 5, turns: 1 });
+});
