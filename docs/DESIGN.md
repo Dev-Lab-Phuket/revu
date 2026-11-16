@@ -6308,3 +6308,59 @@ cache TTL, nonfatal failures, CLI mode validation and confirmed idle compaction.
 Parent owns full-suite, graph analysis, publication and required PR self-review;
 focused tests never access owner state or live inference/OAuth.
 
+
+## 55. Source-size sampling for local reviews
+
+### Scope and accepted trade-off
+
+Owner-approved extension of §39 to `branch`, `staged`, `commit`, and `changes`.
+This supersedes the local-unchanged clauses in §17.A/B/D and §39 only; PR/poll
+behavior and the scan policy remain unchanged. The owner accepts reduced
+independent second-pass correctness coverage on large local source reviews to
+reduce review cost; offline fixtures do not establish live savings or recall.
+
+After input selection and ignore filtering, before chunking, use exactly §39: count
+only source-classified selected files and additions plus deletions in their scoped
+hunks, including selected hunkless source paths in the file count. Compare against
+the effective profile chunk limits; strictly exceeding either limit is large,
+equality is small. Test/docs/config/generated/lockfile churn cannot qualify, and
+there is no second classifier or size knob.
+
+### Routing, precedence and safety
+
+Pass the same source-large boolean as both `singleSampleCorrectness` and `largePr`
+through authoritative task routing. Implicit standard source-containing ordinary
+and body correctness tasks use one sample when large; small tasks retain existing
+second-sample risk/decision routing. Mixed chunks containing source follow source
+policy. Preserve existing precedence: file-level tasks always use one, explicit
+sample values win next, correctness light gates use one next, then nonstandard
+profiles and other reviewer/classification counts retain their configured policy.
+
+As with §39 PR routing, the size reduction precedes correctness second-sample
+risk/security-path and decision selection: large implicit standard correctness
+work remains one sample even on a security path. This does not reduce the separate
+security reviewer count, change profile escalation, or bypass verification. Deep
+and custom profiles retain their existing counts. Scan is excluded from the new
+threshold: preserve its existing ordinary single-sample hint without `largePr`,
+including two implicit standard body samples.
+
+Routing remains authoritative for planned/review runs, estimates, guard refusal,
+persisted sample counts, progress and identities. Plan before execution; existing
+run/cost guards stay intact; no force bypass is introduced. Cache format, task identity and
+compatibility are unchanged. The existing cache groups each sample independently
+(`sample_count = 1`): same-policy groups and retained sample 0 may reuse across a
+threshold; returning to small must execute any uncached sample 1. Existing actual
+group sample-count mismatches remain misses, but crossing this threshold alone
+does not change that field. No prompt, model, configuration, CLI, schema, auth,
+tool-scope or trust-boundary changes.
+
+### Offline acceptance
+
+Focused mocked local regressions cover file/line crossings, equality, ignored
+source, 9 source plus 19 non-source files, all four local modes, explicit samples,
+deep, light/file-level/body and security precedence, unchanged scan work, routed
+counts and run-limit refusal before reviewer inference, same-policy cache reuse
+and newly required sample misses on reverse threshold crossings. Existing PR/routing regressions protect the
+shared threshold extraction. Full acceptance, typecheck, lint/build and completed
+PR self-review remain publication gates owned by the parent session.
+

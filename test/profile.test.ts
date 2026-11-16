@@ -5,6 +5,7 @@ import {
   QUICK_PROFILE,
   STANDARD_PROFILE,
   TRIAGE_PROFILE,
+  exceedsSourceSampleThreshold,
   explicitReviewOverrides,
   resolveProfile,
 } from "../src/profile.ts";
@@ -41,6 +42,37 @@ const sizedInput = (files: number, diffLines: number) => ({
       added_lines: [1],
     },
   ],
+});
+
+test("source sample threshold shares strict scoped file/line accounting (§39/§55)", () => {
+  const input = {
+    changed_files: ["a.ts", "b.ts", "docs.md"],
+    hunks: [
+      { file: "a.ts", text: "@@ -1 +1 @@\n-old\n+new", new_start: 1, new_lines: 1, added_lines: [1] },
+      { file: "docs.md", text: "+doc\n".repeat(1000), new_start: 1, new_lines: 1000, added_lines: [1] },
+    ],
+  };
+  const classifications = { "a.ts": "source", "b.ts": "source", "docs.md": "docs" };
+  const limits = { chunk_max_files: 2, chunk_max_lines: 2 };
+  expect(exceedsSourceSampleThreshold(input, classifications, limits)).toBe(false);
+  expect(exceedsSourceSampleThreshold(input, classifications, { ...limits, chunk_max_files: 1 })).toBe(true);
+  expect(exceedsSourceSampleThreshold(input, classifications, { ...limits, chunk_max_lines: 1 })).toBe(true);
+  expect(
+    exceedsSourceSampleThreshold(
+      input,
+      classifications,
+      { ...limits, chunk_max_files: 1 },
+      new Set(["a.ts"]),
+    ),
+  ).toBe(false);
+  expect(
+    exceedsSourceSampleThreshold(
+      input,
+      classifications,
+      { ...limits, chunk_max_files: 1 },
+      new Set(["a.ts", "b.ts"]),
+    ),
+  ).toBe(true);
 });
 
 test("built-in profiles match design values", () => {
