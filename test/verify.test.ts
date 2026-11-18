@@ -1028,6 +1028,9 @@ describe("verify stage", () => {
           { captureDispositions: true },
         );
         expect(out.findings).toEqual([]);
+        expect(out.complete).toBe(true);
+        expect(out.failures).toEqual([]);
+        expect(out.task_counts).toEqual({ planned: 1, completed: 1, successful: 1, failed: 0 });
         expect(out.dispositions).toMatchObject({
           [line.id]: { kind: "invalid", reason: "invalid verifier location: line beyond EOF" },
           [range.id]: { kind: "invalid", reason: "invalid verifier location: end_line beyond EOF" },
@@ -1044,6 +1047,9 @@ describe("verify stage", () => {
         { captureDispositions: true },
       );
       expect(missingOut.findings).toEqual([]);
+      expect(missingOut.complete).toBe(true);
+      expect(missingOut.failures).toEqual([]);
+      expect(missingOut.task_counts).toEqual({ planned: 1, completed: 1, successful: 1, failed: 0 });
       expect(missingOut.dispositions?.[missing.id]).toMatchObject({
         kind: "invalid",
         reason: "invalid verifier location: missing file",
@@ -1069,10 +1075,9 @@ describe("verify stage", () => {
         reason: "invalid verifier location: end_line beyond EOF",
         cache_eligible: false,
       });
-      expect(cachedInvalid.complete).toBe(false);
-      expect(cachedInvalid.failures).toEqual([
-        { ids: [cached.id], message: "invalid verifier location: end_line beyond EOF" },
-      ]);
+      expect(cachedInvalid.complete).toBe(true);
+      expect(cachedInvalid.failures).toEqual([]);
+      expect(cachedInvalid.task_counts).toEqual({ planned: 0, completed: 0, successful: 0, failed: 0 });
     } finally {
       await rm(repo, { recursive: true, force: true });
     }
@@ -1108,10 +1113,112 @@ describe("verify stage", () => {
         },
         [valid.id]: { source: "runner", kind: "real", verdict: "real", cache_eligible: true },
       });
-      expect(out.task_counts).toEqual({ planned: 1, completed: 1, successful: 0, failed: 1 });
-      expect(out.complete).toBe(false);
+      expect(out.task_counts).toEqual({ planned: 1, completed: 1, successful: 1, failed: 0 });
+      expect(out.complete).toBe(true);
+      expect(out.failures).toEqual([]);
       expect(memo.items).toHaveLength(1);
       expect(memo.items[0]?.fingerprint).toBe(entry(repo, valid, "real").fingerprint);
+    } finally {
+      await rm(repo, { recursive: true, force: true });
+    }
+  });
+
+  for (const verdict of ["real", "false", "unsure"] as const) {
+    test(`resolves missing and deleted-path candidates as invalid drops for ${verdict}`, async () => {
+      const repo = await repoWithSource("x");
+      try {
+        await writeFile(join(repo, "deleted.ts"), "old source");
+        await rm(join(repo, "deleted.ts"));
+        const missing = finding({ file: "missing.ts" });
+        const deleted = finding({ file: "deleted.ts" });
+        const valid = finding({ file: "a.ts" });
+        const memo = new MemoryMemo();
+        const runner = new FakeRunner([
+          JSON.stringify([v(missing, verdict), v(deleted, verdict), v(valid, "real")]),
+        ]);
+        const out = await verifyWithMemo(repo, [missing, deleted, valid], runner, memo, true);
+        expect(out.findings.map((item) => item.id)).toEqual([valid.id]);
+        expect(out.complete).toBe(true);
+        expect(out.failures).toEqual([]);
+        expect(out.task_counts).toEqual({ planned: 1, completed: 1, successful: 1, failed: 0 });
+        expect(out.attempts).toBe(1);
+        expect(out.tokens_est).toBe(2);
+        expect(out.steps).toBe(3);
+        expect(runner.calls).toHaveLength(1);
+        for (const item of [missing, deleted]) {
+          expect(out.dispositions?.[item.id]).toEqual({
+            source: "runner",
+            kind: "invalid",
+            reason: "invalid verifier location: missing file",
+            successful: true,
+            cache_eligible: false,
+          });
+        }
+        expect(memo.items).toHaveLength(1);
+        expect(memo.items[0]?.fingerprint).toBe(entry(repo, valid, "real").fingerprint);
+      } finally {
+        await rm(repo, { recursive: true, force: true });
+      }
+    });
+  }
+
+  test("missing source does not hide runner, timeout, missing-verdict or malformed-output failures", async () => {
+    const repo = await repoWithSource("x");
+    try {
+      const item = finding({ file: "missing.ts" });
+      const usage = { input: 7, cache_read: 2, cache_write: 0, output: 3, reasoning: 0, turns: 1 };
+      for (const error of [
+        new RunFailure("runner failed", { usage, steps: 4, cached_input_tokens: 2 }),
+        new RunFailure("verifier timed out", { usage, steps: 4, cached_input_tokens: 2, timed_out: true }),
+      ]) {
+        const out = await runVerifyStage(
+          reviewInput(repo),
+          [item],
+          new FakeRunner([error]),
+          "m",
+          {},
+          { captureDispositions: true },
+        );
+        expect(out.complete).toBe(false);
+        expect(out.findings).toEqual([item]);
+        expect(out.failures).toEqual([{ ids: [item.id], message: error.message }]);
+        expect(out.task_counts).toEqual({ planned: 1, completed: 1, successful: 0, failed: 1 });
+        expect(out.attempts).toBe(1);
+        expect(out.usage).toEqual(usage);
+        expect(out.steps).toBe(4);
+        expect(out.cached_input_tokens).toBe(2);
+        expect(out.usageComplete).toBe(false);
+        expect(out.dispositions?.[item.id]).toMatchObject({
+          source: "fail-open",
+          kind: "failure",
+          successful: false,
+          cache_eligible: false,
+        });
+      }
+      for (const text of ["[]", "not JSON", JSON.stringify([{ ...v(item), line: 0 }])]) {
+        const runner = new FakeRunner([text, text]);
+        const out = await runVerifyStage(
+          reviewInput(repo),
+          [item],
+          runner,
+          "m",
+          {},
+          { captureDispositions: true },
+        );
+        expect(out.complete).toBe(false);
+        expect(out.findings).toEqual([item]);
+        expect(out.failures).toHaveLength(1);
+        expect(out.task_counts).toEqual({ planned: 1, completed: 1, successful: 0, failed: 1 });
+        expect(out.attempts).toBe(2);
+        expect(out.tokens_est).toBe(4);
+        expect(out.steps).toBe(6);
+        expect(runner.calls).toHaveLength(2);
+        expect(out.dispositions?.[item.id]).toMatchObject({
+          source: "fail-open",
+          successful: false,
+          cache_eligible: false,
+        });
+      }
     } finally {
       await rm(repo, { recursive: true, force: true });
     }
@@ -1122,10 +1229,11 @@ describe("verify stage", () => {
     try {
       await mkdir(join(repo, "directory"));
       const item = finding({ file: "directory" });
+      const missing = finding({ file: "missing.ts" });
       const out = await runVerifyStage(
         reviewInput(repo),
-        [item],
-        new FakeRunner([verdicts([item], "real")]),
+        [item, missing],
+        new FakeRunner([verdicts([item, missing], "real")]),
         "m",
         {},
         { captureDispositions: true },
@@ -1138,6 +1246,8 @@ describe("verify stage", () => {
       });
       expect(out.task_counts).toEqual({ planned: 1, completed: 1, successful: 0, failed: 1 });
       expect(out.complete).toBe(false);
+      expect(out.failures).toEqual([{ ids: [item.id], message: "verifier source read failed: not a file" }]);
+      expect(out.dispositions?.[missing.id]).toMatchObject({ kind: "invalid", cache_eligible: false });
     } finally {
       await rm(repo, { recursive: true, force: true });
     }
