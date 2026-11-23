@@ -10,6 +10,7 @@ import { applyMiss, listMisses } from "../src/cli/missed-finding-records.ts";
 import { ConfigSchema } from "../src/config.ts";
 import { rerunManifestV3Digest } from "../src/input/chunk.ts";
 import { renderLearnings } from "../src/input/pack.ts";
+import { learningRecordHash } from "../src/memory/learnings.ts";
 import { JsonEventSink, toOutputStats } from "../src/output/protocol.ts";
 import { filterFindings } from "../src/stages/filter.ts";
 import { StateDb } from "../src/state/db.ts";
@@ -554,12 +555,44 @@ test("record-only and half-applied adoption", async () => {
       ...q.candidate,
       source: { pr: 0, thread: `miss:${q.digest}`, author: "local", origin: "cli" },
     });
+    await f.context.store.recordHits(["L-0001"]);
+    const before = await readFile(f.context.store.path);
     expect((await apply(f, q, q.digest)).learning_id).toBe("L-0001");
     expect(await f.context.store.list()).toHaveLength(1);
+    expect(await readFile(f.context.store.path)).toEqual(before);
   } finally {
     await f.cleanup();
   }
 });
+
+for (const binding of [{ rule_id: "guard-check" }, { rule_id: "guard-check", aliases: ["former-guard"] }]) {
+  test(`half-applied adoption rejects changed rule bindings ${JSON.stringify(binding)}`, async () => {
+    const f = await fixture();
+    try {
+      const p = await proposeMiss(f.input);
+      if (!p.candidate) throw new Error("missing fixture candidate");
+      const learning = await f.context.store.addLearning({
+        ...p.candidate,
+        source: { pr: 0, thread: `miss:${p.digest}`, author: "local", origin: "cli" },
+      });
+      expect(
+        await f.context.store.updateIfUnchanged(learning.id, learningRecordHash(learning), binding),
+      ).toBe(true);
+      const before = await readFile(f.context.store.path);
+      const stateBefore = await readFile(f.statePath);
+      const learningsBefore = await f.context.store.list();
+      await expect(apply(f, p, p.digest)).rejects.toThrow("half-applied learning conflict");
+      expect(await readFile(f.context.store.path)).toEqual(before);
+      expect(await f.context.store.list()).toEqual(learningsBefore);
+      expect(await readFile(f.statePath)).toEqual(stateBefore);
+      expect((await listMisses({ config: f.config, repo: f.dir, statePath: f.statePath })).records).toEqual(
+        [],
+      );
+    } finally {
+      await f.cleanup();
+    }
+  });
+}
 
 test("exact overlap assertions, tampering, stale identity and unsafe inputs", async () => {
   const f = await fixture();

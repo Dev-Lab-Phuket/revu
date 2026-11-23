@@ -118,6 +118,8 @@ export async function applyMiss(input: {
             priorLearning.kind !== "rule" ||
             priorLearning.scope !== "file" ||
             priorLearning.pattern !== proposal.candidate.pattern ||
+            priorLearning.rule_id !== undefined ||
+            (priorLearning.aliases?.length ?? 0) !== 0 ||
             priorLearning.statement !== proposal.candidate.statement ||
             priorLearning.source.pr !== (proposal.run.pr ?? 0) ||
             priorLearning.source.author !== "local" ||
