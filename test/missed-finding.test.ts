@@ -1,3 +1,4 @@
+import { Database } from "bun:sqlite";
 import { expect, test } from "bun:test";
 import { mkdir, mkdtemp, readFile, readdir, realpath, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -9,6 +10,7 @@ import { applyMiss, listMisses } from "../src/cli/missed-finding-records.ts";
 import { ConfigSchema } from "../src/config.ts";
 import { rerunManifestV3Digest } from "../src/input/chunk.ts";
 import { renderLearnings } from "../src/input/pack.ts";
+import { JsonEventSink, toOutputStats } from "../src/output/protocol.ts";
 import { filterFindings } from "../src/stages/filter.ts";
 import { StateDb } from "../src/state/db.ts";
 import type { Finding } from "../src/types.ts";
@@ -39,6 +41,26 @@ async function fixture(pr = false) {
   });
   const statePath = join(dir, "state.db");
   const db = await StateDb.open(statePath);
+  const complete = (id = "run", findings: Finding[] = [], status: "completed" | "partial" = "completed") => {
+    const raw = new Database(statePath);
+    raw
+      .query(
+        "DELETE FROM run_events WHERE run_id = ? AND json_extract(event_json, '$.type') IN ('run.completed', 'run.failed')",
+      )
+      .run(id);
+    raw.close();
+    db.finishRun(id, { status, findings_n: findings.length });
+    for (const finding of findings)
+      db.appendOutputEvent({ type: "finding.added", ts: new Date().toISOString(), run_id: id, finding });
+    db.appendOutputEvent({
+      type: "run.completed",
+      ts: new Date().toISOString(),
+      run_id: id,
+      stats: toOutputStats({ findings_n: findings.length }),
+      exit_code: 0,
+      ...(status === "partial" ? { status } : {}),
+    });
+  };
   const seed = (
     id = "run",
     mode: "branch" | "pr" | "scan" = pr ? "pr" : "branch",
@@ -94,7 +116,7 @@ async function fixture(pr = false) {
         review_runs: 0,
       },
     });
-    db.finishRun(id, { status: "completed", findings_n: 0 });
+    complete(id);
   };
   seed();
   const input = {
@@ -122,6 +144,7 @@ async function fixture(pr = false) {
     input,
     context,
     seed,
+    complete,
     cleanup: async () => {
       db.close();
       await rm(dir, { recursive: true, force: true });
@@ -132,6 +155,181 @@ async function apply(f: Awaited<ReturnType<typeof fixture>>, proposal: unknown, 
   return applyMiss({ config: f.config, repo: f.dir, state: f.db, statePath: f.statePath, proposal, confirm });
 }
 
+test("final finding inventories fail closed on lost events, identities and terminal mismatches", async () => {
+  for (const scenario of [
+    "missing-event",
+    "no-terminal",
+    "duplicate-id",
+    "duplicate-fingerprint",
+    "missing-id",
+    "missing-fingerprint",
+    "terminal-count",
+    "terminal-run",
+    "terminal-status",
+    "duplicate-terminal",
+    "after-terminal",
+    "failed",
+  ]) {
+    const f = await fixture(true);
+    try {
+      const finding: Finding = {
+        id: "one",
+        fingerprint: "a".repeat(40),
+        source: "correctness",
+        kind: "bug",
+        severity: "high",
+        file: "a.ts",
+        line: 1,
+        title: "existing",
+        body: "existing",
+        confidence: 1,
+        verdict: "real",
+      };
+      const second = { ...finding, id: "two", fingerprint: "b".repeat(40) };
+      f.complete("run", [finding, second]);
+      const raw = new Database(f.statePath);
+      try {
+        const change = (type: string, field: string, value: string | number) =>
+          raw
+            .query(
+              "UPDATE run_events SET event_json = json_set(event_json, ?, ?) WHERE run_id = 'run' AND json_extract(event_json, '$.type') = ?",
+            )
+            .run(field, value, type);
+        if (scenario === "missing-event")
+          raw
+            .query(
+              "DELETE FROM run_events WHERE run_id = 'run' AND json_extract(event_json, '$.finding.id') = 'two'",
+            )
+            .run();
+        if (scenario === "no-terminal")
+          raw
+            .query(
+              "DELETE FROM run_events WHERE run_id = 'run' AND json_extract(event_json, '$.type') = 'run.completed'",
+            )
+            .run();
+        if (scenario === "duplicate-id") change("finding.added", "$.finding.id", "same");
+        if (scenario === "duplicate-fingerprint")
+          change("finding.added", "$.finding.fingerprint", "c".repeat(40));
+        if (scenario === "missing-id" || scenario === "missing-fingerprint")
+          raw
+            .query(
+              "UPDATE run_events SET event_json = json_remove(event_json, ?) WHERE run_id = 'run' AND json_extract(event_json, '$.type') = 'finding.added'",
+            )
+            .run(scenario === "missing-id" ? "$.finding.id" : "$.finding.fingerprint");
+        if (scenario === "terminal-count") change("run.completed", "$.stats.findings_n", 1);
+        if (scenario === "terminal-run") change("run.completed", "$.run_id", "other");
+        if (scenario === "terminal-status") change("run.completed", "$.status", "partial");
+        if (scenario === "failed") f.db.finishRun("run", { status: "failed" });
+        if (scenario === "duplicate-terminal") {
+          const terminal = f.db.listOutputEvents("run").at(-1);
+          if (!terminal) throw new Error("missing terminal fixture");
+          f.db.appendOutputEvent(terminal.event);
+        }
+        if (scenario === "after-terminal")
+          f.db.appendOutputEvent({
+            type: "finding.added",
+            run_id: "run",
+            ts: new Date().toISOString(),
+            finding,
+          });
+      } finally {
+        raw.close();
+      }
+      await expect(proposeMiss({ ...f.input, distinct: ["one", "two"] })).rejects.toThrow();
+      expect(await f.context.store.list()).toEqual([]);
+    } finally {
+      await f.cleanup();
+    }
+  }
+});
+
+test("oversized sink omission cannot authorize an incomplete PR dry-run inventory", async () => {
+  const f = await fixture(true);
+  try {
+    const start = f.db.listOutputEvents("run")[0]?.event;
+    if (start?.type !== "run.started") throw new Error("missing start fixture");
+    const raw = new Database(f.statePath);
+    raw.query("DELETE FROM run_events WHERE run_id = 'run'").run();
+    raw.close();
+    const warnings: string[] = [];
+    const sink = new JsonEventSink({
+      runId: "run",
+      write: () => {},
+      warn: (text) => warnings.push(text),
+      persist: (event) => f.db.appendOutputEvent(event),
+    });
+    sink.emit(start);
+    // The PR dry-run producer finishes state before emitting its final findings and terminal.
+    f.db.finishRun("run", { status: "completed", findings_n: 1 });
+    sink.emit({
+      type: "finding.added",
+      finding: {
+        id: "oversized",
+        fingerprint: "a".repeat(40),
+        source: "correctness",
+        kind: "bug",
+        severity: "high",
+        file: "a.ts",
+        line: 1,
+        title: "existing",
+        body: "x".repeat(1024 * 1024),
+        confidence: 1,
+        verdict: "real",
+      },
+    });
+    sink.emit({ type: "run.completed", stats: toOutputStats({ findings_n: 1 }), exit_code: 0 });
+    expect(warnings.some((text) => text.includes("too large"))).toBe(true);
+    expect(f.db.listOutputEvents("run").map(({ event }) => event.type)).toEqual([
+      "run.started",
+      "run.completed",
+    ]);
+    await expect(proposeMiss(f.input)).rejects.toThrow("incomplete saved final finding inventory");
+  } finally {
+    await f.cleanup();
+  }
+});
+
+test("complete zero/positive local and PR dry-run inventories support partial status and revalidate apply", async () => {
+  for (const pr of [false, true]) {
+    const f = await fixture(pr);
+    try {
+      for (const status of ["completed", "partial"] as const) {
+        f.complete("run", [], status);
+        expect((await proposeMiss(f.input)).distinct_from).toEqual([]);
+        const finding: Finding = {
+          id: "near",
+          fingerprint: "a".repeat(40),
+          source: "correctness",
+          kind: "bug",
+          severity: "high",
+          file: "a.ts",
+          line: 1,
+          title: "existing",
+          body: "existing",
+          confidence: 1,
+          verdict: "real",
+        };
+        const id = status;
+        f.seed(id);
+        f.complete(id, [finding], status);
+        await expect(proposeMiss({ ...f.input, runId: id })).rejects.toThrow("--distinct");
+        const p = await proposeMiss({ ...f.input, runId: id, distinct: [finding.id] });
+        expect(p.run.status).toBe(status);
+        const raw = new Database(f.statePath);
+        raw
+          .query(
+            "DELETE FROM run_events WHERE run_id = ? AND json_extract(event_json, '$.type') = 'finding.added'",
+          )
+          .run(id);
+        raw.close();
+        await expect(apply(f, p, p.digest)).rejects.toThrow("incomplete saved final finding inventory");
+        expect(await f.context.store.list()).toEqual([]);
+      }
+    } finally {
+      await f.cleanup();
+    }
+  }
+});
 test("listing shares remote identity across real worktrees; apply remains checkout-bound", async () => {
   const f = await fixture(true);
   try {
@@ -242,6 +440,7 @@ test("complete events survive bounded instance stats and true-or-absent flags", 
           candidate_count: scenario === "candidate" && i === count - 1 ? 1 : 0,
         });
       }
+      f.complete(scenario);
       const diagnosis = (await proposeMiss({ ...f.input, runId: scenario })).diagnosis;
       if (scenario === "missing-event" || scenario === "missing-identity") {
         expect(diagnosis).toMatchObject({
@@ -378,7 +577,7 @@ test("exact overlap assertions, tampering, stale identity and unsafe inputs", as
       confidence: 1,
       verdict: "real",
     };
-    f.db.appendOutputEvent({ type: "finding.added", ts: new Date().toISOString(), run_id: "run", finding });
+    f.complete("run", [finding]);
     await expect(proposeMiss(f.input)).rejects.toThrow("--distinct");
     await expect(proposeMiss({ ...f.input, distinct: ["stale"] })).rejects.toThrow("--distinct");
     const input = { ...f.input, distinct: ["near"] };
@@ -885,7 +1084,7 @@ test("original posted coordinates overlap, event fingerprint dedup and location 
       current_path: "renamed.ts",
       current_line: 80,
     });
-    f.db.appendOutputEvent({ type: "finding.added", ts: new Date().toISOString(), run_id: "run", finding });
+    f.complete("run", [finding]);
     await expect(proposeMiss({ ...f.input, distinct: [fingerprint] })).rejects.toThrow("--distinct");
     const p = await proposeMiss({ ...f.input, distinct: [finding.id] });
     expect(p.distinct_from).toHaveLength(1);

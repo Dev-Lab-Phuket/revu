@@ -31,6 +31,17 @@ distinctness. Unrelated posted findings do not block proposals. Incremental or
 unknown-scope PR runs and running runs remain refused. Distinct IDs are sorted by
 UTF-8 bytes, independent of locale.
 
+The saved final finding inventory must be complete: exactly one matching terminal
+run.completed event, last in the saved stream, with the saved run ID, final status
+(completed or partial) and findings_n matching the finished state row and retained
+finding.added count. Every finding requires a valid unique ID and fingerprint and
+bounded location. Missing/dropped/oversized events, duplicate or partial identities,
+missing/mismatched terminals and failed/aborted runs are refused, even if the state
+row says completed. Partial runs qualify only with this complete final inventory.
+Apply repeats this boundary through missFacts. Counts and identities establish
+recorded inventory coverage, not defect equivalence or historical posted semantics;
+no new journal exists to recover lost events or prove more than the saved protocol.
+
 ## Identity and bounds
 
 Version 1 strict proposals bind canonical repository path/key, run ID, saved mode, PR,

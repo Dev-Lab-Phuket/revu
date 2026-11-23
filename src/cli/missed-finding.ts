@@ -236,13 +236,39 @@ export async function missFacts(
   // Incremental events omit already-posted findings; no immutable complete comparison is saved.
   if (run.mode === "pr" && start.scope !== "full")
     throw new Error("incomplete incremental PR comparison; use a saved full PR run");
-  // Saved events and current posted coordinates are separate evidence, not a historical snapshot.
+  // A finished DB row precedes event emission; it does not prove persistence completed.
+  const terminals = events.flatMap(({ event }) =>
+    event.type === "run.completed" || event.type === "run.failed" ? [event] : [],
+  );
+  const terminal = terminals[0];
   const emitted = events.flatMap(({ event }) => (event.type === "finding.added" ? [event.finding] : []));
+  if (
+    events.some(({ event }) => event.run_id !== runId) ||
+    events[0]?.event !== start ||
+    terminals.length !== 1 ||
+    !terminal ||
+    events.at(-1)?.event !== terminal ||
+    terminal.type !== "run.completed" ||
+    (terminal.status ?? "completed") !== run.status ||
+    !["completed", "partial"].includes(run.status) ||
+    !Number.isSafeInteger(run.findings_n) ||
+    run.findings_n < 0 ||
+    terminal.stats.findings_n !== run.findings_n ||
+    emitted.length !== run.findings_n
+  )
+    throw new Error("incomplete saved final finding inventory; matching terminal run/count required");
+  // Counts establish coverage only with complete, unique saved identities, not defect semantics.
+  const ids = new Set<string>();
   const byFingerprint = new Map<string, (typeof emitted)[number]>();
   for (const finding of emitted) {
-    if (!finding.fingerprint) continue;
-    if (byFingerprint.has(finding.fingerprint)) throw new Error("ambiguous saved finding fingerprints");
-    byFingerprint.set(finding.fingerprint, finding);
+    identity.parse(finding.id);
+    const fingerprint = identity.parse(finding.fingerprint);
+    locationSchema.parse({ file: finding.file, line: finding.line, end_line: finding.end_line });
+    if ((finding.end_line ?? finding.line) < finding.line) throw new Error("invalid saved finding range");
+    if (ids.has(finding.id) || byFingerprint.has(fingerprint))
+      throw new Error("ambiguous saved finding identities");
+    ids.add(finding.id);
+    byFingerprint.set(fingerprint, finding);
   }
   const overlaps: MissProposal["distinct_from"] = emitted.flatMap((f) =>
     f.file === location.file &&
