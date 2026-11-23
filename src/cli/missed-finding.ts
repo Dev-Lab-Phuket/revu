@@ -336,12 +336,33 @@ export async function missFacts(
     throw new Error("location is not in the recorded new-side diff");
   if (chunks.size) membership = "yes";
   else if (complete) membership = "no";
-  const matching = run.instances.filter((t) => t.chunk_id && chunks.has(t.chunk_id));
-  const failures = events.filter(
-    ({ event }) =>
-      event.type === "task.completed" && event.failed && matching.some((t) => t.task_id === event.task_id),
-  ).length;
-  const knownTasks = membership === "yes" && matching.length > 0;
+  // instance_stats_json is a bounded prefix, not a task inventory. Modern review
+  // completion events carry semantic identity and a complete progress sequence.
+  const tasks = events.flatMap(({ event }) =>
+    event.type === "task.completed" && event.reviewer !== "verifier" ? [event] : [],
+  );
+  const inventoryComplete =
+    complete &&
+    run.tasks_total > 0 &&
+    tasks.length === run.tasks_total &&
+    new Set(tasks.map((task) => task.task_id)).size === tasks.length &&
+    new Set(tasks.map((task) => task.completed)).size === tasks.length &&
+    tasks.every(
+      (task) =>
+        task.run_id === runId &&
+        typeof task.task_id === "string" &&
+        task.task_id.length > 0 &&
+        typeof task.chunk_id === "string" &&
+        task.chunk_id.length > 0 &&
+        ["ordinary", "body", "file-level"].includes(task.kind ?? "") &&
+        Number.isSafeInteger(task.completed) &&
+        task.total === run.tasks_total &&
+        task.completed >= 1 &&
+        task.completed <= run.tasks_total,
+    );
+  const matching = tasks.filter((task) => task.chunk_id && chunks.has(task.chunk_id));
+  const knownTasks = membership === "yes" && inventoryComplete && matching.length > 0;
+  const failures = matching.filter((task) => task.failed === true).length;
   let retainedCandidates: number | null = null;
   let outputMentions: boolean | null = null;
   try {
@@ -372,14 +393,10 @@ export async function missFacts(
     in_recorded_scope: membership,
     cost_complete: run.cost_complete === 1,
     matching_task_failures: knownTasks ? failures : null,
-    timed_out:
-      knownTasks && matching.every((t) => typeof t.timed_out === "boolean")
-        ? matching.filter((t) => t.timed_out).length
-        : null,
-    capped:
-      knownTasks && matching.every((t) => typeof t.finalized_after_cap === "boolean")
-        ? matching.filter((t) => t.finalized_after_cap).length
-        : null,
+    // Modern producers emit true-or-absent flags; absence means false only
+    // after the identity-bearing task inventory has been proven complete.
+    timed_out: knownTasks ? matching.filter((t) => t.timed_out === true).length : null,
+    capped: knownTasks ? matching.filter((t) => t.finalized_after_cap === true).length : null,
     skipped: null,
     retained_candidates: retainedCandidates,
     output_mentions_path: outputMentions,

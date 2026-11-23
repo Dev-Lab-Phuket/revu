@@ -132,6 +132,152 @@ async function apply(f: Awaited<ReturnType<typeof fixture>>, proposal: unknown, 
   return applyMiss({ config: f.config, repo: f.dir, state: f.db, statePath: f.statePath, proposal, confirm });
 }
 
+test("listing shares remote identity across real worktrees; apply remains checkout-bound", async () => {
+  const f = await fixture(true);
+  try {
+    const other = join(f.dir, "other-checkout");
+    const child = Bun.spawnSync(["git", "worktree", "add", "--detach", other, f.input.commit], {
+      cwd: f.dir,
+    });
+    expect(child.exitCode).toBe(0);
+    expect(await safeRepoKey(other)).toBe(f.key);
+    expect((await listMisses({ config: f.config, repo: other, statePath: f.statePath })).records).toEqual([]);
+    const p = await proposeMiss(f.input);
+    const first = await apply(f, p, p.digest);
+    const q = await proposeMiss({ ...f.input, repo: other });
+    await expect(
+      applyMiss({
+        config: f.config,
+        repo: other,
+        state: f.db,
+        statePath: f.statePath,
+        proposal: p,
+        confirm: p.digest,
+      }),
+    ).rejects.toThrow("repository mismatch");
+    await applyMiss({
+      config: f.config,
+      repo: other,
+      state: f.db,
+      statePath: f.statePath,
+      proposal: q,
+      confirm: q.digest,
+    });
+    for (const repo of [f.dir, other]) {
+      expect(
+        (await listMisses({ config: f.config, repo, statePath: f.statePath })).records
+          .map((r) => r.proposal.repo)
+          .sort(),
+      ).toEqual([f.dir, other].sort());
+    }
+    const record = JSON.parse(await readFile(first.record, "utf8"));
+    const { digest: _digest, ...content } = p;
+    const wrong = { ...content, repoKey: "wrong/repo" };
+    const digest = missDigest(wrong);
+    await rm(first.record);
+    const wrongPath = join(dirname(first.record), `${digest}.json`);
+    await writeFile(wrongPath, JSON.stringify({ ...record, proposal: { ...wrong, digest } }));
+    await expect(listMisses({ config: f.config, repo: other, statePath: f.statePath })).rejects.toThrow(
+      "binding mismatch",
+    );
+    await writeFile(wrongPath, "{}");
+    await expect(listMisses({ config: f.config, repo: other, statePath: f.statePath })).rejects.toThrow();
+  } finally {
+    await f.cleanup();
+  }
+});
+
+test("complete events survive bounded instance stats and true-or-absent flags", async () => {
+  const f = await fixture();
+  try {
+    for (const scenario of [
+      "known",
+      "normal",
+      "failure",
+      "candidate",
+      "missing-event",
+      "missing-identity",
+      "missing-output",
+      "capped-outputs",
+    ]) {
+      const count =
+        scenario === "known" || scenario === "normal" ? 2 : scenario === "capped-outputs" ? 1001 : 800;
+      f.seed(scenario, "branch", f.input.commit, true);
+      const instances = Array.from({ length: count }, (_, i) => ({
+        reviewer: "correctness" as const,
+        chunk: 0,
+        sample: i + 1,
+        tokens_est: 0,
+        kind: "ordinary" as const,
+        chunk_id: "chunk",
+        task_id: `${scenario}-${i}`,
+        model: "m".repeat(200),
+        ...(scenario !== "normal" && i === count - 1 ? { timed_out: true, finalized_after_cap: true } : {}),
+      }));
+      f.db.finishRun(scenario, { status: "completed", findings_n: 0, tasks_total: count, instances });
+      if (count > 2) expect(f.db.getRun(scenario)?.instances.length).toBeLessThan(count);
+      for (const [i, task] of instances.entries()) {
+        if (scenario === "missing-event" && i === count - 1) continue;
+        f.db.appendOutputEvent({
+          type: "task.completed",
+          ts: new Date().toISOString(),
+          run_id: scenario,
+          reviewer: task.reviewer,
+          chunk: 0,
+          sample: task.sample,
+          kind: task.kind,
+          chunk_id: task.chunk_id,
+          ...(scenario === "missing-identity" && i === count - 1 ? {} : { task_id: task.task_id }),
+          duration_ms: 0,
+          findings_n: 0,
+          completed: i + 1,
+          total: count,
+          remaining_est_ms: 0,
+          ...(scenario !== "normal" && i === count - 1 ? { timed_out: true, finalized_after_cap: true } : {}),
+          ...(scenario === "failure" && i === count - 1 ? { failed: true } : {}),
+        });
+        if (scenario === "missing-output" && i === count - 1) continue;
+        f.db.putReviewerOutput(scenario, task.task_id, {
+          text: "[]",
+          candidate_count: scenario === "candidate" && i === count - 1 ? 1 : 0,
+        });
+      }
+      const diagnosis = (await proposeMiss({ ...f.input, runId: scenario })).diagnosis;
+      if (scenario === "missing-event" || scenario === "missing-identity") {
+        expect(diagnosis).toMatchObject({
+          indicator: "unknown",
+          matching_task_failures: null,
+          timed_out: null,
+          capped: null,
+          retained_candidates: null,
+          output_mentions_path: null,
+        });
+      } else {
+        expect(diagnosis).toMatchObject({
+          matching_task_failures: scenario === "failure" ? 1 : 0,
+          timed_out: scenario === "normal" ? 0 : 1,
+          capped: scenario === "normal" ? 0 : 1,
+          retained_candidates: ["missing-output", "capped-outputs"].includes(scenario)
+            ? null
+            : scenario === "candidate"
+              ? 1
+              : 0,
+          output_mentions_path: ["missing-output", "capped-outputs"].includes(scenario) ? null : false,
+        });
+        expect(diagnosis.indicator).toBe(
+          scenario === "failure"
+            ? "task-failure"
+            : ["candidate", "missing-output", "capped-outputs"].includes(scenario)
+              ? "unknown"
+              : "no-recorded-candidate",
+        );
+      }
+    }
+  } finally {
+    await f.cleanup();
+  }
+});
+
 test("deterministic no-write proposal; positive guidance; replay never resurrects", async () => {
   const f = await fixture(true);
   try {

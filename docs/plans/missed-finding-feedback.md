@@ -60,6 +60,9 @@ pages; incomplete identity evidence fails closed. Listing accepts at most 1,000
 strict digest-named records and enumerates at most 2,000 total entries. Only regular
 files with the exact atomicWriteText temporary-name shape are skipped; unknown
 entries, symlinks and corrupt records are refused.
+Listing selects the repository key, including validated records from other canonical
+checkout paths with that key (clones/worktrees). Apply still requires the exact
+canonical checkout path bound into the proposal.
 
 ## Diagnosis limits
 
@@ -71,6 +74,12 @@ Retained candidate counts and literal path mentions are observations only when
 all matching tasks have bounded retained outputs; missing or truncated coverage
 remains unknown. Neither counts nor mentions establish defect equivalence or cause.
 The original diagnosis stays in the record if retention later expires artifacts.
+Task aggregates require a complete identity-bearing review completion-event inventory,
+with unique task IDs and progress positions covering the saved tasks_total. Bounded
+instance statistics alone never prove completeness. Legacy/missing identities,
+inconsistent totals or expired/capped event coverage leave task aggregates and output
+coverage unknown. In a complete modern inventory, omitted timeout/cap flags mean false
+(the producer emits true-or-absent); missing task metadata does not mean false.
 
 ## Apply and persistence
 

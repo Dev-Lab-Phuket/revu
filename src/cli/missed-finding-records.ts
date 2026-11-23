@@ -194,7 +194,6 @@ export async function listMisses(input: { config: Config; repo: string; statePat
       if (
         !record ||
         `${record.proposal.digest}.json` !== entry.name ||
-        record.proposal.repo !== context.repoPath ||
         record.proposal.repoKey !== context.repoKey
       )
         throw new Error("miss record binding mismatch");
