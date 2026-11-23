@@ -1,0 +1,764 @@
+import { expect, test } from "bun:test";
+import { mkdir, mkdtemp, readFile, readdir, realpath, rm, symlink, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
+import { resolveLearningContext } from "../src/cli/learning-context.ts";
+import { safeRepoKey } from "../src/cli/local.ts";
+import { missDigest, parseMissProposal, proposeMiss, readMissProposal } from "../src/cli/missed-finding.ts";
+import { applyMiss, listMisses } from "../src/cli/missed-finding-records.ts";
+import { ConfigSchema } from "../src/config.ts";
+import { rerunManifestV3Digest } from "../src/input/chunk.ts";
+import { renderLearnings } from "../src/input/pack.ts";
+import { filterFindings } from "../src/stages/filter.ts";
+import { StateDb } from "../src/state/db.ts";
+import type { Finding } from "../src/types.ts";
+
+async function fixture(pr = false) {
+  const dir = await realpath(await mkdtemp(join(tmpdir(), "revu-miss-")));
+  const git = (...args: string[]) => {
+    const p = Bun.spawnSync(["git", ...args], { cwd: dir });
+    if (p.exitCode) throw new Error(p.stderr.toString());
+    return p.stdout.toString().trim();
+  };
+  git("init");
+  git("config", "user.name", "Fixture");
+  git("config", "user.email", "fixture@example.invalid");
+  await writeFile(join(dir, "a.ts"), "export const a = 1;\nexport const b = 2;\n");
+  await mkdir(join(dir, "src/x"), { recursive: true });
+  await writeFile(join(dir, "src/x/a.ts"), "export const nested = 1;\n");
+  git("add", "src/x/a.ts");
+  git("add", "a.ts");
+  git("commit", "-m", "fixture");
+  if (pr) git("remote", "add", "origin", "https://github.com/example/repo.git");
+  const commit = git("rev-parse", "HEAD");
+  const key = await safeRepoKey(dir);
+  const config = ConfigSchema.parse({
+    repos: [{ path: dir, learnings: "repo" }],
+    memory: { provider: "hindsight" },
+    hindsight: { enabled: true },
+  });
+  const statePath = join(dir, "state.db");
+  const db = await StateDb.open(statePath);
+  const seed = (
+    id = "run",
+    mode: "branch" | "pr" | "scan" = pr ? "pr" : "branch",
+    head = commit,
+    recorded = false,
+  ) => {
+    db.startRun({ id, repo: key, mode, ...(mode === "pr" ? { pr: 5 } : {}) });
+    db.appendOutputEvent({
+      type: "run.started",
+      ts: new Date().toISOString(),
+      run_id: id,
+      mode,
+      repo: key,
+      head_sha: head,
+      profile: "standard",
+      scope: "full",
+      ...(recorded
+        ? {
+            rerun: {
+              chunks: [
+                {
+                  version: 2 as const,
+                  source: {
+                    repo: key,
+                    mode,
+                    head_sha: head,
+                    base_sha: head,
+                    changed_files: ["a.ts"],
+                    hunks: [
+                      {
+                        file: "a.ts",
+                        text: "@@ -0,0 +1 @@\n+export const a = 1;",
+                        new_start: 1,
+                        new_lines: 1,
+                        added_lines: [1],
+                      },
+                    ],
+                    snapshot: "fixture",
+                    digest: "fixture",
+                  },
+                  chunk: { id: "chunk", index: 0, total: 1, files: ["a.ts"], other_files: [] },
+                  rerun: { profile: "deep" as const, post: false as const },
+                },
+              ],
+            },
+          }
+        : {}),
+      reason: "fixture",
+      plan: {
+        chunks: 0,
+        reviewers: [],
+        samples: { correctness: 0, guidelines: 0, security: 0 },
+        review_runs: 0,
+      },
+    });
+    db.finishRun(id, { status: "completed", findings_n: 0 });
+  };
+  seed();
+  const input = {
+    config,
+    repo: dir,
+    runId: "run",
+    file: "a.ts",
+    line: 1,
+    commit,
+    source: "human",
+    externalRef: "https://never-fetch.invalid/comment",
+    title: "Missed guard",
+    reason: "Operator verified the missing guard",
+    evidence: "a.ts:1 and offline test",
+    statement: "Check the guard before accessing this value",
+    state: db,
+  };
+  const context = await resolveLearningContext({ config, cwd: dir });
+  return {
+    dir,
+    db,
+    key,
+    config,
+    statePath,
+    input,
+    context,
+    seed,
+    cleanup: async () => {
+      db.close();
+      await rm(dir, { recursive: true, force: true });
+    },
+  };
+}
+async function apply(f: Awaited<ReturnType<typeof fixture>>, proposal: unknown, confirm: string) {
+  return applyMiss({ config: f.config, repo: f.dir, state: f.db, statePath: f.statePath, proposal, confirm });
+}
+
+test("deterministic no-write proposal; positive guidance; replay never resurrects", async () => {
+  const f = await fixture(true);
+  try {
+    const before = await readFile(f.statePath);
+    const entries = await readdir(f.dir);
+    const p = await proposeMiss(f.input);
+    expect(await proposeMiss(f.input)).toEqual(p);
+    expect(await readFile(f.statePath)).toEqual(before);
+    expect(await readdir(f.dir)).toEqual(entries);
+    expect(p.diagnosis.in_recorded_scope).toBe("unknown");
+    expect(p.diagnosis.retained_candidates).toBeNull();
+    expect(p.run.pr).toBe(5);
+    expect(p.repoKey).toBe("example/repo");
+    const r = await apply(f, p, p.digest);
+    expect(r).toMatchObject({ status: "committed", replay: false, learning_id: "L-0001", exitCode: 0 });
+    const learnings = await f.context.store.matchMany(["a.ts"]);
+    expect(learnings).toHaveLength(1);
+    expect(learnings[0]).toMatchObject({
+      kind: "rule",
+      scope: "file",
+      pattern: "a.ts",
+      source: { pr: 5, thread: `miss:${p.digest}`, author: "local", origin: "cli" },
+    });
+    expect(await f.context.store.matchMany(["other.ts"])).toEqual([]);
+    expect(renderLearnings(learnings)).toContain(f.input.statement);
+    const filtered = await filterFindings({
+      repoKey: f.key,
+      cwd: f.dir,
+      posted: new Set(),
+      learnings,
+      inDiff: () => true,
+      findings: [
+        {
+          id: "new",
+          source: "correctness",
+          kind: "bug",
+          severity: "high",
+          file: "a.ts",
+          line: 1,
+          title: "real",
+          body: "real",
+          confidence: 1,
+          verdict: "real",
+        },
+      ],
+    });
+    expect(filtered.suppressed).toEqual([]);
+    expect(filtered.suppressedByOutcome).toEqual([]);
+    expect(filtered.findings).toHaveLength(1);
+    expect(f.db.rejectedFingerprints(f.key).size).toBe(0);
+    expect(f.db.listTuiFindings("run")).toEqual([]);
+    expect(await readFile(f.statePath)).toEqual(before);
+    expect((await apply(f, p, p.digest)).replay).toBe(true);
+    await f.context.store.remove("L-0001");
+    expect((await apply(f, p, p.digest)).replay).toBe(true);
+    expect(await f.context.store.list()).toEqual([]);
+    const listed = await listMisses({ config: f.config, repo: f.dir, statePath: f.statePath });
+    expect(listed.records[0]?.proposal.external).toEqual(p.external);
+  } finally {
+    await f.cleanup();
+  }
+});
+
+test("record-only and half-applied adoption", async () => {
+  const f = await fixture();
+  try {
+    const { statement: _statement, ...input } = f.input;
+    const p = await proposeMiss(input);
+    expect(p.candidate).toBeUndefined();
+    expect((await apply(f, p, p.digest)).learning_id).toBeNull();
+    expect(await f.context.store.list()).toEqual([]);
+    const q = await proposeMiss(f.input);
+    if (!q.candidate) throw new Error("missing fixture candidate");
+    await f.context.store.addLearning({
+      ...q.candidate,
+      source: { pr: 0, thread: `miss:${q.digest}`, author: "local", origin: "cli" },
+    });
+    expect((await apply(f, q, q.digest)).learning_id).toBe("L-0001");
+    expect(await f.context.store.list()).toHaveLength(1);
+  } finally {
+    await f.cleanup();
+  }
+});
+
+test("exact overlap assertions, tampering, stale identity and unsafe inputs", async () => {
+  const f = await fixture();
+  try {
+    const finding: Finding = {
+      id: "near",
+      fingerprint: "a".repeat(40),
+      source: "correctness",
+      kind: "bug",
+      severity: "high",
+      file: "a.ts",
+      line: 2,
+      title: "existing",
+      body: "existing",
+      confidence: 1,
+      verdict: "real",
+    };
+    f.db.appendOutputEvent({ type: "finding.added", ts: new Date().toISOString(), run_id: "run", finding });
+    await expect(proposeMiss(f.input)).rejects.toThrow("--distinct");
+    await expect(proposeMiss({ ...f.input, distinct: ["stale"] })).rejects.toThrow("--distinct");
+    const input = { ...f.input, distinct: ["near"] };
+    const p = await proposeMiss(input);
+    expect(p.distinct_from).toEqual([
+      {
+        id: "near",
+        fingerprint: finding.fingerprint ?? null,
+        emitted: { file: "a.ts", line: 2 },
+        posted: null,
+      },
+    ]);
+    await expect(apply(f, p, "no")).rejects.toThrow("--confirm");
+    expect(() => parseMissProposal({ ...p, reason: "tampered" })).toThrow("digest");
+    for (const changes of [
+      { file: "../a.ts" },
+      { file: "a*.ts" },
+      { file: "--help" },
+      { line: 0 },
+      { line: 99 },
+      { endLine: 0 },
+      { commit: "HEAD" },
+      { commit: "b".repeat(40) },
+      { runId: "absent" },
+      { title: "\0bad" },
+      { evidence: "x".repeat(8001) },
+    ]) {
+      await expect(proposeMiss({ ...input, ...changes })).rejects.toThrow();
+    }
+    f.seed("mutable", "scan");
+    await expect(proposeMiss({ ...input, runId: "mutable" })).rejects.toThrow("immutable");
+    const { digest: _digest, ...content } = p;
+    const forged = { ...content, snapshot: { ...p.snapshot, blob_oid: "c".repeat(40) } };
+    await expect(apply(f, { ...forged, digest: missDigest(forged) }, missDigest(forged))).rejects.toThrow(
+      "identity changed",
+    );
+    const file = join(f.dir, "proposal.json");
+    await writeFile(file, JSON.stringify(p));
+    expect(await readMissProposal(file)).toEqual(p);
+    await symlink(file, join(f.dir, "link.json"));
+    await expect(readMissProposal(join(f.dir, "link.json"))).rejects.toThrow();
+    await writeFile(file, "x".repeat(65537));
+    await expect(readMissProposal(file)).rejects.toThrow("bounded");
+  } finally {
+    await f.cleanup();
+  }
+});
+
+test("miss CLI JSON errors are single envelopes without provider construction", async () => {
+  for (const command of ["propose-miss", "apply-miss", "list-misses"]) {
+    const child = Bun.spawnSync([process.execPath, "src/cli/index.ts", "learnings", command, "--json"], {
+      cwd: process.cwd(),
+      env: process.env,
+    });
+    expect(child.exitCode).not.toBe(0);
+    const envelope = JSON.parse(child.stdout.toString());
+    expect(envelope.version).toBe(1);
+    expect(envelope.status).toBe("failed");
+    expect(child.stderr.toString()).toBe("");
+  }
+});
+
+test("recorded new-side membership refuses old-side or unrelated locations", async () => {
+  const f = await fixture();
+  try {
+    f.seed("scoped", "branch", f.input.commit, true);
+    const input = { ...f.input, runId: "scoped" };
+    expect((await proposeMiss(input)).diagnosis.in_recorded_scope).toBe("yes");
+    await expect(proposeMiss({ ...input, line: 2 })).rejects.toThrow("new-side diff");
+    await expect(proposeMiss({ ...input, line: 1, endLine: 2 })).rejects.toThrow("new-side diff");
+    const original = f.db.listOutputEvents.bind(f.db);
+    f.db.listOutputEvents = (id, options) =>
+      original(id, options).map((row) => ({
+        ...row,
+        event:
+          row.event.type === "run.started" && row.event.rerun
+            ? {
+                ...row.event,
+                rerun: {
+                  chunks: row.event.rerun.chunks.map((ref) =>
+                    "version" in ref && ref.version === 2
+                      ? {
+                          ...ref,
+                          source: {
+                            ...ref.source,
+                            hunks: [
+                              {
+                                file: "a.ts",
+                                text: "@@ -1 +1,0 @@\n-export const a = 1;",
+                                new_start: 1,
+                                new_lines: 0,
+                                added_lines: [],
+                              },
+                            ],
+                          },
+                        }
+                      : ref,
+                  ),
+                },
+              }
+            : row.event,
+      }));
+    await expect(proposeMiss(input)).rejects.toThrow("new-side diff");
+    f.db.listOutputEvents = original;
+  } finally {
+    await f.cleanup();
+  }
+});
+
+test("record listing rejects corruption and symlink records", async () => {
+  const f = await fixture();
+  try {
+    const p = await proposeMiss(f.input);
+    const r = await apply(f, p, p.digest);
+    await writeFile(r.record, "{}");
+    await expect(listMisses({ config: f.config, repo: f.dir, statePath: f.statePath })).rejects.toThrow();
+    await rm(r.record);
+    const target = join(f.dir, "external.json");
+    await writeFile(target, "{}");
+    await symlink(target, r.record);
+    await expect(apply(f, p, p.digest)).rejects.toThrow();
+    await expect(listMisses({ config: f.config, repo: f.dir, statePath: f.statePath })).rejects.toThrow();
+  } finally {
+    await f.cleanup();
+  }
+});
+
+test("multibyte near-limit proposals fit pretty files and records before mutation", async () => {
+  const f = await fixture();
+  try {
+    const base = await proposeMiss(f.input);
+    const make = (n: number) => {
+      const { digest: _, ...content } = base;
+      const value = {
+        ...content,
+        evidence: "界".repeat(8000),
+        reason: "界".repeat(2000),
+        external: { ...content.external, ref: "界".repeat(2000) },
+        distinct_from: Array.from({ length: n }, (_, i) => ({
+          id: `id-${i}-${"界".repeat(40)}`,
+          fingerprint: null,
+          emitted: null,
+          posted: null,
+        })),
+      };
+      return { ...value, digest: missDigest(value) };
+    };
+    let n = 0;
+    while (true) {
+      try {
+        parseMissProposal(make(n + 1));
+        n++;
+      } catch {
+        break;
+      }
+    }
+    const largest = parseMissProposal(make(n));
+    expect(Buffer.byteLength(`${JSON.stringify(largest, null, 2)}\n`)).toBeGreaterThan(64000);
+    expect(() => parseMissProposal(make(n + 1))).toThrow("too large");
+    const nearFile = join(f.dir, "near-limit.json");
+    await writeFile(nearFile, `${JSON.stringify(largest, null, 2)}\n`);
+    expect(await readMissProposal(nearFile)).toEqual(largest);
+    // Use large authentic snapshot evidence for apply, not invented distinctness identities.
+    const source = "界".repeat(12000);
+    await writeFile(join(f.dir, "a.ts"), source);
+    const git = (...args: string[]) => {
+      const p = Bun.spawnSync(["git", ...args], { cwd: f.dir });
+      expect(p.exitCode).toBe(0);
+      return p.stdout.toString().trim();
+    };
+    git("add", "a.ts");
+    git("commit", "-m", "large");
+    const commit = git("rev-parse", "HEAD");
+    f.seed("large", "branch", commit);
+    const p = await proposeMiss({
+      ...f.input,
+      runId: "large",
+      commit,
+      evidence: "界".repeat(7000),
+      reason: "界".repeat(1000),
+    });
+    expect(Buffer.byteLength(JSON.stringify(p))).toBeGreaterThan(60000);
+    const file = join(f.dir, "large.json");
+    await writeFile(file, `${JSON.stringify(p, null, 2)}\n`);
+    const read = await readMissProposal(file);
+    expect((await apply(f, read, read.digest)).learning_id).toBe("L-0001");
+    expect(
+      (await listMisses({ config: f.config, repo: f.dir, statePath: f.statePath })).records,
+    ).toHaveLength(1);
+    const { digest: _, ...content } = p;
+    const oversized = {
+      ...content,
+      evidence: "界".repeat(8000),
+      reason: "界".repeat(2000),
+      external: { ...p.external, ref: "界".repeat(2000) },
+    };
+    const bad = { ...oversized, digest: missDigest(oversized) };
+    const before = await readFile(f.context.store.path);
+    await expect(apply(f, bad, bad.digest)).rejects.toThrow("too large");
+    await writeFile(file, `${JSON.stringify(bad, null, 2)}\n`);
+    await expect(readMissProposal(file)).rejects.toThrow();
+    expect(await readFile(f.context.store.path)).toEqual(before);
+  } finally {
+    await f.cleanup();
+  }
+});
+
+test("default state path accepts symlink parent and learning parent; owned dirs refuse links", async () => {
+  const f = await fixture();
+  const old = process.env.REVU_STATE_PATH;
+  try {
+    await symlink(f.dir, join(f.dir, "state-parent"));
+    process.env.REVU_STATE_PATH = join(f.dir, "state-parent", "state.db");
+    await mkdir(join(f.dir, "learning-target"));
+    await symlink(join(f.dir, "learning-target"), join(f.dir, ".revu"));
+    const p = await proposeMiss(f.input);
+    const r = await applyMiss({ config: f.config, repo: f.dir, proposal: p, confirm: p.digest });
+    expect(r.status).toBe("committed");
+    expect((await listMisses({ config: f.config, repo: f.dir })).records).toHaveLength(1);
+    const keyDir = dirname(r.record);
+    await rm(keyDir, { recursive: true });
+    await symlink(join(f.dir, "learning-target"), keyDir);
+    await expect(apply(f, p, p.digest)).rejects.toThrow("symlinks");
+    await expect(listMisses({ config: f.config, repo: f.dir, statePath: f.statePath })).rejects.toThrow(
+      "symlinks",
+    );
+    await rm(keyDir);
+    await rm(dirname(keyDir), { recursive: true });
+    await symlink(join(f.dir, "learning-target"), dirname(keyDir));
+    await expect(apply(f, p, p.digest)).rejects.toThrow("symlinks");
+  } finally {
+    if (old === undefined) delete process.env.REVU_STATE_PATH;
+    else process.env.REVU_STATE_PATH = old;
+    await f.cleanup();
+  }
+});
+
+test("nested immutable snapshots, absent-file scope and missing retained inputs", async () => {
+  const f = await fixture();
+  try {
+    f.seed("scoped", "branch", f.input.commit, true);
+    const p = await proposeMiss({ ...f.input, runId: "scoped", file: "src/x/a.ts" });
+    expect(p.snapshot.excerpt).toContain("nested = 1");
+    expect(p.diagnosis.indicator).toBe("out-of-scope");
+    expect(p.diagnosis.limitations).toContain("original unfiltered diff");
+    await writeFile(join(f.dir, "src/x/a.ts"), "checkout differs\n");
+    expect((await proposeMiss({ ...f.input, file: "src/x/a.ts" })).snapshot.excerpt).toContain("nested = 1");
+    const q = await proposeMiss(f.input);
+    expect(q.diagnosis.in_recorded_scope).toBe("unknown");
+    expect(q.diagnosis.retained_candidates).toBeNull();
+    expect(q.diagnosis.output_mentions_path).toBeNull();
+    const original = f.db.listOutputEvents.bind(f.db);
+    const inputRef = "a".repeat(64);
+    f.db.listOutputEvents = (id, options) =>
+      original(id, options).map((row) => ({
+        ...row,
+        event:
+          row.event.type === "run.started"
+            ? {
+                ...row.event,
+                rerun: {
+                  chunks: [
+                    {
+                      version: 3 as const,
+                      input_ref: inputRef,
+                      chunk_id: "expired",
+                      digest: rerunManifestV3Digest(inputRef, "expired"),
+                    },
+                  ],
+                },
+              }
+            : row.event,
+      }));
+    const expired = await proposeMiss(f.input);
+    expect(expired.diagnosis.in_recorded_scope).toBe("unknown");
+    expect(expired.diagnosis.retained_candidates).toBeNull();
+    expect(expired.diagnosis.matching_task_failures).toBeNull();
+    f.db.listOutputEvents = original;
+  } finally {
+    await f.cleanup();
+  }
+});
+
+test("running runs and incomplete incremental PR comparisons refuse", async () => {
+  const f = await fixture(true);
+  try {
+    f.db.startRun({ id: "running", repo: f.key, mode: "pr", pr: 5 });
+    await expect(proposeMiss({ ...f.input, runId: "running" })).rejects.toThrow("running");
+    const original = f.db.listOutputEvents.bind(f.db);
+    f.db.listOutputEvents = (id, options) =>
+      original(id, options).map((row) => ({
+        ...row,
+        event: row.event.type === "run.started" ? { ...row.event, scope: "incremental" as const } : row.event,
+      }));
+    await expect(proposeMiss(f.input)).rejects.toThrow("incomplete incremental PR comparison");
+    f.db.listOutputEvents = original;
+  } finally {
+    await f.cleanup();
+  }
+});
+
+test("listing ignores only atomic temp regular files and bounds total enumeration", async () => {
+  const f = await fixture();
+  try {
+    const p = await proposeMiss(f.input);
+    const r = await apply(f, p, p.digest);
+    const dir = dirname(r.record);
+    const temp = (i: number) =>
+      join(dir, `.${p.digest}.json.123.${i}.12345678-1234-1234-1234-123456789abc.tmp`);
+    await writeFile(temp(0), "partial");
+    expect(
+      (await listMisses({ config: f.config, repo: f.dir, statePath: f.statePath })).records,
+    ).toHaveLength(1);
+    const unknown = join(dir, ".unknown.tmp");
+    await writeFile(unknown, "partial");
+    await expect(listMisses({ config: f.config, repo: f.dir, statePath: f.statePath })).rejects.toThrow(
+      "unexpected",
+    );
+    await rm(unknown);
+    await rm(temp(0));
+    await symlink(r.record, temp(0));
+    await expect(listMisses({ config: f.config, repo: f.dir, statePath: f.statePath })).rejects.toThrow(
+      "unexpected",
+    );
+    await rm(temp(0));
+    for (let i = 0; i < 2000; i++) await writeFile(temp(i), "partial");
+    await expect(listMisses({ config: f.config, repo: f.dir, statePath: f.statePath })).rejects.toThrow(
+      "2000 total",
+    );
+  } finally {
+    await f.cleanup();
+  }
+});
+
+test("actual apply/list CLI emits successful single JSON envelopes", async () => {
+  const f = await fixture(true);
+  try {
+    const p = await proposeMiss(f.input);
+    const file = join(f.dir, "proposal.json");
+    const config = join(f.dir, "config.toml");
+    await writeFile(file, `${JSON.stringify(p, null, 2)}\n`);
+    await writeFile(config, `[[repos]]\npath = ${JSON.stringify(f.dir)}\nlearnings = "repo"\n`);
+    for (const args of [["apply-miss", file, "--confirm", p.digest], ["list-misses"]]) {
+      const child = Bun.spawnSync(
+        [
+          process.execPath,
+          "src/cli/index.ts",
+          "--config",
+          config,
+          "learnings",
+          ...args,
+          "--repo",
+          f.dir,
+          "--json",
+        ],
+        {
+          cwd: process.cwd(),
+          env: { ...process.env, REVU_STATE_PATH: f.statePath },
+        },
+      );
+      expect(child.exitCode).toBe(0);
+      expect(child.stderr.toString()).toBe("");
+      const result = JSON.parse(child.stdout.toString());
+      expect(result.status).toBe(args[0] === "apply-miss" ? "committed" : "listed");
+      expect(result.exitCode).toBe(0);
+    }
+  } finally {
+    await f.cleanup();
+  }
+});
+
+test("fresh missing state parent lists empty without creating directories; apply still refuses", async () => {
+  const f = await fixture();
+  try {
+    const statePath = join(f.dir, "no-state", "nested", "state.db");
+    expect(await listMisses({ config: f.config, repo: f.dir, statePath })).toEqual({
+      version: 1,
+      status: "listed",
+      records: [],
+      exitCode: 0,
+    });
+    const p = await proposeMiss(f.input);
+    await expect(
+      applyMiss({ config: f.config, repo: f.dir, state: f.db, statePath, proposal: p, confirm: p.digest }),
+    ).rejects.toThrow("ENOENT");
+    await expect(readdir(join(f.dir, "no-state"))).rejects.toThrow("ENOENT");
+  } finally {
+    await f.cleanup();
+  }
+});
+
+for (const outcome of ["open", "accepted", "rejected", "fixed"] as const) {
+  test(`posted ${outcome} overlaps require exact assertions and outcome drift refuses apply`, async () => {
+    const f = await fixture(true);
+    try {
+      const fingerprint = "c".repeat(40);
+      const finding: Finding & { fingerprint: string } = {
+        id: "prior",
+        fingerprint,
+        source: "correctness",
+        kind: "bug",
+        severity: "high",
+        file: "other.ts",
+        line: 40,
+        title: "prior",
+        body: "prior",
+        confidence: 1,
+        verdict: "real",
+      };
+      f.seed("prior", "pr");
+      f.db.recordSuccessfulPost({
+        repo: f.key,
+        pr: 5,
+        head_sha: f.input.commit,
+        summary_comment_id: "summary",
+        run_id: "prior",
+        findings: [{ finding, comment_id: "comment", thread_id: "thread" }],
+      });
+      f.db.updateFindingOutcome({ repo: f.key, pr: 5, fingerprint, outcome });
+      // An unrelated prior open finding must not block a full saved run.
+      expect((await proposeMiss(f.input)).distinct_from).toEqual([]);
+      f.db.updateFixCheckLocation({
+        repo: f.key,
+        pr: 5,
+        fingerprint,
+        current_path: "a.ts",
+        current_line: 4,
+        current_sha: f.input.commit,
+      });
+      await expect(proposeMiss(f.input)).rejects.toThrow("--distinct");
+      await expect(proposeMiss({ ...f.input, distinct: [fingerprint, "extra"] })).rejects.toThrow(
+        "--distinct",
+      );
+      const p = await proposeMiss({ ...f.input, distinct: [fingerprint] });
+      expect(p.distinct_from).toEqual([
+        {
+          id: fingerprint,
+          fingerprint,
+          emitted: null,
+          posted: { file: "other.ts", line: 40, current_path: "a.ts", current_line: 4, outcome },
+        },
+      ]);
+      // This uses the real DB through its read-only connection too.
+      const readonly = await StateDb.openReadOnly(f.statePath);
+      try {
+        expect(
+          (await proposeMiss({ ...f.input, state: readonly, distinct: [fingerprint] })).distinct_from,
+        ).toEqual(p.distinct_from);
+      } finally {
+        readonly.close();
+      }
+      f.db.updateFindingOutcome({
+        repo: f.key,
+        pr: 5,
+        fingerprint,
+        outcome: outcome === "accepted" ? "rejected" : "accepted",
+      });
+      await expect(apply(f, p, p.digest)).rejects.toThrow("saved miss identity changed");
+    } finally {
+      await f.cleanup();
+    }
+  });
+}
+
+test("original posted coordinates overlap, event fingerprint dedup and location drift", async () => {
+  const f = await fixture(true);
+  try {
+    const fingerprint = "d".repeat(40);
+    const finding: Finding & { fingerprint: string } = {
+      id: "emitted-id",
+      fingerprint,
+      source: "correctness",
+      kind: "bug",
+      severity: "high",
+      file: "a.ts",
+      line: 2,
+      title: "prior",
+      body: "prior",
+      confidence: 1,
+      verdict: "real",
+    };
+    f.seed("prior", "pr");
+    f.db.recordSuccessfulPost({
+      repo: f.key,
+      pr: 5,
+      head_sha: f.input.commit,
+      summary_comment_id: "summary",
+      run_id: "prior",
+      findings: [{ finding, comment_id: "comment", thread_id: "thread" }],
+    });
+    f.db.updateFixCheckLocation({
+      repo: f.key,
+      pr: 5,
+      fingerprint,
+      current_path: "renamed.ts",
+      current_line: 80,
+      current_sha: f.input.commit,
+    });
+    await expect(proposeMiss(f.input)).rejects.toThrow("--distinct");
+    const prior = await proposeMiss({ ...f.input, distinct: [fingerprint] });
+    expect(prior.distinct_from[0]?.posted).toMatchObject({
+      file: "a.ts",
+      line: 2,
+      current_path: "renamed.ts",
+      current_line: 80,
+    });
+    f.db.appendOutputEvent({ type: "finding.added", ts: new Date().toISOString(), run_id: "run", finding });
+    await expect(proposeMiss({ ...f.input, distinct: [fingerprint] })).rejects.toThrow("--distinct");
+    const p = await proposeMiss({ ...f.input, distinct: [finding.id] });
+    expect(p.distinct_from).toHaveLength(1);
+    expect(p.distinct_from[0]).toMatchObject({
+      id: finding.id,
+      fingerprint,
+      emitted: { file: "a.ts", line: 2 },
+      posted: { file: "a.ts", line: 2 },
+    });
+    f.db.updateFixCheckLocation({
+      repo: f.key,
+      pr: 5,
+      fingerprint,
+      current_path: "renamed.ts",
+      current_line: 81,
+      current_sha: f.input.commit,
+    });
+    await expect(apply(f, p, p.digest)).rejects.toThrow("saved miss identity changed");
+  } finally {
+    await f.cleanup();
+  }
+});
