@@ -3977,6 +3977,66 @@ describe("phase3c orchestration", () => {
     }
   }, 15_000);
 
+  test("regular PR post counts all final findings when only some comment IDs are returned", async () => {
+    const repo = await repoWithChange();
+    const state = await StateDb.open(":memory:");
+    const runId = "regular-post-finding-count";
+    const provider = new FakeVcs(repo);
+    provider.postReview = async (_ref, opts) => {
+      provider.postCalls.push(opts);
+      return {
+        commentIds: Object.fromEntries(
+          opts.comments.slice(0, 1).map((comment) => [comment.fingerprint, "posted-comment"]),
+        ),
+        summaryId: "summary",
+      };
+    };
+    try {
+      const result = await runPrReview({
+        number: 1,
+        repo,
+        post: true,
+        runId,
+        config: ConfigSchema.parse({
+          hindsight: { enabled: false },
+          review: { reviewers: ["correctness"] },
+          review_explicit_overrides: ["reviewers"],
+        }),
+        runner: new FakeRunner([json([finding("correctness", 2)])]),
+        provider,
+        context: ctx(),
+        staticRunner: staticResolver(),
+        state,
+      });
+      expect(result.posted).toBeTrue();
+      const comments = provider.postCalls[0]?.comments ?? [];
+      expect(comments).toHaveLength(2);
+      const events = state.listOutputEvents(runId).map(({ event }) => event);
+      const findings = events.filter((event) => event.type === "finding.added");
+      expect(findings).toHaveLength(2);
+      const terminal = events.at(-1);
+      if (terminal?.type !== "run.completed") throw new Error("missing completion");
+      expect(terminal.stats.findings_n).toBe(findings.length);
+      expect(result.findings).toBe(findings.length);
+      expect(state.getRun(runId)?.findings_n).toBe(findings.length);
+      expect(state.postedFingerprints("owner/name", 1)).toEqual(
+        new Set(comments.slice(0, 1).map((comment) => comment.fingerprint)),
+      );
+      for (const [index, comment] of comments.entries()) {
+        const persisted = state.lookupFeedbackState({
+          repo: "owner/name",
+          pr: 1,
+          fingerprint: comment.fingerprint,
+        });
+        if (index === 0) expect(persisted?.comment_id).toBe("posted-comment");
+        else expect(persisted).toBeNull();
+      }
+    } finally {
+      state.close();
+      await rm(repo, { recursive: true, force: true });
+    }
+  }, 15_000);
+
   test("pr post with missing comment ids warns and still finishes state", async () => {
     const repo = await repoWithChange();
     const state = await StateDb.open(":memory:");
@@ -4616,7 +4676,16 @@ describe("phase3c orchestration", () => {
       const prState = state.getPrState("owner/name", 1);
       expect(result.findings).toBe(1);
       expect(provider.postCalls[0]?.comments).toHaveLength(0);
-      expect(state.getRun("r1")?.findings_n).toBe(0);
+      const events = state.listOutputEvents("r1").map(({ event }) => event);
+      const findings = events.filter((event) => event.type === "finding.added");
+      expect(findings).toHaveLength(1);
+      expect(findings[0]?.finding).toMatchObject({ source: "static", file: "a.ts", body: "pending static" });
+      const terminal = events.at(-1);
+      if (terminal?.type !== "run.completed") throw new Error("missing completion");
+      expect(terminal.stats.findings_n).toBe(findings.length);
+      expect(result.findings).toBe(findings.length);
+      expect(state.getRun("r1")?.findings_n).toBe(findings.length);
+      expect(state.postedFingerprints("owner/name", 1).size).toBe(0);
       expect(prState?.static_pending).toBe(true);
       expect(prState?.last_reviewed_sha).toBe(await gitOut(repo, ["rev-parse", "HEAD"]));
       expect(state.getPendingStaticPrs("owner/name")).toHaveLength(1);

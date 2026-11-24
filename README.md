@@ -239,12 +239,14 @@ Add `--statement "Narrow future guidance"` only when justified; omission records
 Repeat `--distinct FINDING_ID` for every saved nearby finding, asserting a different issue.
 No URLs are fetched and no models or remote providers are called. Optional exact-file
 rule guidance is context, not suppression; it may activate guidelines review and alter
-cache/cost. Records live beside the state DB, not in the repository. Diagnostics are
-observations, not causal explanations or proof of improved recall.
-Running runs and incremental/unknown-scope PR comparisons are refused; full PR runs
-also refuse when earlier open findings are absent from saved events. After a crash
-before record persistence, manually removing the learning then retrying can recreate
-it; stop retrying that proposal after manual removal.
+cache/cost. Records live beside the state DB, outside the checkout by default. They
+follow `REVU_STATE_PATH`; keep that path outside the checkout when records must remain
+private. Diagnostics are observations, not causal explanations or proof of improved recall.
+Running runs and incremental/unknown-scope PR comparisons are refused. Full PR runs
+require complete saved finding inventories; nearby posted findings of any outcome also
+require explicit `--distinct` assertions, while unrelated findings do not block a proposal.
+After a crash before record persistence, manually removing the learning then retrying
+can recreate it; stop retrying that proposal after manual removal.
 See [the current specification](docs/plans/missed-finding-feedback.md).
 
 ## Opt-in maintainability review

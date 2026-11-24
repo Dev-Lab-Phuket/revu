@@ -94,15 +94,28 @@ coverage unknown. In a complete modern inventory, omitted timeout/cap flags mean
 
 ## Apply and persistence
 
-Apply parses and verifies digest, exact confirmation and canonical repository binding,
-then revalidates saved run/head/status, snapshot blob/excerpt, location and overlap
-identities through read-only state. There are no state migrations, triage operations,
-finding outcome changes or rejected-fingerprint mutations. No model, GitHub,
-Hindsight or network construction is involved.
+Apply verifies digest, exact confirmation and canonical repository binding. A strictly
+bound committed record replays before live state revalidation, even if saved artifacts
+expire or posted outcomes later change; it does not recreate removed guidance. New
+records revalidate saved run/head/status, snapshot blob/excerpt, supplied location and
+posted-overlap identities using a fresh read-only state snapshot after lock waits.
+There are no state migrations, triage operations, finding outcome changes or
+rejected-fingerprint mutations. No model, GitHub, Hindsight or network construction
+is involved.
 
-Under the existing learning mutation lock, persist
-`<state-db-parent>/missed-findings/<encoded-repo-key>/<digest>.json` with proposal,
-`learning_id` (nullable) and `applied_at`. Injected state requires its explicit path.
+All cooperating applies serialize through a repository-key record-directory lock,
+then the existing learning mutation lock. The record-lock key is a sibling of the
+record directory, so its SQLite bookkeeping is never enumerated as evidence. New
+records are refused before learning or record writes when 1,000 records already
+exist or the 2,000-entry bound cannot accommodate the atomic-write temporary entry.
+Exact retries remain allowed at capacity. These locks do not synchronize independent
+state writers or manual filesystem edits; fresh validation narrows that race but
+does not make state, learning and evidence persistence one transaction.
+
+Persist `<state-db-parent>/missed-findings/<encoded-repo-key>/<digest>.json` with
+proposal, `learning_id` and `applied_at`; the learning ID is non-null exactly when
+the proposal has a candidate, without requiring that learning to still exist.
+Injected state requires its explicit path, used for the fresh persisted snapshot.
 The existing state DB parent is canonicalized with realpath; host parent symlinks
 (including macOS /var and dotfile parents) are allowed. Only feature-owned
 missed-findings/key directory components reject symlinks; records use bounded
@@ -110,8 +123,8 @@ no-follow reads and atomic writes. The existing canonical learning lock controls
 learning-store paths. Optional learning uses existing store policy, canonical sequential
 IDs, `source.thread = miss:<digest>`, local author, CLI origin and actual PR number
 (or zero for local runs). Adopt an identical half-applied learning by thread after
-a crash before record persistence. Conflicting learning identities fail closed.
-Exact existing records replay without duplicating or resurrecting removed guidance.
+a crash before record persistence. Conflicting behavior fields or source identities
+fail closed.
 The result includes version, committed status, replay, learning ID/null, record path,
 digest and exit code. JSON errors use the existing CLI error envelope and nonzero exit.
 
@@ -125,7 +138,9 @@ replay does not resurrect removed guidance.
 Positive rules are review/verifier context, not exceptions or deterministic filters.
 Matching guidance may activate the guidelines reviewer and change cache keys and
 cost. The optional learning may live in repository storage when that is the existing
-host-selected policy; regression records never do.
+host-selected policy. Regression records live outside the checkout by default, but
+follow the parent of `REVU_STATE_PATH`. An in-checkout state path also places records
+inside the checkout; keep the state path outside it when evidence must remain private.
 
 ## Evidence and deferrals
 

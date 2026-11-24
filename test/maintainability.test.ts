@@ -302,7 +302,7 @@ describe("maintainability findings and prompt", () => {
       );
     expect(() => parseFindings(JSON.stringify([finding()]), "guidelines")).toThrow();
   });
-  test("role tail is exact, names all body requirements and exclusions; shared digests unchanged", async () => {
+  test("role tail is exact, names all body requirements and exclusions; shared digests exclude maintainability", async () => {
     const role = await readFile(new URL("../prompts/maintainability.md", import.meta.url), "utf8");
     const rendered = await appendRoleInstructions("pack", "maintainability");
     expect(rendered).toBe(`pack\n\n## Role instructions: maintainability\n${role.trim()}`);
@@ -320,7 +320,8 @@ describe("maintainability findings and prompt", () => {
       "no `rule_id`",
     ])
       expect(rendered).toContain(text);
-    expect(reviewPromptDigest()).toBe("3b86618af7e05e4fffb1aeaa6a4b4e76d58f03e0d792daa66add9bd28c13d44c");
+    // Pin shipped shared prompts; refresh this baseline when ordinary review guidance changes.
+    expect(reviewPromptDigest()).toBe("0ea95a4c5fa7b2f82f2029a4d1f234e7a7b4a5556db3e3b75842637376012cb5");
     expect(verifierPromptDigest()).toBe("ea36aecc029eb75f4622e1769d0de85a764fac0716e9ea92cd08232566d1050e");
     expect(registryDigest(loadAgentRegistry())).toBe(
       "478be9c65dfc9847f0de7b4b91fede2b919fe011d377ecf92560471351a275c2",

@@ -184,13 +184,24 @@ async function snapshot(repo: string, commit: string, location: MissProposal["lo
   if (lines.at(-1) === "") lines.pop();
   const end = location.end_line ?? location.line;
   if (end < location.line || end > lines.length) throw new Error("snapshot line range invalid");
-  return {
-    blob_oid: oid,
-    excerpt: redact(
-      lines.slice(Math.max(0, location.line - 4), Math.min(lines.length, end + 3)).join("\n"),
-      undefined,
-    ).slice(0, 12000),
-  };
+  const before = lines.slice(Math.max(0, location.line - 4), location.line - 1).join("\n");
+  const target = redact(lines.slice(location.line - 1, end).join("\n"), undefined);
+  const after = lines.slice(end, Math.min(lines.length, end + 3)).join("\n");
+  let excerpt = redact(
+    lines.slice(Math.max(0, location.line - 4), Math.min(lines.length, end + 3)).join("\n"),
+    undefined,
+  );
+  if (excerpt.length > 12000) {
+    const label = `[Reported lines ${location.line}-${end}]\n`;
+    const marker = "\n[Reported range truncated]";
+    const budget = 12000 - label.length;
+    if (target.length > budget) excerpt = label + target.slice(0, budget - marker.length) + marker;
+    else {
+      const context = redact(`\n[Surrounding context]\n${before}\n${after}`, undefined);
+      excerpt = label + target + context.slice(0, budget - target.length);
+    }
+  }
+  return { blob_oid: oid, excerpt };
 }
 
 type Facts = {
@@ -320,6 +331,7 @@ export async function missFacts(
     throw new Error("ambiguous saved findings");
   let membership: "yes" | "no" | "unknown" = "unknown";
   const chunks = new Set<string>();
+  const recordedChunks = new Set<string>();
   let complete = !!start.rerun?.chunks.length;
   let hasRecordedDiff = false;
   let inDiff = false;
@@ -343,6 +355,7 @@ export async function missFacts(
         complete = false;
         continue;
       }
+      recordedChunks.add(chunk.chunk.id);
       if (chunk.chunk.files.includes(location.file)) chunks.add(chunk.chunk.id);
       hasRecordedDiff = true;
       if (
@@ -379,7 +392,7 @@ export async function missFacts(
         typeof task.task_id === "string" &&
         task.task_id.length > 0 &&
         typeof task.chunk_id === "string" &&
-        task.chunk_id.length > 0 &&
+        recordedChunks.has(task.chunk_id) &&
         ["ordinary", "body", "file-level"].includes(task.kind ?? "") &&
         Number.isSafeInteger(task.completed) &&
         task.total === run.tasks_total &&
@@ -395,7 +408,7 @@ export async function missFacts(
     const rows = db.listReviewerOutputs(runId);
     const selected = rows.filter((row) => matching.some((task) => task.task_id === row.task_id));
     if (knownTasks && rows.length <= 1000 && selected.length === matching.length) {
-      if (selected.every((row) => row.candidate_count !== null))
+      if (selected.every((row) => !row.truncated && row.candidate_count !== null))
         retainedCandidates = selected.reduce((n, row) => n + (row.candidate_count ?? 0), 0);
       if (selected.some((row) => row.text.includes(location.file))) outputMentions = true;
       else if (selected.every((row) => !row.truncated)) outputMentions = false;

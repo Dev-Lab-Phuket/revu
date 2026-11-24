@@ -27,7 +27,10 @@ const recordSchema = z
   .strict();
 function parseRecord(value: unknown) {
   const record = recordSchema.parse(value);
-  return { ...record, proposal: parseMissProposal(record.proposal) };
+  const proposal = parseMissProposal(record.proposal);
+  if ((record.learning_id !== null) !== (proposal.candidate !== undefined))
+    throw new Error("miss record learning metadata mismatch");
+  return { ...record, proposal };
 }
 // Only feature-owned directories reject links; host state parents may legitimately be symlinks.
 async function safeDirectories(path: string, create: boolean): Promise<boolean> {
@@ -60,6 +63,30 @@ async function existingRecord(path: string) {
     throw error;
   }
 }
+// Shared strict scanner keeps apply capacity and listing acceptance identical.
+async function scanRecords(dir: string, repoKey: string) {
+  const records: ReturnType<typeof parseRecord>[] = [];
+  const entries = await opendir(dir);
+  let enumerated = 0;
+  for await (const entry of entries) {
+    if (++enumerated > 2000) throw new Error("miss record listing exceeds 2000 total entries");
+    if (
+      entry.isFile() &&
+      /^\.[a-f0-9]{64}\.json\.\d+\.\d+\.[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}\.tmp$/.test(
+        entry.name,
+      )
+    )
+      continue;
+    if (records.length >= 1000) throw new Error("miss record listing exceeds 1000 records");
+    if (!entry.isFile() || !/^[a-f0-9]{64}\.json$/.test(entry.name))
+      throw new Error("unexpected or unsafe miss record entry");
+    const record = await existingRecord(join(dir, entry.name));
+    if (!record || `${record.proposal.digest}.json` !== entry.name || record.proposal.repoKey !== repoKey)
+      throw new Error("miss record binding mismatch");
+    records.push(record);
+  }
+  return { records, enumerated };
+}
 export async function applyMiss(input: {
   config: Config;
   repo: string;
@@ -77,35 +104,48 @@ export async function applyMiss(input: {
   });
   if (context.repoKey !== proposal.repoKey || context.repoPath !== proposal.repo)
     throw new Error("proposal repository mismatch");
-  // Injected databases require their explicit location: never silently write alongside a different DB.
+  // Injected databases require their explicit location, even when replay needs no live state.
   if (input.state && !input.statePath) throw new Error("injected state requires statePath");
-  const db = input.state ?? (await StateDb.openReadOnly(input.statePath));
-  try {
-    const facts = await missFacts(
-      db,
-      context.repoPath,
-      context.repoKey,
-      proposal.runId,
-      proposal.run.head_sha,
-      proposal.location,
-    );
-    if (
-      canonicalJson(facts.run) !== canonicalJson(proposal.run) ||
-      canonicalJson(facts.snapshot) !== canonicalJson(proposal.snapshot) ||
-      canonicalJson(facts.distinct_from) !== canonicalJson(proposal.distinct_from)
-    )
-      throw new Error("saved miss identity changed");
-    const appliedAt = new Date().toISOString();
-    // Before directory creation, locking or learning writes, reserve the final record.
-    serializeMissRecord(proposal, proposal.candidate ? "L-9999" : null, appliedAt);
-    const dir = await directory(context.repoKey, input.statePath);
-    await safeDirectories(dir, true);
-    return await withMutationLock(context.store.path, async (locked) => {
-      const path = join(dir, `${proposal.digest}.json`);
-      const prior = await existingRecord(path);
-      if (prior && canonicalJson(prior.proposal) !== canonicalJson(proposal))
-        throw new Error("miss record conflict");
-      if (prior) return result(proposal, path, prior.learning_id, true);
+  const appliedAt = new Date().toISOString();
+  serializeMissRecord(proposal, proposal.candidate ? "L-9999" : null, appliedAt);
+  const dir = await directory(context.repoKey, input.statePath);
+  await safeDirectories(dir, true);
+  // Every cooperating apply shares this lock, independent of its learning-store configuration.
+  // The lock key is a sibling, never an entry in the strictly enumerated record directory.
+  const lockKey = join(dirname(dir), `${encodeRepoKey(context.repoKey)}.records`);
+  return withMutationLock(lockKey, async () => {
+    const path = join(dir, `${proposal.digest}.json`);
+    const prior = await existingRecord(path);
+    if (prior && canonicalJson(prior.proposal) !== canonicalJson(proposal))
+      throw new Error("miss record conflict");
+    if (prior) return result(proposal, path, prior.learning_id, true);
+    const { records, enumerated } = await scanRecords(dir, context.repoKey);
+    if (records.length >= 1000) throw new Error("miss record capacity exceeds 1000 records");
+    // Reserve the atomic temporary entry too; a failed write must not make listing unbounded.
+    if (enumerated >= 2000) throw new Error("miss record capacity exceeds 2000 total entries");
+    return withMutationLock(context.store.path, async (locked) => {
+      // openReadOnly detaches a snapshot: capture only AFTER both lock waits, from the saved path.
+      // These locks serialize applies, not independent state DB writers.
+      const db = await StateDb.openReadOnly(input.statePath);
+      try {
+        const facts = await missFacts(
+          db,
+          context.repoPath,
+          context.repoKey,
+          proposal.runId,
+          proposal.run.head_sha,
+          proposal.location,
+        );
+        // missFacts validates the supplied location through its immutable snapshot; it has no location result.
+        if (
+          canonicalJson(facts.run) !== canonicalJson(proposal.run) ||
+          canonicalJson(facts.snapshot) !== canonicalJson(proposal.snapshot) ||
+          canonicalJson(facts.distinct_from) !== canonicalJson(proposal.distinct_from)
+        )
+          throw new Error("saved miss identity changed");
+      } finally {
+        db.close();
+      }
       let learningId: string | null = null;
       if (proposal.candidate) {
         const loaded = await readStrictLearningSnapshot(context.store.path);
@@ -151,9 +191,7 @@ export async function applyMiss(input: {
       await atomicWriteText(path, serialized);
       return result(proposal, path, learningId, false);
     });
-  } finally {
-    if (!input.state) db.close();
-  }
+  });
 }
 function result(proposal: MissProposal, record: string, learning_id: string | null, replay: boolean) {
   return {
@@ -176,32 +214,10 @@ export async function listMisses(input: { config: Config; repo: string; statePat
     if (error.code === "ENOENT") return undefined;
     throw error;
   });
-  const records: ReturnType<typeof parseRecord>[] = [];
-  if (dir && (await safeDirectories(dir, false))) {
-    const entries = await opendir(dir);
-    let enumerated = 0;
-    for await (const entry of entries) {
-      if (++enumerated > 2000) throw new Error("miss record listing exceeds 2000 total entries");
-      if (
-        entry.isFile() &&
-        /^\.[a-f0-9]{64}\.json\.\d+\.\d+\.[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}\.tmp$/.test(
-          entry.name,
-        )
-      )
-        continue;
-      if (records.length >= 1000) throw new Error("miss record listing exceeds 1000 records");
-      if (!entry.isFile() || !/^[a-f0-9]{64}\.json$/.test(entry.name))
-        throw new Error("unexpected or unsafe miss record entry");
-      const record = await existingRecord(join(dir, entry.name));
-      if (
-        !record ||
-        `${record.proposal.digest}.json` !== entry.name ||
-        record.proposal.repoKey !== context.repoKey
-      )
-        throw new Error("miss record binding mismatch");
-      records.push(record);
-    }
-  }
+  const { records } =
+    dir && (await safeDirectories(dir, false))
+      ? await scanRecords(dir, context.repoKey)
+      : { records: [] as ReturnType<typeof parseRecord>[] };
   return {
     version: 1,
     status: "listed",

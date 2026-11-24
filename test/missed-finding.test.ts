@@ -478,6 +478,171 @@ test("complete events survive bounded instance stats and true-or-absent flags", 
   }
 });
 
+test("retained output truncation cannot establish candidate or path absence", async () => {
+  const f = await fixture();
+  try {
+    for (const scenario of ["truncated-zero", "truncated-positive", "complete-zero"]) {
+      f.seed(scenario, "branch", f.input.commit, true);
+      f.db.finishRun(scenario, { status: "completed", findings_n: 0, tasks_total: 1 });
+      f.db.appendOutputEvent({
+        type: "task.completed",
+        ts: new Date().toISOString(),
+        run_id: scenario,
+        reviewer: "correctness",
+        chunk: 0,
+        sample: 1,
+        kind: "ordinary",
+        chunk_id: "chunk",
+        task_id: "target",
+        duration_ms: 0,
+        findings_n: 0,
+        completed: 1,
+        total: 1,
+        remaining_est_ms: 0,
+      });
+      f.db.putReviewerOutput(scenario, "target", {
+        text:
+          scenario === "complete-zero"
+            ? "[]"
+            : `${scenario === "truncated-positive" ? "a.ts " : ""}${"x".repeat(17000)}`,
+        candidate_count: 0,
+      });
+      f.complete(scenario);
+      expect((await proposeMiss({ ...f.input, runId: scenario })).diagnosis).toMatchObject({
+        indicator:
+          scenario === "complete-zero"
+            ? "no-recorded-candidate"
+            : scenario === "truncated-positive"
+              ? "mentioned-in-output-not-final"
+              : "unknown",
+        retained_candidates: scenario === "complete-zero" ? 0 : null,
+        output_mentions_path:
+          scenario === "complete-zero" ? false : scenario === "truncated-positive" ? true : null,
+      });
+    }
+  } finally {
+    await f.cleanup();
+  }
+});
+
+test("task inventories map all tasks to recorded chunks without widening target aggregates", async () => {
+  const f = await fixture();
+  try {
+    for (const scenario of ["unknown-chunk", "other-chunk", "unavailable-chunk"]) {
+      f.seed(scenario, "branch", f.input.commit, true);
+      const original = f.db.listOutputEvents.bind(f.db);
+      f.db.listOutputEvents = (id, options) =>
+        original(id, options).map((row) => {
+          const event = row.event;
+          if (event.type !== "run.started") return row;
+          const ref = event.rerun?.chunks[0];
+          if (!ref || "unavailable" in ref || ref.version !== 2) throw new Error("missing recorded fixture");
+          const inputRef = "a".repeat(64);
+          const other =
+            scenario === "unavailable-chunk"
+              ? {
+                  version: 3 as const,
+                  input_ref: inputRef,
+                  chunk_id: "other",
+                  digest: rerunManifestV3Digest(inputRef, "other"),
+                }
+              : {
+                  ...ref,
+                  chunk: { ...ref.chunk, id: "other", files: ["src/x/a.ts"] },
+                  source: {
+                    ...ref.source,
+                    changed_files: ["src/x/a.ts"],
+                    hunks: ref.source.hunks.map((hunk) => ({ ...hunk, file: "src/x/a.ts" })),
+                  },
+                };
+          return { ...row, event: { ...event, rerun: { chunks: [ref, other] } } };
+        });
+      try {
+        f.db.finishRun(scenario, { status: "completed", findings_n: 0, tasks_total: 2 });
+        for (const i of [0, 1]) {
+          f.db.appendOutputEvent({
+            type: "task.completed",
+            ts: new Date().toISOString(),
+            run_id: scenario,
+            reviewer: "correctness",
+            chunk: i,
+            sample: 1,
+            kind: i === 0 ? "body" : "file-level",
+            chunk_id: i === 0 ? "chunk" : scenario === "unknown-chunk" ? "dropped" : "other",
+            task_id: `task-${i}`,
+            duration_ms: 0,
+            findings_n: 0,
+            completed: i + 1,
+            total: 2,
+            remaining_est_ms: 0,
+            ...(i === 1 ? { failed: true, timed_out: true, finalized_after_cap: true } : {}),
+          });
+          f.db.putReviewerOutput(scenario, `task-${i}`, {
+            text: i === 0 ? "[]" : "a.ts",
+            candidate_count: i,
+          });
+        }
+        f.complete(scenario);
+        const known = scenario === "other-chunk";
+        expect((await proposeMiss({ ...f.input, runId: scenario })).diagnosis).toMatchObject({
+          in_recorded_scope: "yes",
+          indicator: known ? "no-recorded-candidate" : "unknown",
+          matching_task_failures: known ? 0 : null,
+          timed_out: known ? 0 : null,
+          capped: known ? 0 : null,
+          retained_candidates: known ? 0 : null,
+          output_mentions_path: known ? false : null,
+        });
+      } finally {
+        f.db.listOutputEvents = original;
+      }
+    }
+  } finally {
+    await f.cleanup();
+  }
+});
+
+test("bounded immutable excerpts prioritize reported lines and label target truncation", async () => {
+  const f = await fixture();
+  try {
+    const normal = await proposeMiss(f.input);
+    expect(normal.snapshot.excerpt).toBe("export const a = 1;\nexport const b = 2;");
+    expect((await proposeMiss({ ...f.input, file: "src/x/a.ts" })).snapshot.excerpt).toBe(
+      "export const nested = 1;",
+    );
+    for (const scenario of ["long-context", "long-target"]) {
+      const source =
+        scenario === "long-context"
+          ? `${"previous".repeat(2000)}\nreported Bearer secret-token\nafter\n`
+          : `before\nreported ${"x".repeat(13000)}\nlast reported line\nafter\n`;
+      await writeFile(join(f.dir, "a.ts"), source);
+      const git = (...args: string[]) => {
+        const child = Bun.spawnSync(["git", ...args], { cwd: f.dir });
+        expect(child.exitCode).toBe(0);
+        return child.stdout.toString().trim();
+      };
+      git("add", "a.ts");
+      git("commit", "-m", scenario);
+      const commit = git("rev-parse", "HEAD");
+      f.seed(scenario, "branch", commit);
+      const endLine = scenario === "long-target" ? 3 : 2;
+      const { snapshot } = await proposeMiss({ ...f.input, runId: scenario, commit, line: 2, endLine });
+      expect(snapshot.excerpt.length).toBeLessThanOrEqual(12000);
+      expect(snapshot.excerpt).toStartWith(`[Reported lines 2-${endLine}]\nreported `);
+      if (scenario === "long-context") {
+        expect(snapshot.excerpt).toContain("Bearer [REDACTED]");
+        expect(snapshot.excerpt).not.toContain("secret-token");
+        expect(snapshot.excerpt).not.toContain("[Reported range truncated]");
+      } else {
+        expect(snapshot.excerpt).toEndWith("\n[Reported range truncated]");
+        expect(snapshot.excerpt).not.toContain("last reported line");
+      }
+    }
+  } finally {
+    await f.cleanup();
+  }
+});
+
 test("deterministic no-write proposal; positive guidance; replay never resurrects", async () => {
   const f = await fixture(true);
   try {

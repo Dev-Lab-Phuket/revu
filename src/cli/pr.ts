@@ -3702,6 +3702,7 @@ export async function runPrReview(opts: PrReviewOptions): Promise<PrReviewResult
       timed_out: stats.timed_out,
       finalized_after_cap: stats.finalized_after_cap,
       findings: postedFindings,
+      findings_n: filtered.findings.length,
       tokens_est: tokens,
       ...(stats.cached_input_tokens === undefined ? {} : { cached_input_tokens: stats.cached_input_tokens }),
       ...accounting,
