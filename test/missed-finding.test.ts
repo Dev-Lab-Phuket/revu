@@ -8,7 +8,7 @@ import { safeRepoKey } from "../src/cli/local.ts";
 import { missDigest, parseMissProposal, proposeMiss, readMissProposal } from "../src/cli/missed-finding.ts";
 import { applyMiss, listMisses } from "../src/cli/missed-finding-records.ts";
 import { ConfigSchema } from "../src/config.ts";
-import { rerunManifestV3Digest } from "../src/input/chunk.ts";
+import { type ChunkRerunManifest, manifestDigest, rerunManifestV3Digest } from "../src/input/chunk.ts";
 import { renderLearnings } from "../src/input/pack.ts";
 import { learningRecordHash } from "../src/memory/learnings.ts";
 import { JsonEventSink, toOutputStats } from "../src/output/protocol.ts";
@@ -16,6 +16,9 @@ import { filterFindings } from "../src/stages/filter.ts";
 import { StateDb } from "../src/state/db.ts";
 import type { Finding } from "../src/types.ts";
 
+function withManifestDigest(manifest: ChunkRerunManifest): ChunkRerunManifest {
+  return { ...manifest, source: { ...manifest.source, digest: manifestDigest(manifest) } };
+}
 async function fixture(pr = false) {
   const dir = await realpath(await mkdtemp(join(tmpdir(), "revu-miss-")));
   const git = (...args: string[]) => {
@@ -82,7 +85,7 @@ async function fixture(pr = false) {
         ? {
             rerun: {
               chunks: [
-                {
+                withManifestDigest({
                   version: 2 as const,
                   source: {
                     repo: key,
@@ -104,7 +107,7 @@ async function fixture(pr = false) {
                   },
                   chunk: { id: "chunk", index: 0, total: 1, files: ["a.ts"], other_files: [] },
                   rerun: { profile: "deep" as const, post: false as const },
-                },
+                }),
               ],
             },
           }
@@ -546,7 +549,7 @@ test("task inventories map all tasks to recorded chunks without widening target 
                   chunk_id: "other",
                   digest: rerunManifestV3Digest(inputRef, "other"),
                 }
-              : {
+              : withManifestDigest({
                   ...ref,
                   chunk: { ...ref.chunk, id: "other", files: ["src/x/a.ts"] },
                   source: {
@@ -554,7 +557,7 @@ test("task inventories map all tasks to recorded chunks without widening target 
                     changed_files: ["src/x/a.ts"],
                     hunks: ref.source.hunks.map((hunk) => ({ ...hunk, file: "src/x/a.ts" })),
                   },
-                };
+                });
           return { ...row, event: { ...event, rerun: { chunks: [ref, other] } } };
         });
       try {
@@ -857,7 +860,7 @@ test("recorded new-side membership refuses old-side or unrelated locations", asy
                 rerun: {
                   chunks: row.event.rerun.chunks.map((ref) =>
                     "version" in ref && ref.version === 2
-                      ? {
+                      ? withManifestDigest({
                           ...ref,
                           source: {
                             ...ref.source,
@@ -871,7 +874,7 @@ test("recorded new-side membership refuses old-side or unrelated locations", asy
                               },
                             ],
                           },
-                        }
+                        })
                       : ref,
                   ),
                 },
@@ -882,6 +885,91 @@ test("recorded new-side membership refuses old-side or unrelated locations", asy
     f.db.listOutputEvents = original;
   } finally {
     await f.cleanup();
+  }
+});
+
+test("corrupt or unsupported inline manifests contribute no scope or task evidence", async () => {
+  for (const scenario of ["tampered-hunks", "tampered-files", "unsupported-version", "mixed"]) {
+    const f = await fixture();
+    try {
+      f.seed("scoped", "branch", f.input.commit, true);
+      const original = f.db.listOutputEvents.bind(f.db);
+      f.db.listOutputEvents = (id, options) =>
+        original(id, options).map((row) => {
+          const event = row.event;
+          if (event.type !== "run.started") return row;
+          const ref = event.rerun?.chunks[0];
+          if (!ref || "unavailable" in ref || ref.version !== 2) throw new Error("missing recorded fixture");
+          // Keep the original digest: these changes must invalidate all inline scope evidence.
+          const corrupt =
+            scenario === "unsupported-version"
+              ? ({ ...ref, version: 99 } as unknown as ChunkRerunManifest)
+              : scenario === "tampered-files"
+                ? { ...ref, chunk: { ...ref.chunk, files: ["src/x/a.ts"] } }
+                : {
+                    ...ref,
+                    source: {
+                      ...ref.source,
+                      hunks: ref.source.hunks.map((hunk) => ({ ...hunk, new_start: 2 })),
+                    },
+                  };
+          const other = withManifestDigest({
+            ...ref,
+            chunk: { ...ref.chunk, id: "other", files: ["src/x/a.ts"] },
+            source: {
+              ...ref.source,
+              changed_files: ["src/x/a.ts"],
+              hunks: ref.source.hunks.map((hunk) => ({ ...hunk, file: "src/x/a.ts" })),
+            },
+          });
+          return {
+            ...row,
+            event: { ...event, rerun: { chunks: scenario === "mixed" ? [other, corrupt] : [corrupt] } },
+          };
+        });
+      f.db.finishRun("scoped", { status: "completed", findings_n: 0, tasks_total: 1 });
+      f.db.appendOutputEvent({
+        type: "task.completed",
+        ts: new Date().toISOString(),
+        run_id: "scoped",
+        reviewer: "correctness",
+        chunk: 0,
+        sample: 1,
+        kind: "ordinary",
+        chunk_id: "chunk",
+        task_id: "target",
+        duration_ms: 0,
+        findings_n: 0,
+        completed: 1,
+        total: 1,
+        remaining_est_ms: 0,
+        failed: true,
+        timed_out: true,
+        finalized_after_cap: true,
+      });
+      f.db.putReviewerOutput("scoped", "target", { text: "a.ts", candidate_count: 1 });
+      f.complete("scoped");
+      const input = {
+        ...f.input,
+        runId: "scoped",
+        ...(scenario === "tampered-files" ? { file: "src/x/a.ts" } : {}),
+      };
+      // A forged hunk must neither refuse the original line nor establish its new line.
+      for (const line of scenario === "tampered-hunks" ? [1, 2] : [1]) {
+        expect((await proposeMiss({ ...input, line })).diagnosis).toMatchObject({
+          in_recorded_scope: "unknown",
+          indicator: "unknown",
+          matching_task_failures: null,
+          timed_out: null,
+          capped: null,
+          retained_candidates: null,
+          output_mentions_path: null,
+        });
+      }
+      f.db.listOutputEvents = original;
+    } finally {
+      await f.cleanup();
+    }
   }
 });
 

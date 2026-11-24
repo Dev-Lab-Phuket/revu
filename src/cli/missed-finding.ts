@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import { z } from "zod";
 import type { Config } from "../config.ts";
-import { rerunManifestV3Digest } from "../input/chunk.ts";
+import { reconstructChunk, rerunManifestV3Digest } from "../input/chunk.ts";
 import { validateOutputEvent } from "../output/protocol.ts";
 import { redact } from "../runner/transport.ts";
 import { canonicalJson } from "../stages/decision-state.ts";
@@ -350,7 +350,7 @@ export async function missFacts(
         chunk = db
           .getRunInput(runId, repoKey, ref.input_ref)
           ?.chunks.find((c) => c.chunk.id === ref.chunk_id);
-      } else chunk = ref;
+      } else if (ref.version === 2 && reconstructChunk(ref, repo).available) chunk = ref;
       if (!chunk) {
         complete = false;
         continue;
