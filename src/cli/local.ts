@@ -310,7 +310,14 @@ export async function runLocalReview(opts: LocalReviewOptions): Promise<LocalRev
           state.startRun({
             id: runId,
             repo: repoKey,
-            mode: opts.mode === "scan" ? "scan" : opts.mode === "staged" ? "staged" : "branch",
+            mode:
+              opts.mode === "commit"
+                ? "commit"
+                : opts.mode === "scan"
+                  ? "scan"
+                  : opts.mode === "staged"
+                    ? "staged"
+                    : "branch",
             pid: process.pid,
           });
         }
@@ -1502,9 +1509,10 @@ export async function runLocalReview(opts: LocalReviewOptions): Promise<LocalRev
               },
             ],
           }) ?? 0);
-    const estimatedCost = contractEstimate(
-      reviewEstimate === null ? null : reviewEstimate + verifierEstimate + gateEstimate,
-    );
+    const estimatedCost =
+      reviewEstimate === null
+        ? contractSurcharge
+        : contractEstimate(reviewEstimate + verifierEstimate + gateEstimate);
     state?.updateRunPlan(runId, {
       planned: guardPlannedChargeable,
       profile: profile.name,
@@ -1779,13 +1787,16 @@ export async function runLocalReview(opts: LocalReviewOptions): Promise<LocalRev
             // Shadow already passed size admission; only recheck cost before review.
             planned: opts.config.review.gate === "on" ? finalPlannedChargeable : 0,
             maxPlannedRuns: opts.config.review.max_planned_runs,
-            estimatedCost: contractEstimate(
+            estimatedCost:
               finalReviewEstimate === null
-                ? null
-                : finalReviewEstimate +
-                    finalVerifierEstimate +
-                    (gateAccounting ? realSpendCost(gateAccounting).cost_usd : 0),
-            ),
+                ? contractSurcharge === null
+                  ? null
+                  : contractSurcharge + (gateAccounting ? realSpendCost(gateAccounting).cost_usd : 0)
+                : contractEstimate(
+                    finalReviewEstimate +
+                      finalVerifierEstimate +
+                      (gateAccounting ? realSpendCost(gateAccounting).cost_usd : 0),
+                  ),
             measuredCost: gateAccounting ? realSpendCost(gateAccounting).cost_usd : 0,
             measuredCostComplete: gateAccounting ? realSpendCost(gateAccounting).cost_complete : true,
             ...(maxCost === undefined ? {} : { maxCost }),

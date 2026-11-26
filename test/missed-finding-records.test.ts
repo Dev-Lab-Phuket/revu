@@ -1,4 +1,4 @@
-import { expect, test } from "bun:test";
+import { expect, spyOn, test } from "bun:test";
 import { mkdir, mkdtemp, readFile, readdir, realpath, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -12,7 +12,7 @@ import {
 } from "../src/cli/missed-finding.ts";
 import { applyMiss, listMisses } from "../src/cli/missed-finding-records.ts";
 import { ConfigSchema } from "../src/config.ts";
-import { encodeRepoKey, withMutationLock } from "../src/memory/learnings.ts";
+import { __learningTestHooks, encodeRepoKey, withMutationLock } from "../src/memory/learnings.ts";
 import { toOutputStats } from "../src/output/protocol.ts";
 import { StateDb } from "../src/state/db.ts";
 import type { Finding } from "../src/types.ts";
@@ -28,6 +28,7 @@ async function fixture() {
   git("init");
   git("config", "user.name", "Fixture");
   git("config", "user.email", "fixture@example.invalid");
+  git("config", "commit.gpgSign", "false");
   await writeFile(join(dir, "a.ts"), "export const a = 1;\n");
   git("add", "a.ts");
   git("commit", "-m", "fixture");
@@ -219,6 +220,26 @@ for (const lock of ["record", "learning"] as const) {
   test(`new apply refreshes detached state after waiting for the ${lock} lock`, async () => {
     const f = await fixture();
     const detached = await StateDb.openReadOnly(f.statePath);
+    let blocked!: () => void;
+    const waiting = new Promise<void>((resolve) => {
+      blocked = resolve;
+    });
+    let release!: () => void;
+    const barrier = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const sleep = spyOn(Bun, "sleep").mockImplementation(async () => {
+      blocked();
+      await barrier;
+    });
+    let released = false;
+    let opens = 0;
+    const open = StateDb.openReadOnly.bind(StateDb);
+    const snapshot = spyOn(StateDb, "openReadOnly").mockImplementation(async (path) => {
+      expect(released).toBe(true);
+      opens++;
+      return open(path);
+    });
     try {
       await mkdir(f.recordDir, { recursive: true });
       const key =
@@ -244,15 +265,22 @@ for (const lock of ["record", "learning"] as const) {
             settled = true;
           },
         );
-        await Bun.sleep(80);
+        await waiting;
         expect(settled).toBe(false);
+        expect(opens).toBe(0);
         f.drift();
+        released = true;
+        release();
       });
       await expect(pending).rejects.toThrow("saved miss identity changed");
+      expect(opens).toBe(1);
       expect(await readdir(f.recordDir)).toEqual([]);
       expect(await f.context.store.list()).toEqual([]);
       await expect(readFile(f.context.store.path)).rejects.toThrow("ENOENT");
     } finally {
+      release();
+      sleep.mockRestore();
+      snapshot.mockRestore();
       await f.drain();
       detached.close();
       await f.cleanup();
@@ -302,7 +330,8 @@ test("different learning config stores share record capacity admission near the 
       error.name === "SQLiteError" &&
       "code" in error &&
       /^SQLITE_(BUSY|LOCKED)(_[A-Z]+)?$/.test(String(error.code));
-    const capacity = error instanceof Error && error.message === "miss record capacity exceeds 1000 records";
+    const capacity =
+      error instanceof Error && error.message.startsWith("miss record capacity exceeds 1000 records");
     expect(contention || capacity).toBe(true);
     const records = (await f.list()).records;
     expect(records).toHaveLength(1000);
@@ -336,10 +365,141 @@ test("strict admission rejects unknown entries and symlink temps, while known re
     await expect(f.apply()).rejects.toThrow("2000 total entries");
     await expect(readFile(f.context.store.path)).rejects.toThrow("ENOENT");
     await rm(tempName(f.recordDir, f.proposal.digest, 1999));
+    await expect(f.apply()).rejects.toThrow("2000 total entries");
+    await rm(tempName(f.recordDir, f.proposal.digest, 1998));
     await f.apply();
     expect((await f.list()).records).toHaveLength(1);
-    expect(await readdir(f.recordDir)).toHaveLength(2000);
+    expect(await readdir(f.recordDir)).toHaveLength(1999);
     await expect(f.apply(changed(f.proposal, "no-headroom", false))).rejects.toThrow("2000 total entries");
+  } finally {
+    await f.cleanup();
+  }
+}, 20_000);
+
+test("durable pending reservation survives before/after guidance and retries at combined capacity", async () => {
+  const f = await fixture();
+  const fsync = __learningTestHooks.fsync;
+  try {
+    let recordSyncs = 0;
+    __learningTestHooks.fsync = (path) => {
+      if (path === f.recordDir && ++recordSyncs === 1) throw new Error("reservation sync failed");
+    };
+    await expect(f.apply()).rejects.toThrow("learning write outcome uncertain");
+    expect(await f.context.store.list()).toEqual([]);
+    let listed = await f.list();
+    expect(listed.records).toHaveLength(0);
+    expect(listed.pending.map((entry) => entry.proposal.digest)).toEqual([f.proposal.digest]);
+    await seed(f, 999);
+    await expect(f.apply(changed(f.proposal, "overflow"))).rejects.toThrow("1000 records");
+    __learningTestHooks.fsync = fsync;
+    const first = await f.apply();
+    expect(first.replay).toBe(false);
+    listed = await f.list();
+    expect(listed.records).toHaveLength(1000);
+    expect(listed.pending).toHaveLength(0);
+    expect(await f.context.store.list()).toHaveLength(1);
+    expect(await f.apply()).toEqual({ ...first, replay: true });
+  } finally {
+    __learningTestHooks.fsync = fsync;
+    await f.cleanup();
+  }
+}, 20_000);
+
+test("failed final rename leaves installed guidance and pending slot for exact adoption", async () => {
+  const f = await fixture();
+  const rename = __learningTestHooks.beforeRename;
+  try {
+    let renames = 0;
+    __learningTestHooks.beforeRename = () => {
+      if (++renames === 3) throw new Error("final rename failed");
+    };
+    await expect(f.apply()).rejects.toThrow("final rename failed");
+    expect(await f.context.store.list()).toHaveLength(1);
+    expect((await f.list()).pending).toHaveLength(1);
+    __learningTestHooks.beforeRename = rename;
+    await seed(f, 999);
+    const adopted = await f.apply();
+    expect(adopted.learning_id).toBe("L-0001");
+    expect(await f.context.store.list()).toHaveLength(1);
+    expect((await f.list()).records).toHaveLength(1000);
+  } finally {
+    __learningTestHooks.beforeRename = rename;
+    await f.cleanup();
+  }
+}, 20_000);
+
+test("final and replay directory sync failures remain uncertain without reopening state", async () => {
+  const f = await fixture();
+  const fsync = __learningTestHooks.fsync;
+  try {
+    let syncs = 0;
+    __learningTestHooks.fsync = (path) => {
+      if (path === f.recordDir && ++syncs === 2) throw new Error("final sync failed");
+    };
+    await expect(f.apply()).rejects.toThrow("learning write outcome uncertain");
+    expect((await f.list()).records).toHaveLength(1);
+    const open = spyOn(StateDb, "openReadOnly").mockImplementation(async () => {
+      throw new Error("must not reopen");
+    });
+    try {
+      __learningTestHooks.fsync = (path) => {
+        if (path === f.recordDir) throw new Error("replay sync failed");
+      };
+      await expect(f.apply()).rejects.toThrow("learning write outcome uncertain: replay sync failed");
+      __learningTestHooks.fsync = fsync;
+      expect((await f.apply()).replay).toBe(true);
+      expect(open).not.toHaveBeenCalled();
+    } finally {
+      open.mockRestore();
+    }
+  } finally {
+    __learningTestHooks.fsync = fsync;
+    await f.cleanup();
+  }
+});
+
+test("pending identities fail closed and saturated reservations never evict evidence", async () => {
+  const f = await fixture();
+  const fsync = __learningTestHooks.fsync;
+  try {
+    __learningTestHooks.fsync = (path) => {
+      if (path === f.recordDir) throw new Error("stop after reservation");
+    };
+    await expect(f.apply()).rejects.toThrow("uncertain");
+    __learningTestHooks.fsync = fsync;
+    const path = join(f.recordDir, `${f.proposal.digest}.json`);
+    const pending = await readFile(path, "utf8");
+    await writeFile(path, JSON.stringify({ ...JSON.parse(pending), applied_at: new Date().toISOString() }));
+    await expect(f.list()).rejects.toThrow();
+    await expect(f.apply()).rejects.toThrow();
+    await writeFile(path, pending);
+    for (let i = 0; i < 1999; i++) await writeFile(tempName(f.recordDir, f.proposal.digest, i), "partial");
+    await expect(f.apply()).rejects.toThrow("2000 total entries");
+    expect(await f.context.store.list()).toEqual([]);
+    expect(await readdir(f.recordDir)).toHaveLength(2000);
+    await rm(tempName(f.recordDir, f.proposal.digest, 1998));
+    expect((await f.apply()).replay).toBe(false);
+    expect(await readdir(f.recordDir)).toHaveLength(1999);
+  } finally {
+    __learningTestHooks.fsync = fsync;
+    await f.cleanup();
+  }
+}, 20_000);
+
+test("legacy unreserved half-apply at full capacity refuses without deleting evidence", async () => {
+  const f = await fixture();
+  try {
+    if (!f.proposal.candidate) throw new Error("missing candidate");
+    await f.context.store.addLearning({
+      ...f.proposal.candidate,
+      source: { pr: 5, thread: `miss:${f.proposal.digest}`, author: "local", origin: "cli" },
+    });
+    const guidance = await readFile(f.context.store.path);
+    await seed(f, 1000);
+    await expect(f.apply()).rejects.toThrow("unreserved half-applies require capacity");
+    expect(await readdir(f.recordDir)).toHaveLength(1000);
+    expect(await readFile(f.context.store.path)).toEqual(guidance);
+    expect((await f.list()).pending).toHaveLength(0);
   } finally {
     await f.cleanup();
   }

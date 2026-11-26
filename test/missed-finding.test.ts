@@ -29,6 +29,7 @@ async function fixture(pr = false) {
   git("init");
   git("config", "user.name", "Fixture");
   git("config", "user.email", "fixture@example.invalid");
+  git("config", "commit.gpgSign", "false");
   await writeFile(join(dir, "a.ts"), "export const a = 1;\nexport const b = 2;\n");
   await mkdir(join(dir, "src/x"), { recursive: true });
   await writeFile(join(dir, "src/x/a.ts"), "export const nested = 1;\n");
@@ -229,13 +230,19 @@ test("final finding inventories fail closed on lost events, identities and termi
           if (!terminal) throw new Error("missing terminal fixture");
           f.db.appendOutputEvent(terminal.event);
         }
-        if (scenario === "after-terminal")
+        if (scenario === "after-terminal") {
+          raw
+            .query(
+              "DELETE FROM run_events WHERE run_id = 'run' AND json_extract(event_json, '$.finding.id') = 'two'",
+            )
+            .run();
           f.db.appendOutputEvent({
             type: "finding.added",
             run_id: "run",
             ts: new Date().toISOString(),
-            finding,
+            finding: second,
           });
+        }
       } finally {
         raw.close();
       }
@@ -484,7 +491,7 @@ test("complete events survive bounded instance stats and true-or-absent flags", 
 test("retained output truncation cannot establish candidate or path absence", async () => {
   const f = await fixture();
   try {
-    for (const scenario of ["truncated-zero", "truncated-positive", "complete-zero"]) {
+    for (const scenario of ["truncated-zero", "truncated-positive", "complete-zero", "complete-positive"]) {
       f.seed(scenario, "branch", f.input.commit, true);
       f.db.finishRun(scenario, { status: "completed", findings_n: 0, tasks_total: 1 });
       f.db.appendOutputEvent({
@@ -504,23 +511,23 @@ test("retained output truncation cannot establish candidate or path absence", as
         remaining_est_ms: 0,
       });
       f.db.putReviewerOutput(scenario, "target", {
-        text:
-          scenario === "complete-zero"
-            ? "[]"
-            : `${scenario === "truncated-positive" ? "a.ts " : ""}${"x".repeat(17000)}`,
+        text: scenario.startsWith("complete")
+          ? scenario === "complete-positive"
+            ? "a.ts"
+            : "[]"
+          : `${scenario === "truncated-positive" ? "a.ts " : ""}${"x".repeat(17000)}`,
         candidate_count: 0,
       });
       f.complete(scenario);
       expect((await proposeMiss({ ...f.input, runId: scenario })).diagnosis).toMatchObject({
         indicator:
-          scenario === "complete-zero"
-            ? "no-recorded-candidate"
-            : scenario === "truncated-positive"
-              ? "mentioned-in-output-not-final"
+          scenario === "complete-positive"
+            ? "mentioned-in-output-not-final"
+            : scenario === "complete-zero"
+              ? "no-recorded-candidate"
               : "unknown",
-        retained_candidates: scenario === "complete-zero" ? 0 : null,
-        output_mentions_path:
-          scenario === "complete-zero" ? false : scenario === "truncated-positive" ? true : null,
+        retained_candidates: scenario.startsWith("complete") ? 0 : null,
+        output_mentions_path: scenario.startsWith("complete") ? scenario === "complete-positive" : null,
       });
     }
   } finally {
@@ -650,10 +657,12 @@ test("deterministic no-write proposal; positive guidance; replay never resurrect
   const f = await fixture(true);
   try {
     const before = await readFile(f.statePath);
+    const beforeWal = await readFile(`${f.statePath}-wal`);
     const entries = await readdir(f.dir);
     const p = await proposeMiss(f.input);
     expect(await proposeMiss(f.input)).toEqual(p);
     expect(await readFile(f.statePath)).toEqual(before);
+    expect(await readFile(`${f.statePath}-wal`)).toEqual(beforeWal);
     expect(await readdir(f.dir)).toEqual(entries);
     expect(p.diagnosis.in_recorded_scope).toBe("unknown");
     expect(p.diagnosis.retained_candidates).toBeNull();
@@ -698,6 +707,7 @@ test("deterministic no-write proposal; positive guidance; replay never resurrect
     expect(f.db.rejectedFingerprints(f.key).size).toBe(0);
     expect(f.db.listTuiFindings("run")).toEqual([]);
     expect(await readFile(f.statePath)).toEqual(before);
+    expect(await readFile(`${f.statePath}-wal`)).toEqual(beforeWal);
     expect((await apply(f, p, p.digest)).replay).toBe(true);
     await f.context.store.remove("L-0001");
     expect((await apply(f, p, p.digest)).replay).toBe(true);
@@ -1243,6 +1253,7 @@ test("fresh missing state parent lists empty without creating directories; apply
       version: 1,
       status: "listed",
       records: [],
+      pending: [],
       exitCode: 0,
     });
     const p = await proposeMiss(f.input);
@@ -1409,6 +1420,47 @@ test.each(["changes", "staged"])("branch storage cannot disguise mutable %s even
     }
     await expect(proposeMiss(f.input)).rejects.toThrow("saved run identity mismatch");
   } finally {
+    await f.cleanup();
+  }
+});
+
+test("shared recorded input references load once; failed reads remain retryable", async () => {
+  const f = await fixture();
+  const events = f.db.listOutputEvents.bind(f.db);
+  const get = f.db.getRunInput.bind(f.db);
+  try {
+    const inputRef = "a".repeat(64);
+    f.db.listOutputEvents = (id, options) =>
+      events(id, options).map((row) => {
+        if (row.event.type !== "run.started") return row;
+        return {
+          ...row,
+          event: {
+            ...row.event,
+            rerun: {
+              chunks: ["one", "two"].map((chunk_id) => ({
+                version: 3 as const,
+                input_ref: inputRef,
+                chunk_id,
+                digest: rerunManifestV3Digest(inputRef, chunk_id),
+              })),
+            },
+          },
+        };
+      });
+    for (const failFirst of [false, true]) {
+      let reads = 0;
+      f.db.getRunInput = () => {
+        reads++;
+        if (failFirst && reads === 1) throw new Error("transient read");
+        return null;
+      };
+      await proposeMiss(f.input);
+      expect(reads).toBe(failFirst ? 2 : 1);
+    }
+  } finally {
+    f.db.listOutputEvents = events;
+    f.db.getRunInput = get;
     await f.cleanup();
   }
 });

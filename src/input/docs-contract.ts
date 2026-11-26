@@ -162,7 +162,7 @@ function proseLines(
   let fence: { char: string; length: number; depth: number } | undefined;
   let comment = false;
   let front = false;
-  const headings: { level: number; excluded: boolean }[] = [];
+  const headings: { level: number; excluded: boolean; depth: number }[] = [];
   let list: { depth: number; indent: number; blank: boolean } | undefined;
   for (let index = 0; index < lines.length; index++) {
     const row = lines[index];
@@ -184,6 +184,8 @@ function proseLines(
     const prefix = /^(?: {0,3}>[ \t]?)+/.exec(raw)?.[0] ?? "";
     const depth = (prefix.match(/>/g) ?? []).length;
     const fenceText = raw.slice(prefix.length);
+    while (headings.length && (headings.at(-1)?.depth ?? 0) > depth) headings.pop();
+    if (fence && fence.depth > 0 && depth < fence.depth) fence = undefined;
     // List containers are deliberately unsupported: exclude their continuation/lazy rows
     // until a blank followed by a dedent proves we are outside the container.
     if (!fence) {
@@ -216,7 +218,7 @@ function proseLines(
         depth === fence.depth &&
         marker[0] === fence.char &&
         marker.length >= fence.length &&
-        /^[`~]+\s*$/.test(fenceText.trim())
+        new RegExp(`^${fence.char}{${fence.length},}\\s*$`).test(fenceText.trim())
       )
         fence = undefined;
       continue;
@@ -230,13 +232,16 @@ function proseLines(
       comment = raw.indexOf("-->", start) < 0;
       continue;
     }
-    const atx = /^ {0,3}(#{1,6})\s+(.+)$/.exec(raw);
-    const next = lines[index + 1]?.text ?? "";
-    const setext = trim && /^ {0,3}(?:={3,}|-{3,})\s*$/.test(next);
+    const atx = /^ {0,3}(#{1,6})\s+(.+)$/.exec(fenceText);
+    const nextRaw = lines[index + 1]?.text ?? "";
+    const nextPrefix = /^(?: {0,3}>[ \t]?)+/.exec(nextRaw)?.[0] ?? "";
+    const next = (nextPrefix.match(/>/g) ?? []).length === depth ? nextRaw.slice(nextPrefix.length) : "";
+    const setext = fenceText.trim() && /^ {0,3}(?:={3,}|-{3,})\s*$/.test(next);
     if (atx || setext) {
       const level = atx ? (atx[1]?.length ?? 1) : next.trim().startsWith("=") ? 1 : 2;
-      while (headings.length && (headings.at(-1)?.level ?? 0) >= level) headings.pop();
-      headings.push({ level, excluded: EXCLUDED.test(atx?.[2] ?? trim) });
+      while (headings.length && headings.at(-1)?.depth === depth && (headings.at(-1)?.level ?? 0) >= level)
+        headings.pop();
+      headings.push({ level, excluded: EXCLUDED.test(atx?.[2] ?? fenceText.trim()), depth });
       if (setext) index++;
       continue;
     }

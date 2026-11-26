@@ -243,7 +243,7 @@ export async function missFacts(
   const starts = events.flatMap(({ event }) => (event.type === "run.started" ? [event] : []));
   if (starts.length !== 1 || starts[0]?.head_sha !== commit) throw new Error("saved immutable head mismatch");
   const start = starts[0];
-  // Local storage groups commit runs under branch; the saved event retains the immutable mode.
+  // Historical local rows grouped commits under branch; new rows retain the event mode.
   const mode = start.mode;
   if (
     start.repo !== repoKey ||
@@ -342,6 +342,7 @@ export async function missFacts(
   let complete = !!start.rerun?.chunks.length;
   let hasRecordedDiff = false;
   let inDiff = false;
+  const inputs = new Map<string, ReturnType<StateDb["getRunInput"]>>();
   for (const ref of start.rerun?.chunks ?? []) {
     try {
       if ("unavailable" in ref) {
@@ -354,9 +355,9 @@ export async function missFacts(
       if (ref.version === 3) {
         if (rerunManifestV3Digest(ref.input_ref, ref.chunk_id) !== ref.digest)
           throw new Error("bad reference");
-        chunk = db
-          .getRunInput(runId, repoKey, ref.input_ref)
-          ?.chunks.find((c) => c.chunk.id === ref.chunk_id);
+        if (!inputs.has(ref.input_ref))
+          inputs.set(ref.input_ref, db.getRunInput(runId, repoKey, ref.input_ref));
+        chunk = inputs.get(ref.input_ref)?.chunks.find((c) => c.chunk.id === ref.chunk_id);
       } else if (ref.version === 2 && reconstructChunk(ref, repo).available) chunk = ref;
       if (!chunk) {
         complete = false;
@@ -417,8 +418,8 @@ export async function missFacts(
     if (knownTasks && rows.length <= 1000 && selected.length === matching.length) {
       if (selected.every((row) => !row.truncated && row.candidate_count !== null))
         retainedCandidates = selected.reduce((n, row) => n + (row.candidate_count ?? 0), 0);
-      if (selected.some((row) => row.text.includes(location.file))) outputMentions = true;
-      else if (selected.every((row) => !row.truncated)) outputMentions = false;
+      if (selected.every((row) => !row.truncated))
+        outputMentions = selected.some((row) => row.text.includes(location.file));
     }
   } catch {
     /* Missing/corrupt/expired outputs remain unknown. */

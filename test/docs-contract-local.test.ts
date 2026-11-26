@@ -697,7 +697,7 @@ test("miss proposals reconcile actual commit producer storage with its immutable
       noCache: true,
     });
     expect(result.exitCode).toBe(0);
-    expect(state.getRun("actual-commit")?.mode).toBe("branch");
+    expect(state.getRun("actual-commit")?.mode).toBe("commit");
     expect(state.listOutputEvents("actual-commit")[0]?.event).toMatchObject({
       type: "run.started",
       mode: "commit",
@@ -857,6 +857,45 @@ test("final inventory write failure retains measured gate spend and blocks revie
       type: "run.failed",
       stats: { tokens_input: run.tokens_input, cost_usd: run.cost_usd },
     });
+  } finally {
+    state.close();
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("gate-on fresh history guards measured gate spend plus known contract lower bound", async () => {
+  const { root, input } = await fixture();
+  const state = await StateDb.open(":memory:");
+  const runner = new MockRunner();
+  const cfg = config("on");
+  const surcharge = required(docsContractSurcharge(await selectDocsContract(input), "m", 5, {}, cfg.prices));
+  cfg.review.max_cost_usd = surcharge * 1.25;
+  const gateInput = Math.ceil((surcharge * 0.75 * 1e6) / 3);
+  const measuredGate = (gateInput * 3 + 1) / 1e6;
+  expect(surcharge).toBeLessThan(cfg.review.max_cost_usd);
+  expect(measuredGate).toBeLessThan(cfg.review.max_cost_usd);
+  expect(surcharge + measuredGate).toBeGreaterThan(cfg.review.max_cost_usd);
+  const run = runner.run.bind(runner);
+  runner.run = async (options) => {
+    const result = await run(options);
+    return options.agent === "gate" ? { ...result, usage: { ...result.usage, input: gateInput } } : result;
+  };
+  try {
+    const result = await runLocalReview({
+      mode: "branch",
+      repo: root,
+      preparedInput: input,
+      state,
+      config: cfg,
+      context,
+      runner,
+      docsContract: true,
+      runId: "gate-contract-bound",
+    });
+    expect(result.exitCode).toBe(2);
+    expect(runner.calls.length).toBeGreaterThan(0);
+    expect(runner.calls.every((call) => call.agent === "gate")).toBe(true);
+    expect(state.getRun("gate-contract-bound")?.status).toBe("refused");
   } finally {
     state.close();
     await rm(root, { recursive: true, force: true });

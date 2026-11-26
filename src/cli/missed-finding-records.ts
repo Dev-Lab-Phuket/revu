@@ -6,12 +6,13 @@ import {
   atomicWriteText,
   encodeRepoKey,
   readStrictLearningSnapshot,
+  syncWrittenDirectory,
   withMutationLock,
 } from "../memory/learnings.ts";
 import { canonicalJson } from "../stages/decision-state.ts";
 import { StateDb, defaultStatePath } from "../state/db.ts";
 import { resolveLearningContext } from "./learning-context.ts";
-import { readProposalJson } from "./learning-proposal.ts";
+import { MAX_PROPOSAL_BYTES, readProposalJson } from "./learning-proposal.ts";
 import { type MissProposal, missFacts, parseMissProposal, serializeMissRecord } from "./missed-finding.ts";
 
 const recordSchema = z
@@ -25,6 +26,21 @@ const recordSchema = z
     applied_at: z.string().datetime(),
   })
   .strict();
+const pendingSchema = z
+  .object({
+    version: z.literal(1),
+    status: z.literal("pending"),
+    proposal: z.unknown(),
+    reserved_at: z.string().datetime(),
+  })
+  .strict();
+function parseEntry(value: unknown) {
+  if (value && typeof value === "object" && "status" in value) {
+    const pending = pendingSchema.parse(value);
+    return { ...pending, proposal: parseMissProposal(pending.proposal) };
+  }
+  return parseRecord(value);
+}
 function parseRecord(value: unknown) {
   const record = recordSchema.parse(value);
   const proposal = parseMissProposal(record.proposal);
@@ -57,7 +73,7 @@ async function directory(repoKey: string, statePath?: string) {
 }
 async function existingRecord(path: string) {
   try {
-    return parseRecord(await readProposalJson(path));
+    return parseEntry(await readProposalJson(path));
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
     throw error;
@@ -65,7 +81,7 @@ async function existingRecord(path: string) {
 }
 // Shared strict scanner keeps apply capacity and listing acceptance identical.
 async function scanRecords(dir: string, repoKey: string) {
-  const records: ReturnType<typeof parseRecord>[] = [];
+  const records: ReturnType<typeof parseEntry>[] = [];
   const entries = await opendir(dir);
   let enumerated = 0;
   for await (const entry of entries) {
@@ -118,11 +134,16 @@ export async function applyMiss(input: {
     const prior = await existingRecord(path);
     if (prior && canonicalJson(prior.proposal) !== canonicalJson(proposal))
       throw new Error("miss record conflict");
-    if (prior) return result(proposal, path, prior.learning_id, true);
+    if (prior && !("status" in prior)) {
+      await syncWrittenDirectory(dir);
+      return result(proposal, path, prior.learning_id, true);
+    }
     const { records, enumerated } = await scanRecords(dir, context.repoKey);
-    if (records.length >= 1000) throw new Error("miss record capacity exceeds 1000 records");
-    // Reserve the atomic temporary entry too; a failed write must not make listing unbounded.
-    if (enumerated >= 2000) throw new Error("miss record capacity exceeds 2000 total entries");
+    if (!prior && records.length >= 1000)
+      throw new Error("miss record capacity exceeds 1000 records; unreserved half-applies require capacity");
+    // A new reservation needs its permanent entry plus one temporary entry for final publication.
+    if (enumerated > (prior ? 1999 : 1998))
+      throw new Error("miss record capacity exceeds 2000 total entries");
     return withMutationLock(context.store.path, async (locked) => {
       // openReadOnly detaches a snapshot: capture only AFTER both lock waits, from the saved path.
       // These locks serialize applies, not independent state DB writers.
@@ -145,6 +166,20 @@ export async function applyMiss(input: {
           throw new Error("saved miss identity changed");
       } finally {
         db.close();
+      }
+      if (!prior) {
+        const pending = pendingSchema.parse({
+          version: 1,
+          status: "pending",
+          proposal,
+          reserved_at: appliedAt,
+        });
+        const serialized = `${JSON.stringify(pending, null, 2)}\n`;
+        if (Buffer.byteLength(serialized) > MAX_PROPOSAL_BYTES) throw new Error("miss reservation too large");
+        await atomicWriteText(path, serialized);
+      } else {
+        // A previous rename may have succeeded before directory sync failed.
+        await syncWrittenDirectory(dir);
       }
       let learningId: string | null = null;
       if (proposal.candidate) {
@@ -217,13 +252,16 @@ export async function listMisses(input: { config: Config; repo: string; statePat
   const { records } =
     dir && (await safeDirectories(dir, false))
       ? await scanRecords(dir, context.repoKey)
-      : { records: [] as ReturnType<typeof parseRecord>[] };
+      : { records: [] as ReturnType<typeof parseEntry>[] };
   return {
     version: 1,
     status: "listed",
-    records: records.sort((a, b) =>
-      Buffer.compare(Buffer.from(a.proposal.digest), Buffer.from(b.proposal.digest)),
-    ),
+    records: records
+      .filter((record): record is ReturnType<typeof parseRecord> => !("status" in record))
+      .sort((a, b) => Buffer.compare(Buffer.from(a.proposal.digest), Buffer.from(b.proposal.digest))),
+    pending: records
+      .filter((record) => "status" in record)
+      .sort((a, b) => Buffer.compare(Buffer.from(a.proposal.digest), Buffer.from(b.proposal.digest))),
     exitCode: 0,
   };
 }

@@ -720,7 +720,7 @@ test("nested blockquote fences exclude examples and recover only after a valid c
   ];
   expect((await selectDocsContract(input(undefined, docs))).claims.map((item) => item.line)).toEqual([6, 10]);
   const open = input(undefined, ["> > ~~~", `> > ${claim}`, claim]);
-  expect((await selectDocsContract(open)).claims).toHaveLength(0);
+  expect((await selectDocsContract(open)).claims.map((item) => item.line)).toEqual([3]);
   const midFile = input(undefined, [`> > ${claim}`]);
   midFile.hunks[0] = hunk("README.md", [`> > ${claim}`], 20);
   const unknown = await selectDocsContract(midFile);
@@ -731,10 +731,13 @@ test("nested blockquote fences exclude examples and recover only after a valid c
 test("fences close only at their opening blockquote depth", async () => {
   const docs = ["```md", "> ```", claim, "```", claim];
   expect((await selectDocsContract(input(undefined, docs))).claims.map((item) => item.line)).toEqual([5]);
-  const nested = ["> > ~~~", "> ~~~", `> > ${claim}`, "> > > ~~~", claim, "> > ~~~", claim];
-  expect((await selectDocsContract(input(undefined, nested))).claims.map((item) => item.line)).toEqual([7]);
+  const nested = ["> > ~~~", "> > > ~~~", `> > ${claim}`, "> > ~~~", claim];
+  expect((await selectDocsContract(input(undefined, nested))).claims.map((item) => item.line)).toEqual([5]);
   const unclosed = ["> > ```", "> ```", claim];
-  expect((await selectDocsContract(input(undefined, unclosed))).claims).toHaveLength(0);
+  expect((await selectDocsContract(input(undefined, unclosed))).claims.map((item) => item.line)).toEqual([3]);
+  expect((await selectDocsContract(input(undefined, ["```", claim]))).claims).toHaveLength(0);
+  const mixed = ["```", "```~", claim, "````", claim];
+  expect((await selectDocsContract(input(undefined, mixed))).claims.map((item) => item.line)).toEqual([5]);
 });
 
 test("active comments ignore fence markers while real fences ignore literal comment markers", async () => {
@@ -839,4 +842,30 @@ test("list containers conservatively omit fenced examples and recover after blan
   const result = await selectDocsContract(input(undefined, plain));
   expect(result.claims.map((item) => item.line)).toEqual([5]);
   expect(result.omissions.unsupported_list_structure).toBeUndefined();
+});
+
+test("quoted heading ancestry excludes future claims only inside its container", async () => {
+  const docs = [
+    "> # Future plans",
+    `> ${claim}`,
+    "> ## Details",
+    `> ${claim}`,
+    claim,
+    "> # Current behavior",
+    `> ${claim}`,
+    "> > # Future plans",
+    `> > ${claim}`,
+    `> ${claim}`,
+    claim,
+    "# Future plans",
+    "> # Current behavior",
+    `> ${claim}`,
+    "# Current behavior",
+    claim,
+  ];
+  expect((await selectDocsContract(input(undefined, docs))).claims.map((item) => item.line)).toEqual([
+    5, 7, 10, 11, 16,
+  ]);
+  const setext = ["> Future plans", "> ===", `> ${claim}`, claim];
+  expect((await selectDocsContract(input(undefined, setext))).claims.map((item) => item.line)).toEqual([4]);
 });
