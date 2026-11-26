@@ -815,3 +815,28 @@ test("throwing contract-drop observer preserves owned results and completed acco
     aggregateInstanceCosts(result.instances ?? [], {}, { m: { input: 2, output: 3 } }).cost_usd,
   ).toBeCloseTo(0.00023 * calls, 10);
 });
+
+test("list containers conservatively omit fenced examples and recover after blank dedent", async () => {
+  for (const [opening, continuation] of [
+    ["- ```text", "  "],
+    ["-     ```text", "  "],
+    ["1. ```text", "   "],
+    ["> - ```text", ">   "],
+    ["- > ```text", "  > "],
+    ["1) prose", "   "],
+  ]) {
+    const docs = [opening ?? "", `${continuation}${claim}`, `${continuation}\`\`\``, "", claim];
+    const result = await selectDocsContract(input(undefined, docs));
+    expect(result.claims.map((item) => item.line)).toEqual([5]);
+    expect(result.omissions.unsupported_list_structure).toBeGreaterThan(0);
+    expect(result.status).toBe("incomplete");
+  }
+  const nested = ["- prose", "  1. ~~~", `     ${claim}`, "     ~~~", "", claim];
+  expect((await selectDocsContract(input(undefined, nested))).claims.map((item) => item.line)).toEqual([6]);
+  const lazy = ["- ```", claim, "  ```", claim];
+  expect((await selectDocsContract(input(undefined, lazy))).claims).toHaveLength(0);
+  const plain = ["```", "- not a list container", claim, "```", claim];
+  const result = await selectDocsContract(input(undefined, plain));
+  expect(result.claims.map((item) => item.line)).toEqual([5]);
+  expect(result.omissions.unsupported_list_structure).toBeUndefined();
+});

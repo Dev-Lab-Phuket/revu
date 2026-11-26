@@ -6,6 +6,7 @@ import { runLocalReview, safeRepoKey } from "../src/cli/local.ts";
 import { proposeMiss } from "../src/cli/missed-finding.ts";
 import { ConfigSchema } from "../src/config.ts";
 import type { ContextProvider } from "../src/context/provider.ts";
+import { type RecordedRunInput, recordedRunInputRef } from "../src/input/chunk.ts";
 import { docsContractSurcharge, selectDocsContract } from "../src/input/docs-contract.ts";
 import { type PreparedReviewInput, git } from "../src/input/git.ts";
 import type { RunOptions, RunResult, Runner } from "../src/runner/runner.ts";
@@ -718,6 +719,144 @@ test("miss proposals reconcile actual commit producer storage with its immutable
     });
     expect(proposal.run.mode).toBe("commit");
     expect(proposal.run.head_sha).toBe(input.head_sha);
+  } finally {
+    state.close();
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test.each([
+  ["construction", "on"],
+  ["persistence", "on"],
+  ["persistence", "off"],
+  ["persistence", "shadow"],
+] as const)("inventory %s preflight failure with gate %s spends no model tokens", async (kind, gate) => {
+  const { root, input } = await fixture();
+  const state = await StateDb.open(":memory:");
+  const runner = new MockRunner();
+  if (kind === "construction") Object.assign(required(input.hunks[1]), { unsupported: true });
+  else
+    state.assertRunInputRecordable = () => {
+      throw new Error("unavailable storage");
+    };
+  try {
+    await expect(
+      runLocalReview({
+        mode: "branch",
+        repo: root,
+        preparedInput: input,
+        state,
+        config: config(gate),
+        context,
+        runner,
+        docsContract: true,
+        runId: `preflight-${kind}`,
+      }),
+    ).rejects.toThrow("inventory preflight failed");
+    expect(runner.calls).toHaveLength(0);
+  } finally {
+    state.close();
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("preflight is read-only and final gate-replanned inventory supplies exact refs once", async () => {
+  const { root, input } = await fixture();
+  const state = await StateDb.open(":memory:");
+  const runner = new MockRunner();
+  let initial: RecordedRunInput | undefined;
+  let final: RecordedRunInput | undefined;
+  let writes = 0;
+  const check = state.assertRunInputRecordable.bind(state);
+  const put = state.putRunInput.bind(state);
+  state.assertRunInputRecordable = (id, value) => {
+    check(id, value);
+    initial = value;
+    expect(state.getRunInput(id, value.repo, recordedRunInputRef(value))).toBeNull();
+  };
+  state.putRunInput = (id, value) => {
+    writes++;
+    final = value;
+    return put(id, value);
+  };
+  const run = runner.run.bind(runner);
+  runner.run = async (options) => {
+    if (options.agent === "gate") {
+      expect(initial).toBeDefined();
+      expect(writes).toBe(0);
+    }
+    return run(options);
+  };
+  try {
+    const result = await runLocalReview({
+      mode: "branch",
+      repo: root,
+      preparedInput: input,
+      state,
+      config: config("on"),
+      context,
+      runner,
+      docsContract: true,
+      runId: "replanned-input",
+    });
+    expect(result.exitCode).toBe(0);
+    expect(writes).toBe(1);
+    const before = required(initial);
+    const after = required(final);
+    expect(recordedRunInputRef(after)).not.toBe(recordedRunInputRef(before));
+    expect(after.chunks.filter((item) => item.chunk.id.startsWith("docs-contract-v1:"))).toHaveLength(1);
+    const started = state
+      .listOutputEvents("replanned-input")
+      .find(({ event }) => event.type === "run.started")?.event;
+    if (started?.type !== "run.started") throw new Error("missing start");
+    for (const ref of started.rerun?.chunks ?? []) {
+      if (!("chunk_id" in ref)) throw new Error("missing chunk ref");
+      expect(ref.input_ref).toBe(recordedRunInputRef(after));
+      expect(after.chunks.some((item) => item.chunk.id === ref.chunk_id)).toBe(true);
+    }
+    expect(
+      runner.calls.filter((call) => call.prompt.includes("Documentation-contract correctness task")),
+    ).toHaveLength(1);
+  } finally {
+    state.close();
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("final inventory write failure retains measured gate spend and blocks reviewers", async () => {
+  const { root, input } = await fixture();
+  const state = await StateDb.open(":memory:");
+  const runner = new MockRunner();
+  state.putRunInput = () => {
+    throw new Error("disk write failed");
+  };
+  try {
+    await expect(
+      runLocalReview({
+        mode: "branch",
+        repo: root,
+        preparedInput: input,
+        state,
+        config: config("on"),
+        context,
+        runner,
+        docsContract: true,
+        runId: "late-input-failure",
+      }),
+    ).rejects.toThrow("inventory could not be recorded");
+    expect(runner.calls.length).toBeGreaterThan(0);
+    expect(runner.calls.every((call) => call.agent === "gate")).toBe(true);
+    const run = required(state.getRun("late-input-failure"));
+    expect(run.status).toBe("failed");
+    expect(run.tokens_input).toBe(
+      runner.calls.reduce((sum, call) => sum + Buffer.byteLength(call.prompt), 0),
+    );
+    expect(run.cost_usd).toBeGreaterThan(0);
+    const terminal = state.listOutputEvents("late-input-failure").at(-1)?.event;
+    expect(terminal).toMatchObject({
+      type: "run.failed",
+      stats: { tokens_input: run.tokens_input, cost_usd: run.cost_usd },
+    });
   } finally {
     state.close();
     await rm(root, { recursive: true, force: true });

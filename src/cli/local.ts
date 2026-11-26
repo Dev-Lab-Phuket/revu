@@ -713,6 +713,16 @@ export async function runLocalReview(opts: LocalReviewOptions): Promise<LocalRev
       ...(customAgents ? { customAgents } : {}),
     });
     appendDocsContract(scheduledChunks, routingPlan, docsContract, contractReviewer);
+    if (docsContract?.claims.length) {
+      try {
+        throwIfAborted(activeSignal);
+        const recorded = buildRecordedRunInput(scheduledChunks.map((chunk) => ({ ...chunk, repo: repoKey })));
+        state?.assertRunInputRecordable(runId, recorded);
+      } catch (error) {
+        if (isAbort(error, activeSignal)) throw error;
+        throw new Error("docsContract chunk inventory preflight failed", { cause: error });
+      }
+    }
     // Conservative uncached bound: same effective tool/turn limits as review execution.
     const contractChunk = docsContract?.claims.length ? scheduledChunks.at(-1) : undefined;
     const contractToolReads = contractChunk

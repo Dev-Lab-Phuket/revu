@@ -154,12 +154,16 @@ function identifiers(text: string): string[] {
 }
 
 /** Track full-document state, including excluded ancestor sections. */
-function proseLines(lines: { line: number; text: string }[]): Map<number, string> {
+function proseLines(
+  lines: { line: number; text: string }[],
+  omit: (key: string, count?: number) => void,
+): Map<number, string> {
   const eligible = new Map<number, string>();
   let fence: { char: string; length: number; depth: number } | undefined;
   let comment = false;
   let front = false;
   const headings: { level: number; excluded: boolean }[] = [];
+  let list: { depth: number; indent: number; blank: boolean } | undefined;
   for (let index = 0; index < lines.length; index++) {
     const row = lines[index];
     if (!row) continue;
@@ -180,6 +184,31 @@ function proseLines(lines: { line: number; text: string }[]): Map<number, string
     const prefix = /^(?: {0,3}>[ \t]?)+/.exec(raw)?.[0] ?? "";
     const depth = (prefix.match(/>/g) ?? []).length;
     const fenceText = raw.slice(prefix.length);
+    // List containers are deliberately unsupported: exclude their continuation/lazy rows
+    // until a blank followed by a dedent proves we are outside the container.
+    if (!fence) {
+      const item = /^( {0,3})(?:[-+*]|\d{1,9}[.)])([ \t]+)/.exec(fenceText);
+      if (list) {
+        const blank = !fenceText.trim();
+        const indent = fenceText.match(/^ */)?.[0].length ?? 0;
+        if (
+          !blank &&
+          list.blank &&
+          (depth < list.depth || (depth === list.depth && indent < list.indent && !item))
+        )
+          list = undefined;
+        else {
+          list.blank = blank;
+          omit("unsupported_list_structure");
+          continue;
+        }
+      }
+      if (item) {
+        list = { depth, indent: item[0].length - (item[2]?.length ?? 0) + 1, blank: false };
+        omit("unsupported_list_structure");
+        continue;
+      }
+    }
     const marker = /^ {0,3}(`{3,}|~{3,})/.exec(fenceText)?.[1];
     if (fence) {
       if (
@@ -324,7 +353,10 @@ export async function selectDocsContract(
     // Mid-file fallback cannot establish opening fence/comment/metadata state.
     const eligible =
       verified && head
-        ? proseLines(head.lines.map((text, index) => ({ line: index + 1, text })))
+        ? proseLines(
+            head.lines.map((text, index) => ({ line: index + 1, text })),
+            omit,
+          )
         : new Map(
             hunks
               .filter((h) => {
@@ -332,7 +364,7 @@ export async function selectDocsContract(
                 omit("uncertain_structure");
                 return false;
               })
-              .flatMap((h) => [...proseLines(rows(h))]),
+              .flatMap((h) => [...proseLines(rows(h), omit)]),
           );
     const additions = hunks
       .flatMap((h) => rows(h).filter((row) => row.added && h.added_lines.includes(row.line)))

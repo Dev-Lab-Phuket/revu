@@ -45,11 +45,17 @@ without erasing a known review estimate or changing global guard null semantics.
 This uses existing accounting-incomplete guard refusal semantics: persisted
 status refused, exit 2, zero dispatched inference, and no --force bypass.
 Gate pre-admission reserves gate tasks plus one contract task, not all uncached
-review work. Inventory availability is checked before gate spend. Post-review
-guards use measured accounting without adding this surcharge again. Actual
-accounting remains runner-measured, never replaced by this estimate.
+review work. Initial contract-bearing inventory gets a no-write recordability
+preflight before gate spend (also before dispatch with gate off/shadow): bounded
+construction, artifact availability, run identity, and absence of an existing input.
+This is not a reservation or a guarantee of a later disk write. Gate replanning
+may change the final inventory, and availability/storage may race the preflight.
+Post-review guards use measured accounting without adding this surcharge again.
+Actual accounting remains runner-measured, never replaced by this estimate.
 
-The existing recorded chunk inventory includes the synthetic documentation chunk.
+The final replanned inventory includes the synthetic documentation chunk and is
+written once through the existing immutable store before reviewer dispatch.
+A final construction/write failure retains measured gate spend and blocks reviewers.
 If inventory storage is unavailable or recording fails, refuse before reviewer
 dispatch rather than running an unrecorded synthetic task.
 Its reserved domain-prefixed identity explicitly returns "documentation-contract rerun unsupported":

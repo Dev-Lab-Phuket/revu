@@ -1596,6 +1596,14 @@ export class StateDb {
       : null;
   }
 
+  /** Read-only preflight, not a reservation or a guarantee of a later disk write. */
+  assertRunInputRecordable(runIdValue: string, input: RecordedRunInput): void {
+    assertArtifactAvailable(this.db, runIdValue, "run_inputs");
+    const runId = providerId(runIdValue, "run id");
+    runInput(input);
+    if (this.db.query("SELECT 1 FROM run_inputs WHERE run_id = ?").get(runId))
+      throw new Error("run input conflict");
+  }
   putRunInput(runIdValue: string, input: RecordedRunInput): { digest: string } {
     assertArtifactAvailable(this.db, runIdValue, "run_inputs");
     const runId = providerId(runIdValue, "run id");
