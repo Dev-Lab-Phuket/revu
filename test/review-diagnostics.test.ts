@@ -1,6 +1,7 @@
 import { expect, test } from "bun:test";
 import {
   existsSync,
+  mkdirSync,
   mkdtempSync,
   readFileSync,
   readdirSync,
@@ -8,10 +9,14 @@ import {
   rmSync,
   statSync,
   symlinkSync,
+  writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { runLocalReview } from "../src/cli/local.ts";
 import { runRunsInspectCommand } from "../src/cli/runs-inspect.ts";
+import { ConfigSchema } from "../src/config.ts";
+import { LearningStore } from "../src/memory/learnings.ts";
 import {
   DEBUG_ARTIFACT_WARNING,
   DEBUG_PROMPT_MAX_BYTES,
@@ -19,7 +24,7 @@ import {
   createDebugArtifactSink,
 } from "../src/output/debug-artifacts.ts";
 import type { RunOptions, Runner } from "../src/runner/runner.ts";
-import { appendRoleInstructions, runConfiguredReviews } from "../src/stages/review.ts";
+import { appendRoleInstructions, cacheAffinityKey, runConfiguredReviews } from "../src/stages/review.ts";
 import { StateDb } from "../src/state/db.ts";
 import type { ReviewInput } from "../src/types.ts";
 
@@ -274,6 +279,189 @@ test("capture rejects attempts beyond the shared application attempt cap", () =>
     expect(existsSync(sink.path)).toBe(false);
     expect(warnings).toEqual([DEBUG_ARTIFACT_WARNING]);
   } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("local application capture is opt-in, contains rendered positive learnings and preserves execution", async () => {
+  const dir = realpathSync(mkdtempSync(join(tmpdir(), "revu-local-diag-")));
+  const previousStatePath = process.env.REVU_STATE_PATH;
+  const repo = join(dir, "repo");
+  mkdirSync(repo);
+  writeFileSync(join(repo, "a.ts"), "one\ntwo\n");
+  process.env.REVU_STATE_PATH = join(dir, "state.db");
+  try {
+    const learningStore = new LearningStore(join(dir, "learnings.yaml"));
+    const learning = await learningStore.addLearning({
+      kind: "rule",
+      scope: "repo",
+      pattern: "**",
+      statement: "Report stale resource ownership after a replacement is installed.",
+      source: { pr: 0, thread: "synthetic-positive-rule", author: "offline-test" },
+    });
+    const config = ConfigSchema.parse({
+      hindsight: { enabled: false },
+      models: { correctness: "offline" },
+      prices: { offline: { input: 1, output: 1 } },
+      review: { reviewers: ["correctness"], samples: 1, gate: "off", walkthrough: false },
+      review_explicit_overrides: ["reviewers", "samples"],
+      profiles: { diagnostic: { reviewers: ["correctness"], samples: 1, verify: false } },
+    });
+    const finding = {
+      id: "11111111-1111-4111-8111-111111111111",
+      source: "correctness",
+      kind: "bug",
+      severity: "high",
+      file: "a.ts",
+      line: 2,
+      title: "Stale resource owner",
+      body: "The replaced resource still owns the active callback.",
+      confidence: 1,
+      verdict: "n/a",
+    };
+    class FakeRunner implements Runner {
+      readonly name = "fake";
+      readonly calls: RunOptions[] = [];
+      async check() {
+        return { ok: true, detail: "offline" };
+      }
+      async run(options: RunOptions) {
+        this.calls.push(options);
+        return {
+          text: valid.replace(/\[\]$/, JSON.stringify([finding])),
+          tokens_est: 2,
+          steps: 1,
+          usage: { input: 3, cache_read: 0, cache_write: 0, output: 2, reasoning: 0, turns: 1 },
+          usageComplete: true,
+        };
+      }
+    }
+    const execute = async (runId: string, debugArtifacts?: boolean) => {
+      const state = await StateDb.open(join(dir, `${runId}.db`));
+      const runner = new FakeRunner();
+      const warnings: string[] = [];
+      try {
+        const result = await runLocalReview({
+          mode: "branch",
+          repo,
+          config,
+          configDir: join(dir, "config"),
+          profile: "diagnostic",
+          runId,
+          noCache: true,
+          state,
+          runner,
+          learningStore,
+          ...(debugArtifacts === undefined ? {} : { debugArtifacts }),
+          preparedInput: {
+            repo: "local/test",
+            cwd: repo,
+            mode: "branch",
+            base_sha: "base",
+            head_sha: "head",
+            changed_files: ["a.ts"],
+            hunks: [
+              {
+                file: "a.ts",
+                text: readFileSync(new URL("./fixtures/local-cache.diff", import.meta.url), "utf8").trimEnd(),
+                new_start: 1,
+                new_lines: 2,
+                added_lines: [2],
+              },
+            ],
+            cleanup: async () => undefined,
+            prepared_changes: [],
+            base_tree_reader: { read: async () => undefined },
+          },
+          context: {
+            name: "offline",
+            toolHints: () => "offline",
+            riskReport: async () => ({ status: "ok", summary: "", entries: [] }),
+            excerpt: async () => "",
+            check: async () => ({ ok: true, detail: "offline" }),
+          },
+          staticRunner: () => ({
+            kind: "host",
+            run: async () => ({ tool: "none", status: "skipped", findings: [] }),
+          }),
+          stdout: () => undefined,
+          stderr: (text) => warnings.push(text),
+          outputFormat: "json",
+        });
+        return { result, calls: runner.calls, run: state.getRun(runId), warnings };
+      } finally {
+        state.close();
+      }
+    };
+    const baseline = await execute("default-off");
+    const disabled = await execute("explicit-off", false);
+    expect(existsSync(join(dir, "diagnostics"))).toBe(false);
+    process.env.REVU_STATE_PATH = "relative-private-state.db";
+    const unavailable = await execute("unavailable", true);
+    expect(unavailable.warnings).toContain(DEBUG_ARTIFACT_WARNING);
+    expect(unavailable.warnings.join("\n")).not.toContain("REVU_STATE_PATH");
+    expect(unavailable.warnings.join("\n")).not.toContain("relative-private-state.db");
+    expect(existsSync(join(dir, "diagnostics"))).toBe(false);
+    process.env.REVU_STATE_PATH = join(dir, "state.db");
+    const invalidId = await execute("invalid.id", true);
+    expect(invalidId.warnings).toContain(DEBUG_ARTIFACT_WARNING);
+    expect(existsSync(join(dir, "diagnostics"))).toBe(false);
+    const enabled = await execute("enabled", true);
+    const artifactPath = join(dir, "diagnostics", "enabled");
+    const manifests = readdirSync(artifactPath)
+      .filter((file) => file.endsWith(".json"))
+      .map((file) => JSON.parse(readFileSync(join(artifactPath, file), "utf8")));
+    expect(enabled.calls).toHaveLength(1);
+    expect(manifests).toHaveLength(enabled.calls.length);
+    expect(manifests[0]).toMatchObject({ run_id: "enabled", attempt: 1, exact: true, status: "captured" });
+    const prompt = readFileSync(join(artifactPath, manifests[0].basename), "utf8");
+    const dispatched = enabled.calls[0];
+    if (!dispatched || typeof dispatched.prompt !== "string")
+      throw new Error("Expected a dispatched reviewer application prompt");
+    expect(prompt).toBe(dispatched.prompt);
+    expect(prompt).toContain(`"id": "${learning.id}"`);
+    expect(prompt).toContain(`"statement": "${learning.statement}"`);
+    expect(prompt).toContain("team_guidance_context_only");
+    expect(prompt).toContain("## Role instructions: correctness");
+    expect(enabled.warnings).toContain(
+      `Private debug artifacts (sensitive; capture may be unavailable): ${artifactPath}`,
+    );
+    expect(baseline.warnings).not.toContain(DEBUG_ARTIFACT_WARNING);
+    expect(disabled.warnings).toEqual(baseline.warnings);
+    // Fresh run IDs intentionally change cache affinity, not any other request field.
+    const requests = (calls: RunOptions[], runId: string) =>
+      calls.map(({ signal: _signal, telemetry: _telemetry, cacheKey, ...request }) => {
+        expect(cacheKey).toBe(cacheAffinityKey(runId, request.model, request.variant));
+        return request;
+      });
+    for (const [runId, run] of [
+      ["explicit-off", disabled],
+      ["enabled", enabled],
+      ["unavailable", unavailable],
+      ["invalid.id", invalidId],
+    ] as const) {
+      expect(requests(run.calls, runId)).toEqual(requests(baseline.calls, "default-off"));
+      expect(run.result.exitCode).toBe(0);
+      expect(run.result.findings).toBe(1);
+      const accounting = (record: typeof run.run) => ({
+        tokens_est: record?.tokens_est,
+        tokens_input: record?.tokens_input,
+        tokens_output: record?.tokens_output,
+        cost_usd: record?.cost_usd,
+        cost_complete: record?.cost_complete,
+        planned: record?.planned,
+        completed: record?.completed,
+        successful: record?.successful,
+        failed: record?.failed,
+      });
+      expect(run.run).not.toBeNull();
+      expect(accounting(run.run)).toEqual(accounting(baseline.run));
+      expect(readFileSync(run.result.reportPath, "utf8")).toContain(finding.title);
+    }
+    expect(enabled.run).toMatchObject({ tokens_est: 2, tokens_input: 3, tokens_output: 2 });
+  } finally {
+    if (previousStatePath === undefined) delete process.env.REVU_STATE_PATH;
+    else process.env.REVU_STATE_PATH = previousStatePath;
     rmSync(dir, { recursive: true, force: true });
   }
 });

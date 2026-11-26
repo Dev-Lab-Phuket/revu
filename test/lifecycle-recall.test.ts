@@ -62,19 +62,30 @@ test("alternate entry paths and fallback copy guidance stays case-agnostic", asy
 test("loaded correctness guidance covers persistence, concurrency and incomplete evidence", async () => {
   const role = await Bun.file(new URL("../prompts/correctness.md", import.meta.url)).text();
   const prompt = await appendRoleInstructions("input pack", "correctness");
-  expect(prompt).toContain(role.trim());
+  expect(prompt).toBe(`input pack
+
+## Role instructions: correctness
+${role.trim()}`);
   for (const text of [
-    "distinguish a completed replay from a new attempt and trace both after dependencies change",
-    "paired fields and artifact inventories for consistency in both directions",
-    "compare final-result counts with the set each producer actually emits",
+    "derive expected state from the authoritative producer, then compare it with stored state",
+    "Check paired fields and artifact inventories in both directions",
+    "every produced artifact must be represented",
+    "every stored reference must have its backing artifact",
+    "Distinguish a completed replay from a new attempt and trace both after dependencies change",
+    "a successful durable replay need not perform a new write",
     "Compare write-side capacity limits with reader bounds",
     "state captured before waiting on a lock or I/O",
     "check whether that state must be refreshed before side effects",
     "do not treat an unrelated lock as synchronizing every writer",
+    "trace each transformation through selection, ordering, truncation and rendering",
+    "the target the bound is meant to protect survives in the final consumer-visible result",
     "For evidence-backed counts or negative results",
-    "truncated, capped, unavailable and unknown-identity inputs",
-    "missing coverage must remain unknown or partial rather than become an empty successful result",
+    "reconcile negative/zero counts against the authoritative inventory",
+    "the identity relation used to match its members, not just a derived count",
+    "truncated, capped, unavailable, malformed and unknown-identity inputs",
+    "missing or malformed coverage must remain unknown or partial rather than become an empty successful result",
   ]) {
+    expect(role).toContain(text);
     expect(prompt).toContain(text);
   }
   expect(prompt.split("<!-- lenses -->")).toHaveLength(2);
@@ -114,7 +125,7 @@ test("review cache digest binds the shipped correctness guidance", async () => {
     ),
   );
   expect(reviewPromptDigest()).not.toBe(
-    digest((role ?? "").replace("distinguish a completed replay from a new attempt", "check durable writes")),
+    digest((role ?? "").replace("Distinguish a completed replay from a new attempt", "check durable writes")),
   );
 });
 

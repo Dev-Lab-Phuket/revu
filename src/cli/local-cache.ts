@@ -182,7 +182,8 @@ export async function prepareLocalCache(args: PrepareLocalCacheArgs): Promise<Lo
     // Hunkless changes still run, but have no supported cache anchor/key representation.
     const groups = groupTasks(
       plan.runnable.filter(
-        (task) => task.kind === "ordinary" && chunks.get(task.chunk_id)?.hunks.length !== 0,
+        (task) =>
+          !task.docs_contract && task.kind === "ordinary" && chunks.get(task.chunk_id)?.hunks.length !== 0,
       ),
     );
     if (groups.length === 0) return inactive("no cacheable reviewer tasks", plan.runnable);

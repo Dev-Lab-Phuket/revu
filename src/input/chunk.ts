@@ -147,7 +147,7 @@ export type ChunkRerunUnavailableReason =
 export type ChunkRerunReference = ChunkRerunManifest | ChunkRerunManifestV3;
 export type ChunkReconstruction =
   | { available: true; input: ReviewChunk }
-  | { available: false; reason: "rerun input unavailable" };
+  | { available: false; reason: "rerun input unavailable" | "documentation-contract rerun unsupported" };
 type Unit = { declarations: Declaration[]; range: LineRange };
 type Group = { units: Unit[]; range: LineRange };
 type Ownership = { hunks: DiffHunk[]; added: LineRange[] };
@@ -766,6 +766,9 @@ export function reconstructRecordedChunk(
   if (!input || !manifest || !isRecordedRunInput(input)) return unavailable();
   if (manifest.version !== 3 || manifest.input_ref !== recordedRunInputRef(input)) return unavailable();
   if (manifest.digest !== rerunManifestV3Digest(manifest.input_ref, manifest.chunk_id)) return unavailable();
+  // Synthetic contract inventory is retained, but its supporting evidence cannot be replayed as ordinary work.
+  if (manifest.chunk_id.startsWith("docs-contract-v1:"))
+    return { available: false, reason: "documentation-contract rerun unsupported" };
   const matches = input.chunks.filter(({ chunk }) => chunk.id === manifest.chunk_id);
   const [recorded] = matches;
   if (matches.length !== 1 || !recorded) return unavailable();

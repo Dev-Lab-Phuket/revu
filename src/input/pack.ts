@@ -970,7 +970,7 @@ function clean(value: string, max: number): string {
     .slice(0, max);
 }
 
-function fenceFor(text: string): string {
+export function fenceFor(text: string): string {
   const longest = Math.max(2, ...[...text.matchAll(/`+/g)].map((match) => match[0].length));
   return "`".repeat(longest + 1);
 }
