@@ -1393,3 +1393,22 @@ test("original posted coordinates overlap, event fingerprint dedup and location 
     await f.cleanup();
   }
 });
+
+test.each(["changes", "staged"])("branch storage cannot disguise mutable %s event mode", async (mode) => {
+  const f = await fixture();
+  try {
+    const raw = new Database(f.statePath);
+    try {
+      raw
+        .query(
+          "UPDATE run_events SET event_json = json_set(event_json, '$.mode', ?) WHERE run_id = ? AND json_extract(event_json, '$.type') = 'run.started'",
+        )
+        .run(mode, "run");
+    } finally {
+      raw.close();
+    }
+    await expect(proposeMiss(f.input)).rejects.toThrow("saved run identity mismatch");
+  } finally {
+    await f.cleanup();
+  }
+});

@@ -703,3 +703,35 @@ test("near-cap short-line source hunks complete with bounded later evidence", as
   );
   expect(selected.status).toBe("incomplete");
 }, 5000);
+
+test("nested blockquote fences exclude examples and recover only after a valid closing fence", async () => {
+  const docs = [
+    "> > ```md",
+    `> > ${claim}`,
+    "> > ``` trailing text",
+    `> > ${claim}`,
+    "> > ```",
+    `> > ${claim}`,
+    "> ~~~~",
+    `> ${claim}`,
+    "> ~~~~",
+    claim,
+  ];
+  expect((await selectDocsContract(input(undefined, docs))).claims.map((item) => item.line)).toEqual([6, 10]);
+  const open = input(undefined, ["> > ~~~", `> > ${claim}`, claim]);
+  expect((await selectDocsContract(open)).claims).toHaveLength(0);
+  const midFile = input(undefined, [`> > ${claim}`]);
+  midFile.hunks[0] = hunk("README.md", [`> > ${claim}`], 20);
+  const unknown = await selectDocsContract(midFile);
+  expect(unknown.claims).toHaveLength(0);
+  expect(unknown.omissions.structure_unverified).toBe(1);
+});
+
+test("fences close only at their opening blockquote depth", async () => {
+  const docs = ["```md", "> ```", claim, "```", claim];
+  expect((await selectDocsContract(input(undefined, docs))).claims.map((item) => item.line)).toEqual([5]);
+  const nested = ["> > ~~~", "> ~~~", `> > ${claim}`, "> > > ~~~", claim, "> > ~~~", claim];
+  expect((await selectDocsContract(input(undefined, nested))).claims.map((item) => item.line)).toEqual([7]);
+  const unclosed = ["> > ```", "> ```", claim];
+  expect((await selectDocsContract(input(undefined, unclosed))).claims).toHaveLength(0);
+});

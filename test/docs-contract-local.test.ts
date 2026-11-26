@@ -2,7 +2,8 @@ import { expect, test } from "bun:test";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { runLocalReview } from "../src/cli/local.ts";
+import { runLocalReview, safeRepoKey } from "../src/cli/local.ts";
+import { proposeMiss } from "../src/cli/missed-finding.ts";
 import { ConfigSchema } from "../src/config.ts";
 import type { ContextProvider } from "../src/context/provider.ts";
 import { docsContractSurcharge, selectDocsContract } from "../src/input/docs-contract.ts";
@@ -630,6 +631,93 @@ test("gate pre-admission reserves only gate plus contract, not every reviewer sa
     expect(runner.calls[0]?.agent).toBe("gate");
     expect(result.exitCode).toBe(2);
     expect(runner.calls.filter((call) => call.agent === "reviewer")).toHaveLength(0);
+  } finally {
+    state.close();
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test.each(["off", "shadow"] as const)(
+  "fresh history %s refuses a priced contract lower bound before any dispatch",
+  async (gate) => {
+    const { root, input } = await fixture();
+    const state = await StateDb.open(":memory:");
+    const runner = new MockRunner();
+    const cfg = config(gate);
+    cfg.review.max_cost_usd = 0.000001;
+    expect(
+      state.estimatedReviewCost({
+        repo: await safeRepoKey(root),
+        prices: cfg.prices,
+        reviewers: [{ reviewer: "correctness", model: "m", instances: 1 }],
+      }),
+    ).toBeNull();
+    try {
+      const result = await runLocalReview({
+        mode: "branch",
+        repo: root,
+        preparedInput: input,
+        state,
+        config: cfg,
+        context,
+        runner,
+        docsContract: true,
+        runId: `fresh-bound-${gate}`,
+      });
+      expect(result.exitCode).toBe(2);
+      expect(result.text).toContain("Refusing estimated cost");
+      expect(state.getRun(`fresh-bound-${gate}`)?.status).toBe("refused");
+      expect(state.listOutputEvents(`fresh-bound-${gate}`).at(-1)?.event).toMatchObject({
+        type: "run.completed",
+        exit_code: 2,
+      });
+      expect(runner.calls).toHaveLength(0);
+    } finally {
+      state.close();
+      await rm(root, { recursive: true, force: true });
+    }
+  },
+);
+
+test("miss proposals reconcile actual commit producer storage with its immutable event mode", async () => {
+  const { root, input } = await fixture();
+  const state = await StateDb.open(":memory:");
+  const cfg = ConfigSchema.parse({ ...config(), repos: [{ path: root, learnings: "repo" }] });
+  try {
+    const result = await runLocalReview({
+      mode: "commit",
+      ref: input.head_sha,
+      repo: root,
+      state,
+      config: cfg,
+      context,
+      runner: new MockRunner(),
+      runId: "actual-commit",
+      noCache: true,
+    });
+    expect(result.exitCode).toBe(0);
+    expect(state.getRun("actual-commit")?.mode).toBe("branch");
+    expect(state.listOutputEvents("actual-commit")[0]?.event).toMatchObject({
+      type: "run.started",
+      mode: "commit",
+      head_sha: input.head_sha,
+    });
+    const proposal = await proposeMiss({
+      config: cfg,
+      state,
+      repo: root,
+      runId: "actual-commit",
+      commit: input.head_sha,
+      file: "scheduler.ts",
+      line: 2,
+      source: "human",
+      externalRef: "offline",
+      title: "Missing guard",
+      reason: "Verified missing guard",
+      evidence: "scheduler.ts:2",
+    });
+    expect(proposal.run.mode).toBe("commit");
+    expect(proposal.run.head_sha).toBe(input.head_sha);
   } finally {
     state.close();
     await rm(root, { recursive: true, force: true });

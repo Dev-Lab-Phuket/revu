@@ -736,6 +736,10 @@ export async function runLocalReview(opts: LocalReviewOptions): Promise<LocalRev
       opts.config.prices,
     );
     const contractPriceUnknown = contractSurcharge === null && opts.config.review.max_cost_usd !== undefined;
+    const contractOverBudget =
+      contractSurcharge !== null &&
+      opts.config.review.max_cost_usd !== undefined &&
+      contractSurcharge > opts.config.review.max_cost_usd;
     const contractEstimate = (estimate: number | null) =>
       addDocsContractEstimate(estimate, contractSurcharge);
     if (docsContract)
@@ -781,7 +785,7 @@ export async function runLocalReview(opts: LocalReviewOptions): Promise<LocalRev
             ],
           }) ?? 0);
     const preGateGuard =
-      opts.config.review.gate === "on" || contractPriceUnknown
+      opts.config.review.gate === "on" || contractPriceUnknown || contractOverBudget
         ? selectCostGuard({
             force: opts.force ?? false,
             planned: preGatePlanned,

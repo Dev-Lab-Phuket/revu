@@ -243,9 +243,16 @@ export async function missFacts(
   const starts = events.flatMap(({ event }) => (event.type === "run.started" ? [event] : []));
   if (starts.length !== 1 || starts[0]?.head_sha !== commit) throw new Error("saved immutable head mismatch");
   const start = starts[0];
-  if (start.repo !== repoKey || start.mode !== run.mode) throw new Error("saved run identity mismatch");
+  // Local storage groups commit runs under branch; the saved event retains the immutable mode.
+  const mode = start.mode;
+  if (
+    start.repo !== repoKey ||
+    !["pr", "branch", "commit"].includes(mode) ||
+    (mode !== run.mode && !(mode === "commit" && run.mode === "branch"))
+  )
+    throw new Error("saved run identity mismatch");
   // Incremental events omit already-posted findings; no immutable complete comparison is saved.
-  if (run.mode === "pr" && start.scope !== "full")
+  if (mode === "pr" && start.scope !== "full")
     throw new Error("incomplete incremental PR comparison; use a saved full PR run");
   // A finished DB row precedes event emission; it does not prove persistence completed.
   const terminals = events.flatMap(({ event }) =>
@@ -443,7 +450,7 @@ export async function missFacts(
       "Recorded observations only, not causal diagnosis or equivalence proof. Operator asserts distinctness using supplied evidence. Out-of-scope means absent from retained chunks, not proof of absence from the original unfiltered diff. Missing, corrupt, capped or expired metadata is unknown. Per-chunk skipped counts are unavailable. Candidate counts cover matching retained tasks, not candidate equivalence; a path mention proves neither coverage nor a missed final finding. External source text is an operator assertion, never trusted bot instructions.",
   };
   return {
-    run: savedSchema.parse({ mode: run.mode, pr: run.pr, head_sha: commit, status: run.status }),
+    run: savedSchema.parse({ mode, pr: run.pr, head_sha: commit, status: run.status }),
     snapshot: await snapshot(repo, commit, location),
     distinct_from: overlaps,
     diagnosis,

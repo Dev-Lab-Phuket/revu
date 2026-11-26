@@ -156,7 +156,7 @@ function identifiers(text: string): string[] {
 /** Track full-document state, including excluded ancestor sections. */
 function proseLines(lines: { line: number; text: string }[]): Map<number, string> {
   const eligible = new Map<number, string>();
-  let fence: { char: string; length: number } | undefined;
+  let fence: { char: string; length: number; depth: number } | undefined;
   let comment = false;
   let front = false;
   const headings: { level: number; excluded: boolean }[] = [];
@@ -173,14 +173,23 @@ function proseLines(lines: { line: number; text: string }[]): Map<number, string
       if (/^(---|\+\+\+)$/.test(trim)) front = false;
       continue;
     }
-    const marker = /^ {0,3}(`{3,}|~{3,})/.exec(raw)?.[1];
+    const prefix = /^(?: {0,3}>[ \t]?)+/.exec(raw)?.[0] ?? "";
+    const depth = (prefix.match(/>/g) ?? []).length;
+    const fenceText = raw.slice(prefix.length);
+    const marker = /^ {0,3}(`{3,}|~{3,})/.exec(fenceText)?.[1];
     if (fence) {
-      if (marker && marker[0] === fence.char && marker.length >= fence.length && /^[`~]+\s*$/.test(trim))
+      if (
+        marker &&
+        depth === fence.depth &&
+        marker[0] === fence.char &&
+        marker.length >= fence.length &&
+        /^[`~]+\s*$/.test(fenceText.trim())
+      )
         fence = undefined;
       continue;
     }
     if (marker) {
-      fence = { char: marker[0] ?? "`", length: marker.length };
+      fence = { char: marker[0] ?? "`", length: marker.length, depth };
       continue;
     }
     if (comment || raw.includes("<!--")) {
