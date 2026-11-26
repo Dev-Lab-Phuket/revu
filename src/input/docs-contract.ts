@@ -173,6 +173,10 @@ function proseLines(lines: { line: number; text: string }[]): Map<number, string
       if (/^(---|\+\+\+)$/.test(trim)) front = false;
       continue;
     }
+    if (comment) {
+      comment = !raw.includes("-->");
+      continue;
+    }
     const prefix = /^(?: {0,3}>[ \t]?)+/.exec(raw)?.[0] ?? "";
     const depth = (prefix.match(/>/g) ?? []).length;
     const fenceText = raw.slice(prefix.length);
@@ -192,8 +196,8 @@ function proseLines(lines: { line: number; text: string }[]): Map<number, string
       fence = { char: marker[0] ?? "`", length: marker.length, depth };
       continue;
     }
-    if (comment || raw.includes("<!--")) {
-      const start: number = comment ? 0 : raw.indexOf("<!--");
+    if (raw.includes("<!--")) {
+      const start = raw.indexOf("<!--");
       comment = raw.indexOf("-->", start) < 0;
       continue;
     }

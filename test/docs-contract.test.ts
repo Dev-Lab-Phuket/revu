@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { prepareLocalCache } from "../src/cli/local-cache.ts";
 import { rerunChunk } from "../src/cli/tui-rerun.ts";
+import { aggregateInstanceCosts } from "../src/cost.ts";
 import {
   buildRecordedRunInput,
   chunkRerunManifestV3,
@@ -23,7 +24,7 @@ import { parseUnifiedDiff } from "../src/input/git.ts";
 import { inputPackCacheParts, prepareInputPack } from "../src/input/pack.ts";
 import type { OutputEvent } from "../src/output/protocol.ts";
 import type { RunOptions, Runner } from "../src/runner/runner.ts";
-import { planReviewTaskRouting, runConfiguredReviews } from "../src/stages/review.ts";
+import { partialReview, planReviewTaskRouting, runConfiguredReviews } from "../src/stages/review.ts";
 import { applyVerdict } from "../src/stages/verify.ts";
 import type { DiffHunk, Finding, ReviewInput } from "../src/types.ts";
 
@@ -734,4 +735,83 @@ test("fences close only at their opening blockquote depth", async () => {
   expect((await selectDocsContract(input(undefined, nested))).claims.map((item) => item.line)).toEqual([7]);
   const unclosed = ["> > ```", "> ```", claim];
   expect((await selectDocsContract(input(undefined, unclosed))).claims).toHaveLength(0);
+});
+
+test("active comments ignore fence markers while real fences ignore literal comment markers", async () => {
+  const comment = ["<!--", "```md", claim, "``` -->", claim];
+  expect((await selectDocsContract(input(undefined, comment))).claims.map((item) => item.line)).toEqual([5]);
+  const fenced = ["```md", "<!--", claim, "```", claim];
+  expect((await selectDocsContract(input(undefined, fenced))).claims.map((item) => item.line)).toEqual([5]);
+  const literal = ["```md", "<!--", "-->", claim, "```", claim];
+  expect((await selectDocsContract(input(undefined, literal))).claims.map((item) => item.line)).toEqual([6]);
+  expect((await selectDocsContract(input(undefined, ["<!--", "```", claim]))).claims).toHaveLength(0);
+});
+
+test("throwing contract-drop observer preserves owned results and completed accounting", async () => {
+  const value = input();
+  const contract = await selectDocsContract(value);
+  const { chunks, routingPlan } = plan(value);
+  appendDocsContract(chunks, routingPlan, contract, reviewer);
+  const owned = finding();
+  const usage = { input: 100, output: 10, cache_read: 0, cache_write: 0, reasoning: 0, turns: 1 };
+  let calls = 0;
+  let dropped = 0;
+  const runner: Runner = {
+    name: "mock",
+    check: async () => ({ ok: true, detail: "mock" }),
+    run: async (options) => {
+      calls++;
+      return {
+        text:
+          lenses +
+          JSON.stringify(
+            options.prompt.includes("Documentation-contract correctness task")
+              ? [owned, finding("scheduler.ts", 1)]
+              : [],
+          ),
+        tokens_est: 37,
+        steps: 1,
+        usage,
+        usageComplete: true,
+      };
+    },
+  };
+  let error: unknown;
+  try {
+    await runConfiguredReviews(value, new Map(), runner, [reviewer], undefined, {
+      exactChunks: chunks,
+      routingPlan,
+      profile,
+      docsContract: contract,
+      onDocsContractDropped: (count) => {
+        dropped += count;
+        throw new Error("drop observer failed");
+      },
+    });
+  } catch (caught) {
+    error = caught;
+  }
+  const result = required(partialReview(error));
+  expect(dropped).toBe(1);
+  expect(result.findings.map((item) => [item.file, item.line])).toEqual([["README.md", 1]]);
+  expect(result.attempts).toBe(calls);
+  expect(result.tokens_est).toBe(37 * calls);
+  expect(result.steps).toBe(calls);
+  expect(result.usage).toMatchObject({ ...usage, input: 100 * calls, output: 10 * calls, turns: calls });
+  expect(result.usageComplete).toBe(true);
+  expect(result.task_counts).toEqual({
+    planned: calls + routingPlan.skipped.length,
+    completed: calls + routingPlan.skipped.length,
+    successful: calls,
+    failed: 0,
+  });
+  expect(result.failures).toEqual([]);
+  expect(result.instances).toHaveLength(calls);
+  expect(result.infrastructureErrors).toEqual([
+    { task_ids: [expect.any(String)], message: "drop observer failed" },
+  ]);
+  expect(result.complete).toBe(false);
+  expect(
+    aggregateInstanceCosts(result.instances ?? [], {}, { m: { input: 2, output: 3 } }).cost_usd,
+  ).toBeCloseTo(0.00023 * calls, 10);
 });

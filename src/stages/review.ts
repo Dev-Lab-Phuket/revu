@@ -619,7 +619,13 @@ export async function runConfiguredReviews(
       const customAgent = task.customAgent;
       if (contract) {
         const dropped = result.findings.filter((finding) => !docsContractOwns(contract, finding)).length;
-        if (dropped) options.onDocsContractDropped?.(dropped);
+        if (dropped) {
+          try {
+            options.onDocsContractDropped?.(dropped);
+          } catch (error) {
+            infrastructureError(identity.task_id, error);
+          }
+        }
       }
       result = {
         ...result,
