@@ -153,10 +153,12 @@ function identifiers(text: string): string[] {
   return [...new Set(found.filter((term) => term.length >= 3 && term.length <= 80))].sort(bytewise);
 }
 
-/** Same-line code spans only; unmatched runs before a comment remain ambiguous. */
-function commentOpener(text: string): { index: number; ambiguous: boolean } {
-  let opener = text.indexOf("<!--");
-  if (opener < 0) return { index: -1, ambiguous: false };
+/** Scan each line once: code spans outside comments, raw closers inside comments. */
+function commentState(
+  text: string,
+  initiallyActive = false,
+): { index: number; active: boolean; ambiguous: boolean } {
+  let active = initiallyActive;
   const runs = [...text.matchAll(/`+/g)].map((match) => ({ start: match.index, length: match[0].length }));
   const queues = new Map<number, { indices: number[]; cursor: number }>();
   for (let i = 0; i < runs.length; i++) {
@@ -165,24 +167,47 @@ function commentOpener(text: string): { index: number; ambiguous: boolean } {
     queue.indices.push(i);
     queues.set(length, queue);
   }
+  let cursor = 0;
+  let runIndex = 0;
+  let first = -1;
   let ambiguous = false;
-  for (let i = 0; i < runs.length && opener >= 0; i++) {
-    const run = runs[i];
-    if (!run || run.start > opener) break;
-    const queue = queues.get(run.length);
-    if (!queue) continue;
-    while ((queue.indices[queue.cursor] ?? Number.POSITIVE_INFINITY) <= i) queue.cursor++;
-    const endIndex = queue.indices[queue.cursor];
-    const end = endIndex === undefined ? undefined : runs[endIndex];
-    if (!end) {
-      ambiguous = true;
-      continue;
+  while (true) {
+    if (active) {
+      const close = text.indexOf("-->", cursor);
+      if (close < 0) break;
+      cursor = close + 3;
+      active = false;
     }
-    const after = end.start + end.length;
-    if (opener < after) opener = text.indexOf("<!--", after);
-    i = endIndex ?? i;
+    let opener = text.indexOf("<!--", cursor);
+    let unmatched = false;
+    while (runIndex < runs.length && opener >= 0) {
+      const run = runs[runIndex];
+      if (!run || run.start > opener) break;
+      if (run.start < cursor) {
+        runIndex++;
+        continue;
+      }
+      const queue = queues.get(run.length);
+      if (!queue) break;
+      while ((queue.indices[queue.cursor] ?? Number.POSITIVE_INFINITY) <= runIndex) queue.cursor++;
+      const endIndex = queue.indices[queue.cursor];
+      const end = endIndex === undefined ? undefined : runs[endIndex];
+      if (!end) {
+        unmatched = true;
+        runIndex++;
+        continue;
+      }
+      const after = end.start + end.length;
+      if (opener < after) opener = text.indexOf("<!--", after);
+      runIndex = (endIndex ?? runIndex) + 1;
+    }
+    if (opener < 0) break;
+    if (first < 0) first = opener;
+    ambiguous ||= unmatched;
+    active = true;
+    cursor = opener + 4;
   }
-  return { index: opener, ambiguous };
+  return { index: first, active, ambiguous };
 }
 /** Track full-document state, including excluded ancestor sections. */
 function proseLines(
@@ -211,7 +236,9 @@ function proseLines(
     }
     if (comment) {
       paragraphDepth = undefined;
-      comment = !raw.includes("-->");
+      const state = commentState(raw, true);
+      comment = state.active;
+      if (state.ambiguous) omit("ambiguous_comment_structure");
       continue;
     }
     const prefix = /^(?: {0,3}>[ \t]?)+/.exec(raw)?.[0] ?? "";
@@ -269,11 +296,10 @@ function proseLines(
       fence = { char: marker[0] ?? "`", length: marker.length, depth };
       continue;
     }
-    const openingComment = commentOpener(fenceText);
+    const openingComment = commentState(fenceText);
     if (openingComment.index >= 0) {
       if (openingComment.ambiguous) omit("ambiguous_comment_structure");
-      const start = prefix.length + openingComment.index;
-      comment = raw.indexOf("-->", start) < 0;
+      comment = openingComment.active;
       if (ambiguousContinuation) omit("ambiguous_comment_structure");
       paragraphDepth = comment || !fenceText.slice(0, openingComment.index).trim() ? undefined : depth;
       continue;

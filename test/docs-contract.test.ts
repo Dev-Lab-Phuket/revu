@@ -1001,3 +1001,48 @@ test("nonreportable paragraph rows and closed inline comments retain hidden-comm
   expect(continued.omissions.ambiguous_comment_structure).toBe(1);
   expect(continued.status).toBe("incomplete");
 });
+
+test("chained HTML comments retain final state across raw closes and code-span suffixes", async () => {
+  for (const prefix of ["", "> "]) {
+    for (const start of [
+      ["<!-- first --> <!-- hidden"],
+      ["<!-- active", "`-->` <!-- hidden"],
+      ["<!-- one --> <!-- two --> <!-- hidden"],
+      ["<!-- one --> `<!--` <!-- hidden"],
+    ]) {
+      const docs = [...start, claim, "-->", claim].map((row) => `${prefix}${row}`);
+      const result = await selectDocsContract(input(undefined, docs));
+      expect(result.claims.map((item) => item.line)).toEqual([docs.length]);
+    }
+    for (const row of ["<!-- one --> `<!--`", "<!-- one --> <!-- two -->"]) {
+      const docs = [row, claim].map((text) => `${prefix}${text}`);
+      expect((await selectDocsContract(input(undefined, docs))).claims.map((item) => item.line)).toEqual([2]);
+    }
+    const ambiguous = ["<!-- one --> ` unmatched <!-- hidden", claim, "-->", claim].map(
+      (row) => `${prefix}${row}`,
+    );
+    const result = await selectDocsContract(input(undefined, ambiguous));
+    expect(result.claims.map((item) => item.line)).toEqual([4]);
+    expect(result.omissions.ambiguous_comment_structure).toBe(1);
+    expect(result.status).toBe("incomplete");
+    const activeLiteral = ["<!-- active", "`--> `<!--`", claim].map((row) => `${prefix}${row}`);
+    expect(
+      (await selectDocsContract(input(undefined, activeLiteral))).claims.map((item) => item.line),
+    ).toEqual([3]);
+    const activeAmbiguous = ["<!-- active", "--> ` unmatched <!-- hidden", claim, "-->", claim].map(
+      (row) => `${prefix}${row}`,
+    );
+    const reopened = await selectDocsContract(input(undefined, activeAmbiguous));
+    expect(reopened.claims.map((item) => item.line)).toEqual([5]);
+    expect(reopened.omissions.ambiguous_comment_structure).toBe(1);
+    expect(reopened.status).toBe("incomplete");
+    const fenced = ["```md", "<!-- one --> <!-- hidden", "```", claim].map((row) => `${prefix}${row}`);
+    expect((await selectDocsContract(input(undefined, fenced))).claims.map((item) => item.line)).toEqual([4]);
+  }
+});
+
+test("many same-line comments reuse one bounded token scan", async () => {
+  const row = `${"<!-- ` raw --> `<!--` ".repeat(1000)}<!-- hidden`;
+  const result = await selectDocsContract(input(undefined, [row, claim, "-->", claim]));
+  expect(result.claims.map((item) => item.line)).toEqual([4]);
+});

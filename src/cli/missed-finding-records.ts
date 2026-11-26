@@ -199,6 +199,8 @@ export async function applyMiss(input: {
             priorLearning.source.origin !== "cli"
           )
             throw new Error("half-applied learning conflict");
+          // A prior learning rename may be visible but not yet directory-durable.
+          await syncWrittenDirectory(dirname(context.store.path));
           learningId = priorLearning.id;
         } else {
           const next =

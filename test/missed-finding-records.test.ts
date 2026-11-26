@@ -428,6 +428,63 @@ test("failed final rename leaves installed guidance and pending slot for exact a
   }
 }, 20_000);
 
+test("adoption must sync the learning directory before publishing after an uncertain rename", async () => {
+  const f = await fixture();
+  const fsync = __learningTestHooks.fsync;
+  const rename = __learningTestHooks.beforeRename;
+  const learningDir = dirname(f.context.store.path);
+  try {
+    let renames = 0;
+    __learningTestHooks.beforeRename = () => {
+      renames++;
+    };
+    __learningTestHooks.fsync = (path) => {
+      if (path === learningDir) throw new Error("learning directory sync failed");
+    };
+    await expect(f.apply()).rejects.toThrow("learning write outcome uncertain");
+    expect(renames).toBe(2);
+    const installed = await readFile(f.context.store.path, "utf8");
+    expect(await f.context.store.list()).toHaveLength(1);
+    expect((await f.list()).pending).toHaveLength(1);
+    expect((await f.list()).records).toHaveLength(0);
+
+    // Retrying a visible half-apply must fail before final record rename if sync still fails.
+    renames = 0;
+    await expect(f.apply()).rejects.toThrow(
+      "learning write outcome uncertain: learning directory sync failed",
+    );
+    expect(renames).toBe(0);
+    expect((await f.list()).pending).toHaveLength(1);
+    expect((await f.list()).records).toHaveLength(0);
+    expect(await readFile(f.context.store.path, "utf8")).toBe(installed);
+
+    const events: string[] = [];
+    __learningTestHooks.fsync = (path) => {
+      if (path === learningDir) events.push("learning-sync");
+      if (path === f.recordDir) events.push("record-sync");
+    };
+    __learningTestHooks.beforeRename = () => {
+      events.push("rename");
+    };
+    const adopted = await f.apply();
+    expect(adopted.learning_id).toBe("L-0001");
+    expect(events).toEqual(["record-sync", "learning-sync", "rename", "record-sync"]);
+    expect(await readFile(f.context.store.path, "utf8")).toBe(installed);
+    expect(await f.context.store.list()).toHaveLength(1);
+    expect((await f.list()).pending).toHaveLength(0);
+    expect((await f.list()).records).toHaveLength(1);
+
+    await rm(f.context.store.path);
+    events.length = 0;
+    expect((await f.apply()).replay).toBe(true);
+    expect(events).toEqual(["record-sync"]);
+    await expect(readFile(f.context.store.path)).rejects.toThrow("ENOENT");
+  } finally {
+    __learningTestHooks.fsync = fsync;
+    __learningTestHooks.beforeRename = rename;
+    await f.cleanup();
+  }
+});
 test("final and replay directory sync failures remain uncertain without reopening state", async () => {
   const f = await fixture();
   const fsync = __learningTestHooks.fsync;
