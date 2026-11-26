@@ -5,12 +5,19 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { resolveLearningContext } from "../src/cli/learning-context.ts";
 import { safeRepoKey } from "../src/cli/local.ts";
-import { missDigest, parseMissProposal, proposeMiss, readMissProposal } from "../src/cli/missed-finding.ts";
+import {
+  missDigest,
+  parseMissProposal,
+  proposeMiss,
+  readMissProposal,
+  serializeMissRecord,
+  serializeMissReservation,
+} from "../src/cli/missed-finding.ts";
 import { applyMiss, listMisses } from "../src/cli/missed-finding-records.ts";
 import { ConfigSchema } from "../src/config.ts";
 import { type ChunkRerunManifest, manifestDigest, rerunManifestV3Digest } from "../src/input/chunk.ts";
 import { renderLearnings } from "../src/input/pack.ts";
-import { learningRecordHash } from "../src/memory/learnings.ts";
+import { encodeRepoKey, learningRecordHash } from "../src/memory/learnings.ts";
 import { JsonEventSink, toOutputStats } from "../src/output/protocol.ts";
 import { filterFindings } from "../src/stages/filter.ts";
 import { StateDb } from "../src/state/db.ts";
@@ -1031,8 +1038,28 @@ test("multibyte near-limit proposals fit pretty files and records before mutatio
       }
     }
     const largest = parseMissProposal(make(n));
-    expect(Buffer.byteLength(`${JSON.stringify(largest, null, 2)}\n`)).toBeGreaterThan(64000);
+    expect(Buffer.byteLength(serializeMissReservation(largest, "2000-01-01T00:00:00.000Z"))).toBeGreaterThan(
+      65000,
+    );
     expect(() => parseMissProposal(make(n + 1))).toThrow("too large");
+    const stamp = "2000-01-01T00:00:00.000Z";
+    expect(Buffer.byteLength(serializeMissReservation(largest, stamp))).toBeLessThanOrEqual(65536);
+    const overflow = make(n + 1);
+    expect(Buffer.byteLength(`${JSON.stringify(overflow, null, 2)}\n`)).toBeLessThanOrEqual(65536);
+    const entriesBefore = await readdir(f.dir);
+    await expect(apply(f, overflow, overflow.digest)).rejects.toThrow("reservation too large");
+    expect(await readdir(f.dir)).toEqual(entriesBefore);
+    const legacy = parseMissProposal(overflow, { reservation: false });
+    const dir = join(f.dir, "missed-findings", encodeRepoKey(f.key));
+    await mkdir(dir, { recursive: true });
+    await writeFile(join(dir, `${legacy.digest}.json`), serializeMissRecord(legacy, "L-0001", stamp));
+    expect(
+      (await listMisses({ config: f.config, repo: f.dir, statePath: f.statePath })).records[0]?.proposal,
+    ).toEqual(legacy);
+    const { statement: _statement, ...recordOnly } = f.input;
+    const unrelated = await proposeMiss(recordOnly);
+    expect((await apply(f, unrelated, unrelated.digest)).status).toBe("committed");
+    await rm(dir, { recursive: true });
     const nearFile = join(f.dir, "near-limit.json");
     await writeFile(nearFile, `${JSON.stringify(largest, null, 2)}\n`);
     expect(await readMissProposal(nearFile)).toEqual(largest);

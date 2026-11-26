@@ -153,6 +153,37 @@ function identifiers(text: string): string[] {
   return [...new Set(found.filter((term) => term.length >= 3 && term.length <= 80))].sort(bytewise);
 }
 
+/** Same-line code spans only; unmatched runs before a comment remain ambiguous. */
+function commentOpener(text: string): { index: number; ambiguous: boolean } {
+  let opener = text.indexOf("<!--");
+  if (opener < 0) return { index: -1, ambiguous: false };
+  const runs = [...text.matchAll(/`+/g)].map((match) => ({ start: match.index, length: match[0].length }));
+  const queues = new Map<number, { indices: number[]; cursor: number }>();
+  for (let i = 0; i < runs.length; i++) {
+    const length = runs[i]?.length ?? 0;
+    const queue = queues.get(length) ?? { indices: [], cursor: 0 };
+    queue.indices.push(i);
+    queues.set(length, queue);
+  }
+  let ambiguous = false;
+  for (let i = 0; i < runs.length && opener >= 0; i++) {
+    const run = runs[i];
+    if (!run || run.start > opener) break;
+    const queue = queues.get(run.length);
+    if (!queue) continue;
+    while ((queue.indices[queue.cursor] ?? Number.POSITIVE_INFINITY) <= i) queue.cursor++;
+    const endIndex = queue.indices[queue.cursor];
+    const end = endIndex === undefined ? undefined : runs[endIndex];
+    if (!end) {
+      ambiguous = true;
+      continue;
+    }
+    const after = end.start + end.length;
+    if (opener < after) opener = text.indexOf("<!--", after);
+    i = endIndex ?? i;
+  }
+  return { index: opener, ambiguous };
+}
 /** Track full-document state, including excluded ancestor sections. */
 function proseLines(
   lines: { line: number; text: string }[],
@@ -164,6 +195,7 @@ function proseLines(
   let front = false;
   const headings: { level: number; excluded: boolean; depth: number }[] = [];
   let list: { depth: number; indent: number; blank: boolean } | undefined;
+  let paragraphDepth: number | undefined;
   for (let index = 0; index < lines.length; index++) {
     const row = lines[index];
     if (!row) continue;
@@ -178,18 +210,22 @@ function proseLines(
       continue;
     }
     if (comment) {
+      paragraphDepth = undefined;
       comment = !raw.includes("-->");
       continue;
     }
     const prefix = /^(?: {0,3}>[ \t]?)+/.exec(raw)?.[0] ?? "";
     const depth = (prefix.match(/>/g) ?? []).length;
     const fenceText = raw.slice(prefix.length);
+    const previousParagraphDepth = paragraphDepth;
+    if (!fenceText.trim() || paragraphDepth !== depth) paragraphDepth = undefined;
     while (headings.length && (headings.at(-1)?.depth ?? 0) > depth) headings.pop();
     if (fence && fence.depth > 0 && depth < fence.depth) fence = undefined;
     // List containers are deliberately unsupported: exclude their continuation/lazy rows
     // until a blank followed by a dedent proves we are outside the container.
     if (!fence) {
       const item = /^( {0,3})(?:[-+*]|\d{1,9}[.)])([ \t]+)/.exec(fenceText);
+      if (item || list) paragraphDepth = undefined;
       if (list) {
         const blank = !fenceText.trim();
         const indent = fenceText.match(/^ */)?.[0].length ?? 0;
@@ -213,6 +249,7 @@ function proseLines(
     }
     const marker = /^ {0,3}(`{3,}|~{3,})/.exec(fenceText)?.[1];
     if (fence) {
+      paragraphDepth = undefined;
       if (
         marker &&
         depth === fence.depth &&
@@ -223,21 +260,33 @@ function proseLines(
         fence = undefined;
       continue;
     }
+    const indented = /^ {4}|^\t/.test(fenceText);
+    const ambiguousContinuation =
+      indented && previousParagraphDepth !== undefined && previousParagraphDepth !== depth;
+    if (indented && paragraphDepth !== depth && !ambiguousContinuation) continue;
     if (marker) {
+      paragraphDepth = undefined;
       fence = { char: marker[0] ?? "`", length: marker.length, depth };
       continue;
     }
-    if (raw.includes("<!--")) {
-      const start = raw.indexOf("<!--");
+    const openingComment = commentOpener(fenceText);
+    if (openingComment.index >= 0) {
+      if (openingComment.ambiguous) omit("ambiguous_comment_structure");
+      const start = prefix.length + openingComment.index;
       comment = raw.indexOf("-->", start) < 0;
+      if (ambiguousContinuation) omit("ambiguous_comment_structure");
+      paragraphDepth = comment || !fenceText.slice(0, openingComment.index).trim() ? undefined : depth;
       continue;
     }
+    if (ambiguousContinuation) paragraphDepth = previousParagraphDepth;
+    if (indented) continue;
     const atx = /^ {0,3}(#{1,6})\s+(.+)$/.exec(fenceText);
     const nextRaw = lines[index + 1]?.text ?? "";
     const nextPrefix = /^(?: {0,3}>[ \t]?)+/.exec(nextRaw)?.[0] ?? "";
     const next = (nextPrefix.match(/>/g) ?? []).length === depth ? nextRaw.slice(nextPrefix.length) : "";
     const setext = fenceText.trim() && /^ {0,3}(?:={3,}|-{3,})\s*$/.test(next);
     if (atx || setext) {
+      paragraphDepth = undefined;
       const level = atx ? (atx[1]?.length ?? 1) : next.trim().startsWith("=") ? 1 : 2;
       while (headings.length && headings.at(-1)?.depth === depth && (headings.at(-1)?.level ?? 0) >= level)
         headings.pop();
@@ -245,8 +294,13 @@ function proseLines(
       if (setext) index++;
       continue;
     }
-    if (headings.some((heading) => heading.excluded) || /^ {4}|^\t/.test(raw)) continue;
-    if (!trim || /^(?:[-*_]\s*){3,}$|^\|?[ :|-]+\|?$|^!?\[|^<|^https?:\/\//.test(trim)) continue;
+    if (!fenceText.trim() || /^(?:[-*_]\s*){3,}$/.test(fenceText.trim())) {
+      paragraphDepth = undefined;
+      continue;
+    }
+    paragraphDepth = depth;
+    if (/^\|.*\||^!?\[|^<|^https?:\/\//.test(fenceText.trim())) continue;
+    if (headings.some((heading) => heading.excluded)) continue;
     const text = trim
       .replace(/^(?:>\s*|[-+*]\s+|\d+[.)]\s+)+/, "")
       .replace(/(^|\s)[*_]{1,2}(?=\S)|(?<=\S)[*_]{1,2}(?=\s|[.,;:]|$)/g, "$1")

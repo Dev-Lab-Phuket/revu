@@ -869,3 +869,135 @@ test("quoted heading ancestry excludes future claims only inside its container",
   const setext = ["> Future plans", "> ===", `> ${claim}`, claim];
   expect((await selectDocsContract(input(undefined, setext))).claims.map((item) => item.line)).toEqual([4]);
 });
+
+test("quoted indented code cannot own claims or change comment and heading state", async () => {
+  const docs = [
+    `>     ${claim}`,
+    ">     <!--",
+    ">     # Future plans",
+    `> ${claim}`,
+    ">",
+    `> > \t${claim}`,
+    "> >     <!--",
+    `> > ${claim}`,
+    claim,
+  ];
+  expect((await selectDocsContract(input(undefined, docs))).claims.map((item) => item.line)).toEqual([
+    4, 8, 9,
+  ]);
+  const ambiguous = await selectDocsContract(
+    input(
+      undefined,
+      docs.filter((row) => row !== ">"),
+    ),
+  );
+  expect(ambiguous.claims.map((item) => item.line)).toEqual([4]);
+  expect(ambiguous.omissions.ambiguous_comment_structure).toBe(1);
+  expect(ambiguous.status).toBe("incomplete");
+  const comment = ["<!--", ">     -->", claim];
+  expect((await selectDocsContract(input(undefined, comment))).claims.map((item) => item.line)).toEqual([3]);
+});
+
+test("same-line code spans mask literal comment openers without masking real comments", async () => {
+  for (const row of [
+    "The renderer uses `<!--` to open comments.",
+    "The renderer uses ``<!--`` to open comments.",
+    "> The renderer uses `<!--` to open comments.",
+  ]) {
+    const result = await selectDocsContract(input(undefined, [row, claim]));
+    expect(result.claims.map((item) => item.line)).toEqual([2]);
+    expect(result.omissions.ambiguous_comment_structure).toBeUndefined();
+  }
+  for (const row of [
+    "<!-- ` literal",
+    "A `complete` span then <!-- ` literal",
+    "> A ``complete`` span then <!-- ` literal",
+  ]) {
+    const result = await selectDocsContract(input(undefined, [row, claim, "`-->`", claim]));
+    expect(result.claims.map((item) => item.line)).toEqual([4]);
+  }
+  for (const row of ["A ` unmatched <!--", "A `` mismatched <!-- `"]) {
+    const result = await selectDocsContract(input(undefined, [row, claim, "-->", claim]));
+    expect(result.claims.map((item) => item.line)).toEqual([4]);
+    expect(result.omissions.ambiguous_comment_structure).toBe(1);
+    expect(result.status).toBe("incomplete");
+  }
+  const fenced = ["```md", "A ` unmatched <!--", "```", claim];
+  expect((await selectDocsContract(input(undefined, fenced))).claims.map((item) => item.line)).toEqual([4]);
+});
+
+test("same-line run pairing remains bounded on a 200 KiB adversarial head", async () => {
+  const cwd = await mkdtemp(join(tmpdir(), "revu-inline-runs-"));
+  const pattern = Array.from({ length: 64 }, (_, i) => `${"`".repeat(i + 1)} x `).join("");
+  const row = `literal ${pattern.repeat(Math.ceil((200 * 1024) / pattern.length)).slice(0, 200 * 1024)} <!--`;
+  const content = `${row}\n-->\n${claim}`;
+  try {
+    await writeFile(join(cwd, "README.md"), content);
+    const value = input(cwd, [row, "-->", claim]);
+    value.hunks[0] = hunk("README.md", [claim], 3);
+    const head_blobs = new Map([
+      [
+        "README.md",
+        createHash("sha1")
+          .update(`blob ${Buffer.byteLength(content)}\0`)
+          .update(content)
+          .digest("hex"),
+      ],
+    ]);
+    const result = await selectDocsContract({ ...value, head_blobs });
+    expect(result.structure[0]?.mode).toBe("head");
+    expect(result.claims.map((item) => item.line)).toEqual([3]);
+  } finally {
+    await rm(cwd, { recursive: true, force: true });
+  }
+});
+
+test("indented paragraph continuations retain real comments but structural boundaries start code", async () => {
+  for (const prefix of ["", "> "]) {
+    const docs = [
+      `${prefix}Paragraph text.`,
+      `${prefix}    <!-- hidden`,
+      `${prefix}${claim}`,
+      `${prefix}-->`,
+      claim,
+    ];
+    expect((await selectDocsContract(input(undefined, docs))).claims.map((item) => item.line)).toEqual([5]);
+    for (const boundary of ["", "# Current", "```\n```", "- item\n"]) {
+      const lines = [
+        `${prefix}Paragraph text.`,
+        ...boundary.split("\n").map((line) => `${prefix}${line}`),
+        `${prefix}    <!-- code literal`,
+        `${prefix}${claim}`,
+      ];
+      const result = await selectDocsContract(input(undefined, lines));
+      if (boundary.startsWith("-")) expect(result.claims).toHaveLength(0);
+      else expect(result.claims.map((item) => item.line)).toEqual([lines.length]);
+    }
+  }
+});
+
+test("nonreportable paragraph rows and closed inline comments retain hidden-comment exclusion", async () => {
+  for (const row of [
+    "[link](target)",
+    "![image](target)",
+    "https://example.invalid",
+    "| value | value |",
+    "| --- | --- |",
+    "Paragraph <!-- closed --> continues",
+  ]) {
+    const result = await selectDocsContract(input(undefined, [row, "    <!-- hidden", claim, "-->", claim]));
+    expect(result.claims.map((item) => item.line)).toEqual([5]);
+  }
+  const lazy = await selectDocsContract(
+    input(undefined, ["> Paragraph text.", "    <!-- hidden", claim, "-->", claim]),
+  );
+  expect(lazy.claims.map((item) => item.line)).toEqual([5]);
+  expect(lazy.omissions.ambiguous_comment_structure).toBe(1);
+  expect(lazy.status).toBe("incomplete");
+  const continued = await selectDocsContract(
+    input(undefined, ["> para", "    lazy text", "    <!-- hidden", claim, "-->"]),
+  );
+  expect(continued.claims).toHaveLength(0);
+  expect(continued.omissions.ambiguous_comment_structure).toBe(1);
+  expect(continued.status).toBe("incomplete");
+});

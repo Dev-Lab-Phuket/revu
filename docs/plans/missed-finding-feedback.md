@@ -63,8 +63,12 @@ this does not prove absence from the original unfiltered diff. Missing artifacts
 do not invent scope from the checkout.
 
 Proposal files are bounded regular no-follow/nonblocking reads, maximum 64 KiB.
-Proposal acceptance reserves pretty JSON serialization plus newline and the final
-record envelope; apply preflights that envelope before any filesystem mutation.
+Proposal acceptance reserves exact UTF-8 bytes for pretty proposal JSON/newline,
+the compact committed envelope, and the shared pretty pending serializer; apply
+uses that same pending serializer before any guidance mutation.
+Stored committed records retain their historical proposal/compact-record bounds
+without requiring a new reservation envelope. A legacy near-limit proposal may
+remain listable but fail new apply/reapply admission under the pending bound.
 Text and literal identities use existing bounded validators; unsafe/glob paths are
 refused rather than widened. At most 10,000 saved events are read in 1,000-event
 pages; incomplete identity evidence fails closed. Listing accepts at most 1,000

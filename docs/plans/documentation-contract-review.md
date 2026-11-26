@@ -17,6 +17,10 @@ Fences, front matter, HTML comments, headings, historical files and future secti
 are excluded. Present-tense claims about releases/history are not future claims.
 Repository selection classifications override path heuristics.
 English lexical matches are candidates, never proof. Omissions remain explicit.
+Comment openers inside matched same-line backtick spans are ignored; unmatched
+backtick runs before a real opener retain conservative comment exclusion and mark
+`ambiguous_comment_structure`. Multiline inline-code interpretation is unsupported.
+Quoted indented code is excluded relative to its container before new structural state.
 Additional scan bounds are 256 original source hunks / 256 KiB, and 32 KiB per
 documentation hunk / 128 KiB per selected document. Oversized source hunks become
 deterministic whole-line new-side windows, each at most 4096 UTF-8 bytes. Windows

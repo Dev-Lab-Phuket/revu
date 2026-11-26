@@ -12,8 +12,14 @@ import {
 import { canonicalJson } from "../stages/decision-state.ts";
 import { StateDb, defaultStatePath } from "../state/db.ts";
 import { resolveLearningContext } from "./learning-context.ts";
-import { MAX_PROPOSAL_BYTES, readProposalJson } from "./learning-proposal.ts";
-import { type MissProposal, missFacts, parseMissProposal, serializeMissRecord } from "./missed-finding.ts";
+import { readProposalJson } from "./learning-proposal.ts";
+import {
+  type MissProposal,
+  missFacts,
+  parseMissProposal,
+  serializeMissRecord,
+  serializeMissReservation,
+} from "./missed-finding.ts";
 
 const recordSchema = z
   .object({
@@ -43,7 +49,7 @@ function parseEntry(value: unknown) {
 }
 function parseRecord(value: unknown) {
   const record = recordSchema.parse(value);
-  const proposal = parseMissProposal(record.proposal);
+  const proposal = parseMissProposal(record.proposal, { reservation: false });
   if ((record.learning_id !== null) !== (proposal.candidate !== undefined))
     throw new Error("miss record learning metadata mismatch");
   return { ...record, proposal };
@@ -168,15 +174,7 @@ export async function applyMiss(input: {
         db.close();
       }
       if (!prior) {
-        const pending = pendingSchema.parse({
-          version: 1,
-          status: "pending",
-          proposal,
-          reserved_at: appliedAt,
-        });
-        const serialized = `${JSON.stringify(pending, null, 2)}\n`;
-        if (Buffer.byteLength(serialized) > MAX_PROPOSAL_BYTES) throw new Error("miss reservation too large");
-        await atomicWriteText(path, serialized);
+        await atomicWriteText(path, serializeMissReservation(proposal, appliedAt));
       } else {
         // A previous rename may have succeeded before directory sync failed.
         await syncWrittenDirectory(dir);

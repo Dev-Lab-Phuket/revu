@@ -110,8 +110,13 @@ export function serializeMissRecord(
   if (Buffer.byteLength(serialized) > MAX_PROPOSAL_BYTES) throw new Error("miss record too large");
   return serialized;
 }
-export function parseMissProposal(value: unknown): MissProposal {
-  // Reserve both the caller-saved pretty JSON/newline and the largest record envelope.
+export function serializeMissReservation(proposal: MissProposal, reserved_at: string): string {
+  const serialized = `${JSON.stringify({ version: 1, status: "pending", proposal, reserved_at }, null, 2)}\n`;
+  if (Buffer.byteLength(serialized) > MAX_PROPOSAL_BYTES) throw new Error("miss reservation too large");
+  return serialized;
+}
+export function parseMissProposal(value: unknown, options: { reservation?: boolean } = {}): MissProposal {
+  // Reserve exact UTF-8 bytes for caller formatting, committed record and pending reservation.
   if (Buffer.byteLength(`${JSON.stringify(value, null, 2)}\n`) > MAX_PROPOSAL_BYTES)
     throw new Error("proposal too large");
   const parsed = schema.parse(value);
@@ -123,6 +128,7 @@ export function parseMissProposal(value: unknown): MissProposal {
   if (parsed.candidate && parsed.candidate.pattern !== parsed.location.file)
     throw new Error("candidate path mismatch");
   serializeMissRecord(parsed, parsed.candidate ? "L-9999" : null, "2000-01-01T00:00:00.000Z");
+  if (options.reservation !== false) serializeMissReservation(parsed, "2000-01-01T00:00:00.000Z");
   return parsed;
 }
 export async function readMissProposal(path: string) {
