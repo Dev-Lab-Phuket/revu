@@ -98,6 +98,10 @@ export function parseLearningProposal(value: unknown): LearningProposal {
 }
 
 export async function readLearningProposal(file: string): Promise<LearningProposal> {
+  return parseLearningProposal(await readProposalJson(file));
+}
+
+export async function readProposalJson(file: string): Promise<unknown> {
   // No stdin: bounded regular, no-follow files only, so pipes/devices cannot hang the command.
   const handle = await open(file, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
   try {
@@ -112,9 +116,7 @@ export async function readLearningProposal(file: string): Promise<LearningPropos
       size += bytesRead;
     }
     if (size > MAX_PROPOSAL_BYTES) throw new Error("proposal too large");
-    return parseLearningProposal(
-      JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(buffer.subarray(0, size))),
-    );
+    return JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(buffer.subarray(0, size)));
   } finally {
     await handle.close();
   }
@@ -240,3 +242,6 @@ export async function applyLocalLearning(input: {
     if (!input.state) db.close();
   }
 }
+
+// Shared validation primitives; the existing proposal schema and digest remain frozen.
+export { literal as proposalLiteral, statement as proposalStatement, text as proposalText };

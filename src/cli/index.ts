@@ -842,7 +842,9 @@ const learnings = program.command("learnings").description("manage learnings");
 const localLearningJson =
   process.argv.includes("--json") &&
   process.argv.includes("learnings") &&
-  (process.argv.includes("propose") || process.argv.includes("apply"));
+  ["propose", "apply", "propose-miss", "apply-miss", "list-misses"].some((kind) =>
+    process.argv.includes(kind),
+  );
 for (const kind of ["propose", "apply"] as const) {
   const command = learnings
     .command(kind === "propose" ? "propose <run-id> <finding-id>" : "apply <proposal-file>")
@@ -884,6 +886,77 @@ for (const kind of ["propose", "apply"] as const) {
             proposal: await readLearningProposal(args[0] as string),
             confirm: opts.confirm,
           });
+    console.log(JSON.stringify(result));
+    process.exitCode = "exitCode" in result ? result.exitCode : 0;
+  });
+}
+
+for (const kind of ["propose-miss", "apply-miss", "list-misses"] as const) {
+  const command = learnings
+    .command(
+      kind === "propose-miss"
+        ? "propose-miss <run-id>"
+        : kind === "apply-miss"
+          ? "apply-miss <proposal-file>"
+          : kind,
+    )
+    .description("offline operator-confirmed missed-finding feedback")
+    .requiredOption("--repo <path>")
+    .option("--json", "emit one versioned JSON envelope");
+  if (kind === "propose-miss")
+    command
+      .requiredOption("--file <path>")
+      .requiredOption("--line <n>")
+      .option("--end-line <n>")
+      .requiredOption("--commit <sha>")
+      .requiredOption("--source <source>")
+      .requiredOption("--external-ref <url-or-id>")
+      .requiredOption("--title <text>")
+      .requiredOption("--reason <text>")
+      .requiredOption("--evidence <text>")
+      .option("--statement <text>")
+      .option("--stage <stage>")
+      .option(
+        "--distinct <finding-id>",
+        "assert overlapping finding is distinct (repeatable)",
+        (value: string, previous: string[]) => [...previous, value],
+        [],
+      );
+  if (kind === "apply-miss") command.requiredOption("--confirm <digest>");
+  if (localLearningJson) command.exitOverride().configureOutput({ writeErr: () => {} });
+  command.action(async (...args: unknown[]) => {
+    const cmd = args.at(-1) as Command;
+    const opts = cmd.opts();
+    const config = await loadConfig(cmd.optsWithGlobals().config);
+    const { proposeMiss, readMissProposal } = await import("./missed-finding.ts");
+    const { applyMiss, listMisses } = await import("./missed-finding-records.ts");
+    const result =
+      kind === "propose-miss"
+        ? await proposeMiss({
+            config,
+            repo: opts.repo,
+            runId: args[0] as string,
+            file: opts.file,
+            line: Number(opts.line),
+            ...(opts.endLine !== undefined ? { endLine: Number(opts.endLine) } : {}),
+            commit: opts.commit,
+            source: opts.source,
+            externalRef: opts.externalRef,
+            title: opts.title,
+            reason: opts.reason,
+            evidence: opts.evidence,
+            statement: opts.statement,
+            stage: opts.stage,
+            distinct: opts.distinct,
+          })
+        : kind === "apply-miss"
+          ? await applyMiss({
+              config,
+              repo: opts.repo,
+              proposal: await readMissProposal(args[0] as string),
+              confirm: opts.confirm,
+            })
+          : await listMisses({ config, repo: opts.repo });
     console.log(JSON.stringify(result));
     process.exitCode = "exitCode" in result ? result.exitCode : 0;
   });

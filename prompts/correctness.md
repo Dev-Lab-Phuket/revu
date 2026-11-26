@@ -17,6 +17,10 @@ Lifecycle entry paths: compare relevant alternate entry paths (disconnected/conn
 
 Inputs and boundaries: for each new or changed function, component or data type, list the distinct value shapes its producers can pass (for example orientation, null or absent, zero, empty, maximum, error, concurrent or repeated calls) and trace at least one concrete counterexample through the consumer's arithmetic or control flow. When one changed file produces a value another changed file consumes, check the consumer against every shape the producer can emit.
 
+Persistence and concurrency: for changed durable writes, distinguish a completed replay from a new attempt and trace both after dependencies change. Check paired fields and artifact inventories for consistency in both directions, and compare final-result counts with the set each producer actually emits. Compare write-side capacity limits with reader bounds. When a decision depends on state captured before waiting on a lock or I/O, check whether that state must be refreshed before side effects; do not treat an unrelated lock as synchronizing every writer.
+
+For evidence-backed counts or negative results, trace truncated, capped, unavailable and unknown-identity inputs: missing coverage must remain unknown or partial rather than become an empty successful result.
+
 For changed user-visible empty/fallback copy, trace nullable interpolation through the complete rendered sentence, including all/no-selection values and missing period/window inputs. Check that each reachable value produces coherent, nonempty required copy rather than duplicated wording or an empty period. Tests asserting the current output are evidence of behavior, not proof it is correct. Keep this to concrete copy defects, not style preferences or a translation-completeness audit.
 
 Before the JSON fence, emit this exact top-level wrapper with one line per lens. Use `none` or comma-separated finding ids; include all seven lines even for `[]`:

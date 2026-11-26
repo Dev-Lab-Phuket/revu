@@ -224,6 +224,31 @@ Agents/tests never perform this live check; offline tests use fake credentials/S
 **unofficial subscription access; may change or stop working**.
 See [the staged spec](openai-subscription.md).
 
+## External missed-finding feedback (offline)
+
+Record an independently checked miss against a saved immutable PR/branch/commit run:
+
+```sh
+revu learnings propose-miss RUN --repo . --file src/a.ts --line 12 --commit SHA --source human --external-ref COMMENT_ID --title "Missing guard" --reason "Why real" --evidence "Code/tests checked" --json
+revu learnings apply-miss proposal.json --repo . --confirm DIGEST --json
+revu learnings list-misses --repo . --json
+```
+
+Save the complete proposal JSON yourself, inspect it, then explicitly confirm its digest.
+Add `--statement "Narrow future guidance"` only when justified; omission records evidence only.
+Repeat `--distinct FINDING_ID` for every saved nearby finding, asserting a different issue.
+No URLs are fetched and no models or remote providers are called. Optional exact-file
+rule guidance is context, not suppression; it may activate guidelines review and alter
+cache/cost. Records live beside the state DB, outside the checkout by default. They
+follow `REVU_STATE_PATH`; keep that path outside the checkout when records must remain
+private. Diagnostics are observations, not causal explanations or proof of improved recall.
+Running runs and incremental/unknown-scope PR comparisons are refused. Full PR runs
+require complete saved finding inventories; nearby posted findings of any outcome also
+require explicit `--distinct` assertions, while unrelated findings do not block a proposal.
+After a crash before record persistence, manually removing the learning then retrying
+can recreate it; stop retrying that proposal after manual removal.
+See [the current specification](docs/plans/missed-finding-feedback.md).
+
 ## Opt-in maintainability review
 
 Enable structural complexity review in trusted `~/.config/revu/config.toml`:

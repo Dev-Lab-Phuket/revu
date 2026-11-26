@@ -10,6 +10,10 @@ open there until closed; nothing new is added to §14.
 
 ## Correctness recall
 
+- **External missed-finding feedback ([current spec](plans/missed-finding-feedback.md)).**
+  Offline operator-confirmed immutable-run evidence records, optional exact-file positive
+  guidance, explicit unknown diagnostics; no automatic bot import or live recall claim.
+
 - **Private diagnostics inspection (§45).** Metadata-first `runs inspect` reuses §35
   responses; explicit PR `--debug-artifacts` captures bounded private redacted
   application prompts per attempt. No replay or measured recall claim.

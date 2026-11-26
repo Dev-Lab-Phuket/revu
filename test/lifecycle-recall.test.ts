@@ -2,7 +2,7 @@ import { expect, test } from "bun:test";
 import { parse } from "yaml";
 import { parseGolden, serializeGolden } from "../src/bench/index.ts";
 import { inputPackPromptDigest, promptDigest } from "../src/input/pack.ts";
-import { reviewPromptDigest } from "../src/stages/review.ts";
+import { appendRoleInstructions, reviewPromptDigest } from "../src/stages/review.ts";
 
 const fixture = new URL("./fixtures/bench/", import.meta.url);
 const head = "3333333333333333333333333333333333333333";
@@ -59,6 +59,37 @@ test("alternate entry paths and fallback copy guidance stays case-agnostic", asy
   expect(role).not.toMatch(/parcel_worker|sample_codec|summary-note:retry-cache|fixture-run-24/);
 });
 
+test("loaded correctness guidance covers persistence, concurrency and incomplete evidence", async () => {
+  const role = await Bun.file(new URL("../prompts/correctness.md", import.meta.url)).text();
+  const prompt = await appendRoleInstructions("input pack", "correctness");
+  expect(prompt).toContain(role.trim());
+  for (const text of [
+    "distinguish a completed replay from a new attempt and trace both after dependencies change",
+    "paired fields and artifact inventories for consistency in both directions",
+    "compare final-result counts with the set each producer actually emits",
+    "Compare write-side capacity limits with reader bounds",
+    "state captured before waiting on a lock or I/O",
+    "check whether that state must be refreshed before side effects",
+    "do not treat an unrelated lock as synchronizing every writer",
+    "For evidence-backed counts or negative results",
+    "truncated, capped, unavailable and unknown-identity inputs",
+    "missing coverage must remain unknown or partial rather than become an empty successful result",
+  ]) {
+    expect(prompt).toContain(text);
+  }
+  expect(prompt.split("<!-- lenses -->")).toHaveLength(2);
+  expect(prompt.split("<!-- /lenses -->")).toHaveLength(2);
+  expect(prompt.split("<!-- lenses -->")[1]?.split("<!-- /lenses -->")[0]?.trim().split("\n")).toEqual([
+    "contracts: checked, none|finding ids",
+    "lifecycle: checked, none|finding ids",
+    "error flow: checked, none|finding ids",
+    "placeholders/drift: checked, none|finding ids",
+    "persistence: checked, none|finding ids",
+    "concurrency/ordering: checked, none|finding ids",
+    "inputs and boundaries: checked, none|finding ids",
+  ]);
+});
+
 test("review cache digest binds the shipped correctness guidance", async () => {
   const readPrompt = (name: string) => Bun.file(new URL(`../prompts/${name}.md`, import.meta.url)).text();
   const [role, guidelines, security, repair] = await Promise.all(
@@ -81,6 +112,9 @@ test("review cache digest binds the shipped correctness guidance", async () => {
     digest(
       (role ?? "").replace("nullable interpolation through the complete rendered sentence", "interpolation"),
     ),
+  );
+  expect(reviewPromptDigest()).not.toBe(
+    digest((role ?? "").replace("distinguish a completed replay from a new attempt", "check durable writes")),
   );
 });
 

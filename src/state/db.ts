@@ -3252,6 +3252,31 @@ export class StateDb {
     return rows.map(feedbackState);
   }
 
+  listPostedFindingOverlaps(input: {
+    repo: string;
+    pr: number;
+    file: string;
+    line: number;
+    end_line?: number;
+  }): Pick<FeedbackState, "fingerprint" | "file" | "line" | "current_path" | "current_line" | "outcome">[] {
+    const first = line(input.line);
+    const last = line(input.end_line ?? input.line);
+    if (last < first) throw new Error("invalid line range");
+    const file = path(input.file);
+    return this.db
+      .query(
+        `SELECT fingerprint, file, line, current_path, current_line,
+          CASE outcome WHEN 'resolved' THEN 'fixed' ELSE outcome END AS outcome
+         FROM findings WHERE repo = ? AND pr = ? AND comment_id IS NOT NULL
+          AND ((file = ? AND line BETWEEN ? AND ?)
+            OR (current_path = ? AND current_line BETWEEN ? AND ?))
+         ORDER BY fingerprint`,
+      )
+      .all(normRepo(input.repo), pr(input.pr), file, first - 3, last + 3, file, first - 3, last + 3) as Pick<
+        FeedbackState, "fingerprint" | "file" | "line" | "current_path" | "current_line" | "outcome"
+      >[];
+  }
+
   updateFixCheckLocation(input: {
     repo: string;
     pr: number;
