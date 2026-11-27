@@ -8,6 +8,7 @@ import type { Runner } from "../runner/runner.ts";
 import type { ReviewConfig, ReviewTaskIdentity, ReviewTaskRoutingPlan } from "../stages/review.ts";
 import type { DiffHunk, Finding, ReviewInput } from "../types.ts";
 import type { ReviewChunk } from "./chunk.ts";
+import { markdownProseLines } from "./docs-contract-markdown.ts";
 import { fenceFor } from "./pack.ts";
 import { type FileClassification, classifyFile } from "./selection.ts";
 
@@ -153,180 +154,17 @@ function identifiers(text: string): string[] {
   return [...new Set(found.filter((term) => term.length >= 3 && term.length <= 80))].sort(bytewise);
 }
 
-/** Scan each line once: code spans outside comments, raw closers inside comments. */
-function commentState(
-  text: string,
-  initiallyActive = false,
-): { index: number; active: boolean; ambiguous: boolean } {
-  let active = initiallyActive;
-  const runs = [...text.matchAll(/`+/g)].map((match) => ({ start: match.index, length: match[0].length }));
-  const queues = new Map<number, { indices: number[]; cursor: number }>();
-  for (let i = 0; i < runs.length; i++) {
-    const length = runs[i]?.length ?? 0;
-    const queue = queues.get(length) ?? { indices: [], cursor: 0 };
-    queue.indices.push(i);
-    queues.set(length, queue);
-  }
-  let cursor = 0;
-  let runIndex = 0;
-  let first = -1;
-  let ambiguous = false;
-  while (true) {
-    if (active) {
-      const close = text.indexOf("-->", cursor);
-      if (close < 0) break;
-      cursor = close + 3;
-      active = false;
-    }
-    let opener = text.indexOf("<!--", cursor);
-    let unmatched = false;
-    while (runIndex < runs.length && opener >= 0) {
-      const run = runs[runIndex];
-      if (!run || run.start > opener) break;
-      if (run.start < cursor) {
-        runIndex++;
-        continue;
-      }
-      const queue = queues.get(run.length);
-      if (!queue) break;
-      while ((queue.indices[queue.cursor] ?? Number.POSITIVE_INFINITY) <= runIndex) queue.cursor++;
-      const endIndex = queue.indices[queue.cursor];
-      const end = endIndex === undefined ? undefined : runs[endIndex];
-      if (!end) {
-        unmatched = true;
-        runIndex++;
-        continue;
-      }
-      const after = end.start + end.length;
-      if (opener < after) opener = text.indexOf("<!--", after);
-      runIndex = (endIndex ?? runIndex) + 1;
-    }
-    if (opener < 0) break;
-    if (first < 0) first = opener;
-    ambiguous ||= unmatched;
-    active = true;
-    cursor = opener + 4;
-  }
-  return { index: first, active, ambiguous };
-}
-/** Track full-document state, including excluded ancestor sections. */
+/** Maintained parser supplies structure; lexical claim policy remains unchanged. */
 function proseLines(
   lines: { line: number; text: string }[],
   omit: (key: string, count?: number) => void,
 ): Map<number, string> {
   const eligible = new Map<number, string>();
-  let fence: { char: string; length: number; depth: number } | undefined;
-  let comment = false;
-  let front = false;
-  const headings: { level: number; excluded: boolean; depth: number }[] = [];
-  let list: { depth: number; indent: number; blank: boolean } | undefined;
-  let paragraphDepth: number | undefined;
-  for (let index = 0; index < lines.length; index++) {
-    const row = lines[index];
-    if (!row) continue;
-    const raw = row.text;
-    const trim = raw.trim();
-    if (row.line === 1 && /^(---|\+\+\+)$/.test(trim)) {
-      front = true;
-      continue;
-    }
-    if (front) {
-      if (/^(---|\+\+\+)$/.test(trim)) front = false;
-      continue;
-    }
-    if (comment) {
-      paragraphDepth = undefined;
-      const state = commentState(raw, true);
-      comment = state.active;
-      if (state.ambiguous) omit("ambiguous_comment_structure");
-      continue;
-    }
-    const prefix = /^(?: {0,3}>[ \t]?)+/.exec(raw)?.[0] ?? "";
-    const depth = (prefix.match(/>/g) ?? []).length;
-    const fenceText = raw.slice(prefix.length);
-    const previousParagraphDepth = paragraphDepth;
-    if (!fenceText.trim() || paragraphDepth !== depth) paragraphDepth = undefined;
-    while (headings.length && (headings.at(-1)?.depth ?? 0) > depth) headings.pop();
-    if (fence && fence.depth > 0 && depth < fence.depth) fence = undefined;
-    // List containers are deliberately unsupported: exclude their continuation/lazy rows
-    // until a blank followed by a dedent proves we are outside the container.
-    if (!fence) {
-      const item = /^( {0,3})(?:[-+*]|\d{1,9}[.)])([ \t]+)/.exec(fenceText);
-      if (item || list) paragraphDepth = undefined;
-      if (list) {
-        const blank = !fenceText.trim();
-        const indent = fenceText.match(/^ */)?.[0].length ?? 0;
-        if (
-          !blank &&
-          list.blank &&
-          (depth < list.depth || (depth === list.depth && indent < list.indent && !item))
-        )
-          list = undefined;
-        else {
-          list.blank = blank;
-          omit("unsupported_list_structure");
-          continue;
-        }
-      }
-      if (item) {
-        list = { depth, indent: item[0].length - (item[2]?.length ?? 0) + 1, blank: false };
-        omit("unsupported_list_structure");
-        continue;
-      }
-    }
-    const marker = /^ {0,3}(`{3,}|~{3,})/.exec(fenceText)?.[1];
-    if (fence) {
-      paragraphDepth = undefined;
-      if (
-        marker &&
-        depth === fence.depth &&
-        marker[0] === fence.char &&
-        marker.length >= fence.length &&
-        new RegExp(`^${fence.char}{${fence.length},}\\s*$`).test(fenceText.trim())
-      )
-        fence = undefined;
-      continue;
-    }
-    const indented = /^ {4}|^\t/.test(fenceText);
-    const ambiguousContinuation =
-      indented && previousParagraphDepth !== undefined && previousParagraphDepth !== depth;
-    if (indented && paragraphDepth !== depth && !ambiguousContinuation) continue;
-    if (marker) {
-      paragraphDepth = undefined;
-      fence = { char: marker[0] ?? "`", length: marker.length, depth };
-      continue;
-    }
-    const openingComment = commentState(fenceText);
-    if (openingComment.index >= 0) {
-      if (openingComment.ambiguous) omit("ambiguous_comment_structure");
-      comment = openingComment.active;
-      if (ambiguousContinuation) omit("ambiguous_comment_structure");
-      paragraphDepth = comment || !fenceText.slice(0, openingComment.index).trim() ? undefined : depth;
-      continue;
-    }
-    if (ambiguousContinuation) paragraphDepth = previousParagraphDepth;
-    if (indented) continue;
-    const atx = /^ {0,3}(#{1,6})\s+(.+)$/.exec(fenceText);
-    const nextRaw = lines[index + 1]?.text ?? "";
-    const nextPrefix = /^(?: {0,3}>[ \t]?)+/.exec(nextRaw)?.[0] ?? "";
-    const next = (nextPrefix.match(/>/g) ?? []).length === depth ? nextRaw.slice(nextPrefix.length) : "";
-    const setext = fenceText.trim() && /^ {0,3}(?:={3,}|-{3,})\s*$/.test(next);
-    if (atx || setext) {
-      paragraphDepth = undefined;
-      const level = atx ? (atx[1]?.length ?? 1) : next.trim().startsWith("=") ? 1 : 2;
-      while (headings.length && headings.at(-1)?.depth === depth && (headings.at(-1)?.level ?? 0) >= level)
-        headings.pop();
-      headings.push({ level, excluded: EXCLUDED.test(atx?.[2] ?? fenceText.trim()), depth });
-      if (setext) index++;
-      continue;
-    }
-    if (!fenceText.trim() || /^(?:[-*_]\s*){3,}$/.test(fenceText.trim())) {
-      paragraphDepth = undefined;
-      continue;
-    }
-    paragraphDepth = depth;
-    if (/^\|.*\||^!?\[|^<|^https?:\/\//.test(fenceText.trim())) continue;
-    if (headings.some((heading) => heading.excluded)) continue;
+  const structural = markdownProseLines(lines, EXCLUDED, omit);
+  for (const row of lines) {
+    if (!structural.has(row.line)) continue;
+    const trim = row.text.trim();
+    if (/^\|.*\||^!?\[|^<|^https?:\/\//.test(trim)) continue;
     const text = trim
       .replace(/^(?:>\s*|[-+*]\s+|\d+[.)]\s+)+/, "")
       .replace(/(^|\s)[*_]{1,2}(?=\S)|(?<=\S)[*_]{1,2}(?=\s|[.,;:]|$)/g, "$1")

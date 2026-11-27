@@ -17,10 +17,34 @@ Fences, front matter, HTML comments, headings, historical files and future secti
 are excluded. Present-tense claims about releases/history are not future claims.
 Repository selection classifications override path heuristics.
 English lexical matches are candidates, never proof. Omissions remain explicit.
-Comment openers inside matched same-line backtick spans are ignored; unmatched
-backtick runs before a real opener retain conservative comment exclusion and mark
-`ambiguous_comment_structure`. Multiline inline-code interpretation is unsupported.
-Quoted indented code is excluded relative to its container before new structural state.
+Structural evidence comes from positioned CommonMark/GFM mdast parsing using exact
+`mdast-util-from-markdown` 2.0.3, `mdast-util-gfm` 3.1.0 and
+`micromark-extension-gfm` 3.0.0 pins (both syntax and mdast extensions enabled).
+Original source rows, not rendered/reconstructed text, retain claim coordinates.
+ATX/Setext headings use visible inline text excluding HTML; ancestry is scoped to
+actual quote containers, including lazy continuations, and inherited exclusions.
+Lists and link/image/URL/table rows stay nonreportable. Single-line code spans
+retain historical identifier eligibility only alongside ordinary visible prose;
+code-only rows and all rows touched by multiline code spans stay nonowned.
+Initial YAML/TOML metadata is space-masked without changing UTF-16 offsets or
+newlines; unterminated metadata fails closed. No metadata interpretation is done.
+Before synchronous parsing, all inputs (including fallback) are capped at 256 KiB.
+An iterative validation pass limits the entire AST to 8192 node visits; exhaustion,
+invalid positions or parse/traversal exceptions discard all eligibility and report
+explicit omissions. This bounds traversal, not synchronous parser execution time.
+CommonMark can end a block HTML/list earlier than the previous conservative policy.
+Within that AST container, otherwise eligible adjacent prose is withheld until an
+untouched blank source row, with `markdown_adjacent_structure` incompleteness.
+This deliberate ownership restriction is not a second comment/fence recognizer.
+A separate quote container does not inherit adjacency suppression. Supported AST
+inline HTML/code ranges replace old same-line-only/ambiguous-comment workarounds.
+During whole-tree validation, any parser-produced HTML node whose last comment
+opener lacks a following close suppresses all ownership from that node’s start
+through the document remainder, with one `markdown_unterminated_comment` omission.
+Raw paragraph closers do not restore ownership, even after a blank/container exit.
+This is conservative fail-closed policy, not browser/sanitizer HTML semantics.
+Raw HTML interpretation beyond parser ranges (including script/style/pre/textarea
+semantics) is unsupported; no separate raw-source HTML recognizer is maintained.
 Additional scan bounds are 256 original source hunks / 256 KiB, and 32 KiB per
 documentation hunk / 128 KiB per selected document. Oversized source hunks become
 deterministic whole-line new-side windows, each at most 4096 UTF-8 bytes. Windows
@@ -64,5 +88,5 @@ If inventory storage is unavailable or recording fails, refuse before reviewer
 dispatch rather than running an unrecorded synthetic task.
 Its reserved domain-prefixed identity explicitly returns "documentation-contract rerun unsupported":
 contract evidence is not silently discarded in a rerun. No CLI/config/PR expansion,
-new agent, dependency, service, or recall improvement is claimed. Offline mocked
+new agent or service, or recall improvement is claimed. Offline mocked
 tests establish selection, delivery and host enforcement only.

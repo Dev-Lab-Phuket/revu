@@ -20,6 +20,7 @@ import {
   selectDocsContract,
   validateDocsContractTask,
 } from "../src/input/docs-contract.ts";
+import { markdownProseLines } from "../src/input/docs-contract-markdown.ts";
 import { parseUnifiedDiff } from "../src/input/git.ts";
 import { inputPackCacheParts, prepareInputPack } from "../src/input/pack.ts";
 import type { OutputEvent } from "../src/output/protocol.ts";
@@ -742,7 +743,9 @@ test("fences close only at their opening blockquote depth", async () => {
 
 test("active comments ignore fence markers while real fences ignore literal comment markers", async () => {
   const comment = ["<!--", "```md", claim, "``` -->", claim];
-  expect((await selectDocsContract(input(undefined, comment))).claims.map((item) => item.line)).toEqual([5]);
+  const selectedComment = await selectDocsContract(input(undefined, comment));
+  expect(selectedComment.claims).toHaveLength(0);
+  expect(selectedComment.omissions.markdown_adjacent_structure).toBeGreaterThan(0);
   const fenced = ["```md", "<!--", claim, "```", claim];
   expect((await selectDocsContract(input(undefined, fenced))).claims.map((item) => item.line)).toEqual([5]);
   const literal = ["```md", "<!--", "-->", claim, "```", claim];
@@ -863,11 +866,10 @@ test("quoted heading ancestry excludes future claims only inside its container",
     "# Current behavior",
     claim,
   ];
-  expect((await selectDocsContract(input(undefined, docs))).claims.map((item) => item.line)).toEqual([
-    5, 7, 10, 11, 16,
-  ]);
+  expect((await selectDocsContract(input(undefined, docs))).claims.map((item) => item.line)).toEqual([7, 16]);
   const setext = ["> Future plans", "> ===", `> ${claim}`, claim];
-  expect((await selectDocsContract(input(undefined, setext))).claims.map((item) => item.line)).toEqual([4]);
+  // The unprefixed last row is a CommonMark lazy continuation of the future quote.
+  expect((await selectDocsContract(input(undefined, setext))).claims).toHaveLength(0);
 });
 
 test("quoted indented code cannot own claims or change comment and heading state", async () => {
@@ -891,11 +893,12 @@ test("quoted indented code cannot own claims or change comment and heading state
       docs.filter((row) => row !== ">"),
     ),
   );
-  expect(ambiguous.claims.map((item) => item.line)).toEqual([4]);
-  expect(ambiguous.omissions.ambiguous_comment_structure).toBe(1);
+  expect(ambiguous.claims.map((item) => item.line)).toEqual([4, 7, 8]);
+  // mdast proves the nested rows begin with indented code, not an open HTML comment.
+  expect(ambiguous.omissions.ambiguous_comment_structure).toBeUndefined();
   expect(ambiguous.status).toBe("incomplete");
   const comment = ["<!--", ">     -->", claim];
-  expect((await selectDocsContract(input(undefined, comment))).claims.map((item) => item.line)).toEqual([3]);
+  expect((await selectDocsContract(input(undefined, comment))).claims).toHaveLength(0);
 });
 
 test("same-line code spans mask literal comment openers without masking real comments", async () => {
@@ -914,19 +917,20 @@ test("same-line code spans mask literal comment openers without masking real com
     "> A ``complete`` span then <!-- ` literal",
   ]) {
     const result = await selectDocsContract(input(undefined, [row, claim, "`-->`", claim]));
-    expect(result.claims.map((item) => item.line)).toEqual([4]);
+    // Block HTML adjacency remains conservative; inline HTML has exact positioned ranges.
+    expect(result.claims.map((item) => item.line)).toEqual(row.startsWith("<!--") ? [] : [4]);
   }
   for (const row of ["A ` unmatched <!--", "A `` mismatched <!-- `"]) {
     const result = await selectDocsContract(input(undefined, [row, claim, "-->", claim]));
     expect(result.claims.map((item) => item.line)).toEqual([4]);
-    expect(result.omissions.ambiguous_comment_structure).toBe(1);
-    expect(result.status).toBe("incomplete");
+    expect(result.omissions.ambiguous_comment_structure).toBeUndefined();
+    expect(result.omissions.structure_unverified).toBe(1);
   }
   const fenced = ["```md", "A ` unmatched <!--", "```", claim];
   expect((await selectDocsContract(input(undefined, fenced))).claims.map((item) => item.line)).toEqual([4]);
 });
 
-test("same-line run pairing remains bounded on a 200 KiB adversarial head", async () => {
+test("positioned parser handles backtick runs on a 200 KiB adversarial head", async () => {
   const cwd = await mkdtemp(join(tmpdir(), "revu-inline-runs-"));
   const pattern = Array.from({ length: 64 }, (_, i) => `${"`".repeat(i + 1)} x `).join("");
   const row = `literal ${pattern.repeat(Math.ceil((200 * 1024) / pattern.length)).slice(0, 200 * 1024)} <!--`;
@@ -992,13 +996,13 @@ test("nonreportable paragraph rows and closed inline comments retain hidden-comm
     input(undefined, ["> Paragraph text.", "    <!-- hidden", claim, "-->", claim]),
   );
   expect(lazy.claims.map((item) => item.line)).toEqual([5]);
-  expect(lazy.omissions.ambiguous_comment_structure).toBe(1);
+  expect(lazy.omissions.ambiguous_comment_structure).toBeUndefined();
   expect(lazy.status).toBe("incomplete");
   const continued = await selectDocsContract(
     input(undefined, ["> para", "    lazy text", "    <!-- hidden", claim, "-->"]),
   );
   expect(continued.claims).toHaveLength(0);
-  expect(continued.omissions.ambiguous_comment_structure).toBe(1);
+  expect(continued.omissions.ambiguous_comment_structure).toBeUndefined();
   expect(continued.status).toBe("incomplete");
 });
 
@@ -1012,37 +1016,202 @@ test("chained HTML comments retain final state across raw closes and code-span s
     ]) {
       const docs = [...start, claim, "-->", claim].map((row) => `${prefix}${row}`);
       const result = await selectDocsContract(input(undefined, docs));
-      expect(result.claims.map((item) => item.line)).toEqual([docs.length]);
+      expect(result.claims).toHaveLength(0);
+      expect(result.omissions.markdown_unterminated_comment).toBe(1);
     }
     for (const row of ["<!-- one --> `<!--`", "<!-- one --> <!-- two -->"]) {
       const docs = [row, claim].map((text) => `${prefix}${text}`);
-      expect((await selectDocsContract(input(undefined, docs))).claims.map((item) => item.line)).toEqual([2]);
+      const adjacent = await selectDocsContract(input(undefined, docs));
+      expect(adjacent.claims).toHaveLength(0);
+      if (row.includes("`")) expect(adjacent.omissions.markdown_unterminated_comment).toBe(1);
+      else expect(adjacent.omissions.markdown_adjacent_structure).toBeGreaterThan(0);
     }
     const ambiguous = ["<!-- one --> ` unmatched <!-- hidden", claim, "-->", claim].map(
       (row) => `${prefix}${row}`,
     );
     const result = await selectDocsContract(input(undefined, ambiguous));
-    expect(result.claims.map((item) => item.line)).toEqual([4]);
-    expect(result.omissions.ambiguous_comment_structure).toBe(1);
+    expect(result.claims).toHaveLength(0);
+    expect(result.omissions.markdown_unterminated_comment).toBe(1);
+    expect(result.omissions.ambiguous_comment_structure).toBeUndefined();
     expect(result.status).toBe("incomplete");
     const activeLiteral = ["<!-- active", "`--> `<!--`", claim].map((row) => `${prefix}${row}`);
     expect(
       (await selectDocsContract(input(undefined, activeLiteral))).claims.map((item) => item.line),
-    ).toEqual([3]);
+    ).toEqual([]);
     const activeAmbiguous = ["<!-- active", "--> ` unmatched <!-- hidden", claim, "-->", claim].map(
       (row) => `${prefix}${row}`,
     );
     const reopened = await selectDocsContract(input(undefined, activeAmbiguous));
-    expect(reopened.claims.map((item) => item.line)).toEqual([5]);
-    expect(reopened.omissions.ambiguous_comment_structure).toBe(1);
+    expect(reopened.claims).toHaveLength(0);
+    expect(reopened.omissions.markdown_unterminated_comment).toBe(1);
+    expect(reopened.omissions.ambiguous_comment_structure).toBeUndefined();
     expect(reopened.status).toBe("incomplete");
     const fenced = ["```md", "<!-- one --> <!-- hidden", "```", claim].map((row) => `${prefix}${row}`);
     expect((await selectDocsContract(input(undefined, fenced))).claims.map((item) => item.line)).toEqual([4]);
   }
 });
 
-test("many same-line comments reuse one bounded token scan", async () => {
+test("many same-line comments retain explicit conservative adjacency exclusion", async () => {
   const row = `${"<!-- ` raw --> `<!--` ".repeat(1000)}<!-- hidden`;
   const result = await selectDocsContract(input(undefined, [row, claim, "-->", claim]));
-  expect(result.claims.map((item) => item.line)).toEqual([4]);
+  expect(result.claims).toHaveLength(0);
+  expect(result.omissions.markdown_unterminated_comment).toBe(1);
+});
+
+test("positioned headings include closed comments and short Setext ancestry", async () => {
+  for (const heading of [
+    ["## Future plans <!-- tracking -->"],
+    ["Future plans", "="],
+    ["History", "--"],
+    ["Future plans", "=="],
+  ]) {
+    const docs = [...heading, claim, "# Current behavior", claim];
+    expect((await selectDocsContract(input(undefined, docs))).claims.map((item) => item.line)).toEqual([
+      docs.length,
+    ]);
+  }
+  const docs = ["> Future plans <!-- tracking -->", "> -", `> ${claim}`, "", "# Current", claim];
+  expect((await selectDocsContract(input(undefined, docs))).claims.map((item) => item.line)).toEqual([6]);
+});
+
+test("AST ownership remains conservative for code spans, links, images, URLs, tables and lists", async () => {
+  const docs = [
+    `\`${claim}\``,
+    "",
+    "Delimiter example `` a ` delimiter ``.",
+    "",
+    "The scheduler uses `multiline",
+    `${claim}\` during cancellation.`,
+    "",
+    `[${claim}](target)`,
+    "",
+    `![${claim}](target)`,
+    "",
+    "https://example.invalid/scheduler/releases/pending/reservations",
+    "",
+    "| Current behavior |",
+    "| --- |",
+    `| ${claim} |`,
+    "",
+    `- ${claim}`,
+    "",
+    claim,
+  ];
+  const selected = await selectDocsContract(input(undefined, docs));
+  expect(selected.claims.map((item) => item.line)).toEqual([20]);
+  expect(selected.omissions.unsupported_list_structure).toBeGreaterThan(0);
+});
+
+test("metadata masking and parsed positions retain CRLF and Unicode original rows", async () => {
+  for (const marker of ["---", "+++"]) {
+    const docs = [
+      marker,
+      `description: ${claim}`,
+      marker,
+      "",
+      `Unicode 界 😀. ${claim}`,
+      "",
+      "---",
+      "",
+      claim,
+    ];
+    const cwd = await mkdtemp(join(tmpdir(), "revu-mdast-coordinates-"));
+    const content = docs.join("\r\n");
+    try {
+      await writeFile(join(cwd, "README.md"), content);
+      const selected = await selectDocsContract({
+        ...input(cwd, docs),
+        head_blobs: new Map([
+          [
+            "README.md",
+            createHash("sha1")
+              .update(`blob ${Buffer.byteLength(content)}\0`)
+              .update(content)
+              .digest("hex"),
+          ],
+        ]),
+      });
+      expect(selected.structure[0]?.mode).toBe("head");
+      expect(selected.claims.map((item) => item.line)).toEqual([5, 9]);
+      expect(selected.claims[0]?.text).toBe(docs[4]);
+    } finally {
+      await rm(cwd, { recursive: true, force: true });
+    }
+  }
+  const unterminated = await selectDocsContract(input(undefined, ["+++", claim]));
+  expect(unterminated.claims).toHaveLength(0);
+  expect(unterminated.omissions.unterminated_front_matter).toBe(1);
+});
+
+test("block adjacency is explicit policy, recovers at blank and does not cross quote containers", async () => {
+  for (const first of ["<!-- closed -->", "- item"]) {
+    const docs = [first, claim, "-->", "", claim];
+    const result = await selectDocsContract(input(undefined, docs));
+    expect(result.claims.map((item) => item.line)).toEqual([5]);
+    if (first.startsWith("<!--")) expect(result.omissions.markdown_adjacent_structure).toBeGreaterThan(0);
+    else expect(result.omissions.unsupported_list_structure).toBeGreaterThan(0);
+  }
+  const quoted = ["> <!-- closed -->", "# Current", claim];
+  expect((await selectDocsContract(input(undefined, quoted))).claims.map((item) => item.line)).toEqual([3]);
+});
+
+test("parser input bounds and iterative traversal exhaustion fail closed", () => {
+  const run = (texts: string[]) => {
+    const omissions: Record<string, number> = {};
+    const eligible = markdownProseLines(
+      texts.map((text, i) => ({ line: i + 1, text })),
+      /future/i,
+      (key) => {
+        omissions[key] = (omissions[key] ?? 0) + 1;
+      },
+    );
+    return { eligible, omissions };
+  };
+  const tooLarge = run(["x".repeat(256 * 1024 + 1)]);
+  expect(tooLarge.eligible.size).toBe(0);
+  expect(tooLarge.omissions.markdown_bytes).toBe(1);
+  const tooMany = run(["*a* ".repeat(5000), "", claim]);
+  expect(tooMany.eligible.size).toBe(0);
+  expect(tooMany.omissions.markdown_traversal_limit).toBe(1);
+  // Noncontiguous source coordinates never reach the parser.
+  const omitted: string[] = [];
+  expect(markdownProseLines([{ line: 2, text: claim }], /future/i, (key) => omitted.push(key)).size).toBe(0);
+  expect(omitted).toEqual(["markdown_position_unmapped"]);
+  const broken = new Proxy([{ line: 1, text: claim }], {
+    get(target, key, receiver) {
+      if (key === "map") throw new Error("injected source failure");
+      return Reflect.get(target, key, receiver);
+    },
+  });
+  const failures: string[] = [];
+  expect(markdownProseLines(broken, /future/i, (key) => failures.push(key)).size).toBe(0);
+  expect(failures).toEqual(["markdown_parse_failed"]);
+});
+
+test("line-one fallback still intersects added rows after AST structure selection", async () => {
+  const value = input(undefined, [claim, "", claim]);
+  required(value.hunks[0]).added_lines = [3];
+  expect((await selectDocsContract(value)).claims.map((item) => item.line)).toEqual([3]);
+});
+
+test("unterminated parser HTML comments suppress the remainder across container boundaries", async () => {
+  for (const docs of [
+    ["> <!-- hidden", claim],
+    ["> <!-- hidden", claim, "-->", "", claim],
+    ["- <!-- hidden", "", claim],
+    ["<!-- a --> <!-- b", claim, "-->", "", claim],
+  ]) {
+    const selected = await selectDocsContract(input(undefined, docs));
+    expect(selected.claims).toHaveLength(0);
+    expect(selected.omissions.markdown_unterminated_comment).toBe(1);
+    expect(selected.status).toBe("incomplete");
+  }
+  const before = await selectDocsContract(input(undefined, [claim, "", "> <!-- hidden", claim]));
+  expect(before.claims.map((item) => item.line)).toEqual([1]);
+  expect(before.omissions.markdown_unterminated_comment).toBe(1);
+  for (const row of ["Text `<!--` literal.", "Text <!-- closed --> prose."]) {
+    const selected = await selectDocsContract(input(undefined, [row, claim]));
+    expect(selected.claims.map((item) => item.line)).toEqual([2]);
+    expect(selected.omissions.markdown_unterminated_comment).toBeUndefined();
+  }
 });
