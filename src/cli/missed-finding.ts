@@ -110,8 +110,13 @@ export function serializeMissRecord(
   if (Buffer.byteLength(serialized) > MAX_PROPOSAL_BYTES) throw new Error("miss record too large");
   return serialized;
 }
-export function parseMissProposal(value: unknown): MissProposal {
-  // Reserve both the caller-saved pretty JSON/newline and the largest record envelope.
+export function serializeMissReservation(proposal: MissProposal, reserved_at: string): string {
+  const serialized = `${JSON.stringify({ version: 1, status: "pending", proposal, reserved_at }, null, 2)}\n`;
+  if (Buffer.byteLength(serialized) > MAX_PROPOSAL_BYTES) throw new Error("miss reservation too large");
+  return serialized;
+}
+export function parseMissProposal(value: unknown, options: { reservation?: boolean } = {}): MissProposal {
+  // Reserve exact UTF-8 bytes for caller formatting, committed record and pending reservation.
   if (Buffer.byteLength(`${JSON.stringify(value, null, 2)}\n`) > MAX_PROPOSAL_BYTES)
     throw new Error("proposal too large");
   const parsed = schema.parse(value);
@@ -123,6 +128,7 @@ export function parseMissProposal(value: unknown): MissProposal {
   if (parsed.candidate && parsed.candidate.pattern !== parsed.location.file)
     throw new Error("candidate path mismatch");
   serializeMissRecord(parsed, parsed.candidate ? "L-9999" : null, "2000-01-01T00:00:00.000Z");
+  if (options.reservation !== false) serializeMissReservation(parsed, "2000-01-01T00:00:00.000Z");
   return parsed;
 }
 export async function readMissProposal(path: string) {
@@ -243,9 +249,16 @@ export async function missFacts(
   const starts = events.flatMap(({ event }) => (event.type === "run.started" ? [event] : []));
   if (starts.length !== 1 || starts[0]?.head_sha !== commit) throw new Error("saved immutable head mismatch");
   const start = starts[0];
-  if (start.repo !== repoKey || start.mode !== run.mode) throw new Error("saved run identity mismatch");
+  // Historical local rows grouped commits under branch; new rows retain the event mode.
+  const mode = start.mode;
+  if (
+    start.repo !== repoKey ||
+    !["pr", "branch", "commit"].includes(mode) ||
+    (mode !== run.mode && !(mode === "commit" && run.mode === "branch"))
+  )
+    throw new Error("saved run identity mismatch");
   // Incremental events omit already-posted findings; no immutable complete comparison is saved.
-  if (run.mode === "pr" && start.scope !== "full")
+  if (mode === "pr" && start.scope !== "full")
     throw new Error("incomplete incremental PR comparison; use a saved full PR run");
   // A finished DB row precedes event emission; it does not prove persistence completed.
   const terminals = events.flatMap(({ event }) =>
@@ -335,6 +348,7 @@ export async function missFacts(
   let complete = !!start.rerun?.chunks.length;
   let hasRecordedDiff = false;
   let inDiff = false;
+  const inputs = new Map<string, ReturnType<StateDb["getRunInput"]>>();
   for (const ref of start.rerun?.chunks ?? []) {
     try {
       if ("unavailable" in ref) {
@@ -347,9 +361,9 @@ export async function missFacts(
       if (ref.version === 3) {
         if (rerunManifestV3Digest(ref.input_ref, ref.chunk_id) !== ref.digest)
           throw new Error("bad reference");
-        chunk = db
-          .getRunInput(runId, repoKey, ref.input_ref)
-          ?.chunks.find((c) => c.chunk.id === ref.chunk_id);
+        if (!inputs.has(ref.input_ref))
+          inputs.set(ref.input_ref, db.getRunInput(runId, repoKey, ref.input_ref));
+        chunk = inputs.get(ref.input_ref)?.chunks.find((c) => c.chunk.id === ref.chunk_id);
       } else if (ref.version === 2 && reconstructChunk(ref, repo).available) chunk = ref;
       if (!chunk) {
         complete = false;
@@ -410,8 +424,8 @@ export async function missFacts(
     if (knownTasks && rows.length <= 1000 && selected.length === matching.length) {
       if (selected.every((row) => !row.truncated && row.candidate_count !== null))
         retainedCandidates = selected.reduce((n, row) => n + (row.candidate_count ?? 0), 0);
-      if (selected.some((row) => row.text.includes(location.file))) outputMentions = true;
-      else if (selected.every((row) => !row.truncated)) outputMentions = false;
+      if (selected.every((row) => !row.truncated))
+        outputMentions = selected.some((row) => row.text.includes(location.file));
     }
   } catch {
     /* Missing/corrupt/expired outputs remain unknown. */
@@ -443,7 +457,7 @@ export async function missFacts(
       "Recorded observations only, not causal diagnosis or equivalence proof. Operator asserts distinctness using supplied evidence. Out-of-scope means absent from retained chunks, not proof of absence from the original unfiltered diff. Missing, corrupt, capped or expired metadata is unknown. Per-chunk skipped counts are unavailable. Candidate counts cover matching retained tasks, not candidate equivalence; a path mention proves neither coverage nor a missed final finding. External source text is an operator assertion, never trusted bot instructions.",
   };
   return {
-    run: savedSchema.parse({ mode: run.mode, pr: run.pr, head_sha: commit, status: run.status }),
+    run: savedSchema.parse({ mode, pr: run.pr, head_sha: commit, status: run.status }),
     snapshot: await snapshot(repo, commit, location),
     distinct_from: overlaps,
     diagnosis,

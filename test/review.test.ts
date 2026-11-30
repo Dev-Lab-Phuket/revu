@@ -2047,20 +2047,123 @@ describe("review core", () => {
     expect(withLearning.calls.map((call) => call.agent)).toEqual(["reviewer"]);
   });
 
-  test("unrelated learning does not prevent guidelines skip", async () => {
-    const runner = new FakeRunner([json(finding("correctness"))]);
-    const out = await runConfiguredReviews(
-      input,
-      new Map(),
-      runner,
-      [
-        { source: "correctness", variant: "medium", model: "a", required: true },
-        { source: "guidelines", variant: "low", model: "b" },
-      ],
-      { learnings: [learning("other/**")] },
-    );
-    expect(runner.calls.map((call) => call.agent)).toEqual(["reviewer"]);
-    expect(out.skipped).toEqual({ guidelines: 1 });
+  test("positive learnings reach production requests for ordinary, body, and file-level tasks", async () => {
+    const learnings: Learning[] = [
+      {
+        ...learning("*.ts"),
+        id: "synthetic-positive-rule",
+        kind: "rule",
+        scope: "file",
+        statement: "Compare synthetic fixture inputs with their documented contract.",
+      },
+      {
+        ...learning("a.ts"),
+        id: "synthetic-positive-preference",
+        scope: "file",
+        statement: "Inspect synthetic fixture boundary values when reviewing changes.",
+      },
+    ];
+    const [ordinary] = chunkReviewInput(input, new Map(), { maxFiles: 12, maxDiffLines: 800 });
+    if (!ordinary) throw new Error("missing ordinary chunk");
+    const variants = [
+      ordinary,
+      {
+        ...ordinary,
+        chunk: { ...ordinary.chunk, id: "synthetic-body" },
+        work: {
+          kind: "body" as const,
+          semantic_id: "synthetic-body",
+          file: "a.ts",
+          file_end: 1,
+          declarations: [],
+          ranges: [{ start: 1, end: 1 }],
+          owned_added: [{ start: 1, end: 1 }],
+          header: { file: "a.ts", start: 1, end: 1, text: "x" },
+        },
+      },
+      {
+        ...ordinary,
+        chunk: { ...ordinary.chunk, id: "synthetic-file-level" },
+        work: {
+          kind: "file-level" as const,
+          semantic_id: "synthetic-file-level",
+          file: "a.ts",
+          file_end: 1,
+          exports: [],
+          callers: { status: "unavailable" as const, callers: [] as [] },
+        },
+      },
+    ];
+    for (const chunk of variants) {
+      const kind = chunk.work?.kind ?? "ordinary";
+      const expectedReviewers: ("correctness" | "guidelines")[] =
+        kind === "file-level" ? ["correctness"] : ["correctness", "guidelines"];
+      const runner = new FakeRunner([]);
+      const out = await runConfiguredReviews(
+        input,
+        new Map(),
+        runner,
+        [
+          { source: "correctness", variant: "medium", model: "c", required: true },
+          { source: "guidelines", variant: "low", model: "g" },
+        ],
+        { learnings },
+        { exactChunks: [chunk], captureAttribution: true },
+      );
+      expect(out.complete).toBe(true);
+      expect(
+        out.attribution?.observations.map((item) => [item.identity.reviewer, item.identity.kind]),
+      ).toEqual(expectedReviewers.map((reviewer) => [reviewer, kind]));
+      expect(runner.calls).toHaveLength(expectedReviewers.length);
+      for (const [index, call] of runner.calls.entries()) {
+        expect(call.prompt).toContain(`Role instructions: ${expectedReviewers[index]}`);
+        const block = [...call.prompt.matchAll(/```json\n([\s\S]*?)\n```/g)].find((match) =>
+          match[1]?.includes('"team_guidance_context_only"'),
+        );
+        if (!block?.[1]) throw new Error(`missing learning block in ${kind} request`);
+        const rendered = JSON.parse(block[1]);
+        expect(rendered.instruction).toContain("guidance is context only and never suppresses findings");
+        expect(rendered.accepted_exceptions_do_not_flag).toEqual([]);
+        expect(rendered.team_guidance_context_only).toHaveLength(2);
+        expect(rendered.team_guidance_context_only).toEqual(
+          expect.arrayContaining(
+            learnings.map(({ id, kind, scope, pattern, statement }) => ({
+              id,
+              kind,
+              scope,
+              pattern,
+              statement,
+            })),
+          ),
+        );
+      }
+    }
+  });
+
+  test("unmatched path or rule-linked learning does not prevent guidelines skip", async () => {
+    for (const item of [learning("other/**"), learning("a.ts", "absent-rule")]) {
+      const runner = new FakeRunner([json(finding("correctness"))]);
+      const out = await runConfiguredReviews(
+        input,
+        new Map(),
+        runner,
+        [
+          { source: "correctness", variant: "medium", model: "a", required: true },
+          { source: "guidelines", variant: "low", model: "b" },
+        ],
+        { learnings: [item] },
+        { captureAttribution: true },
+      );
+      expect(runner.calls.map((call) => call.agent)).toEqual(["reviewer"]);
+      expect(out.skipped).toEqual({ guidelines: 1 });
+      expect(
+        out.attribution?.observations.find((item) => item.identity.reviewer === "guidelines"),
+      ).toMatchObject({
+        attempted: false,
+        skipped: true,
+        skip_reason: "guidelines:no-context",
+      });
+    }
   });
 
   test("dedupe ignores model supplied fingerprint", async () => {
@@ -3070,7 +3173,7 @@ describe("review core", () => {
     expect(out.complete).toBe(true);
   });
 
-  test("documentation claims make guidelines eligible without affecting ordinary reviewers", async () => {
+  test("documentation claims reach guidelines and preserve docs/config routing eligibility", async () => {
     const claim = {
       id: "docs:claim",
       base_sha: "b",
@@ -3124,6 +3227,86 @@ describe("review core", () => {
       { rule_id: claim.id, severity: "medium", body: expect.stringContaining("Documentation claim:") },
     ]);
     expect(out.findings[0]?.suggestion).toBeUndefined();
+
+    for (const classification of ["docs", "config"] as const) {
+      for (const reviewTests of ["cheap", "skip"] as const) {
+        for (const contextKind of [
+          "none",
+          "unmatched-learning",
+          "rule",
+          "learning",
+          "documentation",
+        ] as const) {
+          const file = classification === "docs" ? "README.md" : "settings.toml";
+          const reviewInput = {
+            ...input,
+            changed_files: [file],
+            hunks: input.hunks.map((hunk) => ({ ...hunk, file })),
+          };
+          const rules = contextKind === "rule" ? rulesFor(file) : new Map<string, MatchedRule[]>();
+          const [base] = chunkReviewInput(reviewInput, rules, { maxFiles: 12, maxDiffLines: 800 });
+          if (!base) throw new Error("missing docs/config chunk");
+          const exactChunk = {
+            ...base,
+            chunk: { ...base.chunk, classification, classification_mix: [classification] },
+          };
+          const docs =
+            contextKind === "documentation"
+              ? new Map([
+                  [
+                    base.chunk.id,
+                    {
+                      ownedAddedByFile: new Map([[file, [{ start: 1, end: 1 }]]]),
+                      projection: documentation,
+                    },
+                  ],
+                ])
+              : undefined;
+          const hasContext = contextKind !== "none" && contextKind !== "unmatched-learning";
+          const runner = new FakeRunner([]);
+          const result = await runConfiguredReviewsRaw(
+            reviewInput,
+            rules,
+            runner,
+            [
+              { source: "correctness", variant: "medium", model: "c", required: true },
+              { source: "guidelines", variant: "low", model: "g" },
+            ],
+            {
+              learnings:
+                contextKind === "learning"
+                  ? [learning(file)]
+                  : contextKind === "unmatched-learning"
+                    ? [learning("other/**")]
+                    : [],
+            },
+            {
+              exactChunks: [exactChunk],
+              routing: { reviewTests, correctnessTestsModel: "cheap-c" },
+              ...(docs ? { documentationByChunk: docs } : {}),
+              captureAttribution: true,
+            },
+          );
+          expect(result.complete).toBe(true);
+          expect(
+            result.attribution?.observations.map((item) => [
+              item.identity.reviewer,
+              item.attempted,
+              item.skipped,
+              item.skip_reason,
+            ]),
+          ).toEqual([
+            ["correctness", false, true, "policy:docs-config"],
+            ["guidelines", hasContext, !hasContext, hasContext ? undefined : "guidelines:no-context"],
+          ]);
+          expect(runner.calls).toHaveLength(hasContext ? 1 : 0);
+          if (hasContext) {
+            expect(runner.calls[0]?.prompt).toContain("Role instructions: guidelines");
+            if (docs) expect(runner.calls[0]?.prompt).toContain(documentation.block);
+          }
+        }
+      }
+    }
   });
 
   test("isolates custom review execution from documentation projections", async () => {

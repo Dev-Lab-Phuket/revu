@@ -10,7 +10,7 @@ export type FindingSource = "static" | "risk" | Reviewer;
 export type FindingKind = "bug" | "rule-violation" | "test-gap" | "security" | "lint";
 export type Verdict = "real" | "false" | "unsure" | "n/a";
 export type Outcome = "open" | "accepted" | "fixed" | "rejected" | "instruction" | "question";
-export type RunMode = ReviewInput["mode"] | "ask";
+export type RunMode = ReviewInput["mode"] | "commit" | "ask";
 
 export type TaskCounts = {
   planned: number;

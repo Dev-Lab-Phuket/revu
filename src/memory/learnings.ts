@@ -373,6 +373,15 @@ export async function atomicWriteText(path: string, text: string): Promise<void>
   }
 }
 
+/** Re-establish directory durability before acknowledging an already renamed write. */
+export async function syncWrittenDirectory(path: string): Promise<void> {
+  try {
+    await fsync(path);
+  } catch (error) {
+    throw new Error(`learning write outcome uncertain: ${message(error)}`);
+  }
+}
+
 export function encodeRepoKey(repoKey: string): string {
   if (
     bad(repoKey) ||

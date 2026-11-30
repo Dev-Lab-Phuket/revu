@@ -3107,6 +3107,43 @@ test("state db stores immutable run inputs without a runs row", async () => {
   }
 });
 
+test("run input recordability preflight validates availability and bounds without writes", async () => {
+  const db = await StateDb.open(":memory:");
+  const raw = (db as unknown as { db: Database }).db;
+  const count = () => (raw.query("SELECT count(*) AS n FROM run_inputs").get() as { n: number }).n;
+  try {
+    const input = recordedInput();
+    db.assertRunInputRecordable("preflight", input);
+    db.assertRunInputRecordable("preflight", input);
+    expect(count()).toBe(0);
+    expect(() => db.assertRunInputRecordable("bad\n", input)).toThrow();
+    const unsafe = recordedInput();
+    const unsafeChunk = unsafe.chunks[0];
+    if (!unsafeChunk) throw new Error("missing fixture chunk");
+    unsafeChunk.source.changed_files = ["../a.ts"];
+    expect(() => db.assertRunInputRecordable("unsafe", unsafe)).toThrow(/invalid recorded run input/);
+    expect(() => db.assertRunInputRecordable("large", recordedInput("x".repeat(8_000_001)))).toThrow();
+    expect(count()).toBe(0);
+    db.startRun({ id: "expired", repo: "owner/name", mode: "branch" });
+    raw.run("INSERT INTO artifact_expiry(run_id, artifact, expired_at) VALUES (?, ?, ?)", [
+      "expired",
+      "run_inputs",
+      new Date().toISOString(),
+    ]);
+    expect(() => db.assertRunInputRecordable("expired", input)).toThrow(/expired/);
+    expect(count()).toBe(0);
+    const { digest } = db.putRunInput("existing", input);
+    expect(() => db.assertRunInputRecordable("existing", input)).toThrow(/run input conflict/);
+    expect(() => db.assertRunInputRecordable("existing", recordedInput("different"))).toThrow(
+      /run input conflict/,
+    );
+    expect(count()).toBe(1);
+    expect(db.getRunInput("existing", "owner/name", digest)).toEqual(input);
+  } finally {
+    db.close();
+  }
+});
+
 test("state db rejects corrupt and oversized run inputs", async () => {
   const db = await StateDb.open(":memory:");
   try {

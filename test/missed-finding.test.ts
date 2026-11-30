@@ -5,12 +5,19 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { resolveLearningContext } from "../src/cli/learning-context.ts";
 import { safeRepoKey } from "../src/cli/local.ts";
-import { missDigest, parseMissProposal, proposeMiss, readMissProposal } from "../src/cli/missed-finding.ts";
+import {
+  missDigest,
+  parseMissProposal,
+  proposeMiss,
+  readMissProposal,
+  serializeMissRecord,
+  serializeMissReservation,
+} from "../src/cli/missed-finding.ts";
 import { applyMiss, listMisses } from "../src/cli/missed-finding-records.ts";
 import { ConfigSchema } from "../src/config.ts";
 import { type ChunkRerunManifest, manifestDigest, rerunManifestV3Digest } from "../src/input/chunk.ts";
 import { renderLearnings } from "../src/input/pack.ts";
-import { learningRecordHash } from "../src/memory/learnings.ts";
+import { encodeRepoKey, learningRecordHash } from "../src/memory/learnings.ts";
 import { JsonEventSink, toOutputStats } from "../src/output/protocol.ts";
 import { filterFindings } from "../src/stages/filter.ts";
 import { StateDb } from "../src/state/db.ts";
@@ -29,6 +36,7 @@ async function fixture(pr = false) {
   git("init");
   git("config", "user.name", "Fixture");
   git("config", "user.email", "fixture@example.invalid");
+  git("config", "commit.gpgSign", "false");
   await writeFile(join(dir, "a.ts"), "export const a = 1;\nexport const b = 2;\n");
   await mkdir(join(dir, "src/x"), { recursive: true });
   await writeFile(join(dir, "src/x/a.ts"), "export const nested = 1;\n");
@@ -229,13 +237,19 @@ test("final finding inventories fail closed on lost events, identities and termi
           if (!terminal) throw new Error("missing terminal fixture");
           f.db.appendOutputEvent(terminal.event);
         }
-        if (scenario === "after-terminal")
+        if (scenario === "after-terminal") {
+          raw
+            .query(
+              "DELETE FROM run_events WHERE run_id = 'run' AND json_extract(event_json, '$.finding.id') = 'two'",
+            )
+            .run();
           f.db.appendOutputEvent({
             type: "finding.added",
             run_id: "run",
             ts: new Date().toISOString(),
-            finding,
+            finding: second,
           });
+        }
       } finally {
         raw.close();
       }
@@ -484,7 +498,7 @@ test("complete events survive bounded instance stats and true-or-absent flags", 
 test("retained output truncation cannot establish candidate or path absence", async () => {
   const f = await fixture();
   try {
-    for (const scenario of ["truncated-zero", "truncated-positive", "complete-zero"]) {
+    for (const scenario of ["truncated-zero", "truncated-positive", "complete-zero", "complete-positive"]) {
       f.seed(scenario, "branch", f.input.commit, true);
       f.db.finishRun(scenario, { status: "completed", findings_n: 0, tasks_total: 1 });
       f.db.appendOutputEvent({
@@ -504,23 +518,23 @@ test("retained output truncation cannot establish candidate or path absence", as
         remaining_est_ms: 0,
       });
       f.db.putReviewerOutput(scenario, "target", {
-        text:
-          scenario === "complete-zero"
-            ? "[]"
-            : `${scenario === "truncated-positive" ? "a.ts " : ""}${"x".repeat(17000)}`,
+        text: scenario.startsWith("complete")
+          ? scenario === "complete-positive"
+            ? "a.ts"
+            : "[]"
+          : `${scenario === "truncated-positive" ? "a.ts " : ""}${"x".repeat(17000)}`,
         candidate_count: 0,
       });
       f.complete(scenario);
       expect((await proposeMiss({ ...f.input, runId: scenario })).diagnosis).toMatchObject({
         indicator:
-          scenario === "complete-zero"
-            ? "no-recorded-candidate"
-            : scenario === "truncated-positive"
-              ? "mentioned-in-output-not-final"
+          scenario === "complete-positive"
+            ? "mentioned-in-output-not-final"
+            : scenario === "complete-zero"
+              ? "no-recorded-candidate"
               : "unknown",
-        retained_candidates: scenario === "complete-zero" ? 0 : null,
-        output_mentions_path:
-          scenario === "complete-zero" ? false : scenario === "truncated-positive" ? true : null,
+        retained_candidates: scenario.startsWith("complete") ? 0 : null,
+        output_mentions_path: scenario.startsWith("complete") ? scenario === "complete-positive" : null,
       });
     }
   } finally {
@@ -650,10 +664,12 @@ test("deterministic no-write proposal; positive guidance; replay never resurrect
   const f = await fixture(true);
   try {
     const before = await readFile(f.statePath);
+    const beforeWal = await readFile(`${f.statePath}-wal`);
     const entries = await readdir(f.dir);
     const p = await proposeMiss(f.input);
     expect(await proposeMiss(f.input)).toEqual(p);
     expect(await readFile(f.statePath)).toEqual(before);
+    expect(await readFile(`${f.statePath}-wal`)).toEqual(beforeWal);
     expect(await readdir(f.dir)).toEqual(entries);
     expect(p.diagnosis.in_recorded_scope).toBe("unknown");
     expect(p.diagnosis.retained_candidates).toBeNull();
@@ -698,6 +714,7 @@ test("deterministic no-write proposal; positive guidance; replay never resurrect
     expect(f.db.rejectedFingerprints(f.key).size).toBe(0);
     expect(f.db.listTuiFindings("run")).toEqual([]);
     expect(await readFile(f.statePath)).toEqual(before);
+    expect(await readFile(`${f.statePath}-wal`)).toEqual(beforeWal);
     expect((await apply(f, p, p.digest)).replay).toBe(true);
     await f.context.store.remove("L-0001");
     expect((await apply(f, p, p.digest)).replay).toBe(true);
@@ -1021,8 +1038,28 @@ test("multibyte near-limit proposals fit pretty files and records before mutatio
       }
     }
     const largest = parseMissProposal(make(n));
-    expect(Buffer.byteLength(`${JSON.stringify(largest, null, 2)}\n`)).toBeGreaterThan(64000);
+    expect(Buffer.byteLength(serializeMissReservation(largest, "2000-01-01T00:00:00.000Z"))).toBeGreaterThan(
+      65000,
+    );
     expect(() => parseMissProposal(make(n + 1))).toThrow("too large");
+    const stamp = "2000-01-01T00:00:00.000Z";
+    expect(Buffer.byteLength(serializeMissReservation(largest, stamp))).toBeLessThanOrEqual(65536);
+    const overflow = make(n + 1);
+    expect(Buffer.byteLength(`${JSON.stringify(overflow, null, 2)}\n`)).toBeLessThanOrEqual(65536);
+    const entriesBefore = await readdir(f.dir);
+    await expect(apply(f, overflow, overflow.digest)).rejects.toThrow("reservation too large");
+    expect(await readdir(f.dir)).toEqual(entriesBefore);
+    const legacy = parseMissProposal(overflow, { reservation: false });
+    const dir = join(f.dir, "missed-findings", encodeRepoKey(f.key));
+    await mkdir(dir, { recursive: true });
+    await writeFile(join(dir, `${legacy.digest}.json`), serializeMissRecord(legacy, "L-0001", stamp));
+    expect(
+      (await listMisses({ config: f.config, repo: f.dir, statePath: f.statePath })).records[0]?.proposal,
+    ).toEqual(legacy);
+    const { statement: _statement, ...recordOnly } = f.input;
+    const unrelated = await proposeMiss(recordOnly);
+    expect((await apply(f, unrelated, unrelated.digest)).status).toBe("committed");
+    await rm(dir, { recursive: true });
     const nearFile = join(f.dir, "near-limit.json");
     await writeFile(nearFile, `${JSON.stringify(largest, null, 2)}\n`);
     expect(await readMissProposal(nearFile)).toEqual(largest);
@@ -1243,6 +1280,7 @@ test("fresh missing state parent lists empty without creating directories; apply
       version: 1,
       status: "listed",
       records: [],
+      pending: [],
       exitCode: 0,
     });
     const p = await proposeMiss(f.input);
@@ -1390,6 +1428,66 @@ test("original posted coordinates overlap, event fingerprint dedup and location 
     });
     await expect(apply(f, p, p.digest)).rejects.toThrow("saved miss identity changed");
   } finally {
+    await f.cleanup();
+  }
+});
+
+test.each(["changes", "staged"])("branch storage cannot disguise mutable %s event mode", async (mode) => {
+  const f = await fixture();
+  try {
+    const raw = new Database(f.statePath);
+    try {
+      raw
+        .query(
+          "UPDATE run_events SET event_json = json_set(event_json, '$.mode', ?) WHERE run_id = ? AND json_extract(event_json, '$.type') = 'run.started'",
+        )
+        .run(mode, "run");
+    } finally {
+      raw.close();
+    }
+    await expect(proposeMiss(f.input)).rejects.toThrow("saved run identity mismatch");
+  } finally {
+    await f.cleanup();
+  }
+});
+
+test("shared recorded input references load once; failed reads remain retryable", async () => {
+  const f = await fixture();
+  const events = f.db.listOutputEvents.bind(f.db);
+  const get = f.db.getRunInput.bind(f.db);
+  try {
+    const inputRef = "a".repeat(64);
+    f.db.listOutputEvents = (id, options) =>
+      events(id, options).map((row) => {
+        if (row.event.type !== "run.started") return row;
+        return {
+          ...row,
+          event: {
+            ...row.event,
+            rerun: {
+              chunks: ["one", "two"].map((chunk_id) => ({
+                version: 3 as const,
+                input_ref: inputRef,
+                chunk_id,
+                digest: rerunManifestV3Digest(inputRef, chunk_id),
+              })),
+            },
+          },
+        };
+      });
+    for (const failFirst of [false, true]) {
+      let reads = 0;
+      f.db.getRunInput = () => {
+        reads++;
+        if (failFirst && reads === 1) throw new Error("transient read");
+        return null;
+      };
+      await proposeMiss(f.input);
+      expect(reads).toBe(failFirst ? 2 : 1);
+    }
+  } finally {
+    f.db.listOutputEvents = events;
+    f.db.getRunInput = get;
     await f.cleanup();
   }
 });

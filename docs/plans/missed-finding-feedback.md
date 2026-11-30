@@ -63,8 +63,12 @@ this does not prove absence from the original unfiltered diff. Missing artifacts
 do not invent scope from the checkout.
 
 Proposal files are bounded regular no-follow/nonblocking reads, maximum 64 KiB.
-Proposal acceptance reserves pretty JSON serialization plus newline and the final
-record envelope; apply preflights that envelope before any filesystem mutation.
+Proposal acceptance reserves exact UTF-8 bytes for pretty proposal JSON/newline,
+the compact committed envelope, and the shared pretty pending serializer; apply
+uses that same pending serializer before any guidance mutation.
+Stored committed records retain their historical proposal/compact-record bounds
+without requiring a new reservation envelope. A legacy near-limit proposal may
+remain listable but fail new apply/reapply admission under the pending bound.
 Text and literal identities use existing bounded validators; unsafe/glob paths are
 refused rather than widened. At most 10,000 saved events are read in 1,000-event
 pages; incomplete identity evidence fails closed. Listing accepts at most 1,000
@@ -106,11 +110,20 @@ is involved.
 All cooperating applies serialize through a repository-key record-directory lock,
 then the existing learning mutation lock. The record-lock key is a sibling of the
 record directory, so its SQLite bookkeeping is never enumerated as evidence. New
-records are refused before learning or record writes when 1,000 records already
-exist or the 2,000-entry bound cannot accommodate the atomic-write temporary entry.
-Exact retries remain allowed at capacity. These locks do not synchronize independent
-state writers or manual filesystem edits; fresh validation narrows that race but
-does not make state, learning and evidence persistence one transaction.
+records reserve their digest path durably before guidance installation using a strict
+`{version:1,status:"pending",proposal,reserved_at}` envelope. Committed envelopes and
+digest identities are unchanged; pending is never committed evidence. Listing keeps
+`records` committed-only and reports additive `pending` entries. Both count toward
+1,000 slots; new reservations need two free directory entries, retries one, within
+the 2,000-entry cap including atomic temporary files. Identical pending retries
+revalidate and adopt/install guidance before replacing the same path with a committed
+record. Replay syncs the directory under lock and never recreates guidance. Sync
+failures retain the existing uncertain-outcome error contract. No evidence is evicted
+and reservations have no automatic expiry/deletion; abandoned reservations and crash
+temps can exhaust capacity. Legacy full unreserved half-applies refuse safely until
+capacity is available; unlimited retry liveness is not promised. These locks do not
+synchronize independent state writers/manual edits or make learning and record
+persistence one transaction.
 
 Persist `<state-db-parent>/missed-findings/<encoded-repo-key>/<digest>.json` with
 proposal, `learning_id` and `applied_at`; the learning ID is non-null exactly when

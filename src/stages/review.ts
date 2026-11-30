@@ -10,6 +10,7 @@ import securityPrompt from "../../prompts/security.md" with { type: "text" };
 import securityLensPrompt from "../../prompts/security-lens.md" with { type: "text" };
 import type { ReviewerEffort } from "../config.ts";
 import { chunkReviewInput, isReportableSpan, projectOwnedRows } from "../input/chunk.ts";
+import { type DocsContract, docsContractOwns, validateDocsContractTask } from "../input/docs-contract.ts";
 import {
   type ChunkDocumentation,
   type DocumentationByChunk,
@@ -132,6 +133,8 @@ export interface ReviewTaskIdentity {
   custom_agent_identity?: ResolvedCustomAgent["identity"];
   custom_agent_name?: string;
   security_lens?: true;
+  /** Host-selected docs-contract digest, never repository-authored instructions. */
+  docs_contract?: string;
 }
 export interface ReviewTaskObservation {
   identity: ReviewTaskIdentity;
@@ -310,6 +313,8 @@ export interface ReviewFanoutOptions {
   routing?: ReviewRouting;
   routingPlan?: ReviewTaskRoutingPlan;
   documentationByChunk?: DocumentationByChunk;
+  docsContract?: DocsContract;
+  onDocsContractDropped?: (count: number) => void;
   customAgents?: CustomAgentReviewOptions;
   allowMissingFindingIds?: boolean;
 }
@@ -534,7 +539,13 @@ export async function runConfiguredReviews(
     let result: ReviewStageResult;
     let runError: unknown;
     try {
-      const { documentation: _documentation, ...runContext } = context ?? {};
+      const contract = identity.docs_contract ? options.docsContract : undefined;
+      if (identity.docs_contract) {
+        if (!contract) throw new Error("missing docsContract data");
+        validateDocsContractTask(identity, task.chunk, contract);
+      }
+      const { classifications: _compact, full_hunks: _full, ...fullContext } = context ?? {};
+      const { documentation: _documentation, ...runContext } = (contract ? fullContext : context) ?? {};
       const documentation = task.documentation;
       const taskContext = {
         ...runContext,
@@ -569,7 +580,10 @@ export async function runConfiguredReviews(
             }
           }
         : undefined;
-      const pack = prepared ? prepared.render(packContext) : await assemblePack(input, rules, packContext);
+      const basePack = prepared
+        ? prepared.render(packContext)
+        : await assemblePack(input, rules, packContext);
+      const pack = contract ? `${basePack}\n\n${contract.block}` : basePack;
       result = await runReviewWithPack(
         input,
         runner,
@@ -598,9 +612,21 @@ export async function runConfiguredReviews(
       );
       const findings = gateTaskDocumentationFindings(
         task,
-        result.findings.filter((finding) => taskOwnsFinding(task, finding)),
+        result.findings.filter(
+          (finding) => taskOwnsFinding(task, finding) && (!contract || docsContractOwns(contract, finding)),
+        ),
       );
       const customAgent = task.customAgent;
+      if (contract) {
+        const dropped = result.findings.filter((finding) => !docsContractOwns(contract, finding)).length;
+        if (dropped) {
+          try {
+            options.onDocsContractDropped?.(dropped);
+          } catch (error) {
+            infrastructureError(identity.task_id, error);
+          }
+        }
+      }
       result = {
         ...result,
         findings: customAgent

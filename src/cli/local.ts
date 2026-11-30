@@ -14,6 +14,13 @@ import {
   recordedRunInputRef,
   rerunManifestV3Digest,
 } from "../input/chunk.ts";
+import {
+  addDocsContractEstimate,
+  appendDocsContract,
+  docsContractOwns,
+  docsContractSurcharge,
+  selectDocsContract,
+} from "../input/docs-contract.ts";
 import { gateChunkDocumentationFinding, prepareChunkDocumentation } from "../input/docs-drift.ts";
 import {
   type PreparedReviewInput,
@@ -32,6 +39,7 @@ import { detectTrivialChange, effectiveReviewIgnore, selectReviewInput } from ".
 import { LearningStore } from "../memory/learnings.ts";
 import type { MemoryProvider } from "../memory/provider.ts";
 import { modelForReviewer, resolveEffectiveModels } from "../model-overrides.ts";
+import { DEBUG_ARTIFACT_WARNING, createDebugArtifactSink } from "../output/debug-artifacts.ts";
 import {
   type DocumentationOutput,
   documentationOutput,
@@ -115,7 +123,7 @@ import {
   skipVerifyStage,
 } from "../stages/verify.ts";
 import { runWalkthrough } from "../stages/walkthrough.ts";
-import { type BenchmarkMetrics, StateDb } from "../state/db.ts";
+import { type BenchmarkMetrics, StateDb, defaultStatePath } from "../state/db.ts";
 import { trustedGitNexusConfig } from "../tools/policy.ts";
 import type {
   CacheAccounting,
@@ -182,6 +190,8 @@ export interface LocalReviewOptions {
   quiet?: boolean;
   outputFormat?: OutputFormat;
   fixPrompt?: boolean;
+  /** Opt-in private reviewer application prompts; CLI, scan and TUI callers default off. */
+  debugArtifacts?: boolean;
   prompt?: string;
   modelOverrides?: Partial<ModelStats> | undefined;
   runId?: string;
@@ -189,6 +199,8 @@ export interface LocalReviewOptions {
   signal?: AbortSignal;
   preparedInput?: PreparedReviewInput;
   exactChunks?: ReviewChunk[];
+  /** Explicit branch-local bounded documentation-contract correctness coverage; default off. */
+  docsContract?: boolean;
   state?: StateDb;
   decisionClient?: DecisionClient;
   onScanPersist?: (context: ScanPersistContext) => Promise<ScanPersistOutcome | undefined>;
@@ -211,6 +223,8 @@ export interface LocalReviewResult {
 }
 
 export async function runLocalReview(opts: LocalReviewOptions): Promise<LocalReviewResult> {
+  if (opts.docsContract && (opts.mode !== "branch" || opts.exactChunks))
+    throw new Error("docsContract supports branch mode without exactChunks only");
   const reportRepo = expandPath(opts.repo ?? process.cwd());
   const repo = await canonicalPath(reportRepo);
   const failOn = parseSeverity(opts.failOn);
@@ -222,6 +236,13 @@ export async function runLocalReview(opts: LocalReviewOptions): Promise<LocalRev
   const announceRoute = (message: string) => {
     routeDiagnostics.push(message);
     (opts.stderr ?? human ?? console.error)(message);
+  };
+  const cleanupWarning = (text: string) => {
+    try {
+      (opts.stderr ?? console.error)(text);
+    } catch {
+      // Cleanup diagnostics never replace cancellation or prevent later teardown.
+    }
   };
   const sinkOptions = opts.now
     ? {
@@ -289,7 +310,14 @@ export async function runLocalReview(opts: LocalReviewOptions): Promise<LocalRev
           state.startRun({
             id: runId,
             repo: repoKey,
-            mode: opts.mode === "scan" ? "scan" : opts.mode === "staged" ? "staged" : "branch",
+            mode:
+              opts.mode === "commit"
+                ? "commit"
+                : opts.mode === "scan"
+                  ? "scan"
+                  : opts.mode === "staged"
+                    ? "staged"
+                    : "branch",
             pid: process.pid,
           });
         }
@@ -454,6 +482,14 @@ export async function runLocalReview(opts: LocalReviewOptions): Promise<LocalRev
       variant: opts.config.review.reviewer_effort[source],
       required: source === "correctness",
     }));
+    const contractReviewer = activeReviewers.find((reviewer) => reviewer.source === "correctness");
+    if (opts.docsContract && !contractReviewer)
+      throw new Error("docsContract requires active correctness reviewer");
+    const docsContract = opts.docsContract
+      ? await selectDocsContract(input, selection.classifications)
+      : undefined;
+    if (docsContract?.claims.length && !state)
+      throw new Error("docsContract requires recorded chunk inventory storage");
     const customAgents: CustomAgentReviewOptions | undefined = resolvedCustomAgents.agents.length
       ? {
           agents: resolvedCustomAgents.agents,
@@ -683,6 +719,50 @@ export async function runLocalReview(opts: LocalReviewOptions): Promise<LocalRev
       ...(opts.config.review.gate !== "on" ? { onSecondSampleUsed } : {}),
       ...(customAgents ? { customAgents } : {}),
     });
+    appendDocsContract(scheduledChunks, routingPlan, docsContract, contractReviewer);
+    if (docsContract?.claims.length) {
+      try {
+        throwIfAborted(activeSignal);
+        const recorded = buildRecordedRunInput(scheduledChunks.map((chunk) => ({ ...chunk, repo: repoKey })));
+        state?.assertRunInputRecordable(runId, recorded);
+      } catch (error) {
+        if (isAbort(error, activeSignal)) throw error;
+        throw new Error("docsContract chunk inventory preflight failed", { cause: error });
+      }
+    }
+    // Conservative uncached bound: same effective tool/turn limits as review execution.
+    const contractChunk = docsContract?.claims.length ? scheduledChunks.at(-1) : undefined;
+    const contractToolReads = contractChunk
+      ? effectiveToolReadBudget(
+          input,
+          {
+            chunk: contractChunk,
+            reviewer: "correctness",
+            ...(opts.config.review.caller_evidence
+              ? { evidenceReadBudget: opts.config.review.evidence_read_budget }
+              : {}),
+          },
+          profile,
+        )
+      : 0;
+    const contractSurcharge = docsContractSurcharge(
+      docsContract,
+      contractReviewer?.model ?? "",
+      profile.max_turns?.correctness ?? contractToolReads + 5,
+      runner,
+      opts.config.prices,
+    );
+    const contractPriceUnknown = contractSurcharge === null && opts.config.review.max_cost_usd !== undefined;
+    const contractOverBudget =
+      contractSurcharge !== null &&
+      opts.config.review.max_cost_usd !== undefined &&
+      contractSurcharge > opts.config.review.max_cost_usd;
+    const contractEstimate = (estimate: number | null) =>
+      addDocsContractEstimate(estimate, contractSurcharge);
+    if (docsContract)
+      human?.(
+        `Documentation-contract selection: ${docsContract.status}; ${docsContract.claims.length} owned claims; conservative uncached evidence-byte cost estimate ${contractSurcharge === null ? "unknown" : contractSurcharge.toFixed(6)}`,
+      );
     let plan = planReviewRuns(
       input,
       rules,
@@ -705,7 +785,8 @@ export async function runLocalReview(opts: LocalReviewOptions): Promise<LocalRev
       samples: Object.values(plan.samples).reduce((sum, samples) => sum + samples, 0),
       models,
     });
-    const preGatePlanned = opts.noCache || opts.fresh ? plan.reviewRuns : gatePlan.planned;
+    const preGatePlanned =
+      opts.noCache || opts.fresh ? plan.reviewRuns : gatePlan.planned + (docsContract?.claims.length ? 1 : 0);
     const preGateGateEstimate =
       gatePlan.planned === 0
         ? 0
@@ -721,12 +802,13 @@ export async function runLocalReview(opts: LocalReviewOptions): Promise<LocalRev
             ],
           }) ?? 0);
     const preGateGuard =
-      opts.config.review.gate === "on"
+      opts.config.review.gate === "on" || contractPriceUnknown || contractOverBudget
         ? selectCostGuard({
             force: opts.force ?? false,
             planned: preGatePlanned,
             maxPlannedRuns: opts.config.review.max_planned_runs,
-            estimatedCost: preGateGateEstimate,
+            estimatedCost: contractEstimate(preGateGateEstimate),
+            ...(contractPriceUnknown ? { measuredCostComplete: false } : {}),
             ...(opts.config.review.max_cost_usd === undefined
               ? {}
               : { maxCost: opts.config.review.max_cost_usd }),
@@ -1063,6 +1145,8 @@ export async function runLocalReview(opts: LocalReviewOptions): Promise<LocalRev
           secondSampleDecisions,
         );
       }
+      if (docsContract)
+        scheduledChunks = scheduledChunks.filter((chunk) => !chunk.chunk.id.startsWith("docs-contract-v1:"));
       routingPlan = planReviewTaskRouting({
         chunks: scheduledChunks,
         reviewers: activeReviewers,
@@ -1076,6 +1160,7 @@ export async function runLocalReview(opts: LocalReviewOptions): Promise<LocalRev
         onSecondSampleUsed,
         ...(customAgents ? { customAgents } : {}),
       });
+      appendDocsContract(scheduledChunks, routingPlan, docsContract, contractReviewer);
       plan = planReviewRuns(
         input,
         rules,
@@ -1127,6 +1212,8 @@ export async function runLocalReview(opts: LocalReviewOptions): Promise<LocalRev
       for (const ref of rerun.chunks) if ("chunk_id" in ref) rerunRefs.set(ref.chunk_id, ref);
     } catch (error) {
       if (isAbort(error, activeSignal)) throw error;
+      if (docsContract?.claims.length)
+        throw new Error("docsContract chunk inventory could not be recorded", { cause: error });
       const detail = message(error);
       const unavailable =
         detail === "unsafe"
@@ -1164,6 +1251,11 @@ export async function runLocalReview(opts: LocalReviewOptions): Promise<LocalRev
         ...trivial.diagnostics,
         ...resolvedRules.diagnostics,
         ...gate.diagnostics,
+        ...(docsContract
+          ? [
+              `Documentation-contract ${docsContract.status}: ${docsContract.claims.length} owned claims; omissions ${JSON.stringify(docsContract.omissions)}; conservative uncached estimate`,
+            ]
+          : []),
       ]),
     ];
     const staticFindings = staticResults.flatMap((result) => result.findings);
@@ -1417,7 +1509,10 @@ export async function runLocalReview(opts: LocalReviewOptions): Promise<LocalRev
               },
             ],
           }) ?? 0);
-    const estimatedCost = reviewEstimate === null ? null : reviewEstimate + verifierEstimate + gateEstimate;
+    const estimatedCost =
+      reviewEstimate === null
+        ? contractSurcharge
+        : contractEstimate(reviewEstimate + verifierEstimate + gateEstimate);
     state?.updateRunPlan(runId, {
       planned: guardPlannedChargeable,
       profile: profile.name,
@@ -1576,6 +1671,8 @@ export async function runLocalReview(opts: LocalReviewOptions): Promise<LocalRev
       );
       if (gateRefusal) return gateRefusal;
       diagnostics.push(...gate.diagnostics);
+      if (docsContract)
+        scheduledChunks = scheduledChunks.filter((chunk) => !chunk.chunk.id.startsWith("docs-contract-v1:"));
       routingPlan = planReviewTaskRouting({
         chunks: scheduledChunks,
         reviewers: activeReviewers,
@@ -1589,6 +1686,7 @@ export async function runLocalReview(opts: LocalReviewOptions): Promise<LocalRev
         onSecondSampleUsed,
         ...(customAgents ? { customAgents } : {}),
       });
+      appendDocsContract(scheduledChunks, routingPlan, docsContract, contractReviewer);
     }
     const reusableTasks = routingPlan.runnable;
     const cachePlan = state
@@ -1691,10 +1789,14 @@ export async function runLocalReview(opts: LocalReviewOptions): Promise<LocalRev
             maxPlannedRuns: opts.config.review.max_planned_runs,
             estimatedCost:
               finalReviewEstimate === null
-                ? null
-                : finalReviewEstimate +
-                  finalVerifierEstimate +
-                  (gateAccounting ? realSpendCost(gateAccounting).cost_usd : 0),
+                ? contractSurcharge === null
+                  ? null
+                  : contractSurcharge + (gateAccounting ? realSpendCost(gateAccounting).cost_usd : 0)
+                : contractEstimate(
+                    finalReviewEstimate +
+                      finalVerifierEstimate +
+                      (gateAccounting ? realSpendCost(gateAccounting).cost_usd : 0),
+                  ),
             measuredCost: gateAccounting ? realSpendCost(gateAccounting).cost_usd : 0,
             measuredCostComplete: gateAccounting ? realSpendCost(gateAccounting).cost_complete : true,
             ...(maxCost === undefined ? {} : { maxCost }),
@@ -1885,14 +1987,40 @@ export async function runLocalReview(opts: LocalReviewOptions): Promise<LocalRev
       return prefix;
     };
     try {
+      let debugArtifacts: ReturnType<typeof createDebugArtifactSink> | undefined;
+      if (opts.debugArtifacts) {
+        try {
+          debugArtifacts = createDebugArtifactSink({
+            statePath: defaultStatePath(),
+            runId,
+            reviewRoot: input.cwd,
+            warn: cleanupWarning,
+          });
+          cleanupWarning(
+            `Private debug artifacts (sensitive; capture may be unavailable): ${debugArtifacts.path}`,
+          );
+        } catch {
+          cleanupWarning(DEBUG_ARTIFACT_WARNING);
+        }
+      }
       modelExecutionStarted = true;
       review = await runConfiguredReviews(input, rules, runner, activeReviewers, packContext, {
         profile,
         documentationByChunk,
+        ...(docsContract
+          ? {
+              docsContract,
+              onDocsContractDropped: (count: number) => {
+                const diagnostic = `Documentation-contract ownership: dropped ${count} nonowned reviewer findings`;
+                diagnostics.push(diagnostic);
+                human?.(diagnostic);
+              },
+            }
+          : {}),
         repoKey,
         runId,
         signal,
-        captureAttribution: cachePlan.active || profile.verify,
+        captureAttribution: cachePlan.active || profile.verify || !!docsContract,
         allowMissingFindingIds: opts.mode === "scan",
         selectTask: (task) => (reusedTaskIds.has(task.task_index) ? "reuse" : "run"),
         onInitialTurnProgress: (event) =>
@@ -1905,6 +2033,12 @@ export async function runLocalReview(opts: LocalReviewOptions): Promise<LocalRev
             task_id: event.task_id,
           }),
         onReviewerOutput: (output) => state?.putReviewerOutput(runId, output.task_id, output),
+        ...(debugArtifacts
+          ? {
+              onApplicationPrompt: debugArtifacts.capture,
+              onApplicationPromptWarning: () => cleanupWarning(DEBUG_ARTIFACT_WARNING),
+            }
+          : {}),
         onReviewerOutputWarning: () =>
           (opts.stderr ?? human ?? console.error)("Warning: reviewer output diagnostics not stored."),
         onProgress: (event) => {
@@ -2253,6 +2387,30 @@ export async function runLocalReview(opts: LocalReviewOptions): Promise<LocalRev
     }
     if (opts.mode === "scan") review = normalizeScanFindingIds(input, review);
     let verified: Awaited<ReturnType<typeof runVerifyStage>>;
+    const contractFindingIds = new Set(
+      docsContract
+        ? review.findings
+            .filter((finding) =>
+              review.attribution?.contributors[finding.id]?.some(
+                (item) => item.identity.docs_contract === docsContract.digest,
+              ),
+            )
+            .map((finding) => finding.id)
+        : [],
+    );
+    const gateContractFindings = (findings: Finding[]) => {
+      if (!docsContract) return findings;
+      const retained = findings.filter(
+        (finding) => !contractFindingIds.has(finding.id) || docsContractOwns(docsContract, finding),
+      );
+      const dropped = findings.length - retained.length;
+      if (dropped) {
+        const diagnostic = `Documentation-contract ownership: dropped ${dropped} relocated verifier findings`;
+        diagnostics.push(diagnostic);
+        human?.(diagnostic);
+      }
+      return retained;
+    };
     if (profile.verify) {
       stage(progress, opts, "verify", "start");
       sink?.emit({ type: "stage.started", stage: "verify" });
@@ -2324,9 +2482,11 @@ export async function runLocalReview(opts: LocalReviewOptions): Promise<LocalRev
               : {}),
           },
         );
+        verified.findings = gateContractFindings(verified.findings);
       } catch (error) {
         const partial = partialVerify(error);
         if (!partial) throw error;
+        partial.findings = gateContractFindings(partial.findings);
         const completion = completeRun(review, partial);
         const accounting = aggregateRunCosts(review.instances ?? [], models, opts.config.prices, [
           {
@@ -2396,6 +2556,7 @@ export async function runLocalReview(opts: LocalReviewOptions): Promise<LocalRev
       }
     } else {
       verified = skipVerifyStage(review.findings);
+      verified.findings = gateContractFindings(verified.findings);
     }
     throwIfAborted(signal);
     const runCompletion = completeRun(review, verified);

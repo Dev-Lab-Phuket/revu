@@ -131,7 +131,7 @@ const CHUNK_KEY = /^[0-9a-f]{64}$/;
 const CHUNK_RESULTS_TABLE_SQL =
   "CREATE TABLE chunk_results (chunk_key TEXT NOT NULL PRIMARY KEY, repo TEXT NOT NULL, run_id TEXT NOT NULL, created_at TEXT NOT NULL, findings_json TEXT NOT NULL, usage_json TEXT NOT NULL, verified INTEGER NOT NULL CHECK (verified IN (0, 1)), key_components_json TEXT)";
 const SEVERITIES = new Set(["critical", "high", "medium", "low"]);
-const MODES = new Set(["pr", "branch", "staged", "scan", "ask"]);
+const MODES = new Set(["pr", "branch", "commit", "staged", "scan", "ask"]);
 const RUN_STATUSES = new Set(["running", "completed", "failed", "partial", "aborted", "refused"]);
 export type RunStatus = "running" | "completed" | "failed" | "partial" | "aborted" | "refused";
 const INSTANCE_STATS_MAX_CHARS = 128 * 1024; // 128 Ki chars holds roughly 500 full usage/session instances.
@@ -1596,6 +1596,14 @@ export class StateDb {
       : null;
   }
 
+  /** Read-only preflight, not a reservation or a guarantee of a later disk write. */
+  assertRunInputRecordable(runIdValue: string, input: RecordedRunInput): void {
+    assertArtifactAvailable(this.db, runIdValue, "run_inputs");
+    const runId = providerId(runIdValue, "run id");
+    runInput(input);
+    if (this.db.query("SELECT 1 FROM run_inputs WHERE run_id = ?").get(runId))
+      throw new Error("run input conflict");
+  }
   putRunInput(runIdValue: string, input: RecordedRunInput): { digest: string } {
     assertArtifactAvailable(this.db, runIdValue, "run_inputs");
     const runId = providerId(runIdValue, "run id");
