@@ -840,9 +840,10 @@ describe("input pack context", () => {
     if (!chunk) throw new Error("missing chunk");
     const suffix = prepared.render({ chunk }).slice(prepared.prefix.length);
     expect(prepared.prefix.match(/Root body/g)?.length).toBe(1);
-    expect(prepared.prefix).toContain('"file": "a.ts"');
-    expect(prepared.prefix).toContain('"file": "b.ts"');
-    expect(prepared.prefix).toContain('"file": "c.ts"');
+    // Per-file coverage is in the chunk rule index, not repeated per rule in the shared prefix.
+    expect(prepared.prefix).not.toContain('"file":');
+    expect(prepared.prefix.match(/"rule_id": "agents:AGENTS.md"/g)?.length).toBe(1);
+    expect(prepared.prefix).toContain("Applies to: 3 changed files (see chunk rule index)");
     expect(prepared.prefix).toContain("yaml:first");
     expect(prepared.prefix).toContain("yaml:second");
     expect(prepared.prefix.match(/### docs\/shared.md/g)?.length).toBe(1);
@@ -850,6 +851,7 @@ describe("input pack context", () => {
     expect(prepared.prefix).toContain("````text");
     expect(prepared.prefix.indexOf("yaml:same-id")).toBeLessThan(prepared.prefix.indexOf("agents:AGENTS.md"));
     expect(suffix).toContain('"rule_ids"');
+    expect(suffix).toContain(`"file": "${chunk.chunk.files[0]}"`);
     expect(suffix).not.toContain(body);
     expect(suffix).not.toContain("Root body");
   });
@@ -974,6 +976,28 @@ for (const convention of ["AGENTS.md", "CLAUDE.md"])
   test(`canonicalizes Windows YAML and ${convention} sources without leaking checkout roots`, () =>
     testWindowsConvention(convention));
 
+test("keeps the shared rule prefix independent of how many changed files a rule matches", () => {
+  const root: MatchedRule = {
+    rule_id: "agents:AGENTS.md",
+    path: "**",
+    instructions: "Root convention",
+    source: "agents",
+    docs: [],
+  };
+  const prefixFor = (count: number) => {
+    const files = Array.from({ length: count }, (_, index) => `src/file-${index}.ts`);
+    const matched = new Map<string, MatchedRule[]>(files.map((file) => [file, [root]]));
+    return prepareInputPack({ ...input, changed_files: files }, matched).prefix;
+  };
+  const small = prefixFor(2);
+  const large = prefixFor(2_000);
+  expect(large.match(/"rule_id": "agents:AGENTS.md"/g)?.length).toBe(1);
+  expect(large).toContain("Applies to: 2000 changed files (see chunk rule index)");
+  expect(large).not.toContain("src/file-1999.ts");
+  // Only the count and the bounded changed-files histogram may grow with branch size.
+  expect(Buffer.byteLength(large) - Buffer.byteLength(small)).toBeLessThan(200);
+});
+
 test("canonicalizes equal rule groups regardless of rule and document order", () => {
   const shared = { path: "docs/shared.md", text: "shared" };
   const docs = [shared, { path: "docs/a.md", text: "a" }];
@@ -1014,8 +1038,9 @@ test("canonicalizes equal rule groups regardless of rule and document order", ()
   for (const value of [
     "yaml:shared",
     "yaml:other",
-    '"file": "a.ts"',
-    '"file": "b.ts"',
+    '"path": "a.ts"',
+    '"path": "b.ts"',
+    "Applies to: 2 changed files (see chunk rule index)",
     "Same body",
     "Different body",
   ])
