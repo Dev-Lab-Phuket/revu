@@ -604,7 +604,8 @@ function renderRules(input: ReviewInput, rules: Map<string, MatchedRule[]>): str
     string,
     {
       rule: MatchedRule;
-      identities: { rule_id: string; source: string; path: string; file: string }[];
+      identities: Map<string, { rule_id: string; source: string; path: string }>;
+      files: Set<string>;
       agents: boolean;
     }
   >();
@@ -613,27 +614,29 @@ function renderRules(input: ReviewInput, rules: Map<string, MatchedRule[]>): str
       const agents = rule.rule_id.startsWith("agents:");
       const docs = canonicalDocs(rule.docs);
       const key = JSON.stringify([agents, rule.instructions, docs]);
+      // File coverage lives in the chunk rule index; repeating it per rule made
+      // the shared prefix scale with rules x changed files on large branches.
       const identity = {
         rule_id: rule.rule_id,
         source: canonicalSource(input, rule.source),
         path: rule.path,
-        file,
       };
-      const group = groups.get(key);
-      if (group) group.identities.push(identity);
-      else groups.set(key, { rule, identities: [identity], agents });
+      const group = groups.get(key) ?? { rule, identities: new Map(), files: new Set<string>(), agents };
+      group.identities.set(JSON.stringify(identity), identity);
+      group.files.add(file);
+      groups.set(key, group);
     }
   }
   const render = (group: {
     rule: MatchedRule;
-    identities: { rule_id: string; source: string; path: string; file: string }[];
+    identities: Map<string, { rule_id: string; source: string; path: string }>;
+    files: Set<string>;
   }) => {
-    const identities = [...group.identities].sort(
+    const identities = [...group.identities.values()].sort(
       (a, b) =>
         a.rule_id.localeCompare(b.rule_id) ||
         a.source.localeCompare(b.source) ||
-        a.path.localeCompare(b.path) ||
-        a.file.localeCompare(b.file),
+        a.path.localeCompare(b.path),
     );
     const docs = canonicalDocs(group.rule.docs)
       .map((doc) => doc.path)
@@ -642,6 +645,7 @@ function renderRules(input: ReviewInput, rules: Map<string, MatchedRule[]>): str
     return [
       "  Identities:",
       indent(JSON.stringify(identities, null, 2)),
+      `  Applies to: ${group.files.size} changed file${group.files.size === 1 ? "" : "s"} (see chunk rule index)`,
       docs ? `  Docs: ${docs}` : "",
       "  Instructions:",
       `${fence}text\n${group.rule.instructions}\n${fence}`,
@@ -654,7 +658,8 @@ function renderRules(input: ReviewInput, rules: Map<string, MatchedRule[]>): str
       group.agents,
       group.rule.instructions,
       canonicalDocs(group.rule.docs),
-      [...group.identities].sort((a, b) => JSON.stringify(a).localeCompare(JSON.stringify(b))),
+      [...group.identities.keys()].sort(),
+      group.files.size,
     ]);
   const ordered = [...groups.values()].sort((a, b) => groupKey(a).localeCompare(groupKey(b)));
   const explicit = ordered.filter((group) => !group.agents).map(render);
