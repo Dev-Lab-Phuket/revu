@@ -1,4 +1,4 @@
-import { mkdir, realpath, rename, rm, writeFile } from "node:fs/promises";
+import { lstat, mkdir, realpath, rename, rm, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { basename, delimiter, dirname, join, resolve, sep } from "node:path";
 import { sanitizedChildEnv } from "../child-env.ts";
@@ -23,8 +23,8 @@ export async function launchdCommand(
 ): Promise<Pick<LaunchdOptions, "revuPath" | "revuArgs">> {
   const actual = await realpath(runtime.execPath);
   let revuPath = runtime.execPath;
+  let bestDistance = Number.POSITIVE_INFINITY;
   const pathEntries = (process.env.PATH ?? "").split(delimiter);
-  // A versioned PATH entry can precede an alias that survives upgrades.
   search: for (const name of new Set([runtime.argv0, basename(runtime.execPath)])) {
     if (!name) continue;
     const candidates = name.includes(sep) ? [name] : pathEntries.map((dir) => join(dir, name));
@@ -32,12 +32,23 @@ export async function launchdCommand(
       const candidate = Bun.which(resolve(path));
       // Verify identity without pinning the resolved path in the plist.
       if (
-        candidate &&
-        candidate !== actual &&
-        (await realpath(candidate).catch(() => undefined)) === actual
+        !candidate ||
+        candidate === actual ||
+        (await realpath(candidate).catch(() => undefined)) !== actual
       ) {
-        revuPath = candidate;
-        break search;
+        continue;
+      }
+      // Prefer links nearer the executable: a linked ancestor can merely
+      // disguise a version directory. Keep discovery order for equal ranks.
+      let component = candidate;
+      for (let distance = 0; distance < bestDistance && dirname(component) !== component; distance++) {
+        if ((await lstat(component).catch(() => undefined))?.isSymbolicLink()) {
+          revuPath = candidate;
+          bestDistance = distance;
+          if (distance === 0) break search;
+          break;
+        }
+        component = dirname(component);
       }
     }
   }

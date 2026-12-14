@@ -67,10 +67,19 @@ test("poll install CLI prefers a later source runtime alias without host launchc
     const oldVersion = join(dir, "version-old");
     const newVersion = join(dir, "version-new");
     const current = join(dir, "current");
+    const aliases = join(dir, "aliases");
+    const other = join(dir, "other");
     await mkdir(oldVersion);
+    await mkdir(other);
     await copyFile(process.execPath, join(oldVersion, "bun"));
+    await symlink(fake, join(other, "bun"));
     await symlink(oldVersion, current);
-    const env = { ...process.env, HOME: dir, PATH: `${oldVersion}:${current}:${dir}` };
+    await symlink(dir, aliases);
+    const env = {
+      ...process.env,
+      HOME: dir,
+      PATH: `${join(aliases, "version-old")}:${other}:${join(aliases, "current")}:${dir}`,
+    };
     const config = join(dir, "config & space.toml");
     await writeFile(config, "repos = []");
     const entry = fileURLToPath(new URL("../src/cli/index.ts", import.meta.url));
@@ -84,7 +93,7 @@ test("poll install CLI prefers a later source runtime alias without host launchc
     expect(stderr).toBe("");
     const plist = await readFile(join(dir, "Library/LaunchAgents/com.revu.poll.plist"), "utf8");
     const runtime = plistExecutable(plist);
-    expect(runtime).toBe(join(current, "bun"));
+    expect(runtime).toBe(join(aliases, "current", "bun"));
     expect(plist).toContain(`<string>${runtime}</string><string>${await realpath(entry)}</string>`);
     expect(plist).toContain(`<key>PATH</key><string>${env.PATH}</string>`);
     expect(plist).toContain("config &amp; space.toml</string>");
