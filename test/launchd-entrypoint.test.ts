@@ -52,8 +52,14 @@ test("launchd resolves script symlinks, preserves runtime symlinks and argv, and
     await rm(dir, { recursive: true, force: true });
   }
 });
-test("poll install CLI writes runnable source argv without host launchctl", async () => {
-  const dir = await mkdtemp(join(tmpdir(), "revu-launchd-cli-"));
+function plistExecutable(plist: string): string {
+  const executable = /<key>ProgramArguments<\/key>\s*<array>\s*<string>([^<]+)<\/string>/.exec(plist)?.[1];
+  if (!executable) throw new Error("missing plist executable");
+  return executable;
+}
+
+test("poll install CLI prefers a later source runtime alias without host launchctl", async () => {
+  const dir = await mkdtemp(join(await realpath(tmpdir()), "revu-launchd-cli-"));
   try {
     const fake = join(dir, "launchctl");
     await writeFile(fake, "#!/bin/sh\nexit 0\n");
@@ -64,7 +70,7 @@ test("poll install CLI writes runnable source argv without host launchctl", asyn
     await mkdir(oldVersion);
     await copyFile(process.execPath, join(oldVersion, "bun"));
     await symlink(oldVersion, current);
-    const env = { ...process.env, HOME: dir, PATH: `${current}:${dir}` };
+    const env = { ...process.env, HOME: dir, PATH: `${oldVersion}:${current}:${dir}` };
     const config = join(dir, "config & space.toml");
     await writeFile(config, "repos = []");
     const entry = fileURLToPath(new URL("../src/cli/index.ts", import.meta.url));
@@ -77,10 +83,10 @@ test("poll install CLI writes runnable source argv without host launchctl", asyn
     expect(await child.exited).toBe(0);
     expect(stderr).toBe("");
     const plist = await readFile(join(dir, "Library/LaunchAgents/com.revu.poll.plist"), "utf8");
-    const runtime = join(current, "bun");
+    const runtime = plistExecutable(plist);
+    expect(runtime).toBe(join(current, "bun"));
     expect(plist).toContain(`<string>${runtime}</string><string>${await realpath(entry)}</string>`);
     expect(plist).toContain(`<key>PATH</key><string>${env.PATH}</string>`);
-    expect(plist).not.toContain(oldVersion);
     expect(plist).toContain("config &amp; space.toml</string>");
     await rename(oldVersion, newVersion);
     await rm(current);
@@ -97,7 +103,7 @@ test("poll install CLI writes runnable source argv without host launchctl", asyn
   }
 });
 test("compiled Bun entrypoint is not an external script argument", async () => {
-  const dir = await mkdtemp(join(tmpdir(), "revu-launchd-compiled-"));
+  const dir = await mkdtemp(join(await realpath(tmpdir()), "revu-launchd-compiled-"));
   try {
     const fixture = join(dir, "entry.ts");
     const versionDir = join(dir, "version-old");
@@ -119,7 +125,8 @@ test("compiled Bun entrypoint is not an external script argument", async () => {
     const error = await new Response(build.stderr).text();
     expect(await build.exited).toBe(0);
     expect(error).not.toContain("error:");
-    const proc = Bun.spawn([stableBinary, "poll", "--once"], { stdout: "pipe", stderr: "pipe" });
+    const env = { ...process.env, PATH: `${versionDir}:${current}` };
+    const proc = Bun.spawn([binary, "poll", "--once"], { env, stdout: "pipe", stderr: "pipe" });
     const result = JSON.parse(await new Response(proc.stdout).text());
     expect(await proc.exited).toBe(0);
     expect(result.command).toEqual({ revuPath: stableBinary });
@@ -129,7 +136,7 @@ test("compiled Bun entrypoint is not an external script argument", async () => {
     await rename(versionDir, nextDir);
     await rm(current);
     await symlink(nextDir, current);
-    const upgraded = Bun.spawnSync([result.command.revuPath, "poll", "--once"]);
+    const upgraded = Bun.spawnSync([plistExecutable(plist), "poll", "--once"], { env });
     expect(upgraded.exitCode).toBe(0);
     expect(result.argv.slice(2)).toEqual(["poll", "--once"]);
     expect(result.main).toContain("/$bunfs/");

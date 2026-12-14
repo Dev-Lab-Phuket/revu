@@ -1,6 +1,6 @@
 import { mkdir, realpath, rename, rm, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
-import { basename, dirname, join } from "node:path";
+import { basename, delimiter, dirname, join, resolve, sep } from "node:path";
 import { sanitizedChildEnv } from "../child-env.ts";
 import { isCompiledBinary } from "../runner/optional-module.ts";
 
@@ -23,13 +23,22 @@ export async function launchdCommand(
 ): Promise<Pick<LaunchdOptions, "revuPath" | "revuArgs">> {
   const actual = await realpath(runtime.execPath);
   let revuPath = runtime.execPath;
-  // A PATH alias may survive upgrades even when a wrapper invoked the real executable directly.
-  for (const name of [runtime.argv0, basename(runtime.execPath)]) {
-    const candidate = name && Bun.which(name);
-    // Verify identity without pinning the resolved path in the plist.
-    if (candidate && candidate !== actual && (await realpath(candidate).catch(() => undefined)) === actual) {
-      revuPath = candidate;
-      break;
+  const pathEntries = (process.env.PATH ?? "").split(delimiter);
+  // A versioned PATH entry can precede an alias that survives upgrades.
+  search: for (const name of new Set([runtime.argv0, basename(runtime.execPath)])) {
+    if (!name) continue;
+    const candidates = name.includes(sep) ? [name] : pathEntries.map((dir) => join(dir, name));
+    for (const path of candidates) {
+      const candidate = Bun.which(resolve(path));
+      // Verify identity without pinning the resolved path in the plist.
+      if (
+        candidate &&
+        candidate !== actual &&
+        (await realpath(candidate).catch(() => undefined)) === actual
+      ) {
+        revuPath = candidate;
+        break search;
+      }
     }
   }
   return isCompiledBinary(runtime.main)
