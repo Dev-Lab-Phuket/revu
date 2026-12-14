@@ -1,6 +1,6 @@
 import { mkdir, realpath, rename, rm, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
-import { dirname, join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import { sanitizedChildEnv } from "../child-env.ts";
 import { isCompiledBinary } from "../runner/optional-module.ts";
 
@@ -15,9 +15,23 @@ export interface LaunchdOptions {
 }
 export type Launchctl = (args: string[]) => Promise<void>;
 export async function launchdCommand(
-  runtime = { execPath: process.execPath, main: Bun.main },
+  runtime: { execPath: string; main: string; argv0?: string } = {
+    execPath: process.execPath,
+    main: Bun.main,
+    argv0: process.argv0,
+  },
 ): Promise<Pick<LaunchdOptions, "revuPath" | "revuArgs">> {
-  const revuPath = await realpath(runtime.execPath);
+  const actual = await realpath(runtime.execPath);
+  let revuPath = runtime.execPath;
+  // A PATH alias may survive upgrades even when a wrapper invoked the real executable directly.
+  for (const name of [runtime.argv0, basename(runtime.execPath)]) {
+    const candidate = name && Bun.which(name);
+    // Verify identity without pinning the resolved path in the plist.
+    if (candidate && candidate !== actual && (await realpath(candidate).catch(() => undefined)) === actual) {
+      revuPath = candidate;
+      break;
+    }
+  }
   return isCompiledBinary(runtime.main)
     ? { revuPath }
     : { revuPath, revuArgs: [await realpath(runtime.main)] };
