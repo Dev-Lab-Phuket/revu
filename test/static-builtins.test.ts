@@ -2,10 +2,11 @@ import { expect, test } from "bun:test";
 import { generateKeyPairSync } from "node:crypto";
 import { mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 
 import { parseUnifiedDiff } from "../src/input/git.ts";
 import { runBuiltinStaticChecks } from "../src/stages/static/builtin.ts";
+import { hasFailedBuiltin, runStaticStage } from "../src/stages/static.ts";
 import type { DiffHunk, ReviewInput } from "../src/types.ts";
 
 const sha = "a".repeat(40);
@@ -35,6 +36,9 @@ test("config syntax supports formats, exclusions, diagnostics, and safe failures
     await writeFile(join(dir, "skip.jsonc"), "{ // comment\n}");
     await writeFile(join(dir, "tsconfig.test.json"), "{ // comment\n}");
     await writeFile(join(dir, ".vscode", "settings.json"), "{ // comment\n}");
+    await writeFile(join(dir, "schema.generated.toml"), "name = [\n");
+    await mkdir(join(dir, "generated"));
+    await writeFile(join(dir, "generated", "schema.yml"), "a: 1\na: 2\n");
     const [configs, secrets] = await runBuiltinStaticChecks(
       input(dir, [
         "ok.toml",
@@ -45,10 +49,14 @@ test("config syntax supports formats, exclusions, diagnostics, and safe failures
         "skip.jsonc",
         "tsconfig.test.json",
         ".vscode/settings.json",
+        "schema.generated.toml",
+        "generated/schema.yml",
       ]),
     );
     expect(configs?.status).toBe("ok");
-    expect(configs?.detail).toBe("; coverage exclusions: vscode json=1, jsonc=1, tsconfig/jsconfig json=1");
+    expect(configs?.detail).toBe(
+      "; coverage exclusions: vscode json=1, generated=2, jsonc=1, tsconfig/jsconfig json=1",
+    );
     expect(configs?.findings.map((item) => [item.file, item.rule_id])).toEqual([
       ["bad.json", "static:config-syntax:json"],
       ["bad.toml", "static:config-syntax:toml"],
@@ -93,6 +101,50 @@ test("config syntax supports formats, exclusions, diagnostics, and safe failures
     expect(unsafe[0]).toMatchObject({ status: "failed" });
     expect((await runBuiltinStaticChecks(input(dir, ["../escape.toml"])))[0]).toMatchObject({
       status: "failed",
+    });
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("oversized migration snapshots are excluded from config syntax but their added text is scanned for secrets", async () => {
+  const dir = await sandbox();
+  try {
+    const file = "apps/backend/src/database/migrations/.snapshot-axis.json";
+    const token = "ghp_" + "Abcdefghijklmnopqrstuvwxyz0123456789";
+    const line = JSON.stringify({ fixture: token });
+    await mkdir(join(dir, dirname(file)), { recursive: true });
+    await writeFile(join(dir, file), line + " ".repeat(2 * 1024 * 1024));
+    const unfiltered = input(
+      dir,
+      [file],
+      [{ file, text: `+${line}`, new_start: 1, new_lines: 1, added_lines: [1] }],
+    );
+    const results = await runStaticStage([], input(dir, []), undefined, { builtinInput: unfiltered });
+    expect(results.find((result) => result.tool === "config-syntax")).toMatchObject({
+      status: "skipped",
+      detail: "no supported changed files; coverage exclusions: generated=1",
+      findings: [],
+    });
+    expect(hasFailedBuiltin(results)).toBe(false);
+    expect(results.find((result) => result.tool === "secrets")?.findings).toMatchObject([
+      { file, rule_id: "static:secrets:github" },
+    ]);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("oversized hand-written JSON still fails config syntax coverage", async () => {
+  const dir = await sandbox();
+  try {
+    const file = ".snapshot-axis.json";
+    await writeFile(join(dir, file), `{}${" ".repeat(2 * 1024 * 1024)}`);
+    const [configs] = await runBuiltinStaticChecks(input(dir, [file]));
+    expect(configs).toMatchObject({
+      status: "failed",
+      detail: "incomplete config coverage: read limit exceeded=1",
+      findings: [],
     });
   } finally {
     await rm(dir, { recursive: true, force: true });

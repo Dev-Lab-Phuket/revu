@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { randomUUID } from "node:crypto";
-import { access, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { access, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { runLocalReview } from "../src/cli/local.ts";
@@ -655,6 +655,45 @@ test("local static stage projects default checks without OSV network", async () 
     expect(result.exitCode).toBe(0);
     expect(network).toBe(0);
     expect(final.stats?.static_checks).toEqual(expect.any(Array));
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("an oversized migration snapshot does not make a successful local branch review partial", async () => {
+  const dir = await repo();
+  try {
+    await mkdir(join(dir, "migrations"));
+    const snapshot = "migrations/.snapshot-axis.json";
+    await writeFile(join(dir, snapshot), JSON.stringify({ schema: "x".repeat(2 * 1024 * 1024) }));
+    await writeFile(join(dir, "a.ts"), "one\ntwo\n");
+    await git(dir, ["add", "a.ts", snapshot]);
+    await git(dir, ["commit", "-m", "change source and regenerate snapshot"]);
+    const runner = new FakeRunner([]);
+    const output: string[] = [];
+    const result = await runLocalReview({
+      mode: "branch",
+      repo: dir,
+      ref: "HEAD~1",
+      outputFormat: "stream-json",
+      stdout: (line) => output.push(line),
+      config: ConfigSchema.parse({ hindsight: { enabled: false } }),
+      runner,
+    });
+    const completed = output
+      .map((line) => JSON.parse(line) as { type: string; stats?: { static_checks?: unknown[] } })
+      .find((event) => event.type === "run.completed");
+    expect(result.exitCode).toBe(0);
+    expect(result.runStatus).not.toBe("partial");
+    expect(completed?.stats?.static_checks).toContainEqual({
+      tool: "config-syntax",
+      status: "skipped",
+      detail: "no supported changed files; coverage exclusions: generated=1",
+      findings_n: 0,
+    });
+    const reviewers = runner.calls.filter((call) => call.agent === "reviewer");
+    expect(reviewers.length).toBeGreaterThan(0);
+    expect(reviewers.every((call) => !call.prompt.includes(snapshot))).toBe(true);
   } finally {
     await rm(dir, { recursive: true, force: true });
   }

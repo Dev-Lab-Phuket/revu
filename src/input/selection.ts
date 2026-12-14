@@ -51,6 +51,14 @@ const MANIFEST_FILES = new Set([
   "composer.json",
   "pyproject.toml",
 ]);
+const GENERATED_ARTIFACT_GLOBS = [
+  "**/*.generated.*",
+  "**/generated/**",
+  // MikroORM defaults to .snapshot-<dbName>.json in its migration output directory.
+  "**/migrations/.snapshot-?*.json",
+];
+const matchesGeneratedArtifact = picomatch(GENERATED_ARTIFACT_GLOBS, { dot: true });
+
 export const DEFAULT_REVIEW_IGNORE = [
   "**/*.lock",
   "**/bun.lockb",
@@ -62,8 +70,7 @@ export const DEFAULT_REVIEW_IGNORE = [
   "**/*.map",
   "**/__snapshots__/**",
   "**/*.snap",
-  "**/*.generated.*",
-  "**/generated/**",
+  ...GENERATED_ARTIFACT_GLOBS,
   "**/*.{png,jpg,jpeg,gif,webp,svg,ico,pdf,woff,woff2}",
 ];
 
@@ -131,19 +138,17 @@ export async function selectReviewInput(
   };
 }
 
+export function isGeneratedArtifact(path: string): boolean {
+  return matchesGeneratedArtifact(normalizePath(path));
+}
+
 /** Classify review paths, keeping explicit artifacts non-source even when ignores are disabled. */
 export function classifyFile(path: string): FileClassification {
   const file = normalizePath(path);
   const name = file.split("/").at(-1) ?? file;
   const segments = file.split("/");
   // Lockfiles and generated artifacts outrank manifests and test/docs path heuristics.
-  if (
-    isLockfile(file) ||
-    /\.lock$/.test(name) ||
-    /\.generated\./.test(name) ||
-    segments.includes("generated")
-  )
-    return "config";
+  if (isLockfile(file) || /\.lock$/.test(name) || matchesGeneratedArtifact(file)) return "config";
   if (MANIFEST_FILES.has(name)) return "source";
   if (/\.html?$/.test(name) && segments.some((part) => /^mockups?(?:[._-]|$)/i.test(part))) return "docs";
   if (segments.some((part) => ["test", "tests", "spec", "__tests__"].includes(part))) return "test";

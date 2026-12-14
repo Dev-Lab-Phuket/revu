@@ -2,6 +2,7 @@ import { describe, expect, test } from "bun:test";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { ConfigSchema } from "../src/config.ts";
 import {
   DEFAULT_REVIEW_IGNORE,
   type FileClassification,
@@ -47,6 +48,45 @@ describe("input selection", () => {
     expect(repoIgnored.excluded).toEqual([{ file: "src/a.ts", source: "repo.ignore" }]);
     expect(effectiveReviewIgnore({})).toEqual(DEFAULT_REVIEW_IGNORE);
     expect(effectiveReviewIgnore({ reviewIgnore: ["a/**"], repoIgnore: ["b/**"] })).toEqual(["a/**", "b/**"]);
+  });
+
+  test("classifies and ignores MikroORM migration snapshots by default, not lookalike JSON", async () => {
+    const snapshot = "apps/backend/src/database/migrations/.snapshot-axis.json";
+    const rootSnapshot = "migrations/.snapshot-axis.json";
+    const handWritten = [
+      "apps/backend/src/database/.snapshot-axis.json",
+      "apps/backend/src/database/migrations/settings.json",
+      "migrations/snapshot-axis.json",
+      "migrations/.snapshot-.json",
+      "migrations/fixtures/.snapshot-axis.json",
+    ];
+    const dir = await repo();
+    try {
+      const input = reviewInput({
+        cwd: dir,
+        base_sha: await gitOut(dir, ["rev-parse", "HEAD"]),
+        changed_files: [snapshot, rootSnapshot, ...handWritten],
+        hunks: [snapshot, rootSnapshot, ...handWritten].map((path) => hunk(path)),
+      });
+      const reviewIgnore = ConfigSchema.parse({}).review.ignore;
+      expect(reviewIgnore).toEqual(DEFAULT_REVIEW_IGNORE);
+      const selected = await selectReviewInput(input, { reviewIgnore });
+      expect(selected.excluded).toEqual([
+        { file: snapshot, source: "review.ignore" },
+        { file: rootSnapshot, source: "review.ignore" },
+      ]);
+      expect(selected.input.changed_files).toEqual(handWritten.toSorted());
+      expect(selected.input.hunks.map((item) => item.file)).toEqual(handWritten);
+      expect(selected.classifications[snapshot]).toBe("config");
+      expect(selected.classifications[rootSnapshot]).toBe("config");
+      expect(classifyFile(snapshot.replaceAll("/", "\\"))).toBe("config");
+      expect(handWritten.map(classifyFile)).toEqual(handWritten.map(() => "source"));
+      const included = await selectReviewInput(input, { reviewIgnore: [] });
+      expect(included.excluded).toEqual([]);
+      expect(included.classifications[snapshot]).toBe("config");
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
   });
 
   test("uses nearest base yaml path_filters, exclude wins, malformed fails open", async () => {

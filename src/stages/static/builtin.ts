@@ -5,6 +5,7 @@ import { basename, extname, resolve, sep } from "node:path";
 import { parse as parseToml } from "smol-toml";
 import { parseAllDocuments } from "yaml";
 
+import { isGeneratedArtifact } from "../../input/selection.ts";
 import type { Finding, ReviewInput } from "../../types.ts";
 import type { StaticResult } from "../static.ts";
 
@@ -36,11 +37,13 @@ async function configSyntax(input: ReviewInput, enabled: boolean): Promise<Stati
   if (!enabled) return skipped("config-syntax", "disabled");
   const exclusions = new Map<string, number>();
   const eligible = [...new Set(input.changed_files)].sort().flatMap((path) => {
-    const format = configFormat(path);
-    if (format) return snapshotDeleted(input, path) ? [] : [{ path, format }];
     const exclusion = configExclusion(path);
-    if (exclusion) exclusions.set(exclusion, (exclusions.get(exclusion) ?? 0) + 1);
-    return [];
+    if (exclusion) {
+      exclusions.set(exclusion, (exclusions.get(exclusion) ?? 0) + 1);
+      return [];
+    }
+    const format = configFormat(path);
+    return format && !snapshotDeleted(input, path) ? [{ path, format }] : [];
   });
   const excluded = exclusionDetail(exclusions);
   if (!eligible.length) return skipped("config-syntax", `no supported changed files${excluded}`);
@@ -77,11 +80,12 @@ async function configSyntax(input: ReviewInput, enabled: boolean): Promise<Stati
 type ConfigFormat = "toml" | "yaml" | "json";
 function configFormat(path: string): ConfigFormat | undefined {
   const extension = extname(basename(path)).toLowerCase();
-  if (extension === ".json" && !configExclusion(path)) return "json";
+  if (extension === ".json") return "json";
   if (extension === ".toml") return "toml";
   return extension === ".yaml" || extension === ".yml" ? "yaml" : undefined;
 }
 function configExclusion(path: string): string | undefined {
+  if (relativePath(path) && isGeneratedArtifact(path)) return "generated";
   const base = basename(path);
   const extension = extname(base).toLowerCase();
   if (extension === ".jsonc") return "jsonc";

@@ -6,6 +6,7 @@ import picomatch from "picomatch";
 import YAML from "yaml";
 import { z } from "zod";
 import { safeGitBranch } from "./fix/identity.ts";
+import { DEFAULT_REVIEW_IGNORE } from "./input/selection.ts";
 import { canonicalPath, isRepoRelativePath } from "./path.ts";
 import { resolveRepoConfig } from "./rules/config.ts";
 import { isLoopbackDecisionUrl } from "./runner/decision.ts";
@@ -44,21 +45,6 @@ const safeSecurityPath = (value: string) =>
   !value.startsWith("\\") &&
   !/^[A-Za-z]:[\\/]/.test(value) &&
   !value.split(/[\\/]+/).includes("..");
-const defaultReviewIgnore = [
-  "**/*.lock",
-  "**/bun.lockb",
-  "**/package-lock.json",
-  "**/yarn.lock",
-  "**/pnpm-lock.yaml",
-  "**/Gemfile.lock",
-  "**/*.min.*",
-  "**/*.map",
-  "**/__snapshots__/**",
-  "**/*.snap",
-  "**/*.generated.*",
-  "**/generated/**",
-  "**/*.{png,jpg,jpeg,gif,webp,svg,ico,pdf,woff,woff2}",
-];
 
 const builtInPrices = {
   "deepseek/deepseek-flash": { input: 0.3, cached_input: 0.006, output: 1.2, cache_write: 0 },
@@ -257,7 +243,7 @@ const ReviewSchema = z.object({
   second_sample: z.enum(["all", "risk"]).default("all"),
   gate: z.enum(["off", "shadow", "on"]).default("off"),
   delta_classes: z.boolean().default(false),
-  ignore: z.array(z.string()).default(defaultReviewIgnore),
+  ignore: z.array(z.string()).default(DEFAULT_REVIEW_IGNORE),
   profile: profileName.default("standard"),
   escalate_on_risk: z.boolean().default(true),
   max_parallel: positiveBounded(15).default(3),

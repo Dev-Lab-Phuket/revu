@@ -39,6 +39,18 @@ Revu uses `.revu.yaml` for writable repository rules and reads `.coderabbit.yaml
 - [Development hooks](docs/development.md)
 - [License](LICENSE)
 
+## Built-in config syntax check
+
+`config-syntax` checks changed JSON, YAML and TOML files. It skips generated
+artifacts before reading them and reports them as coverage exclusions (for
+example, `generated=1`). Generated paths include `*.generated.*`, files under
+`generated/` directories, and MikroORM `.snapshot-<name>.json` files directly
+inside `migrations/` directories. These paths are classified as `config` and
+ignored by model reviewers by default. Overriding `review.ignore` does not
+change the syntax exclusion. Oversized hand-written configs still fail the
+check as incomplete coverage, and the secrets scan still checks added diff
+text in generated files.
+
 ## Private diagnostics
 
 - `revu runs inspect <run-id>` prints recorded run/task metadata and chunk file
