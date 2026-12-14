@@ -1,6 +1,6 @@
-import { mkdir, realpath, rename, rm, writeFile } from "node:fs/promises";
+import { lstat, mkdir, realpath, rename, rm, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
-import { dirname, join } from "node:path";
+import { basename, delimiter, dirname, join, resolve, sep } from "node:path";
 import { sanitizedChildEnv } from "../child-env.ts";
 import { isCompiledBinary } from "../runner/optional-module.ts";
 
@@ -15,9 +15,43 @@ export interface LaunchdOptions {
 }
 export type Launchctl = (args: string[]) => Promise<void>;
 export async function launchdCommand(
-  runtime = { execPath: process.execPath, main: Bun.main },
+  runtime: { execPath: string; main: string; argv0?: string } = {
+    execPath: process.execPath,
+    main: Bun.main,
+    argv0: process.argv0,
+  },
 ): Promise<Pick<LaunchdOptions, "revuPath" | "revuArgs">> {
-  const revuPath = await realpath(runtime.execPath);
+  const actual = await realpath(runtime.execPath);
+  let revuPath = runtime.execPath;
+  let bestDistance = Number.POSITIVE_INFINITY;
+  const pathEntries = (process.env.PATH ?? "").split(delimiter);
+  search: for (const name of new Set([runtime.argv0, basename(runtime.execPath)])) {
+    if (!name) continue;
+    const candidates = name.includes(sep) ? [name] : pathEntries.map((dir) => join(dir, name));
+    for (const path of candidates) {
+      const candidate = Bun.which(resolve(path));
+      // Verify identity without pinning the resolved path in the plist.
+      if (
+        !candidate ||
+        candidate === actual ||
+        (await realpath(candidate).catch(() => undefined)) !== actual
+      ) {
+        continue;
+      }
+      // Prefer links nearer the executable: a linked ancestor can merely
+      // disguise a version directory. Keep discovery order for equal ranks.
+      let component = candidate;
+      for (let distance = 0; distance < bestDistance && dirname(component) !== component; distance++) {
+        if ((await lstat(component).catch(() => undefined))?.isSymbolicLink()) {
+          revuPath = candidate;
+          bestDistance = distance;
+          if (distance === 0) break search;
+          break;
+        }
+        component = dirname(component);
+      }
+    }
+  }
   return isCompiledBinary(runtime.main)
     ? { revuPath }
     : { revuPath, revuArgs: [await realpath(runtime.main)] };
