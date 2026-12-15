@@ -161,6 +161,15 @@ impl HttpClient {
         args: HttpRequest<'_>,
         env: &(dyn Fn(&str) -> Option<String> + Sync),
     ) -> Result<Vec<u8>, TransportError> {
+        self.post_and_decode(args, env, |bytes, _| Ok(bytes)).await
+    }
+
+    pub(super) async fn post_and_decode<T>(
+        &self,
+        args: HttpRequest<'_>,
+        env: &(dyn Fn(&str) -> Option<String> + Sync),
+        decode: impl FnOnce(Vec<u8>, Option<&str>) -> Result<T, TransportError>,
+    ) -> Result<T, TransportError> {
         let mut url = validate_endpoint(args.base_url, env)?;
         let key = args
             .key_env
@@ -204,7 +213,8 @@ impl HttpClient {
             () = args.cancel.cancelled() => Err(TransportError::Aborted),
             result = async {
                 let response = request.send().await.map_err(network_error)?;
-                read_response(response, key.as_deref()).await
+                let bytes = read_response(response, key.as_deref()).await?;
+                decode(bytes, key.as_deref())
             } => result,
         }
     }
@@ -269,7 +279,24 @@ async fn read_response(
     }
 }
 
-fn contains_credential(value: &str, key: &str) -> bool {
+pub(crate) fn contains_credential(value: &str, key: &str) -> bool {
+    credential_forms(key)
+        .iter()
+        .any(|form| value.contains(form))
+}
+
+pub(crate) fn redact_credential(value: &str, key: Option<&str>) -> String {
+    let Some(key) = key.filter(|key| !key.is_empty()) else {
+        return value.to_owned();
+    };
+    let mut forms = credential_forms(key);
+    forms.sort_by_key(|form| std::cmp::Reverse(form.len()));
+    forms.iter().fold(value.to_owned(), |text, form| {
+        text.replace(form, "[REDACTED]")
+    })
+}
+
+fn credential_forms(key: &str) -> [String; 3] {
     let escaped = serde_json::to_string(key).expect("serializing a string cannot fail");
     let encoded = key
         .bytes()
@@ -281,7 +308,9 @@ fn contains_credential(value: &str, key: &str) -> bool {
             }
         })
         .collect::<String>();
-    [key, &encoded, &escaped[1..escaped.len() - 1]]
-        .iter()
-        .any(|form| value.contains(form))
+    [
+        key.to_owned(),
+        encoded,
+        escaped[1..escaped.len() - 1].to_owned(),
+    ]
 }

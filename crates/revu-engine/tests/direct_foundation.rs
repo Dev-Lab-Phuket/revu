@@ -92,6 +92,9 @@ fn options<'a>(cancel: &'a CancellationToken, prompt: &'a str) -> RunOptions<'a>
         prompt,
         timeout: WAIT,
         max_turns: Some(1),
+        tool_budget: None,
+        transport_retries: true,
+        telemetry: None,
         finalize_on_limit: true,
         write_scope: None,
         cache_key: None,
@@ -538,7 +541,7 @@ async fn direct_transports_anthropic_body_matches_reference() {
             serde_json::from_slice::<Value>(&got.body).unwrap(),
             case["body"]
         );
-        reply(&mut socket, "200 OK", "", br#"{"type":"message","role":"assistant","content":[{"type":"text","text":"native answer"}],"stop_reason":"end_turn","usage":{"input_tokens":4,"output_tokens":3}}"#).await.unwrap();
+        reply(&mut socket, "200 OK", "", br#"{"type":"message","role":"assistant","content":[{"type":"text","text":"native answer"}],"stop_reason":"end_turn","usage":{"input_tokens":4,"output_tokens":3,"cache_read_input_tokens":0,"cache_creation_input_tokens":0}}"#).await.unwrap();
     };
     let cancel = CancellationToken::new();
     let run = runner.run(options(&cancel, fixture["prompt"].as_str().unwrap()));
@@ -565,13 +568,13 @@ impl Transport for Script {
         Box::pin(async move {
             self.calls.lock().unwrap().push(request.body.clone());
             let finalizing = !request.body["tool_choice"].is_null();
-            Ok(TurnResponse {
-                text: if !self.tool || finalizing {
+            Ok(TurnResponse::new(
+                if !self.tool || finalizing {
                     "result".into()
                 } else {
                     String::new()
                 },
-                calls: if self.tool {
+                if self.tool {
                     vec![ToolCall {
                         id: "offline".into(),
                         name: "read_file".into(),
@@ -580,16 +583,19 @@ impl Transport for Script {
                 } else {
                     Vec::new()
                 },
-                assistant_message: json!({"role":"assistant","content":""}),
-                usage: RunUsage {
-                    input: 7,
-                    output: 2,
-                    ..Default::default()
-                },
-                usage_complete: finalizing
-                    || !self.tool
-                    || request.body["messages"][1]["content"] != "incomplete task",
-            })
+                json!({"role":"assistant","content":""}),
+                revu_engine::runner::usage::TurnAccounting::new(
+                    request.route,
+                    RunUsage {
+                        input: 7,
+                        output: 2,
+                        ..Default::default()
+                    },
+                    finalizing
+                        || !self.tool
+                        || request.body["messages"][1]["content"] != "incomplete task",
+                ),
+            ))
         })
     }
 }
@@ -816,7 +822,7 @@ async fn direct_sandbox_worktree_and_production_dispatch() {
         let (mut socket, got) = server.accept().await;
         let body: Value = serde_json::from_slice(&got.body).unwrap();
         assert_eq!(&body, expected);
-        reply(&mut socket, "200 OK", "", br#"{"choices":[{"message":{"role":"assistant","tool_calls":[{"id":"one","function":{"name":"read_file","arguments":"{\"path\":\"visible.txt\",\"root\":\"../development\"}"}},{"id":"two","function":{"name":"edit_file","arguments":"{}"}}]}}],"usage":{"prompt_tokens":7,"completion_tokens":2}}"#).await.unwrap();
+        reply(&mut socket, "200 OK", "", br#"{"choices":[{"message":{"role":"assistant","tool_calls":[{"id":"one","function":{"name":"read_file","arguments":"{\"path\":\"visible.txt\",\"root\":\"../development\"}"}},{"id":"two","function":{"name":"edit_file","arguments":"{}"}}]},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":7,"completion_tokens":2}}"#).await.unwrap();
         let (mut socket, got) = server.accept().await;
         let body: Value = serde_json::from_slice(&got.body).unwrap();
         assert_eq!(body["tool_choice"], "none");
@@ -824,7 +830,7 @@ async fn direct_sandbox_worktree_and_production_dispatch() {
         let messages = body["messages"].to_string();
         assert!(messages.contains("throwaway-only"));
         assert!(!messages.contains("development-only"));
-        reply(&mut socket, "200 OK", "", br#"{"choices":[{"message":{"role":"assistant","content":"done"}}],"usage":{"prompt_tokens":7,"completion_tokens":2}}"#).await.unwrap();
+        reply(&mut socket, "200 OK", "", br#"{"choices":[{"message":{"role":"assistant","content":"done"},"finish_reason":"stop"}],"usage":{"prompt_tokens":7,"completion_tokens":2}}"#).await.unwrap();
     };
     let cancel = CancellationToken::new();
     let (result, ()) = tokio::time::timeout(WAIT, async {

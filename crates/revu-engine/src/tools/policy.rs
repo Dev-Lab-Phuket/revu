@@ -2,12 +2,14 @@
 
 use std::{
     collections::BTreeMap,
+    fs::{Metadata, Permissions},
     path::{Path, PathBuf},
 };
 
 use globset::{GlobBuilder, GlobMatcher};
 use revu_core::{config::Config, control::js_whitespace};
 use serde_json::Value;
+use tokio_util::sync::CancellationToken;
 
 use super::path::{SafeToolPath, ToolPathError, canonical_worktree_root, resolve};
 use crate::runner::{
@@ -163,12 +165,22 @@ impl Worktree {
         policy: &ToolPolicy,
     ) -> Result<WriteScope, ToolPathError> {
         let mut files = BTreeMap::new();
+        if paths.is_empty() {
+            return Err(ToolPathError::Unsafe);
+        }
         for input in paths {
             let path = self.resolve(input, policy)?;
-            if !path.real_path.is_file() {
+            if path.path != *input {
                 return Err(ToolPathError::Unsafe);
             }
-            files.insert(input.clone(), path.real_path);
+            let metadata = path
+                .real_path
+                .symlink_metadata()
+                .map_err(|_| ToolPathError::Unavailable)?;
+            if !metadata.is_file() || !ordinary_mode(&metadata) || files.contains_key(input) {
+                return Err(ToolPathError::Unsafe);
+            }
+            files.insert(input.clone(), metadata.permissions());
         }
         Ok(WriteScope {
             root: self.0.clone(),
@@ -179,7 +191,7 @@ impl Worktree {
 
 pub struct WriteScope {
     root: PathBuf,
-    files: BTreeMap<String, PathBuf>,
+    files: BTreeMap<String, Permissions>,
 }
 
 impl WriteScope {
@@ -193,6 +205,7 @@ pub struct ToolContext<'a> {
     policy: &'a ToolPolicy,
     agent: &'a Agent,
     write: Option<&'a WriteScope>,
+    cancel: &'a CancellationToken,
 }
 
 impl<'a> ToolContext<'a> {
@@ -201,13 +214,19 @@ impl<'a> ToolContext<'a> {
         policy: &'a ToolPolicy,
         agent: &'a Agent,
         write: Option<&'a WriteScope>,
+        cancel: &'a CancellationToken,
     ) -> Self {
         Self {
             worktree,
             policy,
             agent,
             write,
+            cancel,
         }
+    }
+
+    pub fn cancellation(&self) -> &CancellationToken {
+        self.cancel
     }
 
     pub fn worktree(&self) -> &Worktree {
@@ -222,17 +241,35 @@ impl<'a> ToolContext<'a> {
     }
 
     pub fn resolve_edit(&self, path: &str) -> Result<SafeToolPath, ToolPathError> {
+        if self.agent.definition.name != AgentName::Fixer || !self.agent.definition.writes {
+            return Err(ToolPathError::Unsafe);
+        }
+        let permissions = self
+            .write
+            .filter(|scope| scope.belongs_to(self.worktree))
+            .and_then(|scope| scope.files.get(path))
+            .ok_or(ToolPathError::Unsafe)?;
         let resolved = self.resolve(path)?;
-        if self.agent.definition.name != AgentName::Fixer
-            || !self.agent.definition.writes
-            || !self.write.is_some_and(|scope| {
-                scope.belongs_to(self.worktree)
-                    && scope.files.get(path) == Some(&resolved.real_path)
-            })
+        if resolved.path != path {
+            return Err(ToolPathError::Unsafe);
+        }
+        let metadata = resolved
+            .real_path
+            .symlink_metadata()
+            .map_err(|_| ToolPathError::Unavailable)?;
+        if !metadata.is_file()
+            || !ordinary_mode(&metadata)
+            || &metadata.permissions() != permissions
         {
             return Err(ToolPathError::Unsafe);
         }
         Ok(resolved)
+    }
+
+    pub(super) fn allows_tool(&self, name: &str) -> bool {
+        self.policy
+            .offered_tools(self.agent, self.write.is_some())
+            .contains(&name)
     }
 
     pub fn allows_git(&self, command: &str) -> bool {
@@ -247,6 +284,19 @@ impl<'a> ToolContext<'a> {
 
     pub fn gitnexus(&self) -> Option<&GitNexusBinding> {
         self.policy.gitnexus.as_ref()
+    }
+}
+
+pub(super) fn ordinary_mode(metadata: &Metadata) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        metadata.permissions().mode() & 0o7000 == 0
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = metadata;
+        true
     }
 }
 

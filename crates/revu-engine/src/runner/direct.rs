@@ -4,15 +4,29 @@ use std::{collections::BTreeMap, time::Duration};
 
 use revu_core::config::Config;
 use serde_json::{Value, json};
-use tokio::time::{Instant, timeout_at};
+use tokio::time::{Instant, sleep_until};
 
 use super::{
+    admission::{AdmissionGuards, AdmittedRunner},
+    anthropic,
+    cleanup::RunResource,
     contracts::*,
+    deadline::{RequestDeadline, finalizer_deadline, retry_wait},
+    finalization::Finalization,
     http::{ANTHROPIC_VERSION, ApiTransport, HttpClient, HttpRequest, TransportError},
+    openai_compatible,
     registry::{Agent, AgentName, Registry, framed_digest},
+    retry::{RetryDecision, RetryPolicy},
     routing::{Route, RouteError, TrustedRoutes},
+    telemetry::TurnTelemetry,
+    usage::UsageAccumulator,
 };
-use crate::tools::policy::{TOOL_LAYER_VERSION, ToolContext, ToolHandler, ToolPolicy, Worktree};
+use crate::tools::{
+    dispatch::{DispatchBudget, SandboxTools, serialize_tool_output},
+    evidence::{EvidenceDetail, digest_input},
+    policy::{TOOL_LAYER_VERSION, ToolContext, ToolHandler, ToolPolicy, Worktree},
+};
+use revu_core::runner::ToolStatus;
 
 pub struct DirectRunner {
     trusted: TrustedRoutes,
@@ -22,7 +36,7 @@ pub struct DirectRunner {
     worktree: Worktree,
     policy: ToolPolicy,
     transport: Box<dyn Transport>,
-    tools: Option<Box<dyn ToolHandler>>,
+    tools: Box<dyn ToolHandler>,
     max_turns: usize,
 }
 
@@ -62,12 +76,17 @@ impl DirectRunner {
             registry: Registry::bundled(),
             worktree,
             policy,
-            tools,
+            tools: tools.unwrap_or_else(|| Box::new(SandboxTools::default())),
             transport,
             max_turns: config["engine"]["max_turns"]
                 .as_u64()
                 .map_or(45, |n| n as usize),
         }
+    }
+
+    /// Attach the host's live admission policy without adding another execution loop.
+    pub fn with_admission(self, guards: AdmissionGuards<'_>) -> AdmittedRunner<'_, Self> {
+        AdmittedRunner::new(self, guards)
     }
 
     pub fn route(&self, model: &str) -> Option<&Route> {
@@ -101,9 +120,13 @@ impl DirectRunner {
         if (agent.definition.writes || options.write_scope.is_some()) && !write_allowed {
             return Err(RunError::Authority);
         }
-        let context = ToolContext::new(&self.worktree, &self.policy, agent, options.write_scope);
+        meta.application_prompt = Some(digest_input(options.prompt));
+        meta.endpoint = Some(route.alias().to_owned());
+        meta.billing = Some(route.billing());
+        let transport = route.transport();
+        let anthropic = transport == ApiTransport::Anthropic;
         let offered = self.policy.offered_tools(agent, write_allowed);
-        let anthropic = route.transport() == ApiTransport::Anthropic;
+        let mut budget = DispatchBudget::new(options.tool_budget.unwrap_or(usize::MAX));
         let mut messages = if anthropic {
             vec![json!({"role":"user","content":anthropic_input(options.prompt)})]
         } else {
@@ -113,138 +136,256 @@ impl DirectRunner {
             ]
         };
         let maximum = options.max_turns.unwrap_or(self.max_turns).min(500);
-        let mut deadline = Instant::now() + options.timeout.min(Duration::from_secs(1800));
-        loop {
+        let main_deadline = Instant::now() + options.timeout.min(Duration::from_secs(1800));
+        let mut deadline = main_deadline;
+        let mut finalization = Finalization::default();
+        let mut turns = TurnLifecycle {
+            options,
+            telemetry: TurnTelemetry::new(options.telemetry),
+            usage: UsageAccumulator::default(),
+        };
+        let result = loop {
             if options.cancel.is_cancelled() {
-                return Err(RunError::Aborted);
+                break Err(RunError::Aborted);
             }
-            if meta.limit.is_none() {
-                let limit = if Instant::now() >= deadline {
-                    Some(RunLimit::Timeout)
-                } else if meta.steps >= maximum {
-                    Some(RunLimit::Cap)
-                } else {
-                    None
-                };
+            if finalization.may_execute_tools() {
+                let limit = meta.limit.or_else(|| {
+                    if Instant::now() >= deadline {
+                        Some(RunLimit::Timeout)
+                    } else if meta.steps >= maximum {
+                        Some(RunLimit::Cap)
+                    } else {
+                        None
+                    }
+                });
                 if let Some(limit) = limit {
                     meta.limit = Some(limit);
-                    if !options.finalize_on_limit {
-                        return Err(RunError::Limit(limit));
+                    if let Err(error) = finalization.start(
+                        limit,
+                        options.finalize_on_limit,
+                        transport,
+                        &mut messages,
+                        &agent.definition.finalizer,
+                    ) {
+                        break Err(error);
                     }
-                    let grace = Instant::now() + Duration::from_secs(60);
-                    deadline = if limit == RunLimit::Cap {
-                        deadline.max(grace)
-                    } else {
-                        grace
-                    };
-                    append_finalizer(&mut messages, anthropic, &agent.definition.finalizer);
+                    deadline = finalizer_deadline(main_deadline, Instant::now(), limit);
                 }
             }
-            let body = request_body(
-                route,
-                agent,
-                &offered,
-                &messages,
-                meta.limit.is_some(),
-                options,
-            );
-            let request_timeout = Duration::from_millis(
-                route.endpoint()["request_timeout_ms"]
-                    .as_u64()
-                    .unwrap_or(120_000),
-            );
-            let mut attempts = 0;
-            let result = loop {
-                let expires = deadline.min(Instant::now() + request_timeout);
-                let request = TurnRequest {
-                    route,
-                    body: &body,
-                    timeout: expires.saturating_duration_since(Instant::now()),
-                    cancel: options.cancel,
-                };
-                // Internal dispatch seam: subscription dispatch belongs here, not in a second runner.
-                let response = tokio::select! {
-                    biased;
-                    () = options.cancel.cancelled() => return Err(RunError::Aborted),
-                    result = timeout_at(expires, self.transport.complete(request)) => result.unwrap_or(Err(TransportError::Timeout)),
-                };
-                if let Err(error) = &response {
-                    if matches!(
-                        error,
-                        TransportError::Timeout
-                            | TransportError::Network
-                            | TransportError::Protocol(_)
-                            | TransportError::Http {
-                                status: 500..=599,
-                                ..
-                            }
-                    ) {
-                        meta.usage_complete = false;
-                    }
-                    let can_retry = (!anthropic || *error == TransportError::Timeout)
-                        && error.retryable()
-                        && attempts < 3;
-                    if can_retry {
-                        let pause = retry_delay(error, attempts);
-                        if Instant::now() + pause < deadline {
-                            tokio::select! {
-                                biased;
-                                () = options.cancel.cancelled() => return Err(RunError::Aborted),
-                                () = tokio::time::sleep(pause) => {},
-                            }
-                            attempts += 1;
-                            continue;
-                        }
-                    }
-                }
-                break response;
-            };
-            let response = match result {
-                Err(TransportError::Timeout)
-                    if Instant::now() >= deadline && meta.limit.is_none() =>
-                {
+            let mut body = request_body(route, agent, &offered, &messages, options);
+            finalization.apply(transport, &mut body);
+            let attempt = meta.steps + 1;
+            let response = match turns
+                .complete(&*self.transport, route, &body, deadline, attempt)
+                .await
+            {
+                Ok(response) => response,
+                Err(RunError::Limit(limit)) if finalization.may_execute_tools() => {
+                    meta.limit = Some(limit);
                     continue;
                 }
-                Err(TransportError::Aborted) => return Err(RunError::Aborted),
-                other => other?,
-            };
-            meta.steps += 1;
-            meta.usage_complete &= response.usage_complete;
-            add_usage(&mut meta.usage, &response.usage);
-            if meta.limit.is_some() || response.calls.is_empty() {
-                if meta.limit.is_some() && response.text.is_empty() {
-                    return Err(RunError::EmptyFinalizer);
+                Err(RunError::Limit(RunLimit::Timeout)) => {
+                    meta.finalizer_timed_out = true;
+                    break Err(RunError::Limit(RunLimit::Timeout));
                 }
-                return Ok(response.text);
+                Err(error) => break Err(error),
+            };
+            turns.telemetry.completed(options.agent, attempt);
+            meta.steps += 1;
+            turns.usage.add(&response.accounting);
+            if !finalization.may_execute_tools() || response.calls.is_empty() {
+                break finalization.validate_text(response.text);
             }
             messages.push(response.assistant_message);
             let mut native = Vec::new();
-            for call in response.calls {
-                let output = if offered.contains(&call.name.as_str())
-                    && let Some(tools) = &self.tools
-                {
-                    tokio::select! {
-                        biased;
-                        () = options.cancel.cancelled() => return Err(RunError::Aborted),
-                        result = timeout_at(deadline, tools.call(&call.name, &call.input, &context)) => result.unwrap_or_else(|_| json!({"ok":false,"error":"tool deadline exceeded"})),
-                    }
-                } else {
-                    json!({"ok":false,"error":"tool unavailable"})
+            for (index, call) in response.calls.into_iter().enumerate() {
+                if options.cancel.is_cancelled() {
+                    break;
+                }
+                let output = match budget.admit(index, &offered, &call.name, &call.input) {
+                    Ok(()) => self.execute_tool(agent, options, deadline, &call).await,
+                    Err(output) => output,
                 };
+                let is_error = output["ok"] == false;
+                let capped = index >= crate::tools::dispatch::MAX_TOOL_CALLS;
+                let status = if is_error {
+                    ToolStatus::Error
+                } else {
+                    ToolStatus::Completed
+                };
+                if capped || output["reason"] != "budget exhausted" {
+                    if capped || !offered.contains(&call.name.as_str()) {
+                        let mut input = json!({"tool":call.name});
+                        if capped {
+                            input["id"] = json!(call.id);
+                        }
+                        meta.evidence.record(
+                            "unknown",
+                            &input,
+                            status,
+                            EvidenceDetail::default(),
+                            None,
+                        );
+                    } else {
+                        meta.evidence.record(
+                            &call.name,
+                            &call.input,
+                            status,
+                            EvidenceDetail::default(),
+                            response.credential.as_deref(),
+                        );
+                    }
+                }
+                let content = serialize_tool_output(&output, response.credential.as_deref());
                 if anthropic {
-                    let mut block = json!({"type":"tool_result","tool_use_id":call.id,"content":output.to_string()});
-                    if output["ok"] == false {
+                    let mut block =
+                        json!({"type":"tool_result","tool_use_id":call.id,"content":content});
+                    if is_error {
                         block["is_error"] = json!(true);
                     }
                     native.push(block);
                 } else {
-                    messages.push(
-                        json!({"role":"tool","tool_call_id":call.id,"content":output.to_string()}),
-                    );
+                    messages.push(json!({"role":"tool","tool_call_id":call.id,"content":content}));
                 }
             }
-            if anthropic {
+            if anthropic && !native.is_empty() {
                 messages.push(json!({"role":"user","content":native}));
+            }
+            if budget.exhausted() {
+                meta.limit = Some(RunLimit::Cap);
+            }
+        };
+        let usage = turns.usage;
+        meta.cost_reported = usage.cost_reported();
+        meta.usage = usage.usage;
+        meta.usage_complete = usage.usage_complete;
+        meta.usage_details_complete = usage.usage_details_complete;
+        meta.cache_read_complete = usage.cache_read_complete;
+        meta.first_step_usage = usage.first_step_usage;
+        meta.provider = usage.provider;
+        result
+    }
+
+    async fn execute_tool(
+        &self,
+        agent: &Agent,
+        options: &RunOptions<'_>,
+        deadline: Instant,
+        call: &ToolCall,
+    ) -> Value {
+        let cancel = options.cancel.child_token();
+        let _cleanup = RunResource::new(|| {
+            cancel.cancel();
+            Ok(())
+        });
+        let context = ToolContext::new(
+            &self.worktree,
+            &self.policy,
+            agent,
+            options.write_scope,
+            &cancel,
+        );
+        let expired = || json!({"ok":false,"error":"tool deadline exceeded"});
+        if Instant::now() >= deadline {
+            return expired();
+        }
+        tokio::select! {
+            biased;
+            () = cancel.cancelled() => expired(),
+            () = sleep_until(deadline) => expired(),
+            result = self.tools.call(&call.name, &call.input, &context) => result,
+        }
+    }
+}
+
+struct TurnLifecycle<'a, 'run> {
+    options: &'a RunOptions<'run>,
+    telemetry: TurnTelemetry<'run>,
+    usage: UsageAccumulator,
+}
+
+impl TurnLifecycle<'_, '_> {
+    async fn complete(
+        &mut self,
+        transport: &dyn Transport,
+        route: &Route,
+        body: &Value,
+        deadline: Instant,
+        attempt: usize,
+    ) -> Result<TurnResponse, RunError> {
+        let timeout = Duration::from_millis(
+            route.endpoint()["request_timeout_ms"]
+                .as_u64()
+                .unwrap_or(120_000),
+        );
+        let policy = RetryPolicy {
+            enabled: self.options.transport_retries,
+            transport: route.transport(),
+        };
+        let mut retries = 0;
+        loop {
+            let now = Instant::now();
+            let bounds = RequestDeadline::new(now, deadline, timeout);
+            let request = TurnRequest {
+                route,
+                body,
+                timeout: bounds.remaining(now),
+                cancel: self.options.cancel,
+            };
+            let mut dispatched = false;
+            // Internal transport seam: Codex dispatch belongs here, not in a second runner.
+            let result = bounds
+                .run(
+                    self.options.cancel,
+                    self.telemetry.pending(self.options.agent, attempt, async {
+                        dispatched = true;
+                        transport.complete(request).await
+                    }),
+                )
+                .await;
+            let error = match result {
+                Ok(response) => return Ok(response),
+                Err(TransportError::Aborted) => {
+                    if dispatched {
+                        self.usage.mark_uncertain();
+                    }
+                    return Err(RunError::Aborted);
+                }
+                Err(error) => error,
+            };
+            let dispatched = dispatched
+                && !matches!(
+                    error,
+                    TransportError::Authentication
+                        | TransportError::Endpoint
+                        | TransportError::Proxy
+                );
+            let outcome = policy.decide(
+                &error,
+                retries,
+                bounds.overall_remaining(Instant::now()),
+                chrono::DateTime::<chrono::Utc>::from(std::time::SystemTime::now())
+                    .timestamp_millis(),
+                dispatched,
+                fastrand::f64,
+            );
+            if outcome.usage_incomplete && dispatched {
+                self.usage.mark_uncertain();
+            } else if outcome.cache_incomplete {
+                self.usage.mark_cache_incomplete();
+            }
+            if let Some(reason) = outcome.reason {
+                self.telemetry.retry(self.options.agent, attempt, reason);
+            }
+            match outcome.decision {
+                RetryDecision::ReturnError => return Err(error.into()),
+                RetryDecision::Deadline => return Err(RunError::Limit(RunLimit::Timeout)),
+                RetryDecision::Wait(delay) => {
+                    retry_wait(delay, self.options.cancel)
+                        .await
+                        .map_err(|_| RunError::Aborted)?;
+                    retries += 1;
+                }
             }
         }
     }
@@ -404,43 +545,6 @@ base_url = "http://127.0.0.1:9161/v1"
     }
 }
 
-fn add_usage(total: &mut RunUsage, step: &RunUsage) {
-    if total.turns == 0 {
-        total.first_turn_cache_read = step.first_turn_cache_read;
-    }
-    total.input = total.input.saturating_add(step.input);
-    total.cache_read = total.cache_read.saturating_add(step.cache_read);
-    total.cache_write = total.cache_write.saturating_add(step.cache_write);
-    total.output = total.output.saturating_add(step.output);
-    total.reasoning = total.reasoning.saturating_add(step.reasoning);
-    total.turns = total.turns.saturating_add(1);
-}
-
-fn retry_delay(error: &TransportError, attempt: u32) -> Duration {
-    if let TransportError::Http {
-        retry_after: Some(value),
-        ..
-    } = error
-    {
-        if let Ok(seconds) = value.parse::<u64>() {
-            if seconds > 0 {
-                // All run deadlines are at most 30 minutes plus finalizer grace.
-                return Duration::from_secs(seconds.min(3600));
-            }
-        } else if let Ok(date) = chrono::DateTime::parse_from_rfc2822(value) {
-            let now = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap_or_default();
-            let delay =
-                Duration::from_millis(date.timestamp_millis().max(0) as u64).saturating_sub(now);
-            if !delay.is_zero() {
-                return delay;
-            }
-        }
-    }
-    Duration::from_millis(100 * 2_u64.pow(attempt))
-}
-
 fn anthropic_input(prompt: &str) -> Vec<Value> {
     const MARKER: &str = "<!-- revu:volatile -->";
     if let Some(start) = prompt.find(MARKER)
@@ -456,24 +560,11 @@ fn anthropic_input(prompt: &str) -> Vec<Value> {
     vec![json!({"type":"text","text":prompt})]
 }
 
-fn append_finalizer(messages: &mut Vec<Value>, anthropic: bool, prompt: &str) {
-    if anthropic
-        && let Some(last) = messages.last_mut()
-        && let Some(content) = last["content"].as_array_mut()
-        && content.iter().any(|block| block["type"] == "tool_result")
-    {
-        content.push(json!({"type":"text","text":prompt}));
-    } else {
-        messages.push(json!({"role":"user","content":prompt}));
-    }
-}
-
 fn request_body(
     route: &Route,
     agent: &Agent,
     offered: &[&str],
     messages: &[Value],
-    finalizing: bool,
     options: &RunOptions<'_>,
 ) -> Value {
     let ep = route.endpoint();
@@ -483,9 +574,6 @@ fn request_body(
         let mut body = json!({"model":route.model(),"max_tokens":ep["max_tokens"],"system":[{"type":"text","text":agent.prompt,"cache_control":{"type":"ephemeral"}}],"messages":messages});
         if !tools.is_empty() {
             body["tools"] = json!(tools);
-            if finalizing {
-                body["tool_choice"] = json!({"type":"none"});
-            }
         }
         if ep["thinking"] == true
             && let Some(variant @ ("low" | "medium" | "high")) = options.variant
@@ -498,9 +586,6 @@ fn request_body(
         let mut body = json!({"model":route.model(),"messages":messages});
         if !tools.is_empty() {
             body["tools"] = json!(tools);
-        }
-        if finalizing {
-            body["tool_choice"] = json!("none");
         }
         if ep["prompt_cache_key"] == true
             && let Some(key) = options.cache_key.filter(|key| !key.is_empty())
@@ -611,9 +696,8 @@ impl Transport for ApiDispatch {
     ) -> BoxFuture<'a, Result<TurnResponse, TransportError>> {
         Box::pin(async move {
             let route = request.route;
-            let bytes = self
-                .client
-                .post(
+            self.client
+                .post_and_decode(
                     HttpRequest {
                         transport: route.transport(),
                         base_url: route.base_url(),
@@ -623,112 +707,18 @@ impl Transport for ApiDispatch {
                         cancel: request.cancel,
                     },
                     self.environment.as_ref(),
+                    |bytes, key| {
+                        let mut turn = match route.transport() {
+                            ApiTransport::OpenAiCompatible => {
+                                openai_compatible::decode_turn_with_key(route, &bytes, key)
+                            }
+                            ApiTransport::Anthropic => anthropic::decode_turn(route, &bytes),
+                        }?;
+                        turn.credential = key.map(str::to_owned);
+                        Ok(turn)
+                    },
                 )
-                .await?;
-            decode_turn(route.transport(), &bytes)
+                .await
         })
     }
-}
-
-// Minimal normalization for foundation integration; provider-specific accounting
-// and full wire validation are the adapter owners' responsibility.
-fn decode_turn(transport: ApiTransport, bytes: &[u8]) -> Result<TurnResponse, TransportError> {
-    let invalid = TransportError::Protocol("malformed completion response");
-    let value: Value = serde_json::from_slice(bytes)
-        .map_err(|_| TransportError::Protocol("malformed completion response"))?;
-    let usage = &value["usage"];
-    let count = |key: &str| usage[key].as_u64().unwrap_or(0);
-    let (text, calls, assistant_message, usage, usage_complete) = match transport {
-        ApiTransport::OpenAiCompatible => {
-            let message = value["choices"]
-                .get(0)
-                .and_then(|choice| choice.get("message"))
-                .filter(|v| v.is_object())
-                .ok_or(invalid)?;
-            let calls = message["tool_calls"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .map(|call| ToolCall {
-                    id: call["id"].as_str().unwrap_or("invalid").to_owned(),
-                    name: call["function"]["name"]
-                        .as_str()
-                        .unwrap_or_default()
-                        .to_owned(),
-                    input: call["function"]["arguments"]
-                        .as_str()
-                        .and_then(|input| serde_json::from_str(input).ok())
-                        .unwrap_or(Value::Null),
-                })
-                .collect();
-            let prompt = count("prompt_tokens");
-            let completion = count("completion_tokens");
-            let reported_cache = usage["prompt_tokens_details"]["cached_tokens"]
-                .as_u64()
-                .or_else(|| usage["prompt_cache_hit_tokens"].as_u64());
-            let reported_reasoning =
-                usage["completion_tokens_details"]["reasoning_tokens"].as_u64();
-            let cached = reported_cache.filter(|n| *n <= prompt && usage["prompt_tokens"].is_u64());
-            let reasoning = reported_reasoning
-                .filter(|n| *n <= completion && usage["completion_tokens"].is_u64());
-            (
-                message["content"].as_str().unwrap_or_default().to_owned(),
-                calls,
-                message.clone(),
-                RunUsage {
-                    input: prompt - cached.unwrap_or_default(),
-                    cache_read: cached.unwrap_or_default(),
-                    output: completion - reasoning.unwrap_or_default(),
-                    reasoning: reasoning.unwrap_or_default(),
-                    first_turn_cache_read: cached,
-                    ..Default::default()
-                },
-                usage["prompt_tokens"].is_u64()
-                    && usage["completion_tokens"].is_u64()
-                    && reported_cache == cached
-                    && reported_reasoning == reasoning,
-            )
-        }
-        ApiTransport::Anthropic => {
-            if value["role"] != "assistant" || value["type"] != "message" {
-                return Err(invalid);
-            }
-            let blocks = value["content"].as_array().ok_or(invalid)?;
-            let text = blocks
-                .iter()
-                .filter(|b| b["type"] == "text")
-                .filter_map(|b| b["text"].as_str())
-                .collect::<String>();
-            let calls = blocks
-                .iter()
-                .filter(|b| b["type"] == "tool_use")
-                .map(|b| ToolCall {
-                    id: b["id"].as_str().unwrap_or_default().into(),
-                    name: b["name"].as_str().unwrap_or_default().into(),
-                    input: b["input"].clone(),
-                })
-                .collect();
-            (
-                text,
-                calls,
-                json!({"role":"assistant","content":blocks}),
-                RunUsage {
-                    input: count("input_tokens"),
-                    output: count("output_tokens"),
-                    cache_read: count("cache_read_input_tokens"),
-                    cache_write: count("cache_creation_input_tokens"),
-                    first_turn_cache_read: Some(count("cache_read_input_tokens")),
-                    ..Default::default()
-                },
-                usage["input_tokens"].is_u64() && usage["output_tokens"].is_u64(),
-            )
-        }
-    };
-    Ok(TurnResponse {
-        text,
-        calls,
-        assistant_message,
-        usage,
-        usage_complete,
-    })
 }
