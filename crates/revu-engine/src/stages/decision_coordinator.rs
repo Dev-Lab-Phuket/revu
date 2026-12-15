@@ -1,6 +1,6 @@
 //! Decision evidence is optional; only calibrated active observations can steer a workflow.
 
-use std::{path::Path, sync::Arc, time::SystemTime};
+use std::time::SystemTime;
 
 use chrono::{DateTime, SecondsFormat, Utc};
 use serde::Serialize;
@@ -9,9 +9,7 @@ use serde_json::{Map, Value, json};
 use crate::runner::decision::{
     DecisionCancellation, DecisionClient, DecisionQuestion, DecisionWarning,
 };
-use crate::runner::decision_factory::DecisionClients;
 use crate::runner::decision_types::{DecisionAnswer, DecisionMode, DecisionQuestionId};
-use crate::runner::laya_protocol::valid_answer;
 use crate::state::db::{
     StateDb,
     decisions::{DecisionError, DecisionInput},
@@ -19,7 +17,6 @@ use crate::state::db::{
 
 use super::decision_state::{
     DecisionCalibration, build_decision_state, calibrate_answer, calibration_for,
-    read_decision_calibration,
 };
 
 pub const INSTRUCTIONS_VERSION: &str = "2";
@@ -112,54 +109,6 @@ impl Default for CoordinatedDecision {
     }
 }
 
-/// Backend and calibration shared by the decision branches of one workflow.
-pub struct WorkflowDecisions {
-    client: Option<Arc<dyn DecisionClient>>,
-    calibration: Vec<DecisionCalibration>,
-    warn: DecisionWarning,
-}
-
-impl WorkflowDecisions {
-    pub fn new(
-        clients: &DecisionClients,
-        config: &Value,
-        config_dir: &Path,
-        home: Option<&Path>,
-        cwd: &Path,
-        warn: DecisionWarning,
-    ) -> Self {
-        let client = clients.create(config, home, cwd, warn.clone());
-        let calibration = if client.is_some() {
-            read_decision_calibration(config_dir)
-        } else {
-            Vec::new()
-        };
-        Self {
-            client,
-            calibration,
-            warn,
-        }
-    }
-
-    pub fn coordinator<'a>(
-        &'a self,
-        config: &'a Value,
-        recorder: Option<&'a dyn DecisionRecorder>,
-        repo: &'a str,
-        run_id: Option<&'a str>,
-    ) -> DecisionCoordinator<'a> {
-        DecisionCoordinator {
-            config,
-            client: self.client.as_deref(),
-            calibration: &self.calibration,
-            recorder,
-            repo,
-            run_id,
-            warn: &self.warn,
-        }
-    }
-}
-
 pub struct DecisionCoordinator<'a> {
     /// Resolved `config["decisions"]`, not the repository config.
     pub config: &'a Value,
@@ -194,9 +143,13 @@ impl DecisionCoordinator<'_> {
     pub fn effective_mode(&self, question: DecisionQuestionId) -> EffectiveMode {
         match self.configured_mode(question) {
             EffectiveMode::Active
-                if self
-                    .calibration_for(question, self.model(), &decision_question(question))
-                    .is_none() =>
+                if question_calibration(
+                    self.calibration,
+                    self.model(),
+                    question,
+                    &decision_question(question),
+                )
+                .is_none() =>
             {
                 EffectiveMode::Shadow
             }
@@ -246,19 +199,15 @@ impl DecisionCoordinator<'_> {
         };
         let id = question.as_str();
         let initial_model = client.model().to_owned();
-        let questions = [(id.to_owned(), definition.clone())].into();
+        let questions = [(id.to_owned(), definition)].into();
         let result = client.decide(&state.state, &questions, cancellation).await;
         let model = result
             .as_ref()
             .and_then(|r| r.model.as_deref())
             .unwrap_or(&initial_model);
-        let calibration = self.calibration_for(question, model, &definition);
+        let calibration = question_calibration(self.calibration, model, question, &questions[id]);
         let active = configured_mode == EffectiveMode::Active && calibration.is_some();
-        let raw = result
-            .as_ref()
-            .filter(|r| r.answers.len() == 1)
-            .and_then(|r| r.answers.get(id))
-            .filter(|answer| valid_answer(&definition, answer));
+        let raw = result.as_ref().and_then(|r| r.answers.get(id));
         let calibrated = raw.and_then(|answer| calibrate_answer(answer, calibration));
         let truncated = result.as_ref().and_then(|r| r.truncated);
         let row_id = self.recorder.and_then(|recorder| {
@@ -321,15 +270,6 @@ impl DecisionCoordinator<'_> {
         {
             (self.warn)("decision record update failed");
         }
-    }
-
-    fn calibration_for(
-        &self,
-        question: DecisionQuestionId,
-        model: &str,
-        definition: &DecisionQuestion,
-    ) -> Option<&DecisionCalibration> {
-        question_calibration(self.calibration, model, question, definition)
     }
 }
 

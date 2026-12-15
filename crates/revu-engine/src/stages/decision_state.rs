@@ -1,7 +1,7 @@
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
-use serde_json::{Map, Value, json};
+use serde_json::{Map, Value, json, value::RawValue};
 use sha2::{Digest, Sha256};
 
 use crate::runner::decision_types::DecisionAnswer;
@@ -130,17 +130,15 @@ pub enum DecisionCalibrationError {
 pub fn load_decision_calibration(
     path: &Path,
 ) -> Result<Vec<DecisionCalibration>, DecisionCalibrationError> {
-    use serde_json::value::RawValue;
+    // Keep rows independent so an unrepresentable number cannot discard its neighbors.
+    #[derive(Deserialize)]
+    struct Wrapped<'a> {
+        #[serde(borrow)]
+        entries: Option<&'a RawValue>,
+    }
     let bytes = std::fs::read(path)?;
-    // A valid JSON document need not contain usable calibration rows. Keep rows
-    // independent so an unrepresentable number in one row cannot discard the rest.
-    let document = serde_json::from_slice::<&RawValue>(&bytes)?;
+    let document: &RawValue = serde_json::from_slice(&bytes)?;
     let entries = if document.get().starts_with('{') {
-        #[derive(Deserialize)]
-        struct Wrapped<'a> {
-            #[serde(borrow)]
-            entries: Option<&'a RawValue>,
-        }
         serde_json::from_str::<Wrapped<'_>>(document.get())
             .ok()
             .and_then(|file| file.entries)
@@ -153,9 +151,7 @@ pub fn load_decision_calibration(
         .into_iter()
         .filter_map(|row| {
             let value = serde_json::from_str::<Value>(row.get()).ok()?;
-            if !value.is_object() {
-                return None;
-            }
+            let Value::Object(_) = value else { return None };
             serde_json::from_value::<DecisionCalibration>(value).ok()
         })
         .filter(|row| row.temperature.is_finite() && row.temperature > 0.0)

@@ -18,7 +18,6 @@ pub fn onnx_options(decisions: &Value, home: Option<&Path>, cwd: &Path) -> OnnxO
     let defaults = OnnxOptions::default();
     OnnxOptions {
         model_dir: model_dir.map(|dir| expand_path(dir, home, cwd)),
-        is_default_dir: model_dir == Some(DEFAULT_MODEL_DIR),
         threads: onnx["threads"]
             .as_u64()
             .and_then(|n| usize::try_from(n).ok())
@@ -58,12 +57,11 @@ impl DecisionClients {
             ))),
             "laya-onnx" => {
                 let mut options = onnx_options(decisions, home, cwd);
-                if options.model_dir.is_none() {
-                    options.model_dir = Some(expand_path(DEFAULT_MODEL_DIR, home, cwd));
-                    options.is_default_dir = true;
-                }
+                options
+                    .model_dir
+                    .get_or_insert_with(|| expand_path(DEFAULT_MODEL_DIR, home, cwd));
                 // Preserve the selected backend and fail open lazily even in a default build.
-                let loader = native_loader()
+                let loader = native_loader(false)
                     .unwrap_or_else(|error| Arc::new(move |_, _| Err(error.to_owned())));
                 let mut clients = self.onnx.lock().unwrap();
                 let client = clients.entry(options.clone()).or_insert_with(|| {

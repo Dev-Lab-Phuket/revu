@@ -10,7 +10,7 @@ use tokio::sync::{Semaphore, watch};
 use super::decision::{
     DecisionCancellation, DecisionClient, DecisionFuture, DecisionResult, DecisionWarning,
 };
-use super::laya_bundle::{BundleStatus, VerifiedBundle, inspect_bundle};
+use super::laya_bundle::{VerifiedBundle, verify_bundle};
 use super::laya_protocol::{DecisionQuestion, DecisionQuestions, normalize_native_answers};
 
 pub const COMPILED_ONNX_UNSUPPORTED: &str =
@@ -18,14 +18,6 @@ pub const COMPILED_ONNX_UNSUPPORTED: &str =
 pub const UNAVAILABLE: &str =
     "decision ONNX backend unavailable; verify ONNX bundle setup and SDK import";
 const INFERENCE_TIMEOUT: &str = "decision ONNX inference timed out";
-
-pub fn onnx_available() -> Result<(), &'static str> {
-    if cfg!(feature = "onnx") {
-        Ok(())
-    } else {
-        Err(COMPILED_ONNX_UNSUPPORTED)
-    }
-}
 
 pub struct NativeOutput {
     pub body: Value,
@@ -44,36 +36,28 @@ pub trait NativeSession: Send {
     }
 }
 
-type NativeLoad = fn(&VerifiedBundle, usize) -> Result<Box<dyn NativeSession>, String>;
-
 pub type SessionLoader =
     Arc<dyn Fn(&VerifiedBundle, usize) -> Result<Box<dyn NativeSession>, String> + Send + Sync>;
 
-pub fn onnx_runtime_available() -> Result<(), &'static str> {
-    onnx_available()?;
+pub fn native_loader(check_runtime: bool) -> Result<SessionLoader, &'static str> {
     #[cfg(feature = "onnx")]
-    if !super::decision_onnx_native::runtime_available() {
-        return Err("local ONNX Runtime library unavailable");
+    {
+        use super::decision_onnx_native::{load, runtime_available};
+        if check_runtime && !runtime_available() {
+            return Err("local ONNX Runtime library unavailable");
+        }
+        Ok(Arc::new(load))
     }
-    Ok(())
-}
-
-pub fn native_loader() -> Result<SessionLoader, &'static str> {
-    // Keep just the native adapter conditional; the client and diagnostics are always built.
-    let adapters: &[NativeLoad] = &[
-        #[cfg(feature = "onnx")]
-        super::decision_onnx_native::load,
-    ];
-    adapters
-        .first()
-        .map(|&load| Arc::new(load) as SessionLoader)
-        .ok_or(COMPILED_ONNX_UNSUPPORTED)
+    #[cfg(not(feature = "onnx"))]
+    {
+        let _ = check_runtime;
+        Err(COMPILED_ONNX_UNSUPPORTED)
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct OnnxOptions {
     pub model_dir: Option<PathBuf>,
-    pub is_default_dir: bool,
     pub threads: usize,
     pub timeout: Duration,
     pub load_timeout: Duration,
@@ -83,7 +67,6 @@ impl Default for OnnxOptions {
     fn default() -> Self {
         Self {
             model_dir: None,
-            is_default_dir: true,
             threads: 4,
             timeout: Duration::from_millis(1500),
             load_timeout: Duration::from_secs(60),
@@ -164,12 +147,7 @@ impl Shared {
         let started = tokio::time::Instant::now();
         let worker = Arc::clone(&self);
         let work = tokio::task::spawn_blocking(move || {
-            let BundleStatus::Valid(bundle) = inspect_bundle(
-                worker.options.model_dir.as_deref(),
-                worker.options.is_default_dir,
-            ) else {
-                return None;
-            };
+            let bundle = verify_bundle(worker.options.model_dir.as_deref()?).ok()?;
             if worker.stopped.is_cancelled() {
                 return None;
             }
@@ -274,21 +252,18 @@ impl LayaOnnxDecisionClient {
                 && !cancellation.is_cancelled()
                 && tokio::time::Instant::now() < deadline
             {
-                let raw = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    session
-                        .0
-                        .as_mut()
-                        .expect("loaded session")
-                        .infer(&state, &questions)
-                }))
-                .ok()
-                .and_then(Result::ok);
-                let answers = raw.and_then(|raw| {
-                    Some((
-                        normalize_native_answers(&raw.body, &questions)?,
-                        raw.input_tokens,
-                    ))
-                });
+                let answers = session
+                    .0
+                    .as_mut()
+                    .expect("loaded session")
+                    .infer(&state, &questions)
+                    .ok()
+                    .and_then(|raw| {
+                        Some((
+                            normalize_native_answers(&raw.body, &questions)?,
+                            raw.input_tokens,
+                        ))
+                    });
                 if cancellation.is_cancelled()
                     || worker.stopped.is_cancelled()
                     || tokio::time::Instant::now() >= deadline
@@ -315,6 +290,10 @@ impl LayaOnnxDecisionClient {
         });
         let (answers, input_tokens) = match tokio::time::timeout_at(deadline, work).await {
             Ok(Ok(Some(result))) if tokio::time::Instant::now() < deadline => result,
+            Ok(Err(_)) => {
+                shared.unavailable();
+                return None;
+            }
             result if result.is_err() || tokio::time::Instant::now() >= deadline => {
                 shared.warn_timeout();
                 return None;

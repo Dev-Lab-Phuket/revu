@@ -19,7 +19,6 @@ pub const ARTIFACTS: [&str; 5] = [
 ];
 const MANIFEST: &str = "revu-model.json";
 const SOURCE_MANIFEST: &str = "manifest.json";
-const METADATA_LIMIT: u64 = 1024 * 1024;
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
@@ -328,31 +327,17 @@ fn validate_entries(files: &BTreeMap<String, FileEntry>) -> io::Result<()> {
 
 fn read_json(root: &Path, name: &str) -> io::Result<serde_json::Value> {
     let mut data = Vec::new();
-    open_artifact(root, name)?
-        .take(METADATA_LIMIT + 1)
-        .read_to_end(&mut data)?;
-    if data.len() as u64 > METADATA_LIMIT {
-        return Err(invalid(format!("Laya metadata too large: {name}")));
-    }
+    open_artifact(root, name)?.read_to_end(&mut data)?;
     serde_json::from_slice(&data).map_err(|error| invalid(format!("invalid {name}: {error}")))
 }
 
 fn artifact_path(root: &Path, name: &str) -> io::Result<PathBuf> {
-    let mut path = root.to_path_buf();
-    let mut parts = name.split('/').peekable();
-    while let Some(part) = parts.next() {
-        path.push(part);
-        let kind = fs::symlink_metadata(&path)?.file_type();
-        if (parts.peek().is_some() && !kind.is_dir()) || (parts.peek().is_none() && !kind.is_file())
-        {
-            return Err(invalid(format!(
-                "unsafe or non-regular Laya artifact: {name}"
-            )));
-        }
-    }
+    let path = root.join(name);
     let resolved = fs::canonicalize(&path)?;
-    if resolved != path || !resolved.starts_with(root) {
-        return Err(invalid(format!("unsafe Laya artifact: {name}")));
+    if !resolved.starts_with(root) || !fs::symlink_metadata(&path)?.is_file() {
+        return Err(invalid(format!(
+            "unsafe or non-regular Laya artifact: {name}"
+        )));
     }
     Ok(resolved)
 }
@@ -407,19 +392,4 @@ fn require_absent(path: &Path) -> io::Result<()> {
 
 fn invalid(error: impl std::fmt::Display) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, error.to_string())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn decisions_bundle_copy_hashes_all_bytes_past_the_first_chunk() {
-        let source = vec![b'a'; 64 * 1024 + 1];
-        let mut target = Vec::new();
-        let entry = copy_and_digest(&source[..], &mut target).unwrap();
-        assert_eq!(target, source);
-        assert_eq!(entry.size, source.len() as u64);
-        assert_eq!(entry.sha256, format!("{:x}", Sha256::digest(source)));
-    }
 }

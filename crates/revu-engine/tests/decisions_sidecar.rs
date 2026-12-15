@@ -14,7 +14,8 @@ use revu_engine::{
         decision_factory::DecisionClients,
     },
     stages::{
-        decision_coordinator::WorkflowDecisions,
+        decision_coordinator::DecisionCoordinator,
+        decision_state::read_decision_calibration,
         gate::{GateFile, GateSource, GateTreatment, run_gate},
     },
 };
@@ -281,15 +282,18 @@ async fn decisions_sidecar_factory_wires_configured_backend_into_gate() {
     std::fs::create_dir(ctx.repo.join("decisions")).unwrap();
     std::fs::write(ctx.repo.join("decisions/calibration.json"),
         r#"[{"model":"test-model","question":"gate","options":["full","light","skip"],"instructions_version":"2","temperature":1}]"#).unwrap();
-    let decisions = WorkflowDecisions::new(
-        &clients,
-        &config["decisions"],
-        &ctx.repo,
-        Some(ctx.root()),
-        &ctx.repo,
-        warn,
-    );
-    let coordinator = decisions.coordinator(&config["decisions"], None, "owner/repo", None);
+    let config = &config["decisions"];
+    let client = clients.create(config, Some(ctx.root()), &ctx.repo, warn.clone());
+    let calibration = read_decision_calibration(&ctx.repo);
+    let coordinator = DecisionCoordinator {
+        config,
+        client: client.as_deref(),
+        calibration: &calibration,
+        recorder: None,
+        repo: "owner/repo",
+        run_id: None,
+        warn: &warn,
+    };
     let file = GateFile {
         path: "src/lib.rs",
         classification: "source",

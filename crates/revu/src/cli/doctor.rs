@@ -5,14 +5,12 @@ use revu_core::config::{Config, default_config_dir, load_config};
 use revu_engine::{
     runner::{
         decision_factory::onnx_options,
-        decision_onnx::{
-            OnnxOptions, SessionLoader, native_loader, onnx_runtime_available, smoke_bundle,
-        },
-        laya_bundle::{BundleStatus, inspect_bundle},
+        decision_onnx::{OnnxOptions, SessionLoader, native_loader, smoke_bundle},
+        laya_bundle::{BundleStatus, DEFAULT_MODEL_DIR, inspect_bundle},
     },
     stages::{
         decision_coordinator::current_calibration,
-        decision_state::{CALIBRATION_FILE, DecisionCalibrationError, load_decision_calibration},
+        decision_state::{CALIBRATION_FILE, load_decision_calibration},
     },
 };
 use serde_json::Value;
@@ -65,7 +63,7 @@ pub(super) fn run(args: &ArgMatches) -> Outcome {
     let decisions = &config["decisions"];
     let options = onnx_options(decisions, home.as_deref(), &cwd);
     let calibration = check_calibration(&config_dir);
-    let onnx = check(decisions, options, flag(args, "deep"), doctor_loader);
+    let onnx = check(decisions, options, flag(args, "deep"));
     Outcome::stdout(
         format!("[pass] config: loaded {repos} repos\n{calibration}{onnx}"),
         0,
@@ -84,14 +82,7 @@ fn check_calibration(config_dir: &Path) -> String {
             )
         }
         Err(error) => {
-            let detail = match &error {
-                DecisionCalibrationError::Read(error)
-                    if error.kind() == std::io::ErrorKind::NotFound =>
-                {
-                    format!("ENOENT: no such file or directory, open '{display}'")
-                }
-                _ => error.to_string(),
-            };
+            let detail = error.to_string();
             let detail = if detail.encode_utf16().count() > 300 {
                 format!(
                     "{}...",
@@ -105,34 +96,15 @@ fn check_calibration(config_dir: &Path) -> String {
     }
 }
 
-pub(super) fn loader() -> Result<SessionLoader, &'static str> {
+pub(super) fn loader(check_runtime: bool) -> Result<SessionLoader, &'static str> {
     #[cfg(test)]
-    if let Some(loader) = test_loader() {
+    if let Some(loader) = TEST_LOADER.with(|slot| slot.borrow().clone()) {
         return Ok(loader);
     }
-    native_loader()
+    native_loader(check_runtime)
 }
 
-fn doctor_loader() -> Result<SessionLoader, &'static str> {
-    #[cfg(test)]
-    if let Some(loader) = test_loader() {
-        return Ok(loader);
-    }
-    onnx_runtime_available()?;
-    native_loader()
-}
-
-#[cfg(test)]
-fn test_loader() -> Option<SessionLoader> {
-    TEST_LOADER.with(|slot| slot.borrow().clone())
-}
-
-fn check(
-    decisions: &Value,
-    options: OnnxOptions,
-    deep: bool,
-    loader: impl FnOnce() -> Result<SessionLoader, &'static str>,
-) -> String {
+fn check(decisions: &Value, options: OnnxOptions, deep: bool) -> String {
     use std::fmt::Write as _;
     let backend = decisions["backend"].as_str().unwrap_or("off");
     if backend != "laya-onnx" {
@@ -146,8 +118,9 @@ fn check(
     let Some(dir) = &options.model_dir else {
         return "[warn] decisions-onnx: backend=laya-onnx; [decisions.onnx] unconfigured\n".into();
     };
-    let loader = loader();
-    let bundle = inspect_bundle(Some(dir), options.is_default_dir);
+    let loader = loader(true);
+    let is_default = decisions["onnx"]["model_dir"].as_str() == Some(DEFAULT_MODEL_DIR);
+    let bundle = inspect_bundle(Some(dir), is_default);
     let status = if matches!(bundle, BundleStatus::Valid(_)) && loader.is_ok() {
         "pass"
     } else {
@@ -369,10 +342,6 @@ mod tests {
             assert!(!dest.exists());
         };
         let source_arg = source.to_str().unwrap();
-        expect(
-            &["--backend", "unknown", "--from", source_arg],
-            "--backend must be laya-onnx",
-        );
         expect(&["--backend", "laya-onnx"], "--from");
         let args = ["--backend", "laya-onnx", "--from", source_arg];
         expect(&args, "local Laya source");

@@ -2,7 +2,7 @@ use std::collections::{HashMap, HashSet};
 
 use chrono::{DateTime, NaiveDate, SecondsFormat, Utc};
 use icu_collator::Collator;
-use revu_core::state::normalize_repo;
+use revu_core::{control::has_ascii_control, state::normalize_repo};
 use rusqlite::{OptionalExtension, Row, params};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -97,7 +97,7 @@ impl StateDb {
         )?;
         let mut selected = HashMap::new();
         for (index, row) in rows.into_iter().enumerate() {
-            if validate_json(&row.input.state_json, "decision state").is_err() {
+            if serde_json::from_str::<serde::de::IgnoredAny>(&row.input.state_json).is_err() {
                 continue;
             }
             let Some((label, label_source)) = self.resolve_decision_label(&row)? else {
@@ -716,10 +716,7 @@ fn invalid(message: impl Into<String>) -> DecisionError {
 }
 
 fn bounded<'a>(value: &'a str, name: &str, max: usize) -> Result<&'a str, DecisionError> {
-    if value.is_empty()
-        || value.encode_utf16().count() > max
-        || value.bytes().any(|b| b < 32 || b == 127)
-    {
+    if value.is_empty() || value.encode_utf16().count() > max || has_ascii_control(value) {
         Err(invalid(format!("invalid {name}: {value}")))
     } else {
         Ok(value)

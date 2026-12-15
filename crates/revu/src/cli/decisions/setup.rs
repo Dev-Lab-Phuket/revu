@@ -5,7 +5,7 @@ use revu_core::path::expand_path;
 use revu_engine::runner::{
     decision_factory::onnx_options,
     decision_onnx::{OnnxOptions, SessionLoader, smoke_bundle},
-    laya_bundle::{DEFAULT_MODEL_DIR, StagedBundle, stage_bundle},
+    laya_bundle::{DEFAULT_MODEL_DIR, stage_bundle},
 };
 
 use super::super::{Outcome, doctor, value};
@@ -14,7 +14,7 @@ pub(super) fn run(args: &ArgMatches) -> Outcome {
     if value(args, "backend") != Some("laya-onnx") {
         return Outcome::error("--backend must be laya-onnx");
     }
-    let loader = match doctor::loader() {
+    let loader = match doctor::loader(false) {
         Ok(loader) => loader,
         Err(error) => return Outcome::error(error),
     };
@@ -40,21 +40,11 @@ fn install(source: &Path, destination: &Path, loader: SessionLoader) -> Outcome 
         Ok(staging) => staging,
         Err(error) => return Outcome::error(format!("Laya bundle setup failed: {error}")),
     };
-    finish(staging, |staging| {
-        let options = OnnxOptions {
-            model_dir: Some(staging.bundle().dir().to_owned()),
-            is_default_dir: false,
-            ..OnnxOptions::default()
-        };
-        smoke_bundle(options, loader)
-    })
-}
-
-fn finish(
-    staging: StagedBundle,
-    smoke: impl FnOnce(&StagedBundle) -> Result<Option<f64>, String>,
-) -> Outcome {
-    let smoke = smoke(&staging).and_then(|result| {
+    let options = OnnxOptions {
+        model_dir: Some(staging.bundle().dir().to_owned()),
+        ..OnnxOptions::default()
+    };
+    let smoke = smoke_bundle(options, loader).and_then(|result| {
         result.ok_or_else(|| "Laya smoke test returned no valid answer".to_owned())
     });
     let latency = match smoke {

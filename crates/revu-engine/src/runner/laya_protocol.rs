@@ -70,7 +70,7 @@ pub fn from_laya_answer(question: &DecisionQuestion, raw: &Value) -> Option<Deci
     valid_answer(question, &answer).then_some(answer)
 }
 
-pub fn valid_answer(question: &DecisionQuestion, answer: &DecisionAnswer) -> bool {
+fn valid_answer(question: &DecisionQuestion, answer: &DecisionAnswer) -> bool {
     let probability = |p: &f64| (0.0..=1.0).contains(p);
     match (question, answer) {
         (DecisionQuestion::Noul { .. }, DecisionAnswer::Noul { p_true }) => probability(p_true),
