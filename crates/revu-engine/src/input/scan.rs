@@ -3,17 +3,15 @@
 use super::chunk::{
     ChunkLimits, ChunkMeta, ChunkWork, ReviewChunk, RuntimeChunkMeta, Treatment, sha256,
 };
-use super::git::check_cancelled;
-use super::git::local::{
-    Checkout, PrepareContext, PrepareError, PreparedInput, required, review_input,
-};
+use super::git::local::{PrepareContext, PrepareError, PreparedInput, required, review_input};
 use super::git::snapshot::RecordedSnapshotCapture;
+use super::git::{check_cancelled, tree_fields};
 use super::worktree::prepare_head_worktree;
-use crate::cli::local_repo::local_review_root;
+use crate::{cli::local_repo::local_review_root, diff::parse::safe_git_path};
 use revu_core::input::{DiffHunk, ReviewInput, ReviewMode};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
-use std::io::{self, Read};
+use std::io::Read;
 use std::path::Path;
 
 pub const SCAN_MAX_FILE_BYTES: usize = 1024 * 1024;
@@ -55,19 +53,6 @@ pub fn prepare_scan_input(
     context: PrepareContext<'_>,
     cwd: &Path,
 ) -> Result<ScanInput, PrepareError> {
-    prepare_scan_with_reader(context, cwd, |path, max| {
-        let mut bytes = Vec::new();
-        File::open(path)?.take(max as u64).read_to_end(&mut bytes)?;
-        Ok(bytes)
-    })
-}
-
-/// The read seam lets fixtures inject rare I/O errors on the owned checkout.
-pub fn prepare_scan_with_reader(
-    context: PrepareContext<'_>,
-    cwd: &Path,
-    mut read: impl FnMut(&Path, usize) -> io::Result<Vec<u8>>,
-) -> Result<ScanInput, PrepareError> {
     let repo = local_review_root(context.git, cwd, context.options)?;
     let worktree = prepare_head_worktree(
         context.git,
@@ -89,23 +74,20 @@ pub fn prepare_scan_with_reader(
         let mut exclusions = Vec::new();
         for entry in entries.split('\0').filter(|s| !s.is_empty()) {
             check_cancelled(context.options.cancelled)?;
-            let Some((header, path)) = entry.split_once('\t') else {
+            let Some((mode, kind @ ("blob" | "commit"), oid, path)) = tree_fields(entry) else {
                 continue;
             };
-            let fields: Vec<_> = header.split(' ').collect();
-            let [mode, kind @ ("blob" | "commit"), oid] = fields.as_slice() else {
-                continue;
-            };
-            if !super::git::is_git_object_id(oid) || path.is_empty() {
+            if mode.is_empty() || !mode.bytes().all(|byte| byte.is_ascii_digit()) || path.is_empty()
+            {
                 continue;
             }
-            let reason = if !safe_scan_path(path) {
+            let reason = if !safe_git_path(path) {
                 Some(ScanExclusionReason::Unsafe)
-            } else if *mode == "120000" {
+            } else if mode == "120000" {
                 Some(ScanExclusionReason::Symlink)
-            } else if *mode == "160000" || *kind == "commit" {
+            } else if mode == "160000" || kind == "commit" {
                 Some(ScanExclusionReason::Submodule)
-            } else if !matches!(*mode, "100644" | "100755") {
+            } else if !matches!(mode, "100644" | "100755") {
                 Some(ScanExclusionReason::Unsafe)
             } else {
                 None
@@ -120,7 +102,10 @@ pub fn prepare_scan_with_reader(
                     } else if meta.len() > SCAN_MAX_FILE_BYTES as u64 {
                         ScanExclusionReason::Oversize
                     } else {
-                        let raw = read(&source, SCAN_MAX_FILE_BYTES + 1)?;
+                        let mut raw = Vec::new();
+                        File::open(source)?
+                            .take(SCAN_MAX_FILE_BYTES as u64 + 1)
+                            .read_to_end(&mut raw)?;
                         if raw.len() > SCAN_MAX_FILE_BYTES {
                             ScanExclusionReason::Oversize
                         } else if raw.contains(&0) {
@@ -133,7 +118,7 @@ pub fn prepare_scan_with_reader(
                             } else {
                                 files.push(ScanFile {
                                     path: path.into(),
-                                    oid: (*oid).into(),
+                                    oid: oid.into(),
                                     bytes: raw.len(),
                                     text: text.into(),
                                 });
@@ -170,7 +155,7 @@ pub fn prepare_scan_with_reader(
                 head_blobs: None,
                 reviewed_tree,
                 snapshot: RecordedSnapshotCapture::unsupported(),
-                checkout: Checkout::Worktree(worktree),
+                checkout: worktree,
             },
             files,
             exclusions,
@@ -180,10 +165,6 @@ pub fn prepare_scan_with_reader(
             Err(error)
         }
     }
-}
-
-fn safe_scan_path(path: &str) -> bool {
-    !path.contains('\\') && !path.split('/').any(|part| matches!(part, "" | "." | ".."))
 }
 
 fn file_lines(text: &str) -> impl Iterator<Item = &str> {

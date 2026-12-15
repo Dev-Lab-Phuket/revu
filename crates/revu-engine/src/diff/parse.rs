@@ -176,15 +176,17 @@ pub fn changed_paths(changes: &[PreparedChange]) -> Vec<String> {
         .map(|path| path.replace('\\', "/"))
         .filter(|path| safe_source_path(path))
         .collect();
-    paths.sort_by(|a, b| a.encode_utf16().cmp(b.encode_utf16()));
+    crate::rules::config::js_sort(&mut paths);
     paths.dedup();
     paths
 }
 
 pub(crate) fn safe_source_path(path: &str) -> bool {
-    is_repo_relative_path(path)
-        && !path.contains(['\\', '\0'])
-        && !path.split('/').any(|part| part.is_empty() || part == ".")
+    safe_git_path(path) && is_repo_relative_path(path) && !path.contains('\0')
+}
+
+pub(crate) fn safe_git_path(path: &str) -> bool {
+    !path.contains('\\') && !path.split('/').any(|part| matches!(part, "" | "." | ".."))
 }
 
 fn normalized(path: &str) -> String {

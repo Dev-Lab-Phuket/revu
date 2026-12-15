@@ -11,6 +11,7 @@ use revu_core::{
     input::{DiffHunk, ReviewInput},
 };
 use serde::{Serialize, ser::SerializeMap};
+use sha1::Digest;
 
 use super::{
     chunk::sha256,
@@ -134,23 +135,17 @@ pub fn read_head_document(
     if text.contains('\0') {
         return Ok(None);
     }
-    let verification = git.text(
-        cwd,
-        &["hash-object", "-t", "blob", "--stdin"],
-        GitOptions {
-            stdin: Some(&bytes),
-            stdout_limit: Some(128),
-            ..options
-        },
-    );
-    let verified = match verification {
-        Ok(Some(actual)) => actual.trim_end() == oid,
-        Err(error) if error.is_cancelled() => return Err(error),
-        _ => false,
+    check_cancelled(options.cancelled)?;
+    let mut blob = format!("blob {}\0", bytes.len()).into_bytes();
+    blob.extend_from_slice(&bytes);
+    let actual = if oid.len() == 40 {
+        format!("{:x}", sha1::Sha1::digest(&blob))
+    } else {
+        sha256(&blob)
     };
     Ok(Some(HeadDocument {
         text: text.trim_start_matches('\u{feff}').to_owned(),
-        verified,
+        verified: actual == oid,
     }))
 }
 

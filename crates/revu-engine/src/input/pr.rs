@@ -7,12 +7,13 @@ use self::base_recovery::{FETCH_TIMEOUT, ensure_base_commit};
 use self::incremental::{Comparison, Scoped, full_added_lines, scope};
 use super::git::check_cancelled;
 use super::git::local::{
-    Checkout, PrepareContext, PrepareError, PreparedInput, comparison_changes, comparison_hunks,
+    PrepareContext, PrepareError, PreparedInput, comparison_changes, comparison_hunks,
     optional_blobs, required, review_input,
 };
 use super::git::snapshot::RecordedSnapshotCapture;
 use super::pr_provider::{PrRef, VcsProvider};
 use super::selection::{SelectionOptions, select_review_input};
+use super::worktree::{Worktree, WorktreeKind};
 use crate::cli::local_repo::local_review_root;
 use crate::diff::parse::changed_paths;
 pub use incremental::PrScope;
@@ -94,17 +95,7 @@ pub fn prepare_pr_input(
         .map_err(PrepareError::Provider)?;
     assert_repo(&origin, &info.repo)?;
     check_cancelled(context.options.cancelled)?;
-    let tmp = context.tmp.canonicalize()?;
-    let root = tempfile::Builder::new()
-        .prefix("revu-pr-")
-        .tempdir_in(&tmp)?
-        .keep();
-    let checkout = Checkout::Provider {
-        cwd: root.join(repo.file_name().unwrap_or_else(|| "repo".as_ref())),
-        root,
-        tmp,
-        repo: repo.clone(),
-    };
+    let checkout = Worktree::create(&repo, context.tmp, WorktreeKind::Pr, &info.head_sha)?;
     let result = (|| {
         let cwd = checkout.cwd();
         provider
@@ -230,7 +221,7 @@ pub fn prepare_pr_input(
             delta_unverifiable_files: chosen.unverifiable,
         }),
         Err(error) => {
-            checkout.cleanup_after_failure(context);
+            checkout.cleanup_after_failure(context.git, context.diagnostic);
             Err(error)
         }
     }

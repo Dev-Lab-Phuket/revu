@@ -1,7 +1,7 @@
 //! Bounded caller discovery from the pinned reviewed tree and optional context evidence.
 
 use super::local::PreparedInput;
-use super::{Git, GitError, GitOptions, bounded, check_cancelled, is_git_object_id};
+use super::{Git, GitError, GitOptions, bounded, check_cancelled, tree_fields};
 use crate::diff::parse::safe_source_path;
 use crate::input::chunk::{
     CallerContext, CallerSite, CallerStatus, ChunkWork, ReviewChunk, js_cmp, locale_cmp,
@@ -35,13 +35,7 @@ pub struct CallerEvidence {
     pub sites: Vec<CallerSite>,
 }
 
-pub trait CallerEvidenceProvider {
-    fn caller_evidence(
-        &self,
-        request: EvidenceRequest<'_>,
-    ) -> Result<CallerEvidence, Box<dyn std::error::Error + Send + Sync>>;
-}
-
+pub type CallerLookup<'a> = dyn Fn(EvidenceRequest<'_>) -> Result<CallerEvidence, GitError> + 'a;
 pub struct EvidenceRequest<'a> {
     pub input: &'a ReviewInput,
     pub files: &'a [String],
@@ -58,7 +52,7 @@ pub fn enrich_caller_context(
     prepared: &PreparedInput,
     chunks: &mut [ReviewChunk],
     options: GitOptions<'_>,
-    provider: Option<&dyn CallerEvidenceProvider>,
+    provider: Option<&CallerLookup<'_>>,
 ) -> Result<Vec<Option<CallerEvidence>>, GitError> {
     if let Some(provider) = provider {
         return provider_evidence(prepared, chunks, options, provider);
@@ -70,7 +64,7 @@ pub fn enrich_caller_context(
         return Ok(vec![None; chunks.len()]);
     }
     check_cancelled(options.cancelled)?;
-    let paths = match git.text(
+    let list = match git.text(
         prepared.cwd(),
         &["ls-tree", "-r", "-z", &prepared.reviewed_tree],
         GitOptions {
@@ -89,25 +83,7 @@ pub fn enrich_caller_context(
             ..options
         },
     ) {
-        Ok(Some(list)) => {
-            let mut paths: Vec<_> = list
-                .split('\0')
-                .filter_map(|row| {
-                    let (meta, path) = row.split_once('\t')?;
-                    if !safe_source_path(path) {
-                        return None;
-                    }
-                    let fields: Vec<_> = meta.split(' ').collect();
-                    let oid = match fields.as_slice() {
-                        ["100644" | "100755", "blob", oid] if is_git_object_id(oid) => Some(*oid),
-                        _ => None,
-                    };
-                    Some((path.to_owned(), oid.map(str::to_owned)))
-                })
-                .collect();
-            paths.sort_by(|a, b| js_cmp(&a.0, &b.0));
-            paths
-        }
+        Ok(Some(list)) => list,
         Err(error) if error.is_cancelled() => return Err(error),
         _ => {
             for chunk in chunks.iter_mut() {
@@ -121,6 +97,15 @@ pub fn enrich_caller_context(
             return Ok(vec![None; chunks.len()]);
         }
     };
+    let mut paths: Vec<_> = list
+        .split('\0')
+        .filter_map(|row| {
+            let (mode, kind, oid, path) = tree_fields(row)?;
+            let oid = (matches!(mode, "100644" | "100755") && kind == "blob").then_some(oid);
+            safe_source_path(path).then_some((path, oid))
+        })
+        .collect();
+    paths.sort_by(|a, b| js_cmp(a.0, b.0));
     let mut cached = BTreeMap::<&str, Option<String>>::new();
     for chunk in chunks.iter_mut() {
         let ChunkWork::FileLevel {
@@ -134,19 +119,19 @@ pub fn enrich_caller_context(
         };
         let mut partial = false;
         let mut all = Vec::new();
-        'files: for (path, oid) in &paths {
+        'files: for &(path, oid) in &paths {
             if path == file {
                 continue;
             }
             check_cancelled(options.cancelled)?;
-            if !cached.contains_key(path.as_str()) {
+            if !cached.contains_key(path) {
                 let source = match oid {
                     Some(oid) => read_source(git, prepared, oid, options)?,
                     None => None,
                 };
                 cached.insert(path, source);
             }
-            let Some(source) = &cached[path.as_str()] else {
+            let Some(source) = &cached[path] else {
                 partial = true;
                 continue;
             };
@@ -167,7 +152,7 @@ pub fn enrich_caller_context(
                     found += 1;
                     all.push(CallerSite {
                         export_name: item.name.clone(),
-                        file: path.clone(),
+                        file: path.into(),
                         line: offset as u64 + 1,
                         text: bounded(&format!("candidate: {line}")),
                     });
@@ -257,14 +242,14 @@ fn provider_evidence(
     prepared: &PreparedInput,
     chunks: &mut [ReviewChunk],
     options: GitOptions<'_>,
-    provider: &dyn CallerEvidenceProvider,
+    provider: &CallerLookup<'_>,
 ) -> Result<Vec<Option<CallerEvidence>>, GitError> {
     let mut evidence = Vec::with_capacity(chunks.len());
     for index in 0..chunks.len() {
         check_cancelled(options.cancelled)?;
         let (symbols, symbols_complete) = declaration_symbols(chunks, &chunks[index]);
         let chunk = &mut chunks[index];
-        let result = provider.caller_evidence(EvidenceRequest {
+        let result = provider(EvidenceRequest {
             input: &prepared.input,
             files: &chunk.chunk.wire.files,
             symbols: &symbols,
@@ -300,18 +285,11 @@ fn provider_evidence(
                 }
                 result
             }
-            Err(error) => {
-                if error
-                    .downcast_ref::<GitError>()
-                    .is_some_and(GitError::is_cancelled)
-                {
-                    return Err(GitError::Cancelled);
-                }
-                CallerEvidence {
-                    status: CallerStatus::Unavailable,
-                    sites: vec![],
-                }
-            }
+            Err(GitError::Cancelled) => return Err(GitError::Cancelled),
+            Err(_) => CallerEvidence {
+                status: CallerStatus::Unavailable,
+                sites: vec![],
+            },
         };
         evidence.push(Some(result));
     }

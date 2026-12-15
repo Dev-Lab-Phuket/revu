@@ -1,7 +1,7 @@
 //! Compare prior evidence while retaining unverifiable paths in scope.
 
 use super::PreparePrOptions;
-use crate::diff::parse::{changed_paths, parse_unified_diff};
+use crate::diff::parse::{changed_paths, parse_unified_diff, safe_git_path};
 use crate::input::git::local::{
     PrepareContext, PrepareError, comparison_changes, comparison_hunks, required,
 };
@@ -140,7 +140,7 @@ pub(super) fn scope(
     }
     let Some(reviewed) = options.reviewed_blobs.filter(|map| {
         map.iter()
-            .all(|(path, oid)| valid_path(path) && is_git_object_id(oid))
+            .all(|(path, oid)| safe_git_path(path) && is_git_object_id(oid))
     }) else {
         return Ok(Scoped::full(
             full_hunks,
@@ -159,7 +159,7 @@ pub(super) fn scope(
         .filter(|path| reviewed.get(*path) != blobs.get(*path))
         .cloned()
         .collect();
-    files.sort_by(|a, b| a.encode_utf16().cmp(b.encode_utf16()));
+    crate::rules::config::js_sort(&mut files);
     files.dedup();
     let hunks = full_hunks
         .iter()
@@ -216,10 +216,6 @@ fn compare_blobs(
         context.options,
     )?)?;
     Ok(parse_unified_diff(&diff)?)
-}
-
-fn valid_path(path: &str) -> bool {
-    !path.contains('\\') && !path.split('/').any(|part| matches!(part, "" | "." | ".."))
 }
 
 pub(super) fn full_added_lines(hunks: &[DiffHunk]) -> BTreeMap<String, Vec<u64>> {

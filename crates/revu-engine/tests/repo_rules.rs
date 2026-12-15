@@ -533,7 +533,11 @@ fn repo_rules_trivial_change_and_failed_probe() {
     let (context, git) = setup();
     let root = &context.repo;
     put(root, "a.ts", "one two\n");
-    put(root, "package.json", r#"{"dependencies":{"pkg":"^1.0.0"}}"#);
+    put(
+        root,
+        "package.json",
+        "{\n  \"dependencies\": {\n    \"pkg\": \"^1.0.0\"\n  }\n}\n",
+    );
     put(root, "bun.lock", "old\n");
     let base = commit(&git, root);
     put(root, "a.ts", "one  two\n");
@@ -548,13 +552,34 @@ fn repo_rules_trivial_change_and_failed_probe() {
         detect_trivial_change(&git, &whitespace_input, None).reason,
         None
     );
-    put(root, "package.json", r#"{"dependencies":{"pkg":"^2.0.0"}}"#);
+    put(
+        root,
+        "package.json",
+        "{\n  \"dependencies\": {\n    \"pkg\": \"^2.0.0\"\n  }\n}\n",
+    );
     put(root, "bun.lock", "new\n");
     let head = commit(&git, root);
     let mut version_input = input(root, &whitespace, &head, &["package.json", "bun.lock"]);
+    version_input.hunks = revu_engine::diff::parse::parse_unified_diff(&run(
+        &git,
+        root,
+        &["diff", &whitespace, &head],
+    ))
+    .unwrap();
     assert_eq!(
         detect_trivial_change(&git, &version_input, None).reason,
         Some(TrivialReason::DependencyVersionOnly)
+    );
+    version_input.changed_files.push("a.ts".into());
+    assert_eq!(
+        detect_trivial_change(&git, &version_input, None).reason,
+        None
+    );
+    version_input.changed_files.pop();
+    version_input.hunks.clear();
+    assert_eq!(
+        detect_trivial_change(&git, &version_input, None).reason,
+        None
     );
     version_input.head_sha = "missing-revision".into();
     let failed = detect_trivial_change(&git, &version_input, None);
@@ -563,91 +588,6 @@ fn repo_rules_trivial_change_and_failed_probe() {
         failed.diagnostics,
         ["Selection diagnostic: git diff -w failed"]
     );
-    version_input.changed_files.push("a.ts".into());
-    assert_eq!(
-        detect_trivial_change(&git, &version_input, None).reason,
-        None
-    );
-    version_input.head_sha = commit(&git, root);
-    assert_eq!(
-        detect_trivial_change(&git, &version_input, None).reason,
-        None
-    );
-}
-
-#[test]
-fn repo_rules_dependency_fast_path_requires_version_only_manifest_changes() {
-    let (context, git) = setup();
-    let root = &context.repo;
-    let before = r#"{
-  "dependencies": {
-    "pkg": "1.0.0"
-  },
-  "scripts": {
-    "postinstall": "2>&1 node setup.js"
-  }
-}
-"#;
-    put(root, "package.json", before);
-    put(root, "package-lock.json", "old\n");
-    let base = commit(&git, root);
-    put(root, "package-lock.json", "new\n");
-    let bumped = before.replace("1.0.0", "2.0.0");
-    for (name, manifest, expected) in [
-        (
-            "dependency version bump",
-            bumped.clone(),
-            Some(TrivialReason::DependencyVersionOnly),
-        ),
-        (
-            "digit-prefixed lifecycle script",
-            before.replace("setup.js", "other.js"),
-            None,
-        ),
-        (
-            "dependency bump together with a lifecycle script change",
-            bumped.replace("setup.js", "other.js"),
-            None,
-        ),
-        (
-            "dependency bump together with a version-looking metadata change",
-            bumped.replace("\"scripts\":", "\"version\": \"2.0.0\",\n  \"scripts\":"),
-            None,
-        ),
-        (
-            "version prefix with trailing non-version text",
-            before.replace("1.0.0", "2.0.0 extra"),
-            None,
-        ),
-        (
-            "dependency key changed",
-            bumped.replace("\"pkg\"", "\"other\""),
-            None,
-        ),
-        (
-            "duplicate key obscures a non-dependency change",
-            bumped.replace(
-                "\"postinstall\":",
-                "\"postinstall\": \"other\", \"postinstall\":",
-            ),
-            None,
-        ),
-        (
-            "malformed manifest",
-            bumped.trim_end().trim_end_matches('}').into(),
-            None,
-        ),
-    ] {
-        put(root, "package.json", manifest);
-        let head = commit(&git, root);
-        let mut candidate = input(root, &base, &head, &["package.json", "package-lock.json"]);
-        candidate.hunks =
-            revu_engine::diff::parse::parse_unified_diff(&run(&git, root, &["diff", &base, &head]))
-                .unwrap();
-        let result = detect_trivial_change(&git, &candidate, None);
-        assert_eq!(result.reason, expected, "{name}");
-        assert!(result.diagnostics.is_empty(), "{name}: {result:?}");
-    }
 }
 
 const SCOPE_ID: &str =

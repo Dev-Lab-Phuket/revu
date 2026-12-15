@@ -1,6 +1,6 @@
 //! Read reviewed bytes from a pinned Git object or a captured snapshot.
 
-use super::git::{Git, GitError, GitOptions, check_cancelled, is_git_object_id};
+use super::git::{Git, GitError, GitOptions, check_cancelled, is_git_object_id, tree_fields};
 use crate::diff::parse::{hunk_geometry, safe_source_path};
 use revu_core::control::has_ascii_control;
 use revu_core::input::DiffHunk;
@@ -140,7 +140,7 @@ pub fn list_git_tree_blobs(
     let mut seen = BTreeSet::new();
     let mut budget = TREE_LIST_BYTES;
     let mut sorted: Vec<_> = paths.iter().collect();
-    sorted.sort_by(|a, b| a.encode_utf16().cmp(b.encode_utf16()));
+    sorted.sort_by(|a, b| super::chunk::js_cmp(a, b));
     for chunk in sorted.chunks(TREE_PATHS_PER_CHUNK) {
         let mut args = vec!["ls-tree".to_owned(), "-z".into(), tree.into(), "--".into()];
         args.extend(chunk.iter().map(|path| format!(":(literal){path}")));
@@ -319,7 +319,7 @@ fn unavailable<T>(result: Result<Option<T>, GitError>) -> Result<Option<T>, GitE
     }
 }
 
-fn safe_tree_path(path: &str) -> bool {
+pub(super) fn safe_tree_path(path: &str) -> bool {
     safe_source_path(path) && !has_ascii_control(path)
 }
 
@@ -329,15 +329,11 @@ fn regular_mode(mode: &str) -> bool {
 }
 
 fn tree_entry(record: &str) -> Option<(&str, &str, &str, &str)> {
-    let (metadata, path) = record.split_once('\t')?;
-    let mut parts = metadata.split(' ');
-    let (mode, kind, oid) = (parts.next()?, parts.next()?, parts.next()?);
-    (parts.next().is_none()
-        && !mode.is_empty()
+    let (mode, kind, oid, path) = tree_fields(record)?;
+    (!mode.is_empty()
         && mode.bytes().all(|b| b.is_ascii_digit())
         && !kind.is_empty()
         && kind.bytes().all(|b| b.is_ascii_lowercase())
-        && is_git_object_id(oid)
         && safe_tree_path(path))
     .then_some((mode, kind, oid, path))
 }

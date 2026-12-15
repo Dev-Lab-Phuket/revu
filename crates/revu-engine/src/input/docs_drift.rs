@@ -5,11 +5,11 @@ use std::{
     time::Duration,
 };
 
+use crate::diff::parse::safe_source_path;
 use regex::Regex;
 use revu_core::{
     control::js_whitespace,
     input::repo_contracts::{BaseTreeReadOutcome, PreparedChange},
-    path::is_repo_relative_path,
 };
 use serde::Serialize;
 use thiserror::Error;
@@ -117,11 +117,7 @@ pub enum DocumentationError {
 }
 
 fn normalize_docs_path(path: &str) -> Option<&str> {
-    (is_repo_relative_path(path)
-        && !path.contains(['\\', '\0'])
-        && !path.starts_with('\u{feff}')
-        && !path.split('/').any(|part| matches!(part, "" | "." | "..")))
-    .then_some(path)
+    (safe_source_path(path) && !path.starts_with('\u{feff}')).then_some(path)
 }
 
 pub fn prepared_document_paths(changes: &[PreparedChange]) -> BTreeSet<&str> {

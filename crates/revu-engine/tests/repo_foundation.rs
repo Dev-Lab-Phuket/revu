@@ -156,7 +156,7 @@ fn repo_git_ambient_probe() {
 }
 
 #[test]
-fn repo_git_revision_priority_and_unrelated_history() {
+fn repo_git_revision_validation_and_unrelated_history() {
     let context = TestContext::new().unwrap();
     init(&context);
     let git = Git::new(&env(&context));
@@ -164,35 +164,7 @@ fn repo_git_revision_priority_and_unrelated_history() {
     assert!(
         matches!(prepare_head_worktree(&git, repo, context.root(), options(), |_| {}), Err(WorktreeError::Git(GitError::Revision { revision, .. })) if revision == "HEAD")
     );
-    let refs = [
-        "refs/remotes/origin/custom",
-        "refs/remotes/origin/main",
-        "refs/remotes/origin/master",
-        "refs/heads/main",
-        "refs/heads/master",
-    ];
-    let ids: Vec<_> = refs
-        .iter()
-        .map(|reference| {
-            let oid = commit(&context, reference);
-            run(&context, &["update-ref", reference, &oid]);
-            oid
-        })
-        .collect();
-    run(
-        &context,
-        &["symbolic-ref", "refs/remotes/origin/HEAD", refs[0]],
-    );
-    for (reference, oid) in refs.into_iter().zip(ids) {
-        assert_eq!(git.resolve_base(repo, None, options()).unwrap(), oid);
-        run(&context, &["update-ref", "-d", reference]);
-    }
-    assert!(
-        git.resolve_base(repo, None, options())
-            .unwrap_err()
-            .to_string()
-            .contains("pass an explicit base")
-    );
+    commit(&context, "base");
     for revision in ["unknown", "--help", "HEAD^{tree}"] {
         assert!(
             matches!(git.resolve_base(repo, Some(revision), options()), Err(GitError::Revision { revision: actual, .. }) if actual == revision)

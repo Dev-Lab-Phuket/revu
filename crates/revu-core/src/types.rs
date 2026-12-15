@@ -415,11 +415,17 @@ pub struct EffectiveProfile {
     pub max_turns: Option<BTreeMap<Reviewer, u64>>,
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct LineRange {
     pub start: u64,
     pub end: u64,
+}
+
+impl LineRange {
+    pub fn contains(&self, line: u64) -> bool {
+        self.start <= line && line <= self.end
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -686,36 +692,9 @@ pub struct RecordedInputEntry {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct RecordedInputSnapshot {
     pub version: SnapshotVersion,
-    #[serde(with = "snapshot_patch")]
-    pub patch: Vec<u8>,
+    pub patch: String,
     pub entries: Vec<RecordedInputEntry>,
     pub digest: String,
-}
-
-#[doc(hidden)]
-pub mod snapshot_patch {
-    use base64::{Engine, engine::general_purpose::STANDARD};
-    use serde::{Deserialize, Deserializer, Serializer};
-
-    // A Git diff starts with a diff header, so this non-diff prefix cannot
-    // collide with a legacy UTF-8 patch. Keep the v1 JSON shape unchanged.
-    const BINARY_PREFIX: &str = "base64:";
-
-    pub fn serialize<S: Serializer>(patch: &[u8], out: S) -> Result<S::Ok, S::Error> {
-        match std::str::from_utf8(patch) {
-            Ok(text) if !text.starts_with(BINARY_PREFIX) => out.serialize_str(text),
-            _ => out.serialize_str(&format!("{BINARY_PREFIX}{}", STANDARD.encode(patch))),
-        }
-    }
-
-    pub(crate) fn deserialize<'de, D: Deserializer<'de>>(input: D) -> Result<Vec<u8>, D::Error> {
-        let text = String::deserialize(input)?;
-        if let Some(encoded) = text.strip_prefix(BINARY_PREFIX) {
-            STANDARD.decode(encoded).map_err(serde::de::Error::custom)
-        } else {
-            Ok(text.into_bytes())
-        }
-    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

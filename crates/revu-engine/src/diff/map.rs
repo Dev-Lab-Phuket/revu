@@ -1,21 +1,13 @@
 //! Old-to-new line relocation and side-specific unified-diff coordinates.
 
 use super::parse::{hunk_geometry, parse_name_status, parse_unified_diff, safe_source_path};
-use crate::input::git::{Git, GitOptions, is_git_object_id};
+use crate::input::git::{Git, git_options, is_git_object_id};
 use crate::input::reviewed_source::REVIEWED_SOURCE_BYTES;
 use revu_core::input::repo_contracts::{ChangeStatus, PreparedChange};
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 
 const DIFF_BYTES: usize = 8 * 1024 * 1024;
-
-fn git_options(stdout_limit: usize) -> GitOptions<'static> {
-    GitOptions {
-        stdout_limit: Some(stdout_limit),
-        timeout: Some(std::time::Duration::from_secs(10)),
-        ..GitOptions::default()
-    }
-}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]

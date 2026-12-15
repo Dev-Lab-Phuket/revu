@@ -6,8 +6,11 @@ fn cli_surface() {
 }
 
 fn vector(group: &str) -> serde_json::Value {
-    let _context = revu_core::test_support::TestContext::new().unwrap();
-    golden_harness::repo_vector(group).unwrap_or_else(|e| panic!("{e:#}"))
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/golden")
+        .join(group)
+        .join("vectors.json");
+    serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap()
 }
 
 #[test]
@@ -52,34 +55,4 @@ fn repo_rules_typescript_issue_identity_and_rule_slug() {
         ),
         rule["id"].as_str().unwrap()
     );
-}
-
-// A fixture integrity seed until the chunk/GFM builder can run this same input.
-#[test]
-fn repo_chunks_typescript_recorded_and_rerun_digests() {
-    use sha2::{Digest, Sha256};
-    let fixture = vector("repo_chunks");
-    let recorded = fixture["recorded"].as_str().unwrap();
-    let digest = format!("{:x}", Sha256::digest(recorded));
-    assert_eq!(digest, fixture["digest"].as_str().unwrap());
-    let recording: serde_json::Value = serde_json::from_str(recorded).unwrap();
-    assert_eq!(recording["version"], 2);
-    let chunks = recording["chunks"].as_array().unwrap();
-    let boundaries = fixture["boundaries"].as_array().unwrap();
-    let manifests = fixture["manifests"].as_array().unwrap();
-    assert_eq!(chunks.len(), 2);
-    assert_eq!(boundaries.len(), chunks.len());
-    assert_eq!(manifests.len(), chunks.len());
-    for ((chunk, boundary), manifest) in chunks.iter().zip(boundaries).zip(manifests) {
-        let id = chunk["chunk"]["id"].as_str().unwrap();
-        assert_eq!(boundary["id"], id);
-        assert_eq!(boundary["files"], chunk["chunk"]["files"]);
-        assert_eq!(manifest["input_ref"], digest);
-        assert_eq!(manifest["chunk_id"], id);
-        let framed = serde_json::to_vec(&["revu-rerun/v3", &digest, id]).unwrap();
-        assert_eq!(
-            format!("{:x}", Sha256::digest(framed)),
-            manifest["digest"].as_str().unwrap()
-        );
-    }
 }

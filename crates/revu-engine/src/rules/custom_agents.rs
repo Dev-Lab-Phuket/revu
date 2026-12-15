@@ -1,10 +1,10 @@
 //! Reviewed-checkout agent instructions, scoped path matching and stable hashes.
 
 use super::config::{PathGlob, js_sort};
+use crate::input::chunk::sha256;
 use revu_core::control::js_whitespace;
 use revu_core::path::is_repo_relative_path;
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 use std::fs::{self, OpenOptions};
 use std::io::{self, Read};
 use std::os::unix::fs::OpenOptionsExt;
@@ -224,8 +224,7 @@ fn normalize_globs(patterns: &[String]) -> Vec<String> {
 }
 
 fn digest(strings: &[&str]) -> String {
-    let frame = serde_json::to_vec(strings).expect("strings are JSON representable");
-    format!("{:x}", Sha256::digest(frame))
+    sha256(serde_json::to_vec(strings).expect("strings are JSON representable"))
 }
 
 pub fn matching_paths(agent: &ResolvedCustomAgent, paths: &[String]) -> Vec<String> {

@@ -6,12 +6,12 @@ use revu_engine::input::chunk::{
     RuntimeChunkMeta,
 };
 use revu_engine::input::git::callers::{
-    CallerEvidence, CallerEvidenceProvider, EvidenceLimits, EvidenceRequest, enrich_caller_context,
+    CallerEvidence, EvidenceLimits, EvidenceRequest, enrich_caller_context,
 };
 use revu_engine::input::git::local::{
     PrepareContext, PreparedInput, prepare_commit_input, prepare_staged_input,
 };
-use revu_engine::input::git::{Git, GitOptions};
+use revu_engine::input::git::{Git, GitError, GitOptions};
 use revu_engine::input::reviewed_source::REVIEWED_SOURCE_BYTES;
 use std::fs;
 use std::io;
@@ -190,43 +190,37 @@ fn repo_git_callers_bounds_and_no_callers_are_distinct() {
     input.cleanup(&f.git).unwrap();
 }
 
-struct Provider(bool);
-impl CallerEvidenceProvider for Provider {
-    fn caller_evidence(
-        &self,
-        request: EvidenceRequest<'_>,
-    ) -> Result<CallerEvidence, Box<dyn std::error::Error + Send + Sync>> {
-        assert_eq!(request.files, ["exports.ts"]);
-        assert!(request.symbols.is_empty() && request.symbols_complete);
-        assert_eq!(
-            request.limits,
-            EvidenceLimits {
-                max_symbols: 12,
-                max_sites_per_symbol: 3,
-                max_bytes: 24 * 1024
-            }
-        );
-        if !self.0 {
-            return Err(io::Error::other("offline").into());
+fn provider(available: bool, request: EvidenceRequest<'_>) -> Result<CallerEvidence, GitError> {
+    assert_eq!(request.files, ["exports.ts"]);
+    assert!(request.symbols.is_empty() && request.symbols_complete);
+    assert_eq!(
+        request.limits,
+        EvidenceLimits {
+            max_symbols: 12,
+            max_sites_per_symbol: 3,
+            max_bytes: 24 * 1024
         }
-        Ok(CallerEvidence {
-            status: CallerStatus::Partial,
-            sites: vec![
-                CallerSite {
-                    export_name: "other".into(),
-                    file: "other.ts".into(),
-                    line: 2,
-                    text: "skip".into(),
-                },
-                CallerSite {
-                    export_name: "hello".into(),
-                    file: "site.ts".into(),
-                    line: 9,
-                    text: "provider excerpt".into(),
-                },
-            ],
-        })
+    );
+    if !available {
+        return Err(io::Error::other("offline").into());
     }
+    Ok(CallerEvidence {
+        status: CallerStatus::Partial,
+        sites: vec![
+            CallerSite {
+                export_name: "other".into(),
+                file: "other.ts".into(),
+                line: 2,
+                text: "skip".into(),
+            },
+            CallerSite {
+                export_name: "hello".into(),
+                file: "site.ts".into(),
+                line: 9,
+                text: "provider excerpt".into(),
+            },
+        ],
+    })
 }
 
 #[test]
@@ -241,7 +235,7 @@ fn repo_git_callers_optional_provider_preserves_selection_and_failure() {
         &input,
         &mut chunk,
         GitOptions::default(),
-        Some(&Provider(true)),
+        Some(&|request| provider(true, request)),
     )
     .unwrap();
     assert_eq!(evidence[0].as_ref().unwrap().sites.len(), 2);
@@ -256,7 +250,7 @@ fn repo_git_callers_optional_provider_preserves_selection_and_failure() {
         &input,
         &mut chunk,
         GitOptions::default(),
-        Some(&Provider(false)),
+        Some(&|request| provider(false, request)),
     )
     .unwrap();
     assert_eq!(

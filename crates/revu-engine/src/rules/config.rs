@@ -4,7 +4,7 @@ pub use revu_core::rules::config::{
     REPO_CONFIG_FILES, RepoConfig, RepoConfigSource, resolve_repo_config,
 };
 
-use crate::input::git::{Git, GitError, GitOptions};
+use crate::input::git::{Git, GitError, git_options};
 use globset::{GlobBuilder, GlobMatcher};
 use revu_core::control::js_whitespace;
 use serde_json::Value;
@@ -13,7 +13,6 @@ use std::fs::OpenOptions;
 use std::io::{self, Read};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
-use std::time::Duration;
 
 pub(crate) const CONFIG_BYTES: usize = 1024 * 1024;
 
@@ -89,14 +88,6 @@ pub(crate) fn read_base_file(
     .ok_or_else(|| GitError::Io(io::Error::other("configuration exceeds the read limit")))
 }
 
-pub(crate) fn git_options(stdout_limit: usize) -> GitOptions<'static> {
-    GitOptions {
-        stdout_limit: Some(stdout_limit),
-        timeout: Some(Duration::from_secs(10)),
-        ..GitOptions::default()
-    }
-}
-
 pub(crate) fn missing_base_file(error: &GitError) -> bool {
     matches!(error, GitError::Exit { stderr, .. } if stderr.contains("exists on disk, but not in") || stderr.contains("does not exist"))
 }
@@ -113,7 +104,7 @@ pub(crate) fn parse_yaml(text: &str) -> Result<Value, serde_yaml_ng::Error> {
 }
 
 pub(crate) fn js_sort(paths: &mut [String]) {
-    paths.sort_by(|a, b| a.encode_utf16().cmp(b.encode_utf16()));
+    paths.sort_by(|a, b| crate::input::chunk::js_cmp(a, b));
 }
 
 pub(crate) fn utf16_prefix(text: &str, limit: usize) -> String {

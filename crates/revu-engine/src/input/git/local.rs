@@ -3,20 +3,16 @@
 use super::{Git, GitError, GitOptions, check_cancelled, is_git_object_id};
 use crate::cli::local_repo::local_review_root;
 use crate::diff::parse::{DiffParseError, changed_paths, parse_unified_diff};
-use crate::input::reviewed_source::{BaseTreeReader, list_git_tree_blobs};
-use crate::input::worktree::{
-    Worktree, WorktreeError, WorktreeKind, add_worktree, cleanup_worktree,
-};
+use crate::input::reviewed_source::{BaseTreeReader, list_git_tree_blobs, safe_tree_path};
+use crate::input::worktree::{Worktree, WorktreeError, WorktreeKind, add_worktree};
 use revu_core::input::repo_contracts::PreparedChange;
 use revu_core::input::{DiffHunk, ReviewInput, ReviewMode};
 use std::collections::BTreeMap;
 use std::io;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use thiserror::Error;
 
-use super::snapshot::{
-    RecordedSnapshotCapture, SnapshotUnavailable, capture_index_snapshot, safe_snapshot_path,
-};
+use super::snapshot::{RecordedSnapshotCapture, SnapshotUnavailable, capture_index_snapshot};
 
 #[derive(Debug, Error)]
 pub enum PrepareError {
@@ -55,47 +51,7 @@ pub struct PreparedInput {
     /// Pinned post-image tree for callers, including the isolated index in staged mode.
     pub reviewed_tree: String,
     pub snapshot: RecordedSnapshotCapture,
-    pub(crate) checkout: Checkout,
-}
-
-#[derive(Debug)]
-pub(crate) enum Checkout {
-    Worktree(Worktree),
-    Provider {
-        root: PathBuf,
-        cwd: PathBuf,
-        repo: PathBuf,
-        tmp: PathBuf,
-    },
-}
-
-impl Checkout {
-    pub(crate) fn cwd(&self) -> &Path {
-        match self {
-            Self::Worktree(tree) => tree.cwd(),
-            Self::Provider { cwd, .. } => cwd,
-        }
-    }
-
-    fn cleanup(self, git: &Git) -> Result<(), WorktreeError> {
-        match self {
-            Self::Worktree(tree) => tree.cleanup(git),
-            Self::Provider {
-                root,
-                cwd,
-                repo,
-                tmp,
-            } => cleanup_worktree(git, &repo, &cwd, &root, &tmp),
-        }
-    }
-
-    pub(crate) fn cleanup_after_failure(self, context: PrepareContext<'_>) {
-        if let Err(error) = self.cleanup(context.git) {
-            (context.diagnostic)(&super::bounded(&format!(
-                "worktree cleanup failed: {error}"
-            )));
-        }
-    }
+    pub(crate) checkout: Worktree,
 }
 
 impl PreparedInput {
@@ -268,7 +224,7 @@ fn prepare_patch(
                 .chain(change.old_path.iter().filter(|_| {
                     change.status != revu_core::input::repo_contracts::ChangeStatus::Copied
                 }))
-                .any(|path| !safe_snapshot_path(path))
+                .any(|path| !safe_tree_path(path))
         });
         let snapshot = if has_unsafe_path {
             RecordedSnapshotCapture::Unavailable(SnapshotUnavailable::Unsafe)
@@ -294,7 +250,7 @@ fn in_worktree(
     head: &str,
     build: impl FnOnce(&Path) -> Result<PreparedParts, PrepareError>,
 ) -> Result<PreparedInput, PrepareError> {
-    let checkout = Checkout::Worktree(add_worktree(
+    let checkout = add_worktree(
         context.git,
         repo,
         context.tmp,
@@ -302,7 +258,7 @@ fn in_worktree(
         head,
         context.options,
         context.diagnostic,
-    )?);
+    )?;
     match build(checkout.cwd()).and_then(|parts| {
         check_cancelled(context.options.cancelled)?;
         Ok(parts)
@@ -316,7 +272,7 @@ fn in_worktree(
             checkout,
         }),
         Err(error) => {
-            checkout.cleanup_after_failure(context);
+            checkout.cleanup_after_failure(context.git, context.diagnostic);
             Err(error)
         }
     }

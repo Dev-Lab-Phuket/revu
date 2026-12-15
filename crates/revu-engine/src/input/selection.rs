@@ -1,21 +1,17 @@
 //! File selection against the pinned base, and conservative trivial-change probes.
 
-use super::git::{Git, GitError};
-use super::reviewed_source::{BaseTreeReader, REVIEWED_SOURCE_BYTES};
+use super::git::{Git, GitError, git_options};
 use crate::rules::config::{
-    ConfigCache, PathGlob, collapse_diagnostic, git_options, js_sort, missing_base_file,
-    parse_yaml, read_base_file, shadowed,
+    ConfigCache, PathGlob, collapse_diagnostic, js_sort, missing_base_file, parse_yaml,
+    read_base_file, shadowed,
 };
 use regex::Regex;
-use revu_core::input::repo_contracts::BaseTreeReadOutcome;
+use revu_core::control::js_whitespace;
 use revu_core::input::{ReviewInput, ReviewMode};
-use serde::de::{self, MapAccess, SeqAccess, Visitor};
-use serde::{Deserialize, Deserializer, Serialize};
-use serde_json::Value;
-use std::collections::{BTreeMap, BTreeSet};
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::LazyLock;
-use std::time::Duration;
 
 const LOCKFILES: &[&str] = &[
     "bun.lock",
@@ -434,174 +430,53 @@ pub fn detect_trivial_change(
             result.reason = Some(TrivialReason::WhitespaceOnly);
             return result;
         }
-        Err(GitError::Exit { code: 1, .. }) => {
-            if source.mode == TrivialMode::RevisionPair
-                && dependency_version_only(git, input, args[3], args[4])
-            {
-                result.reason = Some(TrivialReason::DependencyVersionOnly);
-            }
-        }
+        Err(GitError::Exit { code: 1, .. }) => {}
         _ => result
             .diagnostics
             .push("Selection diagnostic: git diff -w failed".into()),
     }
+    if dependency_version_only(input) {
+        result.reason = Some(TrivialReason::DependencyVersionOnly);
+    }
     result
 }
 
-// Prefer ordinary review for ranges or specifiers outside this conservative subset.
-static DEPENDENCY_VERSION: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"\A[~^]?(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\z").unwrap()
-});
-
-fn dependency_version_only(git: &Git, input: &ReviewInput, base: &str, head: &str) -> bool {
-    let mut lockfile = false;
-    let mut manifests = BTreeSet::new();
+fn dependency_version_only(input: &ReviewInput) -> bool {
+    static VERSION_LINE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(concat!(
+            r#"^(?:"[^"]+"|[A-Za-z0-9_.-]+)\s*[:=]\s*["^~><=]*[0-9]"#,
+            r"|^(?:version|dependencies|devDependencies|peerDependencies)(?-u:\b)"
+        ))
+        .unwrap()
+    });
+    let is_manifest = |path: &str| MANIFESTS.contains(&basename(&normalize_path(path)));
+    let mut has_lockfile = false;
+    let mut has_manifest = false;
     for path in &input.changed_files {
-        match basename(path) {
-            name if LOCKFILES.contains(&name) => lockfile = true,
-            "package.json" => {
-                manifests.insert(path);
-            }
-            // No fast path without a format-aware comparison.
+        match basename(&normalize_path(path)) {
+            name if LOCKFILES.contains(&name) => has_lockfile = true,
+            name if MANIFESTS.contains(&name) => has_manifest = true,
             _ => return false,
         }
     }
-    if !lockfile || manifests.is_empty() {
+    if !has_lockfile || !has_manifest {
         return false;
     }
-    let cwd = Path::new(&input.cwd);
-    let before = BaseTreeReader {
-        git,
-        cwd,
-        tree: base,
-    };
-    let after = BaseTreeReader {
-        git,
-        cwd,
-        tree: head,
-    };
-    manifests.into_iter().all(|path| {
-        let Some(old) = read_package(&before, path) else {
-            return false;
-        };
-        let Some(new) = read_package(&after, path) else {
-            return false;
-        };
-        package_versions_only(old, new)
-    })
-}
-
-fn read_package(reader: &BaseTreeReader<'_>, path: &str) -> Option<Value> {
-    let BaseTreeReadOutcome::Blob { bytes, .. } = reader
-        .read(path, REVIEWED_SOURCE_BYTES, Duration::from_secs(10), None)
-        .ok()?
-    else {
-        return None;
-    };
-    serde_json::from_slice::<UniqueJson>(&bytes)
-        .ok()
-        .map(|json| json.0)
-}
-
-fn package_versions_only(mut old: Value, mut new: Value) -> bool {
-    let (Some(old), Some(new)) = (old.as_object_mut(), new.as_object_mut()) else {
-        return false;
-    };
-    let mut changed = false;
-    for section in [
-        "dependencies",
-        "devDependencies",
-        "peerDependencies",
-        "optionalDependencies",
-    ] {
-        let (before, after) = match (old.remove(section), new.remove(section)) {
-            (Some(before), Some(after)) => (before, after),
-            (None, None) => continue,
-            _ => return false,
-        };
-        if before == after {
-            continue;
-        }
-        let (Some(before), Some(after)) = (before.as_object(), after.as_object()) else {
-            return false;
-        };
-        if before.len() != after.len()
-            || !before.iter().all(|(name, prior)| {
-                after.get(name).is_some_and(|next| {
-                    prior == next
-                        || [prior, next].into_iter().all(|value| {
-                            value
-                                .as_str()
-                                .is_some_and(|v| DEPENDENCY_VERSION.is_match(v))
-                        })
+    let mut hunks = input
+        .hunks
+        .iter()
+        .filter(|hunk| is_manifest(&hunk.file))
+        .peekable();
+    hunks.peek().is_some()
+        && hunks.all(|hunk| {
+            let mut lines = hunk
+                .text
+                .lines()
+                .filter_map(|line| {
+                    let line = line.strip_prefix(['+', '-'])?;
+                    (!line.starts_with(['+', '-'])).then(|| line.trim_matches(js_whitespace))
                 })
-            })
-        {
-            return false;
-        }
-        changed = true;
-    }
-    changed && old == new
-}
-
-// Do not compare a lossy view of an ambiguous manifest: a duplicate key in an
-// unrelated section must not disappear when the rest of the manifest is compared.
-struct UniqueJson(Value);
-
-impl<'de> Deserialize<'de> for UniqueJson {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        struct UniqueVisitor;
-
-        impl<'de> Visitor<'de> for UniqueVisitor {
-            type Value = UniqueJson;
-
-            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                formatter.write_str("a JSON value with unique object keys")
-            }
-
-            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
-                let mut object = serde_json::Map::new();
-                while let Some((key, UniqueJson(value))) = map.next_entry::<String, UniqueJson>()? {
-                    if object.insert(key, value).is_some() {
-                        return Err(de::Error::custom("duplicate manifest key"));
-                    }
-                }
-                Ok(UniqueJson(Value::Object(object)))
-            }
-
-            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
-                let mut array = Vec::new();
-                while let Some(UniqueJson(value)) = seq.next_element()? {
-                    array.push(value);
-                }
-                Ok(UniqueJson(Value::Array(array)))
-            }
-
-            fn visit_bool<E: de::Error>(self, value: bool) -> Result<Self::Value, E> {
-                Ok(UniqueJson(value.into()))
-            }
-
-            fn visit_i64<E: de::Error>(self, value: i64) -> Result<Self::Value, E> {
-                Ok(UniqueJson(value.into()))
-            }
-
-            fn visit_u64<E: de::Error>(self, value: u64) -> Result<Self::Value, E> {
-                Ok(UniqueJson(value.into()))
-            }
-
-            fn visit_f64<E: de::Error>(self, value: f64) -> Result<Self::Value, E> {
-                Ok(UniqueJson(value.into()))
-            }
-
-            fn visit_str<E: de::Error>(self, value: &str) -> Result<Self::Value, E> {
-                Ok(UniqueJson(value.into()))
-            }
-
-            fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
-                Ok(UniqueJson(Value::Null))
-            }
-        }
-
-        deserializer.deserialize_any(UniqueVisitor)
-    }
+                .peekable();
+            lines.peek().is_some() && lines.all(|line| VERSION_LINE.is_match(line))
+        })
 }

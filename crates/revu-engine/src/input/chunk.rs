@@ -2,7 +2,7 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
     path::Path,
-    sync::{Arc, LazyLock},
+    sync::LazyLock,
 };
 
 use regex::Regex;
@@ -13,7 +13,7 @@ use revu_core::{
     },
     types::MatchedRule,
 };
-use serde::{Deserialize, Deserializer, Serialize, Serializer, ser::SerializeSeq};
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use super::{
@@ -35,18 +35,7 @@ pub enum Treatment {
     Skip,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct LineRange {
-    pub start: u64,
-    pub end: u64,
-}
-
-impl LineRange {
-    pub fn contains(&self, line: u64) -> bool {
-        self.start <= line && line <= self.end
-    }
-}
+pub use revu_core::types::LineRange;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -169,49 +158,6 @@ pub struct OtherFile {
     pub hunks: usize,
 }
 
-/// A view of one treatment group's sorted file counts, excluding the chunk's files.
-#[derive(Clone, Debug, Default)]
-pub struct OtherFiles {
-    all: Arc<[OtherFile]>,
-    excluded: Arc<BTreeSet<String>>,
-}
-
-impl OtherFiles {
-    pub fn iter(&self) -> impl Iterator<Item = &OtherFile> {
-        self.all
-            .iter()
-            .filter(|file| !self.excluded.contains(&file.path))
-    }
-}
-
-impl PartialEq for OtherFiles {
-    fn eq(&self, other: &Self) -> bool {
-        (Arc::ptr_eq(&self.all, &other.all) && self.excluded == other.excluded)
-            || self.iter().eq(other.iter())
-    }
-}
-
-impl Eq for OtherFiles {}
-
-impl Serialize for OtherFiles {
-    fn serialize<S: Serializer>(&self, out: S) -> Result<S::Ok, S::Error> {
-        let mut seq = out.serialize_seq(None)?;
-        for file in self.iter() {
-            seq.serialize_element(file)?;
-        }
-        seq.end()
-    }
-}
-
-impl<'de> Deserialize<'de> for OtherFiles {
-    fn deserialize<D: Deserializer<'de>>(input: D) -> Result<Self, D::Error> {
-        Ok(Self {
-            all: Vec::<OtherFile>::deserialize(input)?.into(),
-            ..Self::default()
-        })
-    }
-}
-
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ChunkMeta {
@@ -219,7 +165,7 @@ pub struct ChunkMeta {
     pub index: usize,
     pub total: usize,
     pub files: Vec<String>,
-    pub other_files: OtherFiles,
+    pub other_files: Vec<OtherFile>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -413,7 +359,6 @@ fn plan(
         })
         .collect();
     counts.sort_by(|a, b| locale_cmp(&a.path, &b.path));
-    let counts: Arc<[_]> = counts.into();
     let mut result = Vec::new();
     files.retain(|file| {
         let file_hunks = matching_hunks(hunks, |path| path == *file);
@@ -474,7 +419,7 @@ fn ordinary_chunks(
     hunks: &[&DiffHunk],
     rules: &RulesByFile,
     limits: ChunkLimits,
-    counts: &Arc<[OtherFile]>,
+    counts: &[OtherFile],
 ) -> Vec<ReviewChunk> {
     let lines = |hunk: &&DiffHunk| hunk.text.split('\n').count();
     let max_lines = |only_tests| {
@@ -587,7 +532,7 @@ fn ordinary(
     input: &ReviewInput,
     hunks: &[&DiffHunk],
     files: &[&str],
-    counts: &Arc<[OtherFile]>,
+    counts: &[OtherFile],
     fallback: Option<ChunkFallback>,
 ) -> ReviewChunk {
     static HEADER: LazyLock<Regex> =
@@ -621,14 +566,15 @@ fn with_meta(
     input: &ReviewInput,
     hunks: &[&DiffHunk],
     files: &[&str],
-    counts: &Arc<[OtherFile]>,
+    counts: &[OtherFile],
     work: ChunkWork,
 ) -> ReviewChunk {
     let files: Vec<_> = files.iter().map(|file| (*file).to_owned()).collect();
-    let other_files = OtherFiles {
-        all: Arc::clone(counts),
-        excluded: Arc::new(files.iter().cloned().collect()),
-    };
+    let other_files = counts
+        .iter()
+        .filter(|file| !files.contains(&file.path))
+        .cloned()
+        .collect();
     let input = input.with_changes(
         hunks.iter().map(|hunk| (*hunk).clone()).collect(),
         files.clone(),
@@ -698,7 +644,7 @@ fn declaration_chunks(
     input: &ReviewInput,
     file: &str,
     hunks: &[&DiffHunk],
-    counts: &Arc<[OtherFile]>,
+    counts: &[OtherFile],
     source: Option<&ReviewedSource>,
 ) -> Result<Vec<ReviewChunk>, FallbackReason> {
     use FallbackReason as F;
@@ -1023,74 +969,4 @@ pub fn is_reportable_span(rows: &[ProjectedDiffRow<'_>], start: u64, end: u64) -
         .map(|row| row.new_line)
         .collect();
     (start..=end).all(|line| reportable.contains(&line))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use revu_core::{
-        input::ReviewMode,
-        types::{RecordedInputSnapshot, SnapshotVersion},
-    };
-
-    #[test]
-    fn repo_chunks_share_snapshot_and_group_file_counts() {
-        let snapshot = Arc::new(RecordedInputSnapshot {
-            version: SnapshotVersion,
-            patch: b"fixture".to_vec(),
-            entries: Vec::new(),
-            digest: "fixture".into(),
-        });
-        let files = vec!["a.ts".to_owned(), "b.ts".to_owned()];
-        let input = ReviewInput {
-            repo: "owner/repo".into(),
-            cwd: "/fixture".into(),
-            mode: ReviewMode::Staged,
-            pr: None,
-            base_sha: "fixture".into(),
-            head_sha: "fixture".into(),
-            hunks: files
-                .iter()
-                .map(|file| DiffHunk {
-                    file: file.clone(),
-                    text: "@@ -0,0 +1 @@\n+example".into(),
-                    new_start: 1,
-                    new_lines: 1,
-                    added_lines: vec![1],
-                })
-                .collect(),
-            changed_files: files,
-            author_instructions: None,
-            source_snapshot: Some(Arc::clone(&snapshot)),
-        };
-        let chunks = chunk_review_input(
-            &input,
-            &RulesByFile::new(),
-            ChunkLimits {
-                max_files: 1,
-                max_diff_lines: 50,
-            },
-            ChunkOptions::default(),
-        );
-        let [first, second] = chunks.as_slice() else {
-            panic!("expected two chunks")
-        };
-        for chunk in &chunks {
-            assert!(Arc::ptr_eq(
-                chunk.input.source_snapshot.as_ref().unwrap(),
-                &snapshot
-            ));
-        }
-        let first = &first.chunk.wire.other_files;
-        let second = &second.chunk.wire.other_files;
-        assert!(Arc::ptr_eq(&first.all, &second.all));
-        assert_eq!(
-            serde_json::to_string(first).unwrap(),
-            r#"[{"path":"b.ts","hunks":1}]"#
-        );
-        assert_eq!(
-            serde_json::to_string(second).unwrap(),
-            r#"[{"path":"a.ts","hunks":1}]"#
-        );
-    }
 }

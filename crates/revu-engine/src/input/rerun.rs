@@ -7,15 +7,17 @@ use thiserror::Error;
 
 use super::{
     chunk::{ChunkMeta, ChunkWork, ReviewChunk, framed, js_cmp, sha256},
+    docs_contract::DOCS_CONTRACT_CHUNK_PREFIX,
     git::{
         Git, GitError, GitOptions, check_cancelled,
         local::required,
-        snapshot::{SNAPSHOT_LIMIT, safe_snapshot_path, snapshot_payload},
+        snapshot::{SNAPSHOT_LIMIT, snapshot_payload},
     },
     recorded_input::{
         RecordError, RecordedChunkSource, RecordedRunInput, recorded_run_input_digest,
         valid_chunk_meta,
     },
+    reviewed_source::safe_tree_path,
     worktree::{Worktree, WorktreeError, WorktreeKind, add_worktree},
 };
 use crate::diff::parse::changed_paths;
@@ -107,7 +109,7 @@ pub fn reconstruct_recorded_chunk(
     {
         return Err(E::Unavailable);
     }
-    if manifest.chunk_id.starts_with("docs-contract-v1:") {
+    if manifest.chunk_id.starts_with(DOCS_CONTRACT_CHUNK_PREFIX) {
         return Err(E::DocumentationContractUnsupported);
     }
     let record = input
@@ -252,7 +254,7 @@ pub fn materialize_recorded_input(
                 cwd,
                 &["apply", "--index", "--binary"],
                 GitOptions {
-                    stdin: Some(&snapshot.patch),
+                    stdin: Some(snapshot.patch.as_bytes()),
                     ..options
                 },
             )?)?;
@@ -279,7 +281,7 @@ fn validate_snapshot(snapshot: &RecordedInputSnapshot) -> Result<(), Materialize
         return Err(MaterializeError::InvalidSnapshot);
     }
     for entry in &snapshot.entries {
-        if !safe_snapshot_path(&entry.path) {
+        if !safe_tree_path(&entry.path) {
             return Err(MaterializeError::UnsafePath(entry.path.clone()));
         }
         let valid = if entry.deleted {

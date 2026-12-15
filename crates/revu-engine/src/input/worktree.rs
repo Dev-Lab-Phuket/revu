@@ -48,6 +48,28 @@ pub struct Worktree {
 }
 
 impl Worktree {
+    pub(crate) fn create(
+        repo: &Path,
+        tmp: &Path,
+        kind: WorktreeKind,
+        head: &str,
+    ) -> Result<Self, WorktreeError> {
+        let repo = repo.canonicalize().map_err(WorktreeError::Create)?;
+        let tmp = tmp.canonicalize().map_err(WorktreeError::Create)?;
+        let root = tempfile::Builder::new()
+            .prefix(kind.prefix())
+            .tempdir_in(&tmp)
+            .map_err(WorktreeError::Create)?
+            .keep();
+        let cwd = root.join(repo.file_name().unwrap_or_else(|| "repo".as_ref()));
+        Ok(Self {
+            repo,
+            tmp,
+            root,
+            cwd,
+            head: head.into(),
+        })
+    }
     pub fn cwd(&self) -> &Path {
         &self.cwd
     }
@@ -105,21 +127,7 @@ pub fn add_worktree(
     if !is_git_object_id(head) {
         return Err(GitError::InvalidObjectId.into());
     }
-    let repo = repo.canonicalize().map_err(WorktreeError::Create)?;
-    let tmp = tmp.canonicalize().map_err(WorktreeError::Create)?;
-    let root = tempfile::Builder::new()
-        .prefix(kind.prefix())
-        .tempdir_in(&tmp)
-        .map_err(WorktreeError::Create)?
-        .keep();
-    let cwd = root.join(repo.file_name().unwrap_or_else(|| "repo".as_ref()));
-    let worktree = Worktree {
-        repo,
-        tmp,
-        root,
-        cwd,
-        head: head.into(),
-    };
+    let worktree = Worktree::create(repo, tmp, kind, head)?;
     let result = (|| {
         git.bytes(
             &worktree.repo,

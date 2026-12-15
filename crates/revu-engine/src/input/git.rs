@@ -68,6 +68,14 @@ pub struct GitOptions<'a> {
     pub cancelled: Option<&'a dyn Fn() -> bool>,
 }
 
+pub(crate) fn git_options(stdout_limit: usize) -> GitOptions<'static> {
+    GitOptions {
+        stdout_limit: Some(stdout_limit),
+        timeout: Some(Duration::from_secs(10)),
+        ..GitOptions::default()
+    }
+}
+
 pub struct Git {
     env: ChildEnv,
     executable: OsString,
@@ -345,6 +353,13 @@ impl Git {
         .filter(|s| is_git_object_id(s))
         .ok_or(GitError::InvalidObjectId)
     }
+}
+
+pub(crate) fn tree_fields(record: &str) -> Option<(&str, &str, &str, &str)> {
+    let (metadata, path) = record.split_once('\t')?;
+    let mut parts = metadata.split(' ');
+    let (mode, kind, oid) = (parts.next()?, parts.next()?, parts.next()?);
+    (parts.next().is_none() && is_git_object_id(oid)).then_some((mode, kind, oid, path))
 }
 
 pub fn is_git_object_id(oid: &str) -> bool {

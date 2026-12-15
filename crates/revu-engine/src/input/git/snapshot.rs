@@ -1,10 +1,9 @@
 //! Bounded recorded-input snapshots of the isolated reviewed index.
 
 use super::{Git, GitError, GitOptions, check_cancelled, is_git_object_id};
-use revu_core::control::has_ascii_control;
-use revu_core::input::{RecordedInputEntry, RecordedInputSnapshot, snapshot_patch};
+use crate::input::{chunk::sha256, reviewed_source::safe_tree_path};
+use revu_core::input::{RecordedInputEntry, RecordedInputSnapshot};
 use serde::Serialize;
-use sha2::{Digest, Sha256};
 use std::{path::Path, sync::Arc};
 
 pub const SNAPSHOT_LIMIT: usize = 4_000_000;
@@ -39,8 +38,7 @@ impl RecordedSnapshotCapture {
 #[derive(Serialize)]
 struct Payload<'a> {
     version: revu_core::types::SnapshotVersion,
-    #[serde(serialize_with = "snapshot_patch::serialize")]
-    patch: &'a [u8],
+    patch: &'a str,
     entries: &'a [RecordedInputEntry],
 }
 
@@ -54,11 +52,7 @@ pub fn snapshot_payload(snapshot: &RecordedInputSnapshot) -> Result<Vec<u8>, ser
 }
 
 pub fn snapshot_digest(snapshot: &RecordedInputSnapshot) -> Result<String, serde_json::Error> {
-    Ok(format!("{:x}", Sha256::digest(snapshot_payload(snapshot)?)))
-}
-
-pub(crate) fn safe_snapshot_path(path: &str) -> bool {
-    crate::diff::parse::safe_source_path(path) && !has_ascii_control(path)
+    Ok(sha256(snapshot_payload(snapshot)?))
 }
 
 pub fn capture_index_snapshot(
@@ -74,7 +68,7 @@ pub fn capture_index_snapshot(
         stdout_limit: Some(options.stdout_limit.unwrap_or(limit).min(limit)),
         ..options
     };
-    let patch = match git.bytes(
+    let patch = match git.text(
         cwd,
         &[
             "diff",
@@ -90,15 +84,10 @@ pub fn capture_index_snapshot(
         Err(error) if error.is_cancelled() => return Err(error),
         _ => return Ok(Unavailable(CaptureFailed)),
     };
-    // The JSON payload must contain the patch plus at least one byte per entry.
-    if changed.len() > SNAPSHOT_LIMIT.saturating_sub(patch.len()) {
-        return Ok(Unavailable(TooLarge));
-    }
     let mut entries = Vec::new();
-    let mut entry_budget = SNAPSHOT_LIMIT.saturating_sub(patch.len());
     for path in changed {
         check_cancelled(options.cancelled)?;
-        if !safe_snapshot_path(path) {
+        if !safe_tree_path(path) {
             return Ok(Unavailable(Unsafe));
         }
         let output = match git.text(
@@ -139,13 +128,6 @@ pub fn capture_index_snapshot(
                 deleted: false,
             }
         };
-        let Ok(encoded) = serde_json::to_vec(&entry) else {
-            return Ok(Unavailable(CaptureFailed));
-        };
-        let Some(remaining) = entry_budget.checked_sub(encoded.len()) else {
-            return Ok(Unavailable(TooLarge));
-        };
-        entry_budget = remaining;
         entries.push(entry);
     }
     let mut snapshot = RecordedInputSnapshot {
@@ -161,6 +143,6 @@ pub fn capture_index_snapshot(
     if payload.len() > SNAPSHOT_LIMIT {
         return Ok(Unavailable(TooLarge));
     }
-    snapshot.digest = format!("{:x}", Sha256::digest(payload));
+    snapshot.digest = sha256(payload);
     Ok(Captured(Arc::new(snapshot)))
 }

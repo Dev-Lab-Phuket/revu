@@ -15,7 +15,6 @@ use revu_engine::input::pr::{PrRequest, PrScope, PreparePrOptions, prepare_pr_in
 use revu_engine::input::pr_provider::{PrInfo, PrRef, ProviderError, VcsProvider};
 use revu_engine::input::scan::{
     SCAN_MAX_FILE_BYTES, ScanExclusionReason as Exclusion, prepare_scan_input,
-    prepare_scan_with_reader,
 };
 use std::cell::Cell;
 use std::fs;
@@ -387,7 +386,7 @@ fn repo_git_staged_and_changes_snapshot_pins_the_reviewed_bytes() {
         let snapshot = input.snapshot.snapshot().unwrap();
         assert_eq!(input.input.source_snapshot.as_ref(), Some(snapshot));
         assert_eq!(snapshot.digest, snapshot_digest(snapshot).unwrap());
-        let patch = std::str::from_utf8(&snapshot.patch).unwrap();
+        let patch = &snapshot.patch;
         assert!(patch.contains(&format!("+{expected}\n")) && !patch.contains("later mutation"));
         assert_eq!(
             snapshot
@@ -1131,12 +1130,23 @@ fn repo_git_scan_exclusions_and_read_failure_cleanup() {
         ]
     );
     f.cleanup(scan.prepared);
-    for kind in [io::ErrorKind::PermissionDenied, io::ErrorKind::NotFound] {
-        let error = prepare_scan_with_reader(f.ctx(), f.repo(), |_, _| Err(io::Error::from(kind)))
-            .unwrap_err();
-        assert!(
-            matches!(error, revu_engine::input::git::local::PrepareError::Io(e) if e.kind() == kind)
-        );
-        f.assert_clean();
-    }
+    let git = wrapper(
+        &f,
+        r#"
+        case " $* " in *" ls-tree -r -z "*) /bin/rm -- attr.txt;; esac
+    "#,
+    );
+    let error = prepare_scan_input(
+        PrepareContext {
+            git: &git,
+            ..f.ctx()
+        },
+        f.repo(),
+    )
+    .unwrap_err();
+    assert!(
+        matches!(error, revu_engine::input::git::local::PrepareError::Io(e)
+        if e.kind() == io::ErrorKind::NotFound)
+    );
+    f.assert_clean();
 }

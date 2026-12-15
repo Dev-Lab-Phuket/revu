@@ -302,7 +302,7 @@ fn repo_chunks_record_rejects_empty_mixed_and_oversized() {
     chunks[1].input.source_snapshot = Some(std::sync::Arc::new(
         revu_core::input::RecordedInputSnapshot {
             version: revu_core::types::SnapshotVersion,
-            patch: b"fixture".to_vec(),
+            patch: "fixture".into(),
             entries: vec![],
             digest: "fixture".into(),
         },
@@ -1105,12 +1105,8 @@ fn repo_chunks_materializes_commit_after_ref_moves() {
 
 #[test]
 fn repo_chunks_materializes_staged_and_changes_snapshots_after_live_mutations() {
-    for (all_changes, reviewed_bytes) in [
-        (false, b"reviewed bytes\n".as_slice()),
-        (true, b"reviewed bytes\n".as_slice()),
-        (false, b"reviewed \xff bytes\n".as_slice()),
-        (true, b"reviewed \xff bytes\n".as_slice()),
-    ] {
+    let reviewed_bytes = b"reviewed bytes\n";
+    for all_changes in [false, true] {
         let context = TestContext::new().unwrap();
         init(&context);
         let git = fixture_git(&context);
@@ -1139,12 +1135,7 @@ fn repo_chunks_materializes_staged_and_changes_snapshots_after_live_mutations() 
             snapshot,
             original.snapshot.snapshot().unwrap()
         ));
-        assert!(
-            snapshot
-                .patch
-                .windows(reviewed_bytes.len())
-                .any(|row| row == reviewed_bytes)
-        );
+        assert!(snapshot.patch.contains("reviewed bytes\n"));
         original.cleanup(&git).unwrap();
         fs::write(context.repo.join("file.ts"), "changed index\n").unwrap();
         git_run(&context, &["add", "file.ts"]);
@@ -1158,10 +1149,6 @@ fn repo_chunks_materializes_staged_and_changes_snapshots_after_live_mutations() 
         let record = build_recorded_run_input(&chunks).unwrap();
         let reference = chunk_rerun_manifest_v3(&record, &chunks[0].chunk.wire.id).unwrap();
         let wire = serialize_recorded_run_input(&record).unwrap();
-        assert_eq!(
-            wire.contains("\"patch\":\"base64:"),
-            reviewed_bytes.contains(&0xff)
-        );
         let record = parse_recorded_run_input(wire.as_bytes()).unwrap();
         assert_eq!(record.source_snapshot.as_deref(), Some(snapshot.as_ref()));
         let mut rebuilt = reconstruct_recorded_chunk(&record, &reference, "/unused")
