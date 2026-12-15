@@ -4,7 +4,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::time::SystemTime;
 
 use chrono::{DateTime, SecondsFormat, Utc};
-use revu_core::state::{normalize_identity_path, normalize_repo};
+use revu_core::{
+    control::has_ascii_control,
+    state::{normalize_identity_path, normalize_repo},
+};
 use rusqlite::types::Value;
 use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, params, params_from_iter};
 use serde::{Deserialize, Serialize};
@@ -689,7 +692,7 @@ fn validate_continuity(continuity: &ReviewedContinuity<'_>) -> Result<(), Transa
             if blob.version != 1
                 || blob.blobs.len() > 10_000
                 || blob.blobs.keys().any(|p| {
-                    has_control(p) || p.split('/').any(|part| matches!(part, "" | "." | ".."))
+                    has_ascii_control(p) || p.split('/').any(|part| matches!(part, "" | "." | ".."))
                 })
             {
                 return Err(bad());
@@ -769,12 +772,8 @@ fn natural(value: i64) -> Result<i64, TransactionError> {
     }
 }
 
-fn has_control(value: &str) -> bool {
-    value.bytes().any(|b| b.is_ascii_control())
-}
-
 fn provider_id<'a>(value: &'a str, name: &str) -> Result<&'a str, TransactionError> {
-    if value.is_empty() || value.encode_utf16().count() > 255 || has_control(value) {
+    if value.is_empty() || value.encode_utf16().count() > 255 || has_ascii_control(value) {
         Err(invalid(format!("invalid {name}: {value}")))
     } else {
         Ok(value)

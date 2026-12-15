@@ -38,9 +38,6 @@ fn exact<'a>(value: &'a Value, keys: &[&str]) -> Option<&'a Object> {
 fn optional(o: &Object, key: &str, check: impl FnOnce(&Value) -> bool) -> bool {
     o.get(key).is_none_or(check)
 }
-fn controls(s: &str) -> bool {
-    s.bytes().any(|c| c < 32 || c == 127)
-}
 fn bounded(v: &Value, n: usize) -> bool {
     v.as_str()
         .is_some_and(|s| !s.is_empty() && s.encode_utf16().count() <= n)
@@ -74,7 +71,7 @@ pub fn is_safe_endpoint_alias(value: &str) -> bool {
 pub fn safe_metadata_string(value: &str) -> bool {
     !value.is_empty()
         && value.encode_utf16().count() <= MAX_PROVENANCE_METADATA_LENGTH
-        && !controls(value)
+        && !crate::control::has_ascii_control(value)
 }
 pub fn is_safe_repo_relative_path(value: &str) -> bool {
     let scheme = value.split_once(':').is_some_and(|(prefix, _)| {
@@ -87,13 +84,13 @@ pub fn is_safe_repo_relative_path(value: &str) -> bool {
                 .all(|c| c.is_ascii_alphanumeric() || b"+.-".contains(&c))
     });
     value.len() <= MAX_PROVENANCE_PATH_BYTES
-        && !controls(value)
+        && !crate::control::has_ascii_control(value)
         && !value.contains('\\')
         && !scheme
         && is_repo_relative_path(value)
 }
 pub fn normalize_provenance_repo_path(value: &str, cwd: &Path) -> Option<String> {
-    if controls(value) || value.contains('\\') {
+    if crate::control::has_ascii_control(value) || value.contains('\\') {
         return None;
     }
     if !Path::new(value).is_absolute() {

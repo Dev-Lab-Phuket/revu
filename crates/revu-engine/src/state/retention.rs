@@ -1,9 +1,11 @@
 //! Bounded artifact retention and operator-confirmed database compaction.
 
 use std::collections::BTreeSet;
+use std::sync::LazyLock;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use chrono::{DateTime, SecondsFormat, Utc};
+use regex::Regex;
 use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -168,13 +170,7 @@ impl StateDb {
                 let stored: String = r.get(1)?;
                 let mut text = redact_reviewer_output(&stored);
                 let truncated = r.get::<_, bool>(3)? || text.len() > 16384;
-                if text.len() > 16384 {
-                    let mut end = 16384;
-                    while !text.is_char_boundary(end) {
-                        end -= 1;
-                    }
-                    text.truncate(end);
-                }
+                text.truncate(text.floor_char_boundary(16384));
                 Ok(ReviewerOutput {
                     task_id: r.get(0)?,
                     text,
@@ -208,104 +204,24 @@ impl StateDb {
     }
 }
 
-// Match the TypeScript transport redactor without a configured key. Mask before
-// applying the byte cap so even a credential that straddles it is not exposed.
+// Match the reference transport redactor before applying the stored output's byte cap.
 fn redact_reviewer_output(text: &str) -> String {
-    const MASK: &str = "[REDACTED]";
-    // JavaScript's \s includes BOM but not NEXT LINE.
-    let whitespace = |c: char| (c.is_whitespace() && c != '\u{85}') || c == '\u{feff}';
-    let mut bearer = String::with_capacity(text.len());
-    let mut rest = text;
-    while let Some(at) = rest
-        .as_bytes()
-        .windows(6)
-        .position(|w| w.eq_ignore_ascii_case(b"Bearer"))
-    {
-        let after = &rest[at + 6..];
-        let token = after.trim_start_matches(whitespace);
-        if token.len() < after.len() && !token.is_empty() {
-            let end = token.find(whitespace).unwrap_or(token.len());
-            bearer.push_str(&rest[..at]);
-            bearer.push_str("Bearer ");
-            bearer.push_str(MASK);
-            rest = &token[end..];
-        } else {
-            bearer.push_str(&rest[..at + 6]);
-            rest = after;
-        }
-    }
-    bearer.push_str(rest);
-
-    let mut result = String::with_capacity(bearer.len());
-    let mut rest = bearer.as_str();
-    let mut previous_word = false;
-    while let Some(c) = rest.chars().next() {
-        let word = c.is_ascii_alphanumeric() || c == '_';
-        if word
-            && !previous_word
-            && let Some(end) = credential_end(rest.as_bytes())
-        {
-            result.push_str(MASK);
-            rest = &rest[end..];
-            previous_word = true;
-        } else {
-            result.push(c);
-            rest = &rest[c.len_utf8()..];
-            previous_word = word;
-        }
-    }
-    result
-}
-
-fn credential_end(bytes: &[u8]) -> Option<usize> {
-    let word = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
-    let alnum = |b: &u8| b.is_ascii_alphanumeric();
-    let url_len = |part: &[u8]| part.iter().take_while(|&&b| word(b) || b == b'-').count();
-    let (start, min, mut end) = if matches!(
-        bytes.get(..4)?,
-        b"ghp_" | b"gho_" | b"ghu_" | b"ghs_" | b"ghr_"
-    ) {
-        if !bytes.get(4..40)?.iter().all(alnum) {
-            return None;
-        }
-        (4, 36, 40)
-    } else if let Some(rest) = bytes.strip_prefix(b"github_pat_") {
-        if !rest.get(..22)?.iter().all(alnum)
-            || rest.get(22) != Some(&b'_')
-            || !rest.get(23..82)?.iter().all(alnum)
-        {
-            return None;
-        }
-        (11, 82, 93)
-    } else if let Some(rest) = bytes
-        .strip_prefix(b"sk_live_")
-        .or_else(|| bytes.strip_prefix(b"rk_live_"))
-    {
-        let len = rest.iter().take(256).take_while(|b| alnum(b)).count();
-        (8, 24, 8 + len)
-    } else if let Some(rest) = bytes.strip_prefix(b"sk-") {
-        (3, 16, 3 + url_len(rest))
-    } else if let Some(rest) = bytes.strip_prefix(b"eyJ") {
-        let first = url_len(rest);
-        let second = rest.get(first..)?.strip_prefix(b".")?;
-        let second_len = url_len(second);
-        let third = second.get(second_len..)?.strip_prefix(b".")?;
-        if first == 0 || second_len == 0 {
-            return None;
-        }
-        let start = 3 + first + 1 + second_len + 1;
-        (start, 1, start + url_len(third))
-    } else {
-        return None;
-    };
-    // JavaScript's ASCII word boundary may backtrack over trailing hyphens.
-    while end >= start + min {
-        if word(bytes[end - 1]) != bytes.get(end).copied().is_some_and(word) {
-            return Some(end);
-        }
-        end -= 1;
-    }
-    None
+    static BEARER: LazyLock<Regex> = LazyLock::new(|| {
+        // ECMAScript whitespace includes BOM but not NEXT LINE.
+        let space = r"\t-\r \u{a0}\u{1680}\u{2000}-\u{200a}\u{2028}\u{2029}\u{202f}\u{205f}\u{3000}\u{feff}";
+        Regex::new(&format!(r"(?i-u:Bearer)[{space}]+[^{space}]+")).expect("valid bearer pattern")
+    });
+    static TOKEN: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(concat!(
+            r"(?-u:\b)(?:(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{36}",
+            r"|github_pat_[A-Za-z0-9]{22}_[A-Za-z0-9]{59}",
+            r"|(?:sk|rk)_live_[A-Za-z0-9]{24,256}|sk-[A-Za-z0-9_-]{16,}",
+            r"|eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+)(?-u:\b)",
+        ))
+        .expect("valid token pattern")
+    });
+    let text = BEARER.replace_all(text, "Bearer [REDACTED]");
+    TOKEN.replace_all(&text, "[REDACTED]").into_owned()
 }
 
 #[derive(Debug, PartialEq, Eq)]

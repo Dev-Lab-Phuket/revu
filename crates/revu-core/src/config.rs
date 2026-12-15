@@ -100,7 +100,7 @@ fn toml_to_json(value: toml::Value) -> Value {
     }
 }
 
-const OVERRIDES: [&str; 5] = [
+pub(crate) const OVERRIDES: [&str; 5] = [
     "samples",
     "chunk_max_files",
     "chunk_max_lines",

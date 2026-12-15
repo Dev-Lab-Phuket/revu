@@ -609,12 +609,7 @@ pub(super) fn transform_repo(repo: &mut Value, path: &str) -> Result<()> {
     if let Some(paths) = repo["security_paths"].as_array() {
         for (i, p) in paths.iter().enumerate() {
             let p = p.as_str().unwrap();
-            if p.is_empty()
-                || p.starts_with(['!', '/', '\\'])
-                || p.encode_utf16().count() > 200
-                || matches_pattern(r"^[A-Za-z]:[\\/]", p)
-                || p.split(['\\', '/']).any(|p| p == "..")
-            {
+            if p.encode_utf16().count() > 200 || !crate::profile::safe_security_path(p) {
                 return Err(invalid(
                     &format!("{path}.security_paths[{i}]"),
                     "unsafe security path",

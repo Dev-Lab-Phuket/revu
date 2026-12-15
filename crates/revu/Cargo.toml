@@ -8,13 +8,14 @@ rust-version.workspace = true
 workspace = true
 
 [dependencies]
-anyhow.workspace = true
+chrono.workspace = true
 clap.workspace = true
 revu-core.workspace = true
 revu-engine.workspace = true
 revu-tui.workspace = true
-serde.workspace = true
 serde_json.workspace = true
 
 [dev-dependencies]
+anyhow.workspace = true
+serde.workspace = true
 revu-core = { workspace = true, features = ["test-support"] }

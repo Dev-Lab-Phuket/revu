@@ -499,7 +499,7 @@ fn location_error(args: &ArgMatches) -> Option<String> {
     } else if length > 200 {
         issues.push(r#"{"origin":"string","code":"too_big","maximum":200,"inclusive":true,"path":["file"],"message":"Too big: expected string to have <=200 characters"}"#.to_owned());
     }
-    if file.bytes().any(|b| b.is_ascii_control()) {
+    if revu_core::control::has_ascii_control(file) {
         issues.push(
             r#"{"code":"custom","path":["file"],"message":"unsafe literal identity"}"#.to_owned(),
         );

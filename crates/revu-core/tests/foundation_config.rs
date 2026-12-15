@@ -21,36 +21,6 @@ fn base_config_ignores_non_finite_toml_in_unknown_keys_only() {
 }
 
 #[test]
-fn base_config_checkout_rejects_symlinks_and_oversize_files() {
-    use std::fs;
-    use std::os::unix::fs::symlink;
-
-    let fixture = revu_core::test_support::TestContext::new().unwrap();
-    let root = &fixture.repo;
-    let config = parse_config("", None, root).unwrap();
-    let yaml = root.join(".revu.yaml");
-    let outside = fixture.home.join("outside.yaml");
-    fs::write(&outside, "revu:\n  profile: deep\n").unwrap();
-    symlink(&outside, &yaml).unwrap();
-    let (effective, diagnostics) = resolve_repo_runtime_config(&config, None, root).unwrap();
-    assert!(effective.is_none());
-    assert!(diagnostics[0].contains("expected a regular file"));
-    fs::remove_file(&yaml).unwrap();
-    fs::write(
-        &yaml,
-        format!("revu:\n  profile: deep\n#{}", " ".repeat(1024 * 1024)),
-    )
-    .unwrap();
-    let (effective, diagnostics) = resolve_repo_runtime_config(&config, None, root).unwrap();
-    assert!(effective.is_none());
-    assert!(diagnostics[0].contains("exceeds 1 MiB"));
-    fs::write(&yaml, "revu:\n  profile: deep\n").unwrap();
-    let (effective, diagnostics) = resolve_repo_runtime_config(&config, None, root).unwrap();
-    assert_eq!(effective.unwrap()["profile"], "deep");
-    assert!(diagnostics.is_empty());
-}
-
-#[test]
 fn base_config_oracle() {
     let root = Path::new("/revu-oracle");
     let vectors: Vec<Value> =

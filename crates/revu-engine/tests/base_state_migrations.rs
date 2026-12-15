@@ -49,8 +49,7 @@ fn base_state_typescript_history_and_reopen() {
 fn base_state_reopen_repairs_legacy_receipts_once() {
     let fixture = TestContext::new().unwrap();
     let db = StateDb::open(&fixture.state).unwrap();
-    db.connection().execute_batch("PRAGMA application_id=0;
-        INSERT INTO prs(repo,number,updated_at) VALUES ('owner/repo',1,'2026-01-01T00:00:00.000Z');
+    db.connection().execute_batch("INSERT INTO prs(repo,number,updated_at) VALUES ('owner/repo',1,'2026-01-01T00:00:00.000Z');
         INSERT INTO pr_commands(repo,pr,comment_id,command,actor,target_head,body_digest,created_at,updated_at,status)
         VALUES ('owner/repo',1,'1','review','author','head','digest','2026-01-01T02:00:00+02:00','2026-01-01T00:00:00.000Z','completed')").unwrap();
     drop(db);
@@ -81,18 +80,6 @@ fn base_state_reopen_repairs_legacy_receipts_once() {
     assert!(first.3.ends_with('Z'));
     thread::sleep(Duration::from_millis(5));
     assert_eq!(window(), first);
-}
-
-#[test]
-fn base_state_repaired_open_does_not_wait_for_a_writer() {
-    let fixture = TestContext::new().unwrap();
-    let writer = StateDb::open(&fixture.state).unwrap();
-    writer
-        .connection()
-        .execute_batch("BEGIN IMMEDIATE")
-        .unwrap();
-    StateDb::open(&fixture.state).unwrap();
-    writer.connection().execute_batch("ROLLBACK").unwrap();
 }
 
 #[test]

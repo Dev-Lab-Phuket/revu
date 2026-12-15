@@ -3,7 +3,10 @@ use crate::provenance::{
     is_safe_endpoint_alias, is_safe_non_negative_integer, safe_metadata_string,
 };
 use crate::runner::RunUsage;
-use crate::types::{Billing, Effort, ModelStage, ModelStats, Reviewer, ReviewerInstanceStats};
+use crate::types::{
+    Billing, Effort, ModelStage, ModelStats, Reviewer, ReviewerInstanceStats, optional_wire_number,
+    wire_number,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -229,22 +232,6 @@ fn valid_stage_cost(value: &Value) -> bool {
         && optional("cost_reported", |v| v.as_f64().is_some_and(valid_amount))
 }
 
-fn wire_number<S: serde::Serializer>(value: &f64, serializer: S) -> Result<S::Ok, S::Error> {
-    if value.fract() == 0.0 && value.abs() <= MAX_SAFE as f64 {
-        serializer.serialize_i64(*value as i64)
-    } else {
-        serializer.serialize_f64(*value)
-    }
-}
-fn optional_wire_number<S: serde::Serializer>(
-    value: &Option<f64>,
-    serializer: S,
-) -> Result<S::Ok, S::Error> {
-    match value {
-        Some(value) => wire_number(value, serializer),
-        None => serializer.serialize_none(),
-    }
-}
 fn valid_amount(value: f64) -> bool {
     value.is_finite() && value >= 0.0
 }

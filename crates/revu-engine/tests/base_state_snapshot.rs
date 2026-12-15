@@ -29,7 +29,7 @@ fn base_state_snapshot_reads_committed_wal_without_touching_source() {
     let snapshot = StateDb::open_read_only(&tmp.state).unwrap();
     assert!(snapshot.state().get_run("committed").unwrap().is_some());
     assert!(snapshot.state().get_run("uncommitted").unwrap().is_none());
-    let read_only = snapshot.connection();
+    let read_only = snapshot.state().connection();
     assert!(read_only.execute("DELETE FROM runs", []).is_err());
     read_only.pragma_update(None, "query_only", false).unwrap();
     assert_eq!(

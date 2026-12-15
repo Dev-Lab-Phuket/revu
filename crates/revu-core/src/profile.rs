@@ -1,5 +1,5 @@
 //! Deterministic profile selection and scoped sizing.
-use crate::config::{Config, ConfigError};
+use crate::config::{Config, ConfigError, OVERRIDES};
 use crate::types::{
     CorrectnessModel, DiffHunk, EffectiveProfile, ProfileSource, ReviewTestsPolicy, Reviewer,
     ReviewerSamples, RiskPriority, RiskReport, Status, VerifierEffort,
@@ -8,14 +8,6 @@ use regex::Regex;
 use serde::Deserialize;
 use serde_json::Value;
 use std::collections::{BTreeSet, HashSet};
-
-const OVERRIDE_KEYS: [&str; 5] = [
-    "samples",
-    "chunk_max_files",
-    "chunk_max_lines",
-    "max_tool_reads",
-    "reviewers",
-];
 
 #[derive(Deserialize)]
 struct ProfileConfig {
@@ -125,7 +117,7 @@ impl<'a> ResolveProfileInput<'a> {
 }
 
 pub fn explicit_review_overrides(raw: &Value) -> BTreeSet<&'static str> {
-    OVERRIDE_KEYS
+    OVERRIDES
         .into_iter()
         .filter(|key| raw["review"].get(key).is_some())
         .collect()
@@ -405,7 +397,7 @@ pub fn exceeds_source_sample_threshold(
             > profile.chunk_max_lines
 }
 
-fn safe_security_path(value: &str) -> bool {
+pub(crate) fn safe_security_path(value: &str) -> bool {
     !value.is_empty()
         && !value.starts_with(['!', '/', '\\'])
         && !matches!(value.as_bytes(), [c, b':', b'/' | b'\\', ..] if c.is_ascii_alphabetic())

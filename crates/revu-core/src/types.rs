@@ -808,7 +808,10 @@ pub struct RunStats {
     pub static_checks: Option<Vec<StaticCheckStat>>,
 }
 
-fn wire_number<S: serde::Serializer>(value: &f64, serializer: S) -> Result<S::Ok, S::Error> {
+pub(crate) fn wire_number<S: serde::Serializer>(
+    value: &f64,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
     // JSON.stringify emits an integer token for small integral JavaScript numbers.
     if value.fract() == 0.0 && value.abs() <= 9_007_199_254_740_991.0 {
         serializer.serialize_i64(*value as i64)
@@ -817,7 +820,7 @@ fn wire_number<S: serde::Serializer>(value: &f64, serializer: S) -> Result<S::Ok
     }
 }
 
-fn optional_wire_number<S: serde::Serializer>(
+pub(crate) fn optional_wire_number<S: serde::Serializer>(
     value: &Option<f64>,
     serializer: S,
 ) -> Result<S::Ok, S::Error> {

@@ -566,6 +566,7 @@ name = "revu"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "chrono",
  "clap",
  "revu-core",
  "revu-engine",
@@ -578,7 +579,6 @@ dependencies = [
 name = "revu-core"
 version = "0.1.0"
 dependencies = [
- "libc",
  "regex",
  "revu-core",
  "serde",
@@ -598,6 +598,7 @@ version = "0.1.0"
 dependencies = [
  "chrono",
  "libc",
+ "regex",
  "revu-core",
  "rusqlite",
  "serde",

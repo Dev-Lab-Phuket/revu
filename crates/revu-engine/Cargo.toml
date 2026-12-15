@@ -10,6 +10,7 @@ workspace = true
 [dependencies]
 chrono.workspace = true
 libc.workspace = true
+regex.workspace = true
 revu-core.workspace = true
 rusqlite.workspace = true
 serde.workspace = true

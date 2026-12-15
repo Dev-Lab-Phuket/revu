@@ -40,9 +40,6 @@ impl StateSnapshot {
     pub fn state(&self) -> &StateDb {
         &self.db
     }
-    pub fn connection(&self) -> &Connection {
-        self.db.connection()
-    }
 }
 
 impl StateDb {
@@ -192,12 +189,7 @@ fn capture(
             return Err(SnapshotError::Changed);
         }
     }
-    let after = match inspect(&paths) {
-        Err(SnapshotError::Io(error)) if error.kind() == io::ErrorKind::NotFound => {
-            return Err(SnapshotError::Changed);
-        }
-        other => other?,
-    };
+    let after = inspect(&paths)?;
     // SHM is only a transient index. Never copy it or compare its timestamps.
     for (index, (from, to)) in before.iter().zip(after.iter()).enumerate() {
         let stable = match (from, to) {

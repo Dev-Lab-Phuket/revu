@@ -6,6 +6,16 @@ use std::sync::OnceLock;
 
 pub(super) const FRESH: &str = include_str!("schema/fresh.sql");
 
+pub(super) fn fresh_statements() -> impl Iterator<Item = &'static str> {
+    FRESH
+        .split_once('\n')
+        .expect("schema header")
+        .1
+        .split(';')
+        .map(str::trim)
+        .filter(|statement| !statement.is_empty())
+}
+
 #[derive(Deserialize)]
 struct Column {
     name: String,
@@ -84,35 +94,48 @@ fn canonical_sql(sql: &str) -> String {
 
 fn verify_special_objects(conn: &Connection) -> Result<(), StateError> {
     use rusqlite::OptionalExtension;
-    let mut lookup = conn.prepare("SELECT sql FROM sqlite_schema WHERE type=? AND name=?")?;
-    for statement in FRESH.split(';').map(str::trim) {
-        let (kind, prefix, rest) = if let Some(rest) = statement.strip_prefix("CREATE INDEX ") {
-            ("index", "CREATE INDEX ", rest)
-        } else if let Some(rest) = statement.strip_prefix("CREATE UNIQUE INDEX ") {
-            ("index", "CREATE UNIQUE INDEX ", rest)
-        } else if let Some(rest) = statement.strip_prefix("CREATE TABLE chunk_results") {
-            ("table", "CREATE TABLE ", rest)
-        } else {
-            continue;
-        };
-        let (name, expected) = if kind == "table" {
-            ("chunk_results", format!("{prefix}chunk_results{rest}"))
-        } else {
-            (
-                rest.split_whitespace().next().expect("index name"),
-                statement.to_owned(),
-            )
-        };
-        let sql = lookup
-            .query_row([kind, name], |r| r.get::<_, String>(0))
-            .optional()?;
-        match sql {
-            None => return Err(StateError::Schema(format!("missing {name} {kind}"))),
-            Some(sql) if canonical_sql(&sql) == canonical_sql(&expected) => (),
-            Some(_) => return Err(StateError::Schema(format!("invalid {name} {kind} DDL"))),
+    let mut has_index =
+        conn.prepare("SELECT 1 FROM sqlite_schema WHERE type='index' AND name=? AND tbl_name=?")?;
+    let mut lookup = conn.prepare("SELECT sql FROM sqlite_schema WHERE type='table' AND name=?")?;
+    for statement in fresh_statements() {
+        if let Some(index) = statement
+            .strip_prefix("CREATE INDEX ")
+            .or_else(|| statement.strip_prefix("CREATE UNIQUE INDEX "))
+        {
+            let (name, target) = index.split_once(" ON ").expect("index target");
+            let (table, _) = target.split_once('(').expect("indexed table");
+            if !has_index.exists([name, table.trim()])? {
+                return Err(StateError::Schema(format!("missing {name} index")));
+            }
+        } else if statement.starts_with("CREATE TABLE chunk_results (") {
+            let sql: String = lookup
+                .query_row(["chunk_results"], |r| r.get(0))
+                .optional()?
+                .ok_or_else(|| StateError::Schema("missing chunk_results table".into()))?;
+            if canonical_sql(&sql) != canonical_sql(statement) {
+                return Err(StateError::Schema("invalid chunk_results DDL".into()));
+            }
         }
     }
-    let gate: String = lookup.query_row(["table", "gate_decisions"], |r| r.get(0))?;
+    for (index, keys) in [
+        (
+            "benchmark_snapshots_lookup_idx",
+            "repo/pr/head_sha/target_base_sha/scope/complete/captured_at/run_id",
+        ),
+        ("chunk_results_repo_created_idx", "repo/created_at"),
+    ] {
+        let actual: Option<String> = conn.query_row(
+            "SELECT group_concat(name, '/') FROM (SELECT name FROM pragma_index_xinfo(?) WHERE key=1 ORDER BY seqno)",
+            [index], |row| row.get(0),
+        )?;
+        if actual.as_deref() != Some(keys) {
+            return Err(StateError::Schema(format!("invalid {index} index")));
+        }
+    }
+    if !conn.prepare("SELECT 1 FROM pragma_index_list('chunk_results') WHERE name='chunk_results_repo_created_idx' AND [unique]=0 AND partial=0")?.exists([])? {
+        return Err(StateError::Schema("invalid chunk_results repo/created index".into()));
+    }
+    let gate: String = lookup.query_row(["gate_decisions"], |r| r.get(0))?;
     if !gate.contains("'decision'") {
         return Err(StateError::Schema("invalid gate_decisions DDL".into()));
     }

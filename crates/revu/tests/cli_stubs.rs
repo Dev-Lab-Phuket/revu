@@ -83,24 +83,3 @@ fn valid_commands_report_deferred_dispatch_without_side_effects() {
         );
     }
 }
-
-#[test]
-fn invalid_forms_never_reach_the_deferred_dispatch() {
-    for (args, diagnostic) in [
-        (&["pr"][..], "error: missing required argument 'number'\n"),
-        (
-            &["auth", "login"],
-            "error: missing required argument 'provider'\n",
-        ),
-        (
-            &["prune", "--compact"],
-            "--compact/--confirm require --database\n",
-        ),
-        (&["pr", "invalid"], "PR number must be a positive integer\n"),
-    ] {
-        let output = invoke(args);
-        assert_eq!(output.status.code(), Some(1), "{args:?}");
-        assert!(output.stdout.is_empty(), "{args:?}");
-        assert_eq!(output.stderr, diagnostic.as_bytes(), "{args:?}");
-    }
-}

@@ -1,6 +1,7 @@
 use clap::{ArgMatches, Args};
+use revu_core::{control::js_whitespace, model_overrides::parse_model_overrides};
 
-use super::{Outcome, flag, js_number, js_trim, positive_decimal, value};
+use super::{Outcome, flag, js_number, positive_decimal, value};
 
 #[derive(Args)]
 pub(super) struct Output {
@@ -317,7 +318,9 @@ fn ask_validation(args: &ArgMatches) -> Option<Outcome> {
     let question = value(args, "question")?;
     let (message, complete) = if !pr.is_finite() {
         ("ask needs a PR", false)
-    } else if js_trim(question).is_empty() || question.chars().take(2001).count() > 2000 {
+    } else if question.trim_matches(js_whitespace).is_empty()
+        || question.chars().take(2001).count() > 2000
+    {
         ("question must be 1-2000 Unicode code points", true)
     } else {
         return None;
@@ -383,46 +386,7 @@ fn output_validation(args: &ArgMatches) -> Option<Outcome> {
 }
 
 pub(super) fn model_validation(args: &ArgMatches) -> Option<Outcome> {
-    let mut seen = std::collections::HashSet::new();
-    for item in value(args, "model")?
-        .split(',')
-        .map(js_trim)
-        .filter(|s| !s.is_empty())
-    {
-        let Some((stage, model)) = item.split_once('=').filter(|(stage, _)| !stage.is_empty())
-        else {
-            return Some(Outcome::error(format!("invalid model override: {item}")));
-        };
-        let (stage, model) = (js_trim(stage), js_trim(model));
-        if !seen.insert(stage) {
-            return Some(Outcome::error(format!("duplicate model stage: {stage}")));
-        }
-        if !matches!(
-            stage,
-            "correctness"
-                | "correctness_tests"
-                | "guidelines"
-                | "security"
-                | "maintainability"
-                | "verifier"
-                | "classifier"
-                | "gate"
-                | "ask"
-        ) {
-            return Some(Outcome::error(format!("unknown model stage: {stage}")));
-        }
-        if !valid_model(model) {
-            return Some(Outcome::error(format!("invalid model: {model}")));
-        }
-    }
-    None
-}
-
-pub(super) fn valid_model(model: &str) -> bool {
-    model.encode_utf16().count() <= 120
-        && model.contains('/')
-        && !model.bytes().any(|b| b.is_ascii_control())
-        && model
-            .split('/')
-            .all(|part| !part.is_empty() && !part.starts_with('-'))
+    parse_model_overrides(value(args, "model")?)
+        .err()
+        .map(Outcome::error)
 }

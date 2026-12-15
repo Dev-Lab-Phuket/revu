@@ -111,14 +111,14 @@ pub(super) fn legacy_tables(c: &Connection) -> Result<(), StateError> {
     )?;
     if missing(c, "gate_verdicts", "diff_hash")? {
         c.execute_batch("ALTER TABLE gate_verdicts RENAME TO gate_verdicts_legacy")?;
-        c.execute_batch(&table_ddl("gate_verdicts"))?;
+        c.execute_batch(table_ddl("gate_verdicts"))?;
         c.execute_batch("INSERT INTO gate_verdicts SELECT repo,path,blob_id,model,prompt_hash,'',treatment,reason,decided_at FROM gate_verdicts_legacy; DROP TABLE gate_verdicts_legacy")?;
     }
     if !table_sql(c, "gate_decisions")?.is_some_and(|ddl| ddl.contains("'decision'")) {
         let indexes = c.prepare("SELECT sql FROM sqlite_schema WHERE type='index' AND tbl_name='gate_decisions' AND sql IS NOT NULL")?
             .query_map([], |r| r.get::<_, String>(0))?.collect::<Result<Vec<_>, _>>()?;
         c.execute_batch("ALTER TABLE gate_decisions RENAME TO gate_decisions_legacy")?;
-        c.execute_batch(&table_ddl("gate_decisions"))?;
+        c.execute_batch(table_ddl("gate_decisions"))?;
         c.execute_batch("INSERT INTO gate_decisions SELECT run_id,path,blob_id,treatment,reason,source FROM gate_decisions_legacy; DROP TABLE gate_decisions_legacy")?;
         for index in indexes {
             c.execute_batch(&index)?;
@@ -167,11 +167,6 @@ pub(super) fn attempted_sha(c: &Connection) -> Result<(), StateError> {
         }
     }
     Ok(())
-}
-
-pub(super) fn normalize(c: &Connection) -> Result<(), StateError> {
-    normalize_tui(c)?;
-    normalize_commands(c)
 }
 
 pub(super) fn normalize_tui(c: &Connection) -> Result<(), StateError> {

@@ -1,6 +1,6 @@
 //! Parse model stage overrides and resolve model fallbacks without touching routing.
 use crate::config::Config;
-use crate::control::js_whitespace;
+use crate::control::{has_ascii_control, js_whitespace};
 use crate::types::{CorrectnessModel, ModelStage, ModelStats};
 use thiserror::Error;
 
@@ -20,7 +20,7 @@ pub enum ModelOverrideError {
 
 pub fn validate_model_route(model: &str) -> Result<(), ModelOverrideError> {
     if model.encode_utf16().count() > MAX_MODEL_LENGTH
-        || model.bytes().any(|b| b < 32 || b == 127)
+        || has_ascii_control(model)
         || !model.contains('/')
         || model
             .split('/')

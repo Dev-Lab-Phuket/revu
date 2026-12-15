@@ -3,12 +3,7 @@ use super::{BUILT_INS, Config, ConfigError};
 use crate::rules::config::{RepoConfigSource, resolve_repo_config};
 use serde_json::{Value, json};
 use std::collections::HashSet;
-use std::fs::{self, OpenOptions};
-use std::io::{self, Read};
-use std::os::unix::fs::OpenOptionsExt;
-use std::path::Path;
-
-const MAX_REPO_CONFIG_BYTES: u64 = 1024 * 1024;
+use std::{fs, io, path::Path};
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct RepoRuntime {
@@ -21,39 +16,11 @@ pub fn repo_runtime_overrides(root: &Path) -> RepoRuntime {
 }
 
 fn read_repo_config(path: &Path) -> io::Result<Option<String>> {
-    let invalid = |message| {
-        io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!("{}: {message}", path.display()),
-        )
-    };
-    match fs::symlink_metadata(path) {
-        Ok(info) if !info.is_file() => return Err(invalid("expected a regular file")),
-        Ok(_) => (),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => return Err(error),
+    match fs::read(path) {
+        Ok(bytes) => Ok(Some(String::from_utf8_lossy(&bytes).into_owned())),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
     }
-    let file = OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-        .open(path)?;
-    let info = file.metadata()?;
-    if !info.is_file() {
-        return Err(invalid("expected a regular file"));
-    }
-    let too_large = || invalid("repository config exceeds 1 MiB");
-    if info.len() > MAX_REPO_CONFIG_BYTES {
-        return Err(too_large());
-    }
-    let mut bytes = Vec::new();
-    file.take(MAX_REPO_CONFIG_BYTES + 1)
-        .read_to_end(&mut bytes)?;
-    if bytes.len() as u64 > MAX_REPO_CONFIG_BYTES {
-        return Err(too_large());
-    }
-    String::from_utf8(bytes)
-        .map(Some)
-        .map_err(|_| invalid("expected UTF-8"))
 }
 
 pub fn repo_runtime_overrides_with(

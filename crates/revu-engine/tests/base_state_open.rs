@@ -68,19 +68,6 @@ fn base_state_invalid_files_and_current_schema_fail_closed() {
 }
 
 #[test]
-#[ignore = "offline cross-runtime parity setup; invoke explicitly with an owned absolute path"]
-fn base_state_export_rust_schema() {
-    let path =
-        std::env::var_os("REVU_PARITY_EXPORT_PATH").expect("explicit disposable export path");
-    let path = std::path::Path::new(&path);
-    let temp = std::env::temp_dir();
-    let parent = path.parent().expect("export must have a parent");
-    assert!(path.is_absolute() && !path.exists());
-    assert_eq!(parent.canonicalize().unwrap(), temp.canonicalize().unwrap());
-    StateDb::open(path).unwrap();
-}
-
-#[test]
 fn base_state_future_version_is_not_mutated() {
     let fixture = TestContext::new().unwrap();
     let raw = Connection::open(&fixture.state).unwrap();

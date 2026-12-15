@@ -10,6 +10,7 @@ use std::{ffi::OsString, io::IsTerminal, process::ExitCode};
 use clap::{ArgAction, ArgMatches, CommandFactory, Parser, Subcommand};
 use maintenance::*;
 use review::*;
+use revu_core::control::js_whitespace;
 use setup::*;
 
 #[derive(Parser)]
@@ -156,13 +157,9 @@ fn positive_decimal(text: &str) -> bool {
     matches!(text.as_bytes().first(), Some(b'1'..=b'9')) && text.bytes().all(|b| b.is_ascii_digit())
 }
 
-fn js_trim(text: &str) -> &str {
-    text.trim_matches(|c: char| (c.is_whitespace() && c != '\u{0085}') || c == '\u{feff}')
-}
-
 // Number() accepts decimal/exponent and unsigned hexadecimal, binary and octal forms.
 fn js_number(text: &str) -> f64 {
-    let text = js_trim(text);
+    let text = text.trim_matches(js_whitespace);
     if text.is_empty() {
         return 0.0;
     }
@@ -199,27 +196,6 @@ fn js_number(text: &str) -> f64 {
 }
 
 fn utc_now() -> String {
-    use std::time::{SystemTime, UNIX_EPOCH};
-    let now = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default();
-    let seconds = now.as_secs();
-    // Convert Unix days through the 400-year Gregorian cycle, with March as
-    // the first month so February's leap day is the last day of a year.
-    let day = seconds / 86_400 + 719_468;
-    let cycle = day / 146_097;
-    let within = day % 146_097;
-    let year_in_cycle = (within - within / 1_460 + within / 36_524 - within / 146_096) / 365;
-    let day_in_year = within - (365 * year_in_cycle + year_in_cycle / 4 - year_in_cycle / 100);
-    let month_in_year = (5 * day_in_year + 2) / 153;
-    let date = day_in_year - (153 * month_in_year + 2) / 5 + 1;
-    let month = (month_in_year + 2) % 12 + 1;
-    let year = year_in_cycle + cycle * 400 + u64::from(month <= 2);
-    format!(
-        "{year:04}-{month:02}-{date:02}T{:02}:{:02}:{:02}.{:03}Z",
-        seconds / 3_600 % 24,
-        seconds / 60 % 60,
-        seconds % 60,
-        now.subsec_millis()
-    )
+    use chrono::{DateTime, SecondsFormat, Utc};
+    DateTime::<Utc>::from(std::time::SystemTime::now()).to_rfc3339_opts(SecondsFormat::Millis, true)
 }

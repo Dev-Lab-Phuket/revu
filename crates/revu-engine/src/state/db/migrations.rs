@@ -1,21 +1,12 @@
-use super::{SCHEMA_VERSION, StateError, check_version, schema};
+use super::{
+    SCHEMA_VERSION, StateError, check_version,
+    schema::{self, fresh_statements},
+};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior};
 
 mod repairs;
 
-// The TypeScript schema leaves application_id at zero. Use the file-header
-// field for our one-time v32 data repair, without adding schema objects.
-const REPAIRED_V32: i64 = 0x5256_5532; // RVU2
-
 pub(super) fn migrate(conn: &mut Connection) -> Result<(), StateError> {
-    // Verify against one read snapshot; routine opens never acquire the writer lock.
-    let read = conn.transaction()?;
-    if current_and_repaired(&read)? {
-        schema::verify(&read)?;
-        read.commit()?;
-        return Ok(());
-    }
-    read.commit()?;
     // Only the legacy findings rebuild requires dropping a referenced table.
     // Check the condition again under the write lock inside legacy_tables.
     let rebuild = conn.query_row(
@@ -37,62 +28,35 @@ pub(super) fn migrate(conn: &mut Connection) -> Result<(), StateError> {
     })
 }
 
-fn current_and_repaired(conn: &Connection) -> Result<bool, StateError> {
-    Ok(check_version(conn)? == SCHEMA_VERSION
-        && conn.pragma_query_value(None, "application_id", |r| r.get::<_, i64>(0))? == REPAIRED_V32
-        && !missing(conn, "prs", "last_attempted_sha")?)
-}
-
 fn migrate_locked(conn: &mut Connection) -> Result<(), StateError> {
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let version = check_version(&tx)?;
-    let has_tables: bool = tx.query_row(
-        "SELECT EXISTS (SELECT 1 FROM sqlite_schema WHERE type='table')",
-        [],
-        |r| r.get(0),
-    )?;
-    if version == 0 && !has_tables {
+    if version == 0
+        && !tx
+            .prepare("SELECT 1 FROM sqlite_schema WHERE type='table'")?
+            .exists([])?
+    {
         tx.execute_batch(schema::FRESH)?;
     } else if version == SCHEMA_VERSION {
-        let repaired = current_and_repaired(&tx)?;
         upgrade_attempted_sha(&tx)?;
-        schema::verify(&tx)?;
-        if !repaired {
-            repairs::normalize(&tx)?;
-        }
+        repairs::normalize_tui(&tx)?;
+        repairs::normalize_commands(&tx)?;
     } else {
         upgrade(&tx, version)?;
     }
+    schema::verify(&tx)?;
     if version < SCHEMA_VERSION {
-        schema::verify(&tx)?;
-    }
-    if tx.pragma_query_value(None, "application_id", |r| r.get::<_, i64>(0))? == 0 {
-        tx.pragma_update(None, "application_id", REPAIRED_V32)?;
-    }
-    if version != SCHEMA_VERSION {
         tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
     }
     tx.commit()?;
     Ok(())
 }
 
-// Fresh schema is captured from the oracle. Use its statements for objects that
-// a historical migration creates, never to replace an existing application table.
-fn fresh_statements() -> impl Iterator<Item = &'static str> {
-    schema::FRESH
-        .split_once('\n')
-        .expect("schema header")
-        .1
-        .split(';')
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-}
-
-fn table_ddl(table: &str) -> String {
+fn table_ddl(table: &str) -> &'static str {
+    let prefix = format!("CREATE TABLE {table} (");
     fresh_statements()
-        .find(|s| s.starts_with(&format!("CREATE TABLE {table} (")))
+        .find(|s| s.starts_with(&prefix))
         .unwrap_or_else(|| panic!("unknown schema table {table}"))
-        .to_owned()
 }
 
 fn table_sql(conn: &Connection, table: &str) -> Result<Option<String>, rusqlite::Error> {
@@ -125,7 +89,7 @@ fn upgrade(c: &Connection, version: i64) -> Result<(), StateError> {
     if version == 0 {
         for table in ["prs", "findings", "runs"] {
             if table_sql(c, table)?.is_none() {
-                c.execute_batch(&table_ddl(table))?;
+                c.execute_batch(table_ddl(table))?;
             }
         }
     }

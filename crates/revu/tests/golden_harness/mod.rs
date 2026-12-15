@@ -75,14 +75,7 @@ fn optional_files(root: &Path) -> Result<BTreeMap<PathBuf, Vec<u8>>> {
     Ok(files)
 }
 
-pub fn run() -> Result<()> {
-    run_matching(None)
-}
 pub fn run_group(group: &str) -> Result<()> {
-    run_matching(Some(group))
-}
-
-fn run_matching(group: Option<&str>) -> Result<()> {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/golden");
     let mut cases = Vec::new();
     discover(&root, &mut cases)
@@ -91,10 +84,9 @@ fn run_matching(group: Option<&str>) -> Result<()> {
     for dir in cases {
         let result = (|| {
             let spec: Case = serde_json::from_slice(&fs::read(dir.join("case.json"))?)?;
-            if group.is_none_or(|g| {
-                spec.groups.iter().any(|group| group == g)
-                    || dir.strip_prefix(&root).unwrap().starts_with(g)
-            }) {
+            if spec.groups.iter().any(|name| name == group)
+                || dir.strip_prefix(&root).unwrap().starts_with(group)
+            {
                 run_case(&dir, &spec)?;
                 ran += 1;
             }
