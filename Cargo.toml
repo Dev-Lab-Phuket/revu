@@ -26,6 +26,10 @@ tempfile = "3"
 thiserror = "2"
 toml = "1"
 url = "2"
+globset = "0.4"
+reqwest = { version = "0.13", default-features = false, features = ["rustls", "json"] }
+tokio = { version = "1", features = ["macros", "rt", "io-util", "net", "process", "time"] }
+tokio-util = { version = "0.7", features = ["rt"] }
 
 [workspace.lints.rust]
 unsafe_code = "forbid"
