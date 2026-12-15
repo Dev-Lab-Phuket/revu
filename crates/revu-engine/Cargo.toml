@@ -9,6 +9,9 @@ workspace = true
 
 [dependencies]
 chrono.workspace = true
+globset.workspace = true
+markdown.workspace = true
+sha2.workspace = true
 libc.workspace = true
 regex.workspace = true
 revu-core.workspace = true

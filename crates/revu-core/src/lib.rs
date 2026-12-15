@@ -13,6 +13,7 @@ pub mod profile;
 pub mod provenance;
 pub mod rules;
 pub mod runner;
+pub mod scan;
 pub mod state;
 pub mod types;
 

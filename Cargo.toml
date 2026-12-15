@@ -26,6 +26,8 @@ tempfile = "3"
 thiserror = "2"
 toml = "1"
 url = "2"
+globset = "0.4"
+markdown = "1"
 
 [workspace.lints.rust]
 unsafe_code = "forbid"
