@@ -832,12 +832,9 @@ pub struct RunStats {
     pub static_checks: Option<Vec<StaticCheckStat>>,
 }
 
-pub(crate) fn wire_number<S: serde::Serializer>(
-    value: &f64,
-    serializer: S,
-) -> Result<S::Ok, S::Error> {
+pub fn wire_number<S: serde::Serializer>(value: &f64, serializer: S) -> Result<S::Ok, S::Error> {
     // JSON.stringify emits an integer token for small integral JavaScript numbers.
-    if value.fract() == 0.0 && value.abs() <= 9_007_199_254_740_991.0 {
+    if value.fract() == 0.0 && value.abs() <= crate::output::js_number::MAX_SAFE_INTEGER as f64 {
         serializer.serialize_i64(*value as i64)
     } else {
         serializer.serialize_f64(*value)

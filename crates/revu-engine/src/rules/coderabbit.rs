@@ -2,11 +2,11 @@
 
 use super::config::{
     CONFIG_BYTES, ConfigCache, PathGlob, js_sort, parse_yaml, read_base_file, read_checkout_config,
-    shadowed, utf16_prefix,
+    shadowed,
 };
 use crate::input::git::Git;
 use regex::Regex;
-use revu_core::control::js_whitespace;
+use revu_core::control::{js_whitespace, utf16_prefix};
 use revu_core::path::is_repo_relative_path;
 pub use revu_core::rules::coderabbit::rule_id;
 use revu_core::types::{MatchedRule, RuleDoc};

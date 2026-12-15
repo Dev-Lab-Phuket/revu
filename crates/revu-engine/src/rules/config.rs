@@ -6,7 +6,7 @@ pub use revu_core::rules::config::{
 
 use crate::input::git::{Git, GitError, git_options};
 use globset::{GlobBuilder, GlobMatcher};
-use revu_core::control::js_whitespace;
+use revu_core::control::{js_whitespace, utf16_prefix};
 use serde_json::Value;
 use std::collections::HashMap;
 use std::fs::OpenOptions;
@@ -105,10 +105,6 @@ pub(crate) fn parse_yaml(text: &str) -> Result<Value, serde_yaml_ng::Error> {
 
 pub(crate) fn js_sort(paths: &mut [String]) {
     paths.sort_by(|a, b| crate::input::chunk::js_cmp(a, b));
-}
-
-pub(crate) fn utf16_prefix(text: &str, limit: usize) -> String {
-    String::from_utf16_lossy(&text.encode_utf16().take(limit).collect::<Vec<_>>())
 }
 
 /// Path matchers are anchored, slash-sensitive and allow dotfiles.

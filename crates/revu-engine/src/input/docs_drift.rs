@@ -10,6 +10,7 @@ use regex::Regex;
 use revu_core::{
     control::js_whitespace,
     input::repo_contracts::{BaseTreeReadOutcome, PreparedChange},
+    output::js_number::json_sha256,
 };
 use serde::Serialize;
 use thiserror::Error;
@@ -17,7 +18,6 @@ use thiserror::Error;
 use super::{
     chunk::{
         ChunkWork, LineRange, ProjectedDiffRow, ReviewChunk, RowClassification, project_owned_rows,
-        sha256,
     },
     git::{GitError, check_cancelled},
     selection::{FileClassification, classify_file},
@@ -362,7 +362,7 @@ fn project_from_cache(
                 omissions.omit_section(item.text.len());
                 continue;
             }
-            let digest = hash(&(
+            let digest = json_sha256(&(
                 DOCS_DRIFT_SELECTOR_VERSION,
                 path,
                 item.start,
@@ -399,7 +399,7 @@ fn project_from_cache(
     Ok(DocumentationProjection {
         selector_version: DOCS_DRIFT_SELECTOR_VERSION,
         base_sha: base.to_owned(),
-        digest: hash(&(DOCS_DRIFT_SELECTOR_VERSION, base, &kept, &omissions)),
+        digest: json_sha256(&(DOCS_DRIFT_SELECTOR_VERSION, base, &kept, &omissions)),
         claims: kept,
         omissions,
         block,
@@ -426,10 +426,6 @@ pub fn render_documentation_claims(
     ));
     block
 }
-fn hash(value: &impl Serialize) -> String {
-    sha256(serde_json::to_vec(value).unwrap())
-}
-
 /// A reader must be tied to the selected base and must not fall back to checkout content.
 pub fn select_documentation_projections(
     base: &str,

@@ -1,0 +1,4 @@
+{"type":"run.started","mode":"changes","repo":"fixture/cafe","profile":"standard","reason":"Café 🦊","plan":{"chunks":1,"reviewers":["correctness"],"samples":{"correctness":1,"guidelines":0,"security":0},"review_runs":1},"ts":"2025-02-03T04:05:06.789Z","run_id":"wire-run-01"}
+{"type":"stage.started","stage":"review","ts":"2025-02-03T04:05:06.789Z","run_id":"wire-run-01"}
+{"type":"stage.completed","stage":"review","counts":{"2":3,"10":2,"z":1,"a":4},"ts":"2025-02-03T04:05:06.789Z","run_id":"wire-run-01"}
+{"type":"run.completed","stats":{"findings_n":1,"cost_usd":2.675,"cost_complete":false,"chunks_reused":0},"exit_code":1,"reviewed_files":1,"status":"partial","ts":"2025-02-03T04:05:06.789Z","run_id":"wire-run-01"}

@@ -11,12 +11,11 @@ use revu_core::{
     input::{DiffHunk, ReviewInput},
 };
 use serde::{Serialize, ser::SerializeMap};
-use sha1::Digest;
 
 use super::{
     chunk::sha256,
     docs_contract_markdown::markdown_prose_lines,
-    git::{Git, GitError, GitOptions, check_cancelled, is_git_object_id},
+    git::{Git, GitError, GitOptions, check_cancelled, is_git_object_id, matches_git_blob_id},
     selection::{FileClassification, classify_file},
 };
 
@@ -136,16 +135,9 @@ pub fn read_head_document(
         return Ok(None);
     }
     check_cancelled(options.cancelled)?;
-    let mut blob = format!("blob {}\0", bytes.len()).into_bytes();
-    blob.extend_from_slice(&bytes);
-    let actual = if oid.len() == 40 {
-        format!("{:x}", sha1::Sha1::digest(&blob))
-    } else {
-        sha256(&blob)
-    };
     Ok(Some(HeadDocument {
         text: text.trim_start_matches('\u{feff}').to_owned(),
-        verified: actual == oid,
+        verified: matches_git_blob_id(&bytes, oid),
     }))
 }
 

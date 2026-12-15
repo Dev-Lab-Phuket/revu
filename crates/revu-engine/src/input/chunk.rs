@@ -6,6 +6,7 @@ use std::{
 };
 
 use regex::Regex;
+pub(crate) use revu_core::control::locale_cmp;
 use revu_core::{
     input::{
         DiffHunk, ReviewInput,
@@ -596,34 +597,6 @@ fn with_meta(
 
 pub(crate) fn js_cmp(a: &str, b: &str) -> std::cmp::Ordering {
     a.encode_utf16().cmp(b.encode_utf16())
-}
-
-// ASCII weights captured from the reference's default locale collation. Non-ASCII
-// uses invariant lowercase ordering until full Unicode collation is wired.
-pub(crate) fn locale_cmp(a: &str, b: &str) -> std::cmp::Ordering {
-    const ASCII: &str = " _-,;:!?.'\"()[]{}@*/\\&#%`^+<=>|~$0123456789abcdefghijklmnopqrstuvwxyz";
-    let primary = |ch: char| {
-        ASCII
-            .find(ch)
-            .map_or(128 + u32::from(ch), |index| index as u32)
-    };
-    let visible = |ch: &char| !ch.is_ascii_control();
-    a.chars()
-        .filter(visible)
-        .flat_map(char::to_lowercase)
-        .map(primary)
-        .cmp(
-            b.chars()
-                .filter(visible)
-                .flat_map(char::to_lowercase)
-                .map(primary),
-        )
-        .then_with(|| {
-            a.chars()
-                .filter(visible)
-                .map(char::is_uppercase)
-                .cmp(b.chars().filter(visible).map(char::is_uppercase))
-        })
 }
 
 pub(crate) fn sha256(bytes: impl AsRef<[u8]>) -> String {

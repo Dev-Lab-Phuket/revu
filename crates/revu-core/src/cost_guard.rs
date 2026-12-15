@@ -1,5 +1,5 @@
 //! Admission decisions for measured spend, estimates, and run count.
-use crate::types::Billing;
+use crate::{output::js_number::fixed, types::Billing};
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -39,7 +39,7 @@ pub fn select_cost_guard(input: CostGuardInput) -> Option<CostGuardDecision> {
             reason: CostGuardReason::Cost,
             text: format!(
                 "Refusing further work: observed cost accounting is incomplete, so the ${} limit cannot be established.",
-                dollars(max)
+                fixed::<2>(max)
             ),
             accounting_incomplete: Some(true),
         });
@@ -61,8 +61,8 @@ pub fn select_cost_guard(input: CostGuardInput) -> Option<CostGuardDecision> {
             reason: CostGuardReason::Cost,
             text: format!(
                 "Refusing estimated cost ${} (max ${}). Re-run with --force to continue.",
-                dollars(cost),
-                dollars(max)
+                fixed::<2>(cost),
+                fixed::<2>(max)
             ),
             accounting_incomplete: None,
         });
@@ -93,34 +93,4 @@ pub fn estimated_metered_review_cost<T>(
     } else {
         estimate(&metered)
     }
-}
-
-fn dollars(value: f64) -> String {
-    if value.is_infinite() {
-        return if value.is_sign_negative() {
-            "-Infinity"
-        } else {
-            "Infinity"
-        }
-        .into();
-    }
-    if value.is_nan() {
-        return "NaN".into();
-    }
-    if value.abs() >= 1e21 {
-        return format!("{value:e}").replace('e', "e+");
-    }
-    // At exact half-cent ties, JS rounds away from zero, while Rust rounds to even.
-    let eighths = value.abs() * 8.0;
-    if eighths % 2.0 == 1.0 {
-        let sign = if value.is_sign_negative() { "-" } else { "" };
-        let abs = value.abs();
-        return format!(
-            "{sign}{:.0}.{:02}",
-            abs.trunc(),
-            (abs.fract() * 100.0).ceil() as u8
-        );
-    }
-    let value = value + 0.0;
-    format!("{value:.2}")
 }

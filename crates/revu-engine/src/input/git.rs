@@ -8,6 +8,8 @@ use crate::diff::parse::parse_name_status;
 use revu_core::child_env::{ChildEnv, sanitized_git_env};
 use revu_core::control::js_whitespace;
 use revu_core::input::repo_contracts::PreparedChange;
+use sha1::Sha1;
+use sha2::{Digest, Sha256};
 use std::ffi::{OsStr, OsString};
 use std::io::{self, Read, Write};
 use std::os::unix::process::CommandExt;
@@ -364,6 +366,22 @@ pub(crate) fn tree_fields(record: &str) -> Option<(&str, &str, &str, &str)> {
 
 pub fn is_git_object_id(oid: &str) -> bool {
     matches!(oid.len(), 40 | 64) && oid.bytes().all(|c| matches!(c, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+pub(crate) fn matches_git_blob_id(bytes: &[u8], oid: &str) -> bool {
+    fn digest<D: Digest>(header: &str, bytes: &[u8]) -> String {
+        let mut hash = D::new();
+        hash.update(header);
+        hash.update(bytes);
+        hash.finalize().iter().map(|b| format!("{b:02x}")).collect()
+    }
+
+    let header = format!("blob {}\0", bytes.len());
+    match oid.len() {
+        40 => digest::<Sha1>(&header, bytes) == oid,
+        64 => digest::<Sha256>(&header, bytes) == oid,
+        _ => false,
+    }
 }
 
 pub(crate) fn check_cancelled(cancelled: Option<&dyn Fn() -> bool>) -> Result<(), GitError> {
