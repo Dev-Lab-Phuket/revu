@@ -8,7 +8,7 @@ pub use repo::{
     RepoRuntime, apply_repo_runtime_overrides, repo_runtime_overrides, repo_runtime_overrides_with,
     resolve_repo_runtime_config,
 };
-pub use routing::DIRECT_MIGRATION;
+pub use routing::{DIRECT_MIGRATION, direct_url};
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::fs;

@@ -9,7 +9,6 @@ use tokio::time::{Instant, sleep_until};
 use super::{
     admission::{AdmissionGuards, AdmittedRunner},
     anthropic,
-    cleanup::RunResource,
     contracts::*,
     deadline::{RequestDeadline, finalizer_deadline, retry_wait},
     finalization::Finalization,
@@ -274,10 +273,7 @@ impl DirectRunner {
         call: &ToolCall,
     ) -> Value {
         let cancel = options.cancel.child_token();
-        let _cleanup = RunResource::new(|| {
-            cancel.cancel();
-            Ok(())
-        });
+        let _cleanup = cancel.drop_guard_ref();
         let context = ToolContext::new(
             &self.worktree,
             &self.policy,
@@ -700,7 +696,7 @@ impl Transport for ApiDispatch {
                 .post_and_decode(
                     HttpRequest {
                         transport: route.transport(),
-                        base_url: route.base_url(),
+                        base_url: route.endpoint()["base_url"].as_str().unwrap_or_default(),
                         key_env: route.endpoint()["api_key_env"].as_str(),
                         body: request.body,
                         timeout: request.timeout,

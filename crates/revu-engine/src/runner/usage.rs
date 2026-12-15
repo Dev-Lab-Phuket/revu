@@ -47,7 +47,6 @@ pub struct UsageAccumulator {
     pub provider: Option<String>,
     pub first_step_usage: Option<RunUsage>,
     reported: ReportedCostAccumulator,
-    cache_incomplete: bool,
 }
 
 impl Default for UsageAccumulator {
@@ -62,7 +61,6 @@ impl Default for UsageAccumulator {
             provider: None,
             first_step_usage: None,
             reported: ReportedCostAccumulator::default(),
-            cache_incomplete: false,
         }
     }
 }
@@ -74,14 +72,11 @@ impl UsageAccumulator {
         add_turn(&mut self.usage, &turn.usage);
         self.usage_complete &= turn.usage_complete;
         if let Some(complete) = turn.usage_details_complete {
-            self.usage_details_complete = Some(
-                !self.cache_incomplete && self.usage_details_complete.unwrap_or(true) && complete,
-            );
+            self.usage_details_complete =
+                Some(self.usage_details_complete.unwrap_or(true) && complete);
         }
         if let Some(complete) = turn.cache_read_complete {
-            self.cache_read_complete = Some(
-                !self.cache_incomplete && self.cache_read_complete.unwrap_or(true) && complete,
-            );
+            self.cache_read_complete = Some(self.cache_read_complete.unwrap_or(true) && complete);
         }
         self.endpoint = Some(turn.endpoint.clone());
         self.billing = Some(turn.billing);
@@ -98,7 +93,6 @@ impl UsageAccumulator {
     }
 
     pub fn mark_cache_incomplete(&mut self) {
-        self.cache_incomplete = true;
         self.usage_details_complete = Some(false);
         self.cache_read_complete = Some(false);
     }
@@ -110,7 +104,7 @@ impl UsageAccumulator {
     }
 }
 
-pub fn add_turn(total: &mut RunUsage, step: &RunUsage) {
+fn add_turn(total: &mut RunUsage, step: &RunUsage) {
     if total.turns == 0 {
         total.first_turn_cache_read = step.first_turn_cache_read;
     }

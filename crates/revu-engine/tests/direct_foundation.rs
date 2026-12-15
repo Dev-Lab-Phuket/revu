@@ -511,50 +511,6 @@ async fn direct_transports_exact_cap_oversize_and_body_cancellation() {
     }
 }
 
-#[tokio::test]
-async fn direct_transports_anthropic_body_matches_reference() {
-    let ctx = TestContext::new().unwrap();
-    let fixture = vectors();
-    let case = fixture["cases"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|case| case["name"] == "base" && case["endpoint"]["transport"] == "anthropic")
-        .unwrap();
-    let server = Fixture::bind().await;
-    let mut endpoint = case["endpoint"].clone();
-    endpoint["base_url"] = json!(format!("{}/v1", server.url()));
-    let cfg = config(&ctx, &endpoint, r#"{ "provider/model" = "local" }"#);
-    let mut runner = create_runner(
-        &cfg,
-        Worktree::bind(&ctx.repo).unwrap(),
-        ToolPolicy::new(&[], None),
-        None,
-        Box::new(env_for),
-    )
-    .unwrap();
-    runner.freeze_routes(&[MODEL]).unwrap();
-    let serve = async {
-        let (mut socket, got) = server.accept().await;
-        assert_eq!(got.path, "/v1/messages");
-        assert_eq!(
-            serde_json::from_slice::<Value>(&got.body).unwrap(),
-            case["body"]
-        );
-        reply(&mut socket, "200 OK", "", br#"{"type":"message","role":"assistant","content":[{"type":"text","text":"native answer"}],"stop_reason":"end_turn","usage":{"input_tokens":4,"output_tokens":3,"cache_read_input_tokens":0,"cache_creation_input_tokens":0}}"#).await.unwrap();
-    };
-    let cancel = CancellationToken::new();
-    let run = runner.run(options(&cancel, fixture["prompt"].as_str().unwrap()));
-    let (result, ()) = tokio::time::timeout(WAIT, async { tokio::join!(run, serve) })
-        .await
-        .unwrap();
-    let result = result.unwrap();
-    assert_eq!(result.text, "native answer");
-    assert_eq!(result.meta.usage.input, 4);
-    assert_eq!(result.meta.limit, None);
-    assert!(result.meta.usage_complete);
-}
-
 struct Script {
     calls: Arc<Mutex<Vec<Value>>>,
     tool: bool,

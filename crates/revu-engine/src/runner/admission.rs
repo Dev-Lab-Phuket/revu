@@ -5,7 +5,6 @@ use std::collections::{BTreeMap, BTreeSet};
 use chrono::{DateTime, Utc};
 use revu_core::{
     cost::{CostComponents, CostTotal, real_spend_cost, validate_cost_components},
-    cost_guard::{CostGuardInput, select_cost_guard},
     state::normalize_repo,
 };
 use rusqlite::params;
@@ -28,22 +27,10 @@ pub fn admit_daily_budget(
     limit: f64,
     billing: Billing,
 ) -> Result<(), AdmissionError> {
-    let subscription = billing == Billing::Subscription;
-    let refused = select_cost_guard(CostGuardInput {
-        max_cost: Some(limit),
-        measured_cost_complete: Some(spend.cost_complete),
-        // The existing guard still checks completeness before its force branch.
-        // Subscription bypasses the dollar threshold only, never ledger completeness.
-        force: subscription,
-        measured_cost: Some(spend.cost_usd),
-        ..CostGuardInput::default()
-    });
-    if refused.is_some()
-        || (!subscription && spend.cost_usd.partial_cmp(&limit) != Some(std::cmp::Ordering::Less))
-    {
-        Err(AdmissionError::Budget)
-    } else {
+    if spend.cost_complete && (spend.cost_usd < limit || billing == Billing::Subscription) {
         Ok(())
+    } else {
+        Err(AdmissionError::Budget)
     }
 }
 

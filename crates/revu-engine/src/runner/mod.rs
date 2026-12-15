@@ -2,7 +2,6 @@
 
 pub mod admission;
 pub mod anthropic;
-pub mod cleanup;
 pub mod contracts;
 pub mod deadline;
 pub mod direct;

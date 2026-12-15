@@ -3,7 +3,7 @@
 use std::time::Duration;
 
 use reqwest::{Client, Response, header};
-use revu_core::control::js_whitespace;
+use revu_core::{config::direct_url, control::js_whitespace};
 use serde_json::Value;
 use tokio_util::sync::CancellationToken;
 use url::Url;
@@ -58,50 +58,11 @@ impl TransportError {
     }
 }
 
-pub fn endpoint_url(raw: &str) -> Result<Url, TransportError> {
-    let url = Url::parse(raw).map_err(|_| TransportError::Endpoint)?;
-    let authority = raw
-        .split_once("://")
-        .map(|(_, tail)| tail.split('/').next().unwrap_or_default());
-    if authority.is_none_or(|value| value.is_empty() || value.contains('@'))
-        || !url.username().is_empty()
-        || url.password().is_some()
-        || raw.contains(['?', '#', '\\'])
-        || raw
-            .chars()
-            .any(|c| js_whitespace(c) || c.is_ascii_control())
-    {
-        return Err(TransportError::Endpoint);
-    }
-    if url.scheme() == "https" {
-        return Ok(url);
-    }
-    let host = url.host_str().ok_or(TransportError::Endpoint)?;
-    let remainder = authority.and_then(|a| a.strip_prefix(host));
-    let loopback = matches!(host, "localhost" | "[::1]")
-        || host
-            .parse::<std::net::Ipv4Addr>()
-            .is_ok_and(|ip| ip.is_loopback());
-    if raw.starts_with("http://")
-        && loopback
-        && remainder.is_some_and(|suffix| {
-            suffix.is_empty()
-                || suffix.strip_prefix(':').is_some_and(|port| {
-                    !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit())
-                })
-        })
-    {
-        Ok(url)
-    } else {
-        Err(TransportError::Endpoint)
-    }
-}
-
 pub fn validate_endpoint(
     raw: &str,
     env: &dyn Fn(&str) -> Option<String>,
 ) -> Result<Url, TransportError> {
-    let url = endpoint_url(raw)?;
+    let url = direct_url(raw).ok_or(TransportError::Endpoint)?;
     if url.scheme() == "http"
         && [
             "HTTP_PROXY",

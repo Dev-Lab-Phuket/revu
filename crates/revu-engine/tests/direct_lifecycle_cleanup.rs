@@ -1,77 +1,4 @@
-use std::{
-    cell::Cell,
-    future::{Future, pending},
-    task::{Context, Waker},
-    time::Duration,
-};
-
-use revu_engine::runner::{
-    cleanup::{CleanupError, RunResource},
-    contracts::{RunError, RunFailure, RunMeta},
-    http::TransportError,
-};
-
-#[test]
-fn direct_lifecycle_cleanup_releases_on_success_failure_and_drop() {
-    let held = Cell::new(false);
-    let released = Cell::new(0);
-    let acquire = || {
-        assert!(!held.replace(true));
-        RunResource::new(|| {
-            assert!(held.replace(false));
-            released.set(released.get() + 1);
-            Ok(())
-        })
-    };
-    assert_eq!(acquire().finish(Ok::<_, ()>(5)), (Ok(5), None));
-    assert_eq!(
-        acquire().finish(Err::<(), _>("failure")),
-        (Err("failure"), None)
-    );
-    let mut cancelled = Box::pin(async {
-        let _resource = acquire();
-        pending::<()>().await;
-    });
-    assert!(
-        cancelled
-            .as_mut()
-            .poll(&mut Context::from_waker(Waker::noop()))
-            .is_pending()
-    );
-    assert!(held.get());
-    drop(cancelled);
-    assert!(!held.get());
-    assert_eq!(released.get(), 3);
-    drop(acquire());
-    assert_eq!(released.get(), 4);
-}
-
-#[test]
-fn direct_lifecycle_cleanup_failure_keeps_execution_failure_and_usage() {
-    let mut meta = RunMeta {
-        steps: 1,
-        usage_complete: false,
-        ..RunMeta::default()
-    };
-    meta.usage.input = 12;
-    meta.usage.first_turn_cache_read = Some(3);
-    let error = RunFailure {
-        kind: RunError::Transport(TransportError::Network),
-        meta: Box::new(meta),
-    };
-    let resource = RunResource::new(|| Err(CleanupError));
-    let (result, cleanup) = resource.finish(Err::<(), _>(error));
-    let original = result.unwrap_err();
-    assert!(matches!(
-        original.kind,
-        RunError::Transport(TransportError::Network)
-    ));
-    assert_eq!(original.meta.steps, 1);
-    assert_eq!(original.meta.usage.input, 12);
-    assert_eq!(original.meta.usage.first_turn_cache_read, Some(3));
-    assert!(!original.meta.usage_complete);
-    assert_eq!(cleanup, Some(CleanupError));
-}
+use std::time::Duration;
 
 #[tokio::test]
 async fn direct_lifecycle_cleanup_reaps_tool_subprocess_after_cap_timeout_or_cancel() {
@@ -80,6 +7,20 @@ async fn direct_lifecycle_cleanup_reaps_tool_subprocess_after_cap_timeout_or_can
     use tokio_util::sync::CancellationToken;
 
     let context = TestContext::new().unwrap();
+    let exact = run_process(
+        &["/bin/sh", "-c", "printf abc"],
+        ProcessOptions {
+            cwd: &context.repo,
+            git: false,
+            timeout: Duration::from_secs(2),
+            max_output_bytes: 3,
+            cancel: &CancellationToken::new(),
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(exact.stdout, "abc");
+    assert!(!exact.truncated);
     for (mode, command) in [
         (
             "cap",

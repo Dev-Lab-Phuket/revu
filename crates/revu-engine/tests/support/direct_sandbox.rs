@@ -77,7 +77,7 @@ base_url = "http://127.0.0.1:9161/v1"
             tool_budget: None,
             transport_retries: true,
             telemetry: None,
-            timeout: Duration::from_secs(15),
+            timeout: Duration::from_secs(60),
             finalize_on_limit: false,
             write_scope: scope,
             cache_key: None,

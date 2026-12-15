@@ -29,22 +29,7 @@ impl ToolHandler for Capture {
         context: &'a ToolContext<'a>,
     ) -> BoxFuture<'a, Value> {
         Box::pin(async move {
-            let value = if input["path"] == "denied.txt" {
-                revu_engine::tools::read::run_with_open(
-                    input,
-                    context,
-                    &tokio_util::sync::CancellationToken::new(),
-                    false,
-                    |path| {
-                        Err(std::io::Error::new(
-                            std::io::ErrorKind::PermissionDenied,
-                            path.display().to_string(),
-                        ))
-                    },
-                )
-            } else {
-                self.tools.call(name, input, context).await
-            };
+            let value = self.tools.call(name, input, context).await;
             self.results.lock().unwrap().push(value.clone());
             value
         })
@@ -76,7 +61,6 @@ async fn direct_sandbox_read_file_containment_and_failures() {
     fs::write(ctx.repo.join("secret.txt"), "do not disclose").unwrap();
     fs::write(ctx.root().join("outside.txt"), "do not disclose").unwrap();
     fs::create_dir(ctx.repo.join("directory")).unwrap();
-    fs::write(ctx.repo.join("denied.txt"), "do not disclose").unwrap();
     let mut calls = vec![
         ("read_file", json!({"path":"visible.txt"})),
         (
@@ -85,14 +69,8 @@ async fn direct_sandbox_read_file_containment_and_failures() {
         ),
     ];
     calls.extend(
-        [
-            "secret.txt",
-            "../outside.txt",
-            "missing",
-            "directory",
-            "denied.txt",
-        ]
-        .map(|path| ("read_file", json!({"path":path}))),
+        ["secret.txt", "../outside.txt", "missing", "directory"]
+            .map(|path| ("read_file", json!({"path":path}))),
     );
     let got = results(&ctx, SandboxTools::default(), &calls).await;
     assert_eq!(
@@ -103,7 +81,23 @@ async fn direct_sandbox_read_file_containment_and_failures() {
         got[1],
         json!({"ok":false,"error":"range starts beyond end of file"})
     );
-    assert_eq!(got[2..], vec![json!({"ok":false,"error":"read failed"}); 5]);
+    assert_eq!(got[2..], vec![json!({"ok":false,"error":"read failed"}); 4]);
+
+    use std::os::unix::fs::PermissionsExt;
+    let denied = ctx.repo.join("denied.txt");
+    fs::write(&denied, "do not disclose").unwrap();
+    fs::set_permissions(&denied, fs::Permissions::from_mode(0o000)).unwrap();
+    // Privileged test processes can read a mode-000 file.
+    if let Err(error) = fs::File::open(denied) {
+        assert_eq!(error.kind(), std::io::ErrorKind::PermissionDenied);
+        let got = results(
+            &ctx,
+            SandboxTools::default(),
+            &[("read_file", json!({"path":"denied.txt"}))],
+        )
+        .await;
+        assert_eq!(got, [json!({"ok":false,"error":"read failed"})]);
+    }
 }
 
 #[tokio::test]

@@ -21,7 +21,6 @@ fn direct_lifecycle_finalization_keeps_ordered_definitions_and_disables_handlers
             .start(RunLimit::Cap, true, transport, &mut messages, "finish")
             .unwrap();
         finalizer.apply(transport, &mut final_body);
-        assert_eq!(finalizer.limit(), Some(RunLimit::Cap));
         assert_eq!(final_body["tools"], normal["tools"]);
         assert!(!finalizer.may_execute_tools());
         if transport == ApiTransport::Anthropic {
@@ -59,7 +58,7 @@ fn direct_lifecycle_finalization_disabled_does_not_append_a_turn() {
         Err(RunError::Limit(RunLimit::Cap))
     ));
     assert_eq!(messages, original);
-    assert_eq!(finalizer.limit(), None);
+    assert!(finalizer.may_execute_tools());
 }
 
 #[tokio::test]

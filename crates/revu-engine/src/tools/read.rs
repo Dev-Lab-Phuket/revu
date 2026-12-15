@@ -39,16 +39,6 @@ pub fn run(
     cancel: &CancellationToken,
     signatures: bool,
 ) -> Value {
-    run_with_open(input, context, cancel, signatures, open_regular)
-}
-
-pub fn run_with_open(
-    input: &Value,
-    context: &ToolContext<'_>,
-    cancel: &CancellationToken,
-    signatures: bool,
-    open: impl FnOnce(&Path) -> std::io::Result<File>,
-) -> Value {
     let result = (|| {
         if cancel.is_cancelled() {
             return Err("aborted");
@@ -56,7 +46,7 @@ pub fn run_with_open(
         let path = context
             .resolve(input["path"].as_str().ok_or("invalid input")?)
             .map_err(|_| "read failed")?;
-        let file = open(&path.real_path).map_err(|_| "read failed")?;
+        let file = open_regular(&path.real_path).map_err(|_| "read failed")?;
         if signatures {
             return read_signatures(file, &path.path, cancel);
         }

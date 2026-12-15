@@ -8,13 +8,9 @@ use super::{
 };
 
 #[derive(Clone, Copy, Debug, Default)]
-pub struct Finalization(Option<RunLimit>);
+pub struct Finalization(bool);
 
 impl Finalization {
-    pub fn limit(self) -> Option<RunLimit> {
-        self.0
-    }
-
     pub fn start(
         &mut self,
         limit: RunLimit,
@@ -23,10 +19,10 @@ impl Finalization {
         messages: &mut Vec<Value>,
         prompt: &str,
     ) -> Result<(), RunError> {
-        if !enabled || self.0.is_some() {
+        if !enabled || self.0 {
             return Err(RunError::Limit(limit));
         }
-        self.0 = Some(limit);
+        self.0 = true;
         if transport == ApiTransport::Anthropic
             && let Some(last) = messages.last_mut()
             && let Some(content) = last["content"].as_array_mut()
@@ -41,7 +37,7 @@ impl Finalization {
 
     /// The caller builds the same ordered tool definitions before and after this call.
     pub fn apply(self, transport: ApiTransport, body: &mut Value) {
-        if self.0.is_none() {
+        if self.may_execute_tools() {
             return;
         }
         match transport {
@@ -54,7 +50,7 @@ impl Finalization {
     }
 
     pub fn may_execute_tools(self) -> bool {
-        self.0.is_none()
+        !self.0
     }
 
     /// Invoke after recording usage, so an empty result cannot discard the final turn.

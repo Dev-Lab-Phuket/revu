@@ -40,8 +40,12 @@ impl ToolHandler for Editor {
                         return Err(std::io::ErrorKind::PermissionDenied.into());
                     }
                     file.write_all(bytes)?;
-                    if behavior == "concurrent" {
-                        fs::write(context.worktree().root().join("file"), "changed!\n")?;
+                    if behavior == "mode-drift" {
+                        use std::os::unix::fs::PermissionsExt;
+                        fs::set_permissions(
+                            context.worktree().root().join("file"),
+                            fs::Permissions::from_mode(0o755),
+                        )?;
                     }
                     if behavior == "cancel" {
                         signal.cancel();
@@ -164,9 +168,9 @@ async fn direct_sandbox_edit_atomic_failures_cancellation_and_mode() {
         (
             &b"original\n"[..],
             "original",
-            "concurrent",
+            "mode-drift",
             "STALE_CONTENT",
-            &b"changed!\n"[..],
+            &b"original\n"[..],
         ),
         (
             &b"original\n"[..],
@@ -215,7 +219,7 @@ async fn direct_sandbox_edit_atomic_failures_cancellation_and_mode() {
         assert_eq!(fs::read(&file).unwrap(), contents);
         assert_eq!(
             fs::metadata(&file).unwrap().permissions().mode() & 0o777,
-            0o751
+            if new == "mode-drift" { 0o755 } else { 0o751 }
         );
         assert!(fs::read_dir(&ctx.repo).unwrap().all(|entry| {
             !entry

@@ -4,13 +4,13 @@ use std::collections::BTreeMap;
 
 use globset::GlobBuilder;
 use revu_core::{
-    config::{Config, DIRECT_MIGRATION},
+    config::{Config, DIRECT_MIGRATION, direct_url},
     types::Billing,
 };
 use serde_json::Value;
 use url::Url;
 
-use super::http::{ApiTransport, endpoint_url};
+use super::http::ApiTransport;
 
 #[derive(Clone, Debug)]
 pub struct Route {
@@ -18,7 +18,6 @@ pub struct Route {
     model: String,
     endpoint: Value,
     url: Url,
-    base_url: String,
     transport: ApiTransport,
     provider_pin: Option<Vec<String>>,
 }
@@ -35,9 +34,6 @@ impl Route {
     }
     pub fn url(&self) -> &Url {
         &self.url
-    }
-    pub fn base_url(&self) -> &str {
-        &self.base_url
     }
     pub fn transport(&self) -> ApiTransport {
         self.transport
@@ -132,7 +128,7 @@ impl TrustedRoutes {
         let base_url = endpoint["base_url"]
             .as_str()
             .ok_or(RouteError::InvalidMappings)?;
-        let url = endpoint_url(base_url).map_err(|_| RouteError::InvalidMappings)?;
+        let url = direct_url(base_url).ok_or(RouteError::InvalidMappings)?;
         let provider_pin = (transport == ApiTransport::OpenAiCompatible)
             .then(|| {
                 endpoint["provider_pin"]
@@ -157,7 +153,6 @@ impl TrustedRoutes {
             model: upstream.to_owned(),
             endpoint: endpoint.clone(),
             url,
-            base_url: base_url.to_owned(),
             transport,
             provider_pin,
         })
@@ -185,8 +180,8 @@ impl TrustedRoutes {
             if endpoint["transport"] == "openai-codex" {
                 continue;
             }
-            let url = endpoint_url(endpoint["base_url"].as_str().unwrap_or_default())
-                .map_err(|_| RouteError::InvalidMappings)?;
+            let url = direct_url(endpoint["base_url"].as_str().unwrap_or_default())
+                .ok_or(RouteError::InvalidMappings)?;
             if url.scheme() != "https" {
                 continue;
             }

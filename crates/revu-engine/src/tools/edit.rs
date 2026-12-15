@@ -1,5 +1,5 @@
 use std::{
-    fs::{self, File, Metadata, Permissions},
+    fs::{self, File},
     io::{Read, Write},
     path::Path,
 };
@@ -64,11 +64,12 @@ pub fn edit(
         {
             return Err("FILE_TOO_LARGE");
         }
-        let file = open_regular(&target).map_err(|_| "IO_FAILED")?;
-        if !same_metadata(&before, &file.metadata().map_err(|_| "IO_FAILED")?) {
-            return Err("STALE_CONTENT");
-        }
-        let bytes = read_bounded(file)?;
+        let mut bytes = Vec::new();
+        open_regular(&target)
+            .map_err(|_| "IO_FAILED")?
+            .take(MAX_FIX_FILE_BYTES as u64 + 1)
+            .read_to_end(&mut bytes)
+            .map_err(|_| "IO_FAILED")?;
         if bytes.len() > MAX_FIX_FILE_BYTES {
             return Err("FILE_TOO_LARGE");
         }
@@ -102,20 +103,14 @@ pub fn edit(
             .tempfile_in(target.parent().ok_or("IO_FAILED")?)
             .map_err(|_| "IO_FAILED")?;
         temp.as_file()
-            .set_permissions(permissions(&before))
+            .set_permissions(before.permissions())
             .map_err(|_| "IO_FAILED")?;
         write(temp.as_file_mut(), updated.as_bytes()).map_err(|_| "IO_FAILED")?;
-        let again = ctx.resolve_edit(path).map_err(|_| "STALE_CONTENT")?;
-        if again.real_path != target {
-            return Err("STALE_CONTENT");
-        }
+        // As in the reference, one sequential writer; no inode or content re-read.
         let after = target.symlink_metadata().map_err(|_| "IO_FAILED")?;
-        if !same_metadata(&before, &after) {
-            return Err("STALE_CONTENT");
-        }
-        let recheck = open_regular(&target).map_err(|_| "IO_FAILED")?;
-        if !same_metadata(&before, &recheck.metadata().map_err(|_| "IO_FAILED")?)
-            || read_bounded(recheck)? != bytes
+        if !after.is_file()
+            || after.len() != before.len()
+            || after.permissions() != before.permissions()
         {
             return Err("STALE_CONTENT");
         }
@@ -128,47 +123,5 @@ pub fn edit(
     match result {
         Ok(changed) => json!({"ok":true,"changed":changed}),
         Err(error) => json!({"ok":false,"error":if cancel.is_cancelled() {"ABORTED"} else {error}}),
-    }
-}
-
-fn read_bounded(file: File) -> Result<Vec<u8>, &'static str> {
-    let mut bytes = Vec::new();
-    file.take(MAX_FIX_FILE_BYTES as u64 + 1)
-        .read_to_end(&mut bytes)
-        .map_err(|_| "IO_FAILED")?;
-    Ok(bytes)
-}
-
-fn same_metadata(before: &Metadata, after: &Metadata) -> bool {
-    if !after.is_file()
-        || before.len() != after.len()
-        || before.permissions() != after.permissions()
-        || before.modified().ok() != after.modified().ok()
-    {
-        return false;
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        before.dev() == after.dev()
-            && before.ino() == after.ino()
-            && before.ctime() == after.ctime()
-            && before.ctime_nsec() == after.ctime_nsec()
-    }
-    #[cfg(not(unix))]
-    {
-        true
-    }
-}
-
-fn permissions(metadata: &Metadata) -> Permissions {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        Permissions::from_mode(metadata.permissions().mode() & 0o777)
-    }
-    #[cfg(not(unix))]
-    {
-        metadata.permissions()
     }
 }

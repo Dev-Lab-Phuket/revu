@@ -212,7 +212,6 @@ impl SandboxTools {
                     &*self.gitnexus,
                     cancel,
                     name == "gitnexus_impact",
-                    None,
                 )
                 .await
             }

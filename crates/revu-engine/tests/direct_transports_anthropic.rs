@@ -144,7 +144,11 @@ async fn direct_transports_anthropic_typescript_request_and_response() {
     })
     .await
     .unwrap();
-    assert_eq!(result.unwrap().text, "ok");
+    let result = result.unwrap();
+    assert_eq!(result.text, "ok");
+    assert_eq!(result.meta.limit, None);
+    assert_eq!(result.meta.usage.input, 10);
+    assert!(result.meta.usage_complete);
 }
 
 #[tokio::test]

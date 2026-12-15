@@ -68,7 +68,6 @@ pub async fn run(
     provider: &dyn GitNexusProvider,
     cancel: &CancellationToken,
     impact: bool,
-    timeout: Option<Duration>,
 ) -> Value {
     let method = if impact { "impact" } else { "context" };
     let result = async {
@@ -86,11 +85,10 @@ pub async fn run(
         if let Some(file) = input["file"].as_str() {
             arguments["file_path"] = json!(ctx.resolve(file).map_err(|_| ProcessError::Io)?.path);
         }
-        let timeout = timeout.unwrap_or(TIMEOUT).min(TIMEOUT);
         let value = tokio::select! {
             biased;
             () = cancel.cancelled() => return Err(ProcessError::Aborted),
-            result = tokio::time::timeout(timeout, provider.call(binding, method, arguments, cancel, timeout)) => result.map_err(|_| ProcessError::Timeout)??,
+            result = tokio::time::timeout(TIMEOUT, provider.call(binding, method, arguments, cancel, TIMEOUT)) => result.map_err(|_| ProcessError::Timeout)??,
         };
         Ok(json!({"ok":true,"result":normalize(&value)?}))
     }.await;

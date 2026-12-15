@@ -34,7 +34,7 @@ impl GitNexusProvider for Provider {
         timeout: Duration,
     ) -> BoxFuture<'a, Result<Value, ProcessError>> {
         Box::pin(async move {
-            assert!(timeout <= Duration::from_secs(45));
+            assert_eq!(timeout, Duration::from_secs(45));
             let symbol = arguments[if method == "impact" { "target" } else { "name" }]
                 .as_str()
                 .unwrap()
@@ -48,7 +48,7 @@ impl GitNexusProvider for Provider {
                 "malformed" => "private provider output".into(),
                 "oversized" => "x".repeat(16 * 1024 + 1),
                 "stalled" | "cancelled" => {
-                    tokio::time::sleep(Duration::from_secs(2)).await;
+                    tokio::time::sleep(Duration::from_secs(60)).await;
                     "late response".into()
                 }
                 _ => r#"{"z":2,"a":{"z":3,"a":1}}"#.into(),
@@ -75,18 +75,12 @@ impl ToolHandler for Capture {
                     stop.cancel();
                 })
             });
-            let timeout = if cancellation.is_some() {
-                Duration::from_secs(1)
-            } else {
-                Duration::from_millis(40)
-            };
             let result = gitnexus::run(
                 input,
                 context,
                 &provider,
                 &cancel,
                 name == "gitnexus_impact",
-                Some(timeout),
             )
             .await;
             if let Some(cancellation) = cancellation {
@@ -310,7 +304,7 @@ async fn direct_sandbox_gitnexus_refuses_unoffered_or_stale_bindings() {
     );
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn direct_sandbox_gitnexus_timeout_and_cancellation_discard_late_results() {
     let (ctx, binding) = fixture();
     let log = Arc::new(Log::default());
@@ -319,7 +313,7 @@ async fn direct_sandbox_gitnexus_timeout_and_cancellation_discard_late_results()
         ("gitnexus_context", json!({"name":"cancelled"})),
     ];
     tokio::time::timeout(
-        Duration::from_secs(1),
+        Duration::from_secs(46),
         fixture::run(
             &ctx,
             ToolPolicy::new(&[], Some(binding)),

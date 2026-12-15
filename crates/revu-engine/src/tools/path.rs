@@ -2,7 +2,7 @@
 
 use std::path::{Path, PathBuf};
 
-use revu_core::path::is_repo_relative_path;
+use revu_core::{control::has_ascii_control, path::is_repo_relative_path};
 
 use super::policy::ToolPolicy;
 
@@ -36,7 +36,7 @@ pub(super) fn canonical_worktree_root(root: &Path) -> Result<PathBuf, ToolPathEr
 pub(super) fn validate_relative(path: &str) -> Result<(), ToolPathError> {
     if !is_repo_relative_path(path)
         || path.contains('\\')
-        || path.bytes().any(|b| b.is_ascii_control())
+        || has_ascii_control(path)
         || path
             .split('/')
             .any(|part| part.eq_ignore_ascii_case(".git"))
