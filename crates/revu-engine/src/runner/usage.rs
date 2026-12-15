@@ -38,6 +38,7 @@ impl TurnAccounting {
 
 #[derive(Clone, Debug)]
 pub struct UsageAccumulator {
+    native_partial_measured: bool,
     pub usage: RunUsage,
     pub usage_complete: bool,
     pub usage_details_complete: Option<bool>,
@@ -52,6 +53,7 @@ pub struct UsageAccumulator {
 impl Default for UsageAccumulator {
     fn default() -> Self {
         Self {
+            native_partial_measured: false,
             usage: RunUsage::default(),
             usage_complete: true,
             usage_details_complete: None,
@@ -86,6 +88,18 @@ impl UsageAccumulator {
         self.reported.add(turn.cost_reported);
     }
 
+    /// Failed attempts contribute measured tokens, but never a completed turn
+    /// (or the cache evidence of the first completed turn).
+    pub fn add_partial_native(&mut self, usage: &RunUsage) {
+        self.native_partial_measured = true;
+        add_buckets(&mut self.usage, usage);
+        self.mark_uncertain();
+    }
+
+    pub fn native_partial_measured(&self) -> bool {
+        self.native_partial_measured
+    }
+
     pub fn mark_uncertain(&mut self) {
         self.usage_complete = false;
         self.mark_cache_incomplete();
@@ -108,12 +122,16 @@ fn add_turn(total: &mut RunUsage, step: &RunUsage) {
     if total.turns == 0 {
         total.first_turn_cache_read = step.first_turn_cache_read;
     }
+    add_buckets(total, step);
+    total.turns = total.turns.saturating_add(1);
+}
+
+fn add_buckets(total: &mut RunUsage, step: &RunUsage) {
     total.input = total.input.saturating_add(step.input);
     total.cache_read = total.cache_read.saturating_add(step.cache_read);
     total.cache_write = total.cache_write.saturating_add(step.cache_write);
     total.output = total.output.saturating_add(step.output);
     total.reasoning = total.reasoning.saturating_add(step.reasoning);
-    total.turns = total.turns.saturating_add(1);
 }
 
 const MALFORMED: TransportError = TransportError::Protocol("malformed chat completion response");

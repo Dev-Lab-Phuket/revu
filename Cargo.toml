@@ -27,7 +27,10 @@ thiserror = "2"
 toml = { version = "1", features = ["preserve_order"] }
 url = "2"
 globset = "0.4"
-reqwest = { version = "0.13", default-features = false, features = ["rustls", "json"] }
+reqwest = { version = "0.13", default-features = false, features = ["rustls", "json", "form"] }
+base64 = "0.22"
+getrandom = "0.4"
+rustix = { version = "1", features = ["process"] }
 tokio = { version = "1", features = ["macros", "rt", "io-util", "net", "process", "time"] }
 tokio-util = { version = "0.7", features = ["rt"] }
 

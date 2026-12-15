@@ -181,14 +181,6 @@ pub(super) fn validate(path: &[&str], args: &ArgMatches) -> Option<Outcome> {
             Some("claude" | "opencode" | "codex" | "universal")
         ))
         .then(|| Outcome::error("--to must be claude|opencode|codex|universal")),
-        ["auth", "login" | "logout" | "status"] => value(args, "provider")
-            .filter(|s| *s != "openai-codex")
-            .map(|_| {
-                Outcome::stdout(
-                    "Unknown auth provider; supported provider: openai-codex\n",
-                    1,
-                )
-            }),
         ["tui"] => {
             let timeout = js_number(value(args, "attach_timeout")?);
             (!(1.0..=3600.0).contains(&timeout) || timeout.fract() != 0.0)

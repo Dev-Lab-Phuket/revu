@@ -6,6 +6,8 @@ use tokio::{
 };
 
 pub struct Received {
+    #[allow(dead_code)]
+    pub method: String,
     pub path: String,
     pub headers: BTreeMap<String, String>,
     pub body: Vec<u8>,
@@ -41,13 +43,9 @@ impl Fixture {
             assert!(request.len() <= 65536);
         };
         let mut lines = std::str::from_utf8(&request[..header_end]).unwrap().lines();
-        let path = lines
-            .next()
-            .unwrap()
-            .split_whitespace()
-            .nth(1)
-            .unwrap()
-            .to_owned();
+        let mut request_line = lines.next().unwrap().split_whitespace();
+        let method = request_line.next().unwrap().to_owned();
+        let path = request_line.next().unwrap().to_owned();
         let headers: BTreeMap<_, _> = lines
             .filter_map(|line| line.split_once(':'))
             .map(|(key, value)| (key.to_ascii_lowercase(), value.trim().to_owned()))
@@ -62,6 +60,7 @@ impl Fixture {
         (
             socket,
             Received {
+                method,
                 path,
                 headers,
                 body,

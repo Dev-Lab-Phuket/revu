@@ -2,6 +2,20 @@
 
 pub mod admission;
 pub mod anthropic;
+pub mod codex_adapter;
+pub mod codex_admission;
+pub mod codex_auth;
+pub mod codex_auth_lock;
+pub mod codex_capabilities;
+pub mod codex_credentials;
+pub mod codex_lifecycle;
+pub mod codex_oauth;
+pub mod codex_refresh;
+pub mod codex_response;
+pub mod codex_route;
+pub mod codex_secrets;
+pub mod codex_sse;
+pub mod codex_usage;
 pub mod contracts;
 pub mod deadline;
 pub mod direct;

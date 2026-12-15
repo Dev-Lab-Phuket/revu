@@ -15,7 +15,7 @@ impl Finalization {
         &mut self,
         limit: RunLimit,
         enabled: bool,
-        transport: ApiTransport,
+        transport: impl Into<Option<ApiTransport>>,
         messages: &mut Vec<Value>,
         prompt: &str,
     ) -> Result<(), RunError> {
@@ -23,12 +23,15 @@ impl Finalization {
             return Err(RunError::Limit(limit));
         }
         self.0 = true;
-        if transport == ApiTransport::Anthropic
+        let transport = transport.into();
+        if transport == Some(ApiTransport::Anthropic)
             && let Some(last) = messages.last_mut()
             && let Some(content) = last["content"].as_array_mut()
             && content.iter().any(|block| block["type"] == "tool_result")
         {
             content.push(json!({"type":"text","text":prompt}));
+        } else if transport.is_none() {
+            messages.push(super::codex_adapter::user_text(prompt));
         } else {
             messages.push(json!({"role":"user","content":prompt}));
         }

@@ -48,6 +48,7 @@ pub struct RunMeta {
     pub usage_details_complete: Option<bool>,
     pub cache_read_complete: Option<bool>,
     pub endpoint: Option<String>,
+    pub fallback_from: Option<String>,
     pub billing: Option<Billing>,
     pub provider: Option<String>,
     pub cost_reported: Option<f64>,
@@ -67,6 +68,7 @@ impl Default for RunMeta {
             usage_details_complete: None,
             cache_read_complete: None,
             endpoint: None,
+            fallback_from: None,
             billing: None,
             provider: None,
             cost_reported: None,
@@ -109,6 +111,8 @@ pub enum RunError {
     EmptyFinalizer,
     #[error(transparent)]
     Transport(#[from] TransportError),
+    #[error(transparent)]
+    SubscriptionAdmission(#[from] super::codex_admission::AdmissionError),
 }
 
 pub trait Runner {

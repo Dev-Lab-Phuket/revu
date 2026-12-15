@@ -95,7 +95,38 @@ pub fn validate_endpoint(
     Ok(url)
 }
 
-pub struct HttpClient(Client);
+pub const CODEX_TOKEN_URL: &str = "https://auth.openai.com/oauth/token";
+pub const CODEX_RESPONSES_URL: &str = "https://chatgpt.com/backend-api/codex/responses";
+const MAX_TOKEN_BYTES: usize = 65_536;
+
+pub struct HttpClient {
+    client: Client,
+    #[cfg(any(test, feature = "test-support"))]
+    codex_fixture_origin: Option<Url>,
+}
+
+/// One physical attempt. Retry and quota decisions belong to the runner.
+pub struct CodexHttpRequest<'a> {
+    pub body: &'a Value,
+    pub access: &'a str,
+    pub account_id: &'a str,
+    pub session_id: &'a str,
+    pub secrets: &'a super::codex_secrets::CodexSecrets,
+}
+
+#[derive(PartialEq, Eq)]
+pub struct CodexHttpHead {
+    pub status: u16,
+    pub retry_after: Option<String>,
+}
+
+impl std::fmt::Debug for CodexHttpHead {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CodexHttpHead")
+            .field("status", &self.status)
+            .finish_non_exhaustive()
+    }
+}
 
 pub struct HttpRequest<'a> {
     pub transport: ApiTransport,
@@ -113,8 +144,120 @@ impl HttpClient {
             .retry(reqwest::retry::never())
             .no_proxy()
             .build()
-            .map(Self)
+            .map(|client| Self {
+                client,
+                #[cfg(any(test, feature = "test-support"))]
+                codex_fixture_origin: None,
+            })
             .map_err(|_| TransportError::Network)
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn with_codex_fixture_origin(origin: &str) -> Result<Self, TransportError> {
+        let url = direct_url(origin).ok_or(TransportError::Endpoint)?;
+        if url.scheme() != "http" || url.host_str() != Some("127.0.0.1") || url.path() != "/" {
+            return Err(TransportError::Endpoint);
+        }
+        let mut client = Self::new()?;
+        client.codex_fixture_origin = Some(url);
+        Ok(client)
+    }
+
+    fn codex_url(&self, production: &str) -> Url {
+        let production = Url::parse(production).expect("constant Codex URL");
+        #[cfg(any(test, feature = "test-support"))]
+        if let Some(origin) = &self.codex_fixture_origin {
+            let mut fixture = origin.clone();
+            fixture.set_path(production.path());
+            return fixture;
+        }
+        production
+    }
+
+    pub async fn codex_token(
+        &self,
+        form: &[(&str, &str)],
+        deadline: super::deadline::RequestDeadline,
+        cancel: &CancellationToken,
+    ) -> Result<Vec<u8>, TransportError> {
+        let url = self.codex_url(CODEX_TOKEN_URL);
+        deadline
+            .run(cancel, async {
+                let response = self
+                    .client
+                    .post(url)
+                    .form(form)
+                    .send()
+                    .await
+                    .map_err(network_error)?;
+                check_redirect(&response)?;
+                if !response.status().is_success() {
+                    return Err(TransportError::Http {
+                        status: response.status().as_u16(),
+                        retry_after: None,
+                    });
+                }
+                let mut body = Vec::new();
+                read_chunks(response, MAX_TOKEN_BYTES, |chunk| {
+                    body.extend_from_slice(chunk);
+                    Ok(())
+                })
+                .await?;
+                Ok(body)
+            })
+            .await
+    }
+
+    /// The adapter owns the attempt-local accumulator; nothing is dispatched from `chunk`.
+    /// Error responses are also bounded and available for typed quota classification.
+    pub async fn codex_responses(
+        &self,
+        args: CodexHttpRequest<'_>,
+        deadline: super::deadline::RequestDeadline,
+        cancel: &CancellationToken,
+        mut chunk: impl FnMut(&CodexHttpHead, &[u8]) -> Result<(), TransportError>,
+    ) -> Result<CodexHttpHead, TransportError> {
+        let url = self.codex_url(CODEX_RESPONSES_URL);
+        deadline
+            .run(cancel, async {
+                let response = self
+                    .client
+                    .post(url)
+                    .bearer_auth(args.access)
+                    .header("chatgpt-account-id", args.account_id)
+                    .header("originator", "revu")
+                    .header(header::USER_AGENT, "revu")
+                    .header("openai-beta", "responses=experimental")
+                    .header(header::ACCEPT, "text/event-stream")
+                    .header("session_id", args.session_id)
+                    .header("x-client-request-id", args.session_id)
+                    .json(args.body)
+                    .send()
+                    .await
+                    .map_err(network_error)?;
+                check_redirect(&response)?;
+                let retry_after = response
+                    .headers()
+                    .get(header::RETRY_AFTER)
+                    .and_then(|value| value.to_str().ok())
+                    // Expose only restricted scalar metadata, never a provider-authored string.
+                    // Using a far-future clock here checks date syntax without imposing a second clock.
+                    .filter(|value| {
+                        value.len() <= 128
+                            && super::retry::codex_retry_after(value, i64::MAX).is_some()
+                            && !args
+                                .secrets
+                                .contains_current(value, args.access, args.account_id)
+                    })
+                    .map(str::to_owned);
+                let head = CodexHttpHead {
+                    status: response.status().as_u16(),
+                    retry_after,
+                };
+                read_chunks(response, MAX_RESPONSE_BYTES, |bytes| chunk(&head, bytes)).await?;
+                Ok(head)
+            })
+            .await
     }
 
     pub async fn post(
@@ -155,7 +298,7 @@ impl HttpClient {
             }
         };
         url.set_path(&path);
-        let mut request = self.0.post(url).json(args.body).timeout(args.timeout);
+        let mut request = self.client.post(url).json(args.body).timeout(args.timeout);
         match args.transport {
             ApiTransport::OpenAiCompatible => {
                 if let Some(key) = &key {
@@ -187,6 +330,29 @@ fn network_error(error: reqwest::Error) -> TransportError {
     } else {
         TransportError::Network
     }
+}
+
+fn check_redirect(response: &Response) -> Result<(), TransportError> {
+    if matches!(response.status().as_u16(), 301 | 302 | 303 | 307 | 308) {
+        return Err(TransportError::Redirect);
+    }
+    Ok(())
+}
+
+async fn read_chunks(
+    mut response: Response,
+    mut remaining: usize,
+    mut consume: impl FnMut(&[u8]) -> Result<(), TransportError>,
+) -> Result<(), TransportError> {
+    while let Some(chunk) = response.chunk().await.map_err(network_error)? {
+        remaining = remaining
+            .checked_sub(chunk.len())
+            .ok_or(TransportError::Protocol(
+                "Codex response exceeds size limit",
+            ))?;
+        consume(&chunk)?;
+    }
+    Ok(())
 }
 
 async fn read_response(
@@ -257,7 +423,7 @@ pub(crate) fn redact_credential(value: &str, key: Option<&str>) -> String {
     })
 }
 
-fn credential_forms(key: &str) -> [String; 3] {
+pub(crate) fn credential_forms(key: &str) -> [String; 3] {
     let escaped = serde_json::to_string(key).expect("serializing a string cannot fail");
     let encoded = key
         .bytes()

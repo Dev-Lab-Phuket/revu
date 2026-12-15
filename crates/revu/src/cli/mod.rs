@@ -1,5 +1,7 @@
 //! CLI parsing and deterministic validation. Deferred operations never open config or state.
 
+mod auth;
+mod doctor_codex;
 mod maintenance;
 mod presentation;
 mod review;
@@ -124,6 +126,8 @@ pub(super) fn evaluate(args: impl IntoIterator<Item = OsString>, tty: bool) -> O
     let mut outcome = review::validate(&names, leaf, tty, &mut warnings)
         .or_else(|| setup::validate(&names, leaf))
         .or_else(|| maintenance::validate(&names, leaf))
+        .or_else(|| auth::evaluate(&names, leaf, tty))
+        .or_else(|| doctor_codex::evaluate(&names, leaf))
         .unwrap_or_else(|| {
             Outcome::error(format!(
                 "revu {}: not yet implemented in the Rust port",
@@ -134,6 +138,48 @@ pub(super) fn evaluate(args: impl IntoIterator<Item = OsString>, tty: bool) -> O
         outcome.stderr.insert_str(0, &warnings);
     }
     outcome
+}
+
+fn codex_config(
+    args: &ArgMatches,
+) -> Result<
+    (
+        revu_core::config::Config,
+        std::path::PathBuf,
+        std::path::PathBuf,
+    ),
+    revu_engine::runner::codex_credentials::CredentialError,
+> {
+    use revu_engine::runner::codex_credentials::CredentialError;
+    use std::{
+        env,
+        path::{Path, PathBuf},
+    };
+
+    let home = env::var_os("HOME")
+        .map(PathBuf::from)
+        .ok_or(CredentialError::Storage)?;
+    if !home.is_absolute() {
+        return Err(CredentialError::Path);
+    }
+    let canonical_home = home.canonicalize().map_err(|_| CredentialError::Storage)?;
+    let explicit = args
+        .try_get_one::<OsString>("config")
+        .ok()
+        .flatten()
+        .map(Path::new);
+    let expanded =
+        explicit.and_then(|path| path.strip_prefix("~").ok().map(|rest| home.join(rest)));
+    let xdg = env::var_os("XDG_CONFIG_HOME").map(PathBuf::from);
+    let cwd = env::current_dir().map_err(|_| CredentialError::Storage)?;
+    let config = revu_core::config::load_config(
+        expanded.as_deref().or(explicit),
+        Some(&home),
+        xdg.as_deref(),
+        &cwd,
+    )
+    .map_err(|_| CredentialError::Storage)?;
+    Ok((config, canonical_home, cwd))
 }
 
 fn value<'a>(matches: &'a ArgMatches, id: &str) -> Option<&'a str> {

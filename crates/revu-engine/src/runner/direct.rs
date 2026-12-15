@@ -1,6 +1,6 @@
 //! The sole runner: frozen trusted routes, bundled agents, and bounded turns.
 
-use std::{collections::BTreeMap, time::Duration};
+use std::{collections::BTreeMap, sync::Arc, time::Duration};
 
 use revu_core::config::Config;
 use serde_json::{Value, json};
@@ -9,6 +9,9 @@ use tokio::time::{Instant, sleep_until};
 use super::{
     admission::{AdmissionGuards, AdmittedRunner},
     anthropic,
+    codex_adapter::{self, Request as CodexRequest},
+    codex_lifecycle::{CodexTask, CodexTurn},
+    codex_route::CodexHost,
     contracts::*,
     deadline::{RequestDeadline, finalizer_deadline, retry_wait},
     finalization::Finalization,
@@ -18,7 +21,7 @@ use super::{
     retry::{RetryDecision, RetryPolicy},
     routing::{Route, RouteError, TrustedRoutes},
     telemetry::TurnTelemetry,
-    usage::UsageAccumulator,
+    usage::{TurnAccounting, UsageAccumulator},
 };
 use crate::tools::{
     dispatch::{DispatchBudget, SandboxTools, serialize_tool_output},
@@ -37,9 +40,22 @@ pub struct DirectRunner {
     transport: Box<dyn Transport>,
     tools: Box<dyn ToolHandler>,
     max_turns: usize,
+    codex: Option<(CodexHost, Arc<HttpClient>)>,
+    codex_notice: Option<Box<NoticeSink>>,
 }
 
+type NoticeSink = dyn for<'a> Fn(CodexNotice<'a>) + Send + Sync;
 type Environment = dyn Fn(&str) -> Option<String> + Send + Sync;
+
+pub enum CodexNotice<'a> {
+    Fallback {
+        model: &'a str,
+        from: &'a str,
+        to: &'a str,
+        billing: Billing,
+    },
+    Protocol(super::codex_sse::StreamError),
+}
 
 pub fn create_runner(
     config: &Config,
@@ -48,13 +64,14 @@ pub fn create_runner(
     tools: Option<Box<dyn ToolHandler>>,
     environment: Box<Environment>,
 ) -> Result<DirectRunner, TransportError> {
+    let http = Arc::new(HttpClient::new()?);
     Ok(DirectRunner::with_transport(
         config,
         worktree,
         policy,
         tools,
         Box::new(ApiDispatch {
-            client: HttpClient::new()?,
+            client: http,
             environment,
         }),
     ))
@@ -80,6 +97,37 @@ impl DirectRunner {
             max_turns: config["engine"]["max_turns"]
                 .as_u64()
                 .map_or(45, |n| n as usize),
+            codex: None,
+            codex_notice: None,
+        }
+    }
+
+    /// Explicit host authority; never inferred from repository data.
+    pub fn with_codex(mut self, host: CodexHost, http: Arc<HttpClient>) -> Self {
+        self.codex = Some((host, http));
+        self
+    }
+
+    pub fn with_codex_notices(
+        mut self,
+        report: impl Fn(CodexNotice<'_>) + Send + Sync + 'static,
+    ) -> Self {
+        self.codex_notice = Some(Box::new(report));
+        self
+    }
+
+    fn codex_notice(&self, notice: CodexNotice<'_>) {
+        if let Some(report) = &self.codex_notice {
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| report(notice)));
+        } else if let CodexNotice::Fallback {
+            model, from, to, ..
+        } = notice
+        {
+            use std::io::Write as _;
+            let _ = writeln!(
+                std::io::stderr().lock(),
+                "explicit fallback: {model}: {from} → {to} (pre-existing subscription exhaustion; target billing applies)"
+            );
         }
     }
 
@@ -121,12 +169,21 @@ impl DirectRunner {
         }
         meta.application_prompt = Some(digest_input(options.prompt));
         meta.endpoint = Some(route.alias().to_owned());
+        meta.fallback_from = route.fallback_from().map(str::to_owned);
         meta.billing = Some(route.billing());
         let transport = route.transport();
-        let anthropic = transport == ApiTransport::Anthropic;
+        let anthropic = transport == Some(ApiTransport::Anthropic);
+        let mut codex = if route.codex().is_some() {
+            let (host, http) = self.codex.as_ref().ok_or(RunError::Authority)?;
+            Some(CodexTask::new(host, route, Arc::clone(http))?)
+        } else {
+            None
+        };
         let offered = self.policy.offered_tools(agent, write_allowed);
         let mut budget = DispatchBudget::new(options.tool_budget.unwrap_or(usize::MAX));
-        let mut messages = if anthropic {
+        let mut messages = if codex.is_some() {
+            vec![codex_adapter::user_text(options.prompt)]
+        } else if anthropic {
             vec![json!({"role":"user","content":anthropic_input(options.prompt)})]
         } else {
             vec![
@@ -171,13 +228,79 @@ impl DirectRunner {
                     deadline = finalizer_deadline(main_deadline, Instant::now(), limit);
                 }
             }
-            let mut body = request_body(route, agent, &offered, &messages, options);
-            finalization.apply(transport, &mut body);
             let attempt = meta.steps + 1;
-            let response = match turns
-                .complete(&*self.transport, route, &body, deadline, attempt)
-                .await
-            {
+            let result = if let (Some(task), Some(model)) = (&mut codex, route.codex()) {
+                let effort = model
+                    .effort(
+                        route.endpoint()["reasoning_effort"] == true,
+                        options.variant,
+                    )
+                    .0;
+                let tools = tool_definitions(agent, &offered, false)
+                    .into_iter()
+                    .map(|tool| {
+                        let mut definition = tool["function"].clone();
+                        definition["type"] = json!("function");
+                        definition["strict"] = Value::Null;
+                        definition
+                    })
+                    .collect();
+                let body = CodexRequest {
+                    model: model.id(),
+                    instructions: agent.prompt,
+                    history: &messages,
+                    tools,
+                    session: options.cache_key.unwrap_or_else(|| task.session()),
+                    effort,
+                    allow_calls: finalization.may_execute_tools(),
+                }
+                .body();
+                turns
+                    .telemetry
+                    .pending(
+                        options.agent,
+                        attempt,
+                        task.complete(
+                            CodexTurn {
+                                route,
+                                body: &body,
+                                deadline,
+                                cancel: options.cancel,
+                                retries: options.transport_retries,
+                                on_retry: Some(&|reason| {
+                                    turns.telemetry.retry(options.agent, attempt, reason);
+                                }),
+                                on_protocol: Some(&|error| {
+                                    self.codex_notice(CodexNotice::Protocol(error))
+                                }),
+                            },
+                            &mut turns.usage,
+                        ),
+                    )
+                    .await
+                    .map(|native| {
+                        TurnResponse::new(
+                            native.text,
+                            native.calls,
+                            Value::Array(native.history),
+                            TurnAccounting::new(
+                                route,
+                                RunUsage {
+                                    turns: 1,
+                                    ..native.usage
+                                },
+                                native.usage_complete,
+                            ),
+                        )
+                    })
+            } else {
+                let mut body = request_body(route, agent, &offered, &messages, options);
+                finalization.apply(transport.expect("API route"), &mut body);
+                turns
+                    .complete(&*self.transport, route, &body, deadline, attempt)
+                    .await
+            };
+            let response = match result {
                 Ok(response) => response,
                 Err(RunError::Limit(limit)) if finalization.may_execute_tools() => {
                     meta.limit = Some(limit);
@@ -195,7 +318,13 @@ impl DirectRunner {
             if !finalization.may_execute_tools() || response.calls.is_empty() {
                 break finalization.validate_text(response.text);
             }
-            messages.push(response.assistant_message);
+            if codex.is_some() {
+                if let Value::Array(items) = response.assistant_message {
+                    messages.extend(items);
+                }
+            } else {
+                messages.push(response.assistant_message);
+            }
             let mut native = Vec::new();
             for (index, call) in response.calls.into_iter().enumerate() {
                 if options.cancel.is_cancelled() {
@@ -243,6 +372,10 @@ impl DirectRunner {
                         block["is_error"] = json!(true);
                     }
                     native.push(block);
+                } else if codex.is_some() {
+                    messages.push(
+                        json!({"type":"function_call_output","call_id":call.id,"output":content}),
+                    );
                 } else {
                     messages.push(json!({"role":"tool","tool_call_id":call.id,"content":content}));
                 }
@@ -316,7 +449,7 @@ impl TurnLifecycle<'_, '_> {
         );
         let policy = RetryPolicy {
             enabled: self.options.transport_retries,
-            transport: route.transport(),
+            transport: route.transport().ok_or(RunError::Authority)?,
         };
         let mut retries = 0;
         loop {
@@ -329,7 +462,6 @@ impl TurnLifecycle<'_, '_> {
                 cancel: self.options.cancel,
             };
             let mut dispatched = false;
-            // Internal transport seam: Codex dispatch belongs here, not in a second runner.
             let result = bounds
                 .run(
                     self.options.cancel,
@@ -396,7 +528,26 @@ impl Runner for DirectRunner {
                 Err(RouteError::NotFrozen)
             };
         }
-        self.frozen = Some(self.trusted.freeze(models)?);
+        let frozen = if let Some((host, _)) = &self.codex {
+            host.freeze(&self.trusted, models)?
+        } else {
+            let routes = self.trusted.freeze(models)?;
+            if routes.values().any(|r| r.codex().is_some()) {
+                return Err(RouteError::CodexAdmission);
+            }
+            routes
+        };
+        for (model, route) in &frozen {
+            if let Some(from) = route.fallback_from() {
+                self.codex_notice(CodexNotice::Fallback {
+                    model,
+                    from,
+                    to: route.alias(),
+                    billing: route.billing(),
+                });
+            }
+        }
+        self.frozen = Some(frozen);
         Ok(())
     }
 
@@ -463,10 +614,21 @@ impl DirectRunner {
             tools,
             ignore,
             transport.into(),
-            host.into(),
-            route.model().into(),
         ];
-        match route.transport() {
+        if let Some(codex) = route.codex() {
+            parts.push(codex.id().into());
+            parts.push(
+                codex
+                    .signature_capabilities(endpoint["reasoning_effort"] == true)
+                    .to_string(),
+            );
+            return Some(framed_digest(
+                "direct-runner",
+                parts.iter().map(String::as_bytes),
+            ));
+        }
+        parts.extend([host.into(), route.model().into()]);
+        match route.transport()? {
             ApiTransport::OpenAiCompatible => parts.extend([
                 json!(route.provider_pin()).to_string(),
                 json!({"prompt_cache_key":endpoint["prompt_cache_key"],"reasoning_effort":endpoint["reasoning_effort"],"provider_routing":endpoint["provider_routing"]}).to_string(),
@@ -564,7 +726,7 @@ fn request_body(
     options: &RunOptions<'_>,
 ) -> Value {
     let ep = route.endpoint();
-    let anthropic = route.transport() == ApiTransport::Anthropic;
+    let anthropic = route.transport() == Some(ApiTransport::Anthropic);
     let tools = tool_definitions(agent, offered, anthropic);
     if anthropic {
         let mut body = json!({"model":route.model(),"max_tokens":ep["max_tokens"],"system":[{"type":"text","text":agent.prompt,"cache_control":{"type":"ephemeral"}}],"messages":messages});
@@ -681,7 +843,7 @@ fn tool_definitions(agent: &Agent, offered: &[&str], anthropic: bool) -> Vec<Val
 }
 
 struct ApiDispatch {
-    client: HttpClient,
+    client: Arc<HttpClient>,
     environment: Box<Environment>,
 }
 
@@ -692,10 +854,11 @@ impl Transport for ApiDispatch {
     ) -> BoxFuture<'a, Result<TurnResponse, TransportError>> {
         Box::pin(async move {
             let route = request.route;
+            let transport = route.transport().ok_or(TransportError::Endpoint)?;
             self.client
                 .post_and_decode(
                     HttpRequest {
-                        transport: route.transport(),
+                        transport,
                         base_url: route.endpoint()["base_url"].as_str().unwrap_or_default(),
                         key_env: route.endpoint()["api_key_env"].as_str(),
                         body: request.body,
@@ -704,7 +867,7 @@ impl Transport for ApiDispatch {
                     },
                     self.environment.as_ref(),
                     |bytes, key| {
-                        let mut turn = match route.transport() {
+                        let mut turn = match transport {
                             ApiTransport::OpenAiCompatible => {
                                 openai_compatible::decode_turn_with_key(route, &bytes, key)
                             }

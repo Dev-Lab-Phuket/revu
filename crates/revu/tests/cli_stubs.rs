@@ -38,13 +38,33 @@ fn invoke(args: &[&str]) -> Output {
 }
 
 #[test]
+fn codex_auth_noninteractive_login_refuses_before_loading_config() {
+    let output = invoke(&["auth", "login", "openai-codex"]);
+    assert_eq!(output.status.code(), Some(1));
+    assert_eq!(
+        output.stdout,
+        b"Codex login requires an interactive owner terminal outside CI\n"
+    );
+    assert!(output.stderr.is_empty());
+}
+
+#[test]
+fn codex_auth_doctor_bad_config_does_not_probe_or_write() {
+    let output = invoke(&["doctor", "--deep", "--endpoint", "owner"]);
+    assert_eq!(output.status.code(), Some(1));
+    assert_eq!(
+        output.stdout,
+        b"[fail] config: Unable to load trusted revu configuration\n"
+    );
+    assert!(output.stderr.is_empty());
+}
+
+#[test]
 fn valid_commands_report_deferred_dispatch_without_side_effects() {
     for (name, args) in [
         ("init", &["init", "--repo"][..]),
         ("pr", &["pr", "1", "--dry-run"]),
         ("branch", &["branch"]),
-        ("doctor", &["doctor", "--deep", "--endpoint", "owner"]),
-        ("auth login", &["auth", "login", "openai-codex"]),
         ("webhook serve", &["webhook", "serve"]),
         ("runs inspect", &["runs", "inspect", "example"]),
         (
