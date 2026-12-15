@@ -26,6 +26,7 @@ pub enum DiffParseError {
 
 #[derive(PartialEq, Eq)]
 pub(crate) struct Geometry {
+    pub old_start: u64,
     pub old_count: u64,
     pub new_start: u64,
     pub new_count: u64,
@@ -49,8 +50,8 @@ pub(crate) fn hunk_geometry(line: &str, strict: bool) -> Result<Option<Geometry>
                 .ok_or(DiffParseError::Coordinates)
         })
     };
-    number(1)?;
     Ok(Some(Geometry {
+        old_start: number(1)?,
         old_count: number(2)?,
         new_start: number(3)?,
         new_count: number(4)?,

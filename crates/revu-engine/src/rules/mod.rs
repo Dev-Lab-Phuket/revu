@@ -1,7 +1,6 @@
 //! Repository rule resolution.
 
-#[cfg(any())]
 pub mod coderabbit;
-#[cfg(any())]
+pub mod config;
 pub mod custom_agents;
-pub use revu_core::rules::config;
+mod extglob;

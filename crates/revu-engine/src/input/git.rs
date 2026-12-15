@@ -1,5 +1,9 @@
 //! Git execution and revision resolution shared by repository input builders.
 
+pub mod callers;
+pub mod local;
+pub mod snapshot;
+
 use crate::diff::parse::parse_name_status;
 use revu_core::child_env::{ChildEnv, sanitized_git_env};
 use revu_core::control::js_whitespace;

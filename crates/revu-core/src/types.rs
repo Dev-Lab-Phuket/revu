@@ -1,7 +1,7 @@
 //! Shared TypeScript wire contracts. Keep field names and declaration order stable.
 use crate::runner::{RunInputDigest, RunUsage, ToolEvidence};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, sync::Arc};
 
 pub type ReviewerSkippedStats = BTreeMap<Reviewer, u64>;
 pub type ModelStats = BTreeMap<ModelStage, String>;
@@ -686,9 +686,36 @@ pub struct RecordedInputEntry {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct RecordedInputSnapshot {
     pub version: SnapshotVersion,
-    pub patch: String,
+    #[serde(with = "snapshot_patch")]
+    pub patch: Vec<u8>,
     pub entries: Vec<RecordedInputEntry>,
     pub digest: String,
+}
+
+#[doc(hidden)]
+pub mod snapshot_patch {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    // A Git diff starts with a diff header, so this non-diff prefix cannot
+    // collide with a legacy UTF-8 patch. Keep the v1 JSON shape unchanged.
+    const BINARY_PREFIX: &str = "base64:";
+
+    pub fn serialize<S: Serializer>(patch: &[u8], out: S) -> Result<S::Ok, S::Error> {
+        match std::str::from_utf8(patch) {
+            Ok(text) if !text.starts_with(BINARY_PREFIX) => out.serialize_str(text),
+            _ => out.serialize_str(&format!("{BINARY_PREFIX}{}", STANDARD.encode(patch))),
+        }
+    }
+
+    pub(crate) fn deserialize<'de, D: Deserializer<'de>>(input: D) -> Result<Vec<u8>, D::Error> {
+        let text = String::deserialize(input)?;
+        if let Some(encoded) = text.strip_prefix(BINARY_PREFIX) {
+            STANDARD.decode(encoded).map_err(serde::de::Error::custom)
+        } else {
+            Ok(text.into_bytes())
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -705,7 +732,25 @@ pub struct ReviewInput {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub author_instructions: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub source_snapshot: Option<RecordedInputSnapshot>,
+    pub source_snapshot: Option<Arc<RecordedInputSnapshot>>,
+}
+
+impl ReviewInput {
+    /// Reuse immutable input metadata without cloning the entire original diff.
+    pub fn with_changes(&self, hunks: Vec<DiffHunk>, changed_files: Vec<String>) -> Self {
+        Self {
+            repo: self.repo.clone(),
+            cwd: self.cwd.clone(),
+            mode: self.mode,
+            pr: self.pr,
+            base_sha: self.base_sha.clone(),
+            head_sha: self.head_sha.clone(),
+            hunks,
+            changed_files,
+            author_instructions: self.author_instructions.clone(),
+            source_snapshot: self.source_snapshot.clone(),
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

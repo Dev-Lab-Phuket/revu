@@ -1,0 +1,247 @@
+//! Prepare an offline-injectable PR comparison pinned to provider revisions.
+
+pub mod base_recovery;
+mod incremental;
+
+use self::base_recovery::{FETCH_TIMEOUT, ensure_base_commit};
+use self::incremental::{Comparison, Scoped, full_added_lines, scope};
+use super::git::check_cancelled;
+use super::git::local::{
+    Checkout, PrepareContext, PrepareError, PreparedInput, comparison_changes, comparison_hunks,
+    optional_blobs, required, review_input,
+};
+use super::git::snapshot::RecordedSnapshotCapture;
+use super::pr_provider::{PrRef, VcsProvider};
+use super::selection::{SelectionOptions, select_review_input};
+use crate::cli::local_repo::local_review_root;
+use crate::diff::parse::changed_paths;
+pub use incremental::PrScope;
+use revu_core::input::{DiffHunk, ReviewMode};
+use revu_core::path::parse_github_origin;
+use revu_core::profile::is_stronger_profile;
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
+use std::time::Duration;
+
+#[derive(Default)]
+pub struct PreparePrOptions<'a> {
+    pub incremental_from: Option<&'a str>,
+    pub reviewed_base_sha: Option<&'a str>,
+    pub reviewed_tree_oid: Option<&'a str>,
+    pub reviewed_blobs: Option<&'a BTreeMap<String, String>>,
+    pub full: bool,
+    pub fresh: bool,
+    pub requested_profile: Option<&'a str>,
+    pub reviewed_profile: Option<&'a str>,
+    pub selection_options: SelectionOptions<'a>,
+    pub fetch_timeout: Option<Duration>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HunkSpan {
+    pub start: u64,
+    pub end: u64,
+}
+
+#[derive(Debug)]
+pub struct PreparedPrInput {
+    pub prepared: PreparedInput,
+    pub scope: PrScope,
+    pub scope_reason: String,
+    pub target_base_sha: String,
+    pub full_added_lines: BTreeMap<String, Vec<u64>>,
+    pub full_hunk_spans: BTreeMap<String, Vec<HunkSpan>>,
+    pub scoped_files: Option<Vec<String>>,
+    pub delta_hunks: Option<Vec<DiffHunk>>,
+    pub delta_unverifiable_files: Option<BTreeSet<String>>,
+}
+
+pub enum PrRequest<'a> {
+    Number(u64),
+    Ref(&'a PrRef),
+}
+
+pub fn prepare_pr_input(
+    context: PrepareContext<'_>,
+    cwd: &Path,
+    request: PrRequest<'_>,
+    provider: &dyn VcsProvider,
+    options: &PreparePrOptions<'_>,
+) -> Result<PreparedPrInput, PrepareError> {
+    let repo = local_review_root(context.git, cwd, context.options)?;
+    let origin = required(context.git.text(
+        &repo,
+        &["config", "--get", "remote.origin.url"],
+        context.options,
+    )?)?;
+    let origin =
+        parse_github_origin(&origin).map_err(|error| PrepareError::Message(error.to_string()))?;
+    let by_number;
+    let reference = match request {
+        PrRequest::Number(number) => {
+            by_number = PrRef {
+                repo: origin.clone(),
+                number,
+            };
+            &by_number
+        }
+        PrRequest::Ref(reference) => reference,
+    };
+    assert_repo(&origin, &reference.repo)?;
+    check_cancelled(context.options.cancelled)?;
+    let info = provider
+        .pr_info(reference)
+        .map_err(PrepareError::Provider)?;
+    assert_repo(&origin, &info.repo)?;
+    check_cancelled(context.options.cancelled)?;
+    let tmp = context.tmp.canonicalize()?;
+    let root = tempfile::Builder::new()
+        .prefix("revu-pr-")
+        .tempdir_in(&tmp)?
+        .keep();
+    let checkout = Checkout::Provider {
+        cwd: root.join(repo.file_name().unwrap_or_else(|| "repo".as_ref())),
+        root,
+        tmp,
+        repo: repo.clone(),
+    };
+    let result = (|| {
+        let cwd = checkout.cwd();
+        provider
+            .checkout_worktree(&info, cwd, &repo, context.git, context.options)
+            .map_err(PrepareError::Provider)?;
+        let head = context.git.resolve_commit(cwd, "HEAD", context.options)?;
+        if !head.eq_ignore_ascii_case(&info.head_sha) {
+            return Err(PrepareError::Message(format!(
+                "PR checkout HEAD mismatch: expected {}, got {head}",
+                info.head_sha
+            )));
+        }
+        ensure_base_commit(
+            context.git,
+            cwd,
+            &info.base_sha,
+            &info.base_ref,
+            options.fetch_timeout.unwrap_or(FETCH_TIMEOUT),
+            context.options,
+        )?;
+        let base = context.git.merge_base(
+            cwd,
+            &info.base_sha.to_ascii_lowercase(),
+            &head,
+            context.options,
+        )?;
+        let range = [base.as_str(), head.as_str()];
+        let changes = comparison_changes(context, cwd, &range)?;
+        let changed = changed_paths(&changes);
+        let full_hunks = comparison_hunks(context, cwd, &range)?;
+        let tree = context.git.resolve_tree(cwd, &head, context.options)?;
+        let blobs = optional_blobs(context, cwd, &tree, &changed)?;
+        let mut chosen = scope(
+            context,
+            Comparison {
+                cwd,
+                base: &base,
+                head: &head,
+                tree: &tree,
+                blobs: blobs.as_ref(),
+                full_hunks: &full_hunks,
+            },
+            options,
+        )?;
+        let mut input = review_input(
+            &repo,
+            cwd,
+            ReviewMode::Pr,
+            base,
+            info.head_sha.clone(),
+            std::mem::take(&mut chosen.hunks),
+            changed,
+        );
+        input.pr = Some(info.number);
+        if chosen.scope == PrScope::Incremental {
+            let reason = if options.fresh {
+                Some("re-review requested with --fresh".to_owned())
+            } else if is_stronger_profile(options.requested_profile, options.reviewed_profile) {
+                Some(format!(
+                    "profile {} stronger than last reviewed {}",
+                    options.requested_profile.unwrap_or_default(),
+                    options.reviewed_profile.unwrap_or_default()
+                ))
+            } else {
+                None
+            };
+            if let Some(reason) = reason {
+                let selection = &options.selection_options;
+                let eligible = !select_review_input(
+                    context.git,
+                    &input,
+                    SelectionOptions {
+                        review_ignore: selection.review_ignore,
+                        repo_ignore: selection.repo_ignore,
+                        full_hunks: selection.full_hunks,
+                    },
+                )
+                .input
+                .hunks
+                .is_empty();
+                if !eligible {
+                    chosen = Scoped::full(&full_hunks, reason);
+                    input.hunks = std::mem::take(&mut chosen.hunks);
+                }
+            }
+        }
+        let mut spans = BTreeMap::<String, Vec<HunkSpan>>::new();
+        for hunk in full_hunks.iter().filter(|hunk| hunk.new_lines > 0) {
+            spans.entry(hunk.file.clone()).or_default().push(HunkSpan {
+                start: hunk.new_start,
+                end: hunk.new_start + hunk.new_lines - 1,
+            });
+        }
+        let added = full_added_lines(&full_hunks);
+        check_cancelled(context.options.cancelled)?;
+        Ok((input, changes, tree, blobs, chosen, spans, added))
+    })();
+    match result {
+        Ok((
+            input,
+            prepared_changes,
+            reviewed_tree,
+            head_blobs,
+            chosen,
+            full_hunk_spans,
+            full_added_lines,
+        )) => Ok(PreparedPrInput {
+            prepared: PreparedInput {
+                input,
+                prepared_changes,
+                reviewed_tree,
+                head_blobs,
+                checkout,
+                snapshot: RecordedSnapshotCapture::unsupported(),
+            },
+            scope: chosen.scope,
+            scope_reason: chosen.reason,
+            target_base_sha: info.base_sha,
+            full_hunk_spans,
+            full_added_lines,
+            scoped_files: chosen.files,
+            delta_hunks: chosen.delta_hunks,
+            delta_unverifiable_files: chosen.unverifiable,
+        }),
+        Err(error) => {
+            checkout.cleanup_after_failure(context);
+            Err(error)
+        }
+    }
+}
+
+fn assert_repo(origin: &str, expected: &str) -> Result<(), PrepareError> {
+    if origin.eq_ignore_ascii_case(expected) {
+        Ok(())
+    } else {
+        Err(PrepareError::Message(format!(
+            "local repo origin {origin} does not match PR base {expected}"
+        )))
+    }
+}

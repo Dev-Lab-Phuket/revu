@@ -65,6 +65,15 @@
       "digest": "d075b1f9f8665d2ba5257027f06798bf3fd26fdb3020562d4ceff14f7cef272a"
     }
   ],
+  "reorderedV1": {
+    "payload": "{\"chunks\":[{\"chunk\":{\"other_files\":[{\"path\":\"src/b.ts\",\"hunks\":1}],\"files\":[\"src/a.ts\"],\"total\":2,\"index\":0,\"id\":\"fc44d475bb689e0a53ce448dbe9f5ffc05d8f353ed7a90f0fa8b8c7582278da1\"},\"source\":{\"hunks\":[{\"added_lines\":[1,2],\"file\":\"src/a.ts\",\"text\":\"@@ -0,0 +1,2 @@\\n+export const greeting = '🐈';\\n+export const n = 2;\",\"new_start\":1,\"new_lines\":2}],\"changed_files\":[\"src/a.ts\"],\"head_sha\":\"2222222222222222222222222222222222222222\",\"base_sha\":\"1111111111111111111111111111111111111111\",\"mode\":\"branch\"}}],\"repo\":\"owner/repo\",\"version\":1}",
+    "manifest": {
+      "version": 3,
+      "input_ref": "bfaf4eb82c5e35db4c694fe705f16ef6f5025ec2cb38b25bbb2001912d3b39d2",
+      "chunk_id": "fc44d475bb689e0a53ce448dbe9f5ffc05d8f353ed7a90f0fa8b8c7582278da1",
+      "digest": "dd4494f30a21634c25764890cfbcbce4d45e85285edbc33d13fb771553cd80ac"
+    }
+  },
   "gfm": {
     "markdown": "---\ntitle: hidden 🐈\n---\n# Intro\n\nUse **bold** and ~~old~~ syntax.\n\n| command | effect |\n| --- | --- |\n| `x` | Changes state |\n\n- [x] Task content\n\n```sh\necho hidden\n```\n\n# Generated\n\nExcluded body.",
     "excluded": "generated",

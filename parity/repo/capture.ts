@@ -1,6 +1,7 @@
 // Deterministic captures from the unchanged TypeScript reference; no providers or network.
 import { mkdir, writeFile } from "node:fs/promises";
 import { join } from "node:path";
+import picomatch from "picomatch";
 import { buildRecordedRunInput, chunkRerunManifestV3, chunkReviewInput, recordedRunInputDigest, serializeRecordedRunInput } from "../../src/input/chunk.ts";
 import { markdownProseLines } from "../../src/input/docs-contract-markdown.ts";
 import { parseUnifiedDiff } from "../../src/input/git.ts";
@@ -33,7 +34,36 @@ const identity = [["Owner/Repo.Name", fingerprints[0]!], ["OWNER_A/Mixed-Case", 
 const canonical = scanIssueMarker("Owner/Repo", fingerprints[0]!);
 const recognition = [canonical, `prefix ${canonical.toUpperCase()} suffix`, canonical.replace(" -->", "-->"), canonical.replace("revu:scan", "revu:other"), canonical.replace("owner/repo", "owner//repo")].map((body) => ({ body, managed: hasScanIssueIdentity(body) }));
 const rule = { source: "yaml" as const, path: "src/**", instructions: "Prefer clear names — use ASCII!\nSecond line" };
-await capture("repo_rules", { identity, recognition, rule: { ...rule, id: ruleId(rule.source, rule.path, rule.instructions) } });
+const extglobInputs: [string, string[]][] = [
+  ["@(a|b)", ["a", "b", "ab", "c", "a/", "@(a|b)"]],
+  ["src/+(a|b).ts", ["src/a.ts", "src/abab.ts", "src/.ts", "src/a/b.ts"]],
+  ["src/?(a|b).ts", ["src/a.ts", "src/b.ts", "src/.ts", "src/ab.ts"]],
+  ["src/*(a|b).ts", ["src/.ts", "src/ba.ts", "src/c.ts", "src/a/b.ts"]],
+  ["!(a|b)", ["a", "b", "ab", "c", "a/c", ".env"]],
+  ["!!(a|b)", ["a", "b", "ab", "c", "a/c", ""]],
+  ["!(a/b)", ["a/b", "a/bb", "a/c", "a", ".env", "a/../b"]],
+  ["src/!(a|b).ts", ["src/a.ts", "src/ab.ts", "src/c.ts", "src/.ts"]],
+  ["**/!(*.test).@(ts|tsx)", ["a.ts", "a.test.ts", "src/a.test.tsx", "src/.a.tsx", "src/a.test.more.ts", "src/a.js"]],
+  ["@(src|test)/**/@(a|b).ts", ["src/a.ts", "src/nested/b.ts", "test/.internal/b.ts", "app/a.ts", "src/../b.ts"]],
+  ["@(one|two)/!(*.spec).{ts,tsx}", ["one/a.spec.ts", "two/a.tsx", "two/a.spec.tsx", "one/a.js"]],
+  ["@(foo|+(bar|baz)).ts", ["foo.ts", "barbaz.ts", "bazbarbaz.ts", "foobar.ts"]],
+  ["@(a/**)", ["a", "a/b", "a/.b", "a/..", "b"]],
+  ["@(a/**|b)/c", ["a/c", "a/b/c", "a/b/d/c", "b/c"]],
+  ["@(b|a/**)", ["a", "a/b/c", "a/..", "b", "c"]],
+  ["@(a|!(b))", ["a", "b", "bar", "c", "x/y"]],
+  ["@(!(b)|a)", ["a", "b", "bar", "c", "x/y"]],
+  ["src/!(a/**)", ["src/a", "src/a/x", "src/b", "src/b/c", "src/x/../y"]],
+  ["@(src|test)/**/**/@(a|b).ts", ["src/a.ts", "src/x/y/b.ts", "test/.x/b.ts", "test/c.ts"]],
+  ["@(a|b)/{a..c}", ["a/a", "b/b", "a/c", "a/d", "a/{a..c}"]],
+  ["@(src|test)/@([ab]|.env)", ["src/a", "src/c", "src/[ab]", "test/.env", "test/a/"]],
+  ["@(foo|bar)?", ["foo", "foox", "bar", "", "bar/"]],
+  ["+(a|aa)", ["a", "aa", "+(a|aa)"]],
+  ["+(*(a)|*(b))", ["a", "b", "aabbba", "c", "+(*(a)|*(b))"]],
+];
+const extglobs = extglobInputs.map(([pattern, paths]) => ({
+  pattern, paths, matches: paths.map((path) => picomatch(pattern, { dot: true })(path)),
+}));
+await capture("repo_rules", { identity, recognition, rule: { ...rule, id: ruleId(rule.source, rule.path, rule.instructions) }, extglobs });
 
 const input: ReviewInput = {
   repo: "owner/repo", cwd: "/fixture", mode: "branch", base_sha: "1".repeat(40), head_sha: "2".repeat(40),
@@ -42,6 +72,21 @@ const input: ReviewInput = {
 const limits = { maxFiles: 1, maxDiffLines: 500 };
 const chunks = chunkReviewInput(input, new Map(), limits);
 const recorded = buildRecordedRunInput(chunks);
+const first = recorded.chunks[0]!;
+const reorderedV1 = {
+  chunks: [{
+    chunk: { other_files: first.chunk.other_files, files: first.chunk.files, total: first.chunk.total, index: first.chunk.index, id: first.chunk.id },
+    source: {
+      hunks: first.source.hunks.map(({ added_lines, ...hunk }) => ({ added_lines, ...hunk })),
+      changed_files: first.source.changed_files,
+      head_sha: first.source.head_sha,
+      base_sha: first.source.base_sha,
+      mode: first.source.mode,
+    },
+  }],
+  repo: recorded.repo,
+  version: 1 as const,
+};
 const markdown = "---\ntitle: hidden 🐈\n---\n# Intro\n\nUse **bold** and ~~old~~ syntax.\n\n| command | effect |\n| --- | --- |\n| `x` | Changes state |\n\n- [x] Task content\n\n```sh\necho hidden\n```\n\n# Generated\n\nExcluded body.";
 const rows = markdown.split("\n").map((text, i) => ({ line: i + 1, text }));
 const omissions: [string, number][] = [];
@@ -51,5 +96,9 @@ await capture("repo_chunks", {
   input, limits, boundaries: chunks.map(({ chunk }) => ({ id: chunk.id, files: chunk.files })),
   recorded: serializeRecordedRunInput(recorded), digest: recordedRunInputDigest(recorded),
   manifests: chunks.map(({ chunk }) => chunkRerunManifestV3(recorded, chunk.id)),
+  reorderedV1: {
+    payload: serializeRecordedRunInput(reorderedV1),
+    manifest: chunkRerunManifestV3(reorderedV1, first.chunk.id),
+  },
   gfm: { markdown, excluded, prose, omissions },
 });
