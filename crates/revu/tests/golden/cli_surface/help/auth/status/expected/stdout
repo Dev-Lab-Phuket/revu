@@ -1,0 +1,7 @@
+Usage: revu auth status [options] [provider]
+
+inspect distinct trusted stores, expiry and masked account; no SDK calls
+
+Options:
+  --endpoint <name>  select a trusted Codex endpoint
+  -h, --help         display help for command

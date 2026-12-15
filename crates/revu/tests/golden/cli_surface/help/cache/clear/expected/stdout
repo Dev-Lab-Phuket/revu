@@ -1,0 +1,7 @@
+Usage: revu cache clear [options]
+
+clear cached chunk results
+
+Options:
+  --repo <path>  clear only this repository
+  -h, --help     display help for command

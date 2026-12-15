@@ -1,0 +1,8 @@
+Usage: revu rules migrate [options]
+
+migrate CodeRabbit rules into .revu.yaml
+
+Options:
+  --dir <path>  directory under the repository to migrate
+  --yes         approve the migration without a prompt
+  -h, --help    display help for command

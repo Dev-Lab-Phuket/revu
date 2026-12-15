@@ -1,0 +1,11 @@
+Usage: revu prune [options]
+
+remove empty stale temporary worktree directories; --database opts into artifact
+maintenance
+
+Options:
+  --dry-run   report removals without changing anything
+  --database  prune expired database inputs and reviewer outputs (bounded batch)
+  --compact   database-only VACUUM; stop all Revu processes first
+  --confirm   confirm idle-only manual database compaction
+  -h, --help  display help for command

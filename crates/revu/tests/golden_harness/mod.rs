@@ -1,0 +1,240 @@
+use anyhow::{Context, Result, anyhow, bail, ensure};
+use revu_core::test_support::{ChildLimits, TestContext};
+use serde::Deserialize;
+use std::collections::BTreeMap;
+use std::ffi::OsStr;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Case {
+    args: Vec<String>,
+    #[serde(default)]
+    groups: Vec<String>,
+    #[serde(default)]
+    normalize: Vec<Normalization>,
+}
+
+#[derive(Deserialize, PartialEq)]
+#[serde(rename_all = "snake_case")]
+enum Normalization {
+    Sandbox,
+}
+
+fn entries(dir: &Path) -> Result<Vec<fs::DirEntry>> {
+    let mut entries = fs::read_dir(dir)?.collect::<std::io::Result<Vec<_>>>()?;
+    entries.sort_by_key(fs::DirEntry::file_name);
+    Ok(entries)
+}
+
+fn discover(dir: &Path, cases: &mut Vec<PathBuf>) -> Result<()> {
+    let entries = entries(dir)?;
+    if entries
+        .iter()
+        .any(|e| e.file_name() == "case.json" && e.file_type().is_ok_and(|t| t.is_file()))
+    {
+        cases.push(dir.into());
+    } else {
+        for e in entries {
+            if e.file_type()?.is_dir() {
+                discover(&e.path(), cases)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn inventory(root: &Path, relative: &Path, files: &mut BTreeMap<PathBuf, Vec<u8>>) -> Result<()> {
+    for entry in entries(&root.join(relative))? {
+        let path = relative.join(entry.file_name());
+        let kind = entry.file_type()?;
+        if kind.is_dir() {
+            inventory(root, &path, files)?;
+        } else if kind.is_file() {
+            files.insert(path, fs::read(entry.path())?);
+        } else {
+            bail!("unsupported file type: {}", entry.path().display());
+        }
+    }
+    Ok(())
+}
+
+fn optional_files(root: &Path) -> Result<BTreeMap<PathBuf, Vec<u8>>> {
+    match fs::symlink_metadata(root) {
+        Ok(meta) => ensure!(
+            meta.file_type().is_dir(),
+            "expected directory: {}",
+            root.display()
+        ),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(BTreeMap::new()),
+        Err(e) => return Err(e.into()),
+    }
+    let mut files = BTreeMap::new();
+    inventory(root, Path::new(""), &mut files)?;
+    Ok(files)
+}
+
+pub fn run() -> Result<()> {
+    run_matching(None)
+}
+pub fn run_group(group: &str) -> Result<()> {
+    run_matching(Some(group))
+}
+
+fn run_matching(group: Option<&str>) -> Result<()> {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/golden");
+    let mut cases = Vec::new();
+    discover(&root, &mut cases)
+        .with_context(|| format!("cannot read golden inventory {}", root.display()))?;
+    let mut ran = 0;
+    for dir in cases {
+        let result = (|| {
+            let spec: Case = serde_json::from_slice(&fs::read(dir.join("case.json"))?)?;
+            if group.is_none_or(|g| {
+                spec.groups.iter().any(|group| group == g)
+                    || dir.strip_prefix(&root).unwrap().starts_with(g)
+            }) {
+                run_case(&dir, &spec)?;
+                ran += 1;
+            }
+            Ok::<_, anyhow::Error>(())
+        })();
+        result.with_context(|| {
+            format!("golden case {}", dir.strip_prefix(&root).unwrap().display())
+        })?;
+    }
+    ensure!(ran > 0, "no golden cases selected for {group:?}");
+    Ok(())
+}
+
+fn run_case(dir: &Path, spec: &Case) -> Result<()> {
+    let fixture = TestContext::new()?;
+    let expected = dir.join("expected");
+    let expected_stdout = fs::read(expected.join("stdout")).context("expected stdout")?;
+    let expected_stderr = fs::read(expected.join("stderr")).context("expected stderr")?;
+    let expected_status: i32 = fs::read_to_string(expected.join("status"))
+        .context("expected exit status")?
+        .trim()
+        .parse()?;
+    let expected_files = optional_files(&expected.join("files")).context("expected files")?;
+    for (path, data) in optional_files(&dir.join("input")).context("input fixtures")? {
+        let dest = fixture.repo.join(path);
+        fixture.assert_owned(&dest)?;
+        fs::create_dir_all(dest.parent().unwrap())?;
+        fs::write(dest, data)?;
+    }
+    let args: Vec<_> = spec.args.iter().map(OsStr::new).collect();
+    let mut child = fixture
+        .spawn_in(
+            env!("CARGO_BIN_EXE_revu"),
+            &args,
+            ChildLimits::default(),
+            &fixture.repo,
+        )
+        .context("Rust CLI launch")?;
+    let child_root = child.root().to_owned();
+    let out = child.wait_output().context("Rust CLI execution")?;
+    let normalize = |data: Vec<u8>| {
+        if !spec.normalize.contains(&Normalization::Sandbox) {
+            return data;
+        }
+        replace_bytes(
+            replace_bytes(data, fixture.repo.as_os_str().as_encoded_bytes()),
+            child_root.as_os_str().as_encoded_bytes(),
+        )
+    };
+    compare("stdout", &expected_stdout, &normalize(out.stdout))?;
+    compare("stderr", &expected_stderr, &normalize(out.stderr))?;
+    compare_status(expected_status, out.status.code())?;
+    let actual_files = optional_files(&fixture.repo).context("actual written files")?;
+    compare_files(&expected_files, &actual_files)?;
+    let expected_home =
+        optional_files(&expected.join("home-files")).context("expected home files")?;
+    let actual_home = optional_files(&child_root).context("actual home files")?;
+    compare_files(&expected_home, &actual_home).context("child HOME/XDG/state artifacts")
+}
+
+fn compare_files(
+    expected: &BTreeMap<PathBuf, Vec<u8>>,
+    actual: &BTreeMap<PathBuf, Vec<u8>>,
+) -> Result<()> {
+    for (path, bytes) in expected {
+        let found = actual
+            .get(path)
+            .ok_or_else(|| anyhow!("missing written file: {}", path.display()))?;
+        compare(&format!("written file {}", path.display()), bytes, found)?;
+    }
+    if let Some(path) = actual.keys().find(|path| !expected.contains_key(*path)) {
+        bail!("unexpected written file: {}", path.display());
+    }
+    Ok(())
+}
+
+fn compare_status(expected: i32, actual: Option<i32>) -> Result<()> {
+    ensure!(
+        actual == Some(expected),
+        "exit status: expected {expected}, got {actual:?}"
+    );
+    Ok(())
+}
+
+fn compare(artifact: &str, expected: &[u8], actual: &[u8]) -> Result<()> {
+    if expected != actual {
+        let first = expected
+            .iter()
+            .zip(actual)
+            .position(|(a, b)| a != b)
+            .unwrap_or(expected.len().min(actual.len()));
+        bail!(
+            "{artifact} differs at byte {first} (expected {} bytes, got {})",
+            expected.len(),
+            actual.len()
+        );
+    }
+    Ok(())
+}
+
+fn replace_bytes(data: Vec<u8>, needle: &[u8]) -> Vec<u8> {
+    let mut output = Vec::new();
+    let mut rest = data.as_slice();
+    while let Some(index) = rest
+        .windows(needle.len())
+        .position(|window| window == needle)
+    {
+        output.extend_from_slice(&rest[..index]);
+        output.extend_from_slice(b"<sandbox>");
+        rest = &rest[index + needle.len()..];
+    }
+    output.extend_from_slice(rest);
+    output
+}
+
+#[test]
+fn harness_reports_artifact_mismatch() {
+    assert!(
+        compare_status(2, Some(1))
+            .unwrap_err()
+            .to_string()
+            .contains("exit status")
+    );
+    assert!(compare_status(2, None).is_err());
+    for artifact in ["stdout", "stderr"] {
+        assert!(
+            compare(artifact, b"same", b"sand")
+                .unwrap_err()
+                .to_string()
+                .contains(artifact)
+        );
+    }
+    let expected = BTreeMap::from([(PathBuf::from("artifact"), vec![1])]);
+    let actual = BTreeMap::from([(PathBuf::from("artifact"), vec![2])]);
+    assert!(
+        compare_files(&expected, &actual)
+            .unwrap_err()
+            .to_string()
+            .contains("written file artifact")
+    );
+    assert!(compare_files(&expected, &BTreeMap::new()).is_err());
+    assert!(compare_files(&BTreeMap::new(), &actual).is_err());
+}

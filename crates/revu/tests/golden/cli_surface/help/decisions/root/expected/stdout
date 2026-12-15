@@ -1,0 +1,11 @@
+Usage: revu decisions [options] [command]
+
+inspect local decision data
+
+Options:
+  -h, --help        display help for command
+
+Commands:
+  export [options]  write labeled decision data as JSONL
+  setup [options]   install a local Laya ONNX typed-decisions bundle
+  help [command]    display help for command

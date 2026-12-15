@@ -14,3 +14,4 @@ engine/opencode/.xdg-data/
 .worktrees/
 **/.local/
 .opencode/workflows/runs/
+/target

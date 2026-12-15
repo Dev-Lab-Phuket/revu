@@ -1,0 +1,12 @@
+Usage: revu runs [options] [command]
+
+list recent review runs and token costs
+
+Options:
+  --days <days>               lookback days (default: "7")
+  --repo <repo>               repository key
+  --json                      emit JSON
+  -h, --help                  display help for command
+
+Commands:
+  inspect [options] <run-id>  inspect recorded metadata; no source or prompts

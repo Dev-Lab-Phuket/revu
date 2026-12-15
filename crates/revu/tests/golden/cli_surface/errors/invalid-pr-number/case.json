@@ -1,0 +1,1 @@
+{"args": ["--config", "no-maintenance.toml", "pr", "not-a-number"]}

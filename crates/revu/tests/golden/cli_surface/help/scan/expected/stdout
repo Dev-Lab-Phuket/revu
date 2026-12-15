@@ -1,0 +1,17 @@
+Usage: revu scan [options]
+
+scan committed HEAD locally; persistence is opt-in with --persist
+
+Options:
+  --repo <path>             repo path (default: cwd)
+  --profile <name>          review profile
+  --persist                 persist scan findings and optionally reconcile
+                            configured GitHub issues
+  --force                   allow plans over review.max_planned_runs
+  --fresh                   accepted for local-review consistency
+  --quiet                   suppress progress output
+  --json                    alias for --output-format json
+  --output-format <format>  text, json, or stream-json
+  --prompt <text>           one-run author instructions
+  --model <overrides>       stage=model overrides
+  -h, --help                display help for command

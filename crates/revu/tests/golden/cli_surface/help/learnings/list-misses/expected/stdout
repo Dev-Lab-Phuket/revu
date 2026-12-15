@@ -1,0 +1,8 @@
+Usage: revu learnings list-misses [options]
+
+offline operator-confirmed missed-finding feedback
+
+Options:
+  --repo <path>
+  --json         emit one versioned JSON envelope
+  -h, --help     display help for command

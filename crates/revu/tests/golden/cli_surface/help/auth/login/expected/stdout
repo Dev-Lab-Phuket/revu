@@ -1,0 +1,8 @@
+Usage: revu auth login [options] <provider>
+
+explicit interactive owner OAuth login outside CI
+
+Options:
+  --endpoint <name>  select a trusted Codex endpoint (required for multiple
+                     stores)
+  -h, --help         display help for command

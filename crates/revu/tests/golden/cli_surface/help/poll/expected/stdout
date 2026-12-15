@@ -1,0 +1,11 @@
+Usage: revu poll [options]
+
+review open PRs with new commits for every repo with poll=true, then sync
+feedback
+
+Options:
+  --once               single pass (launchd mode)
+  --install            install launchd poller
+  --uninstall          uninstall launchd poller
+  --model <overrides>  stage=model overrides
+  -h, --help           display help for command

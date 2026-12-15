@@ -1,0 +1,884 @@
+[
+  {
+    "version": 1,
+    "run": {
+      "id": "historic",
+      "tokens_est": 42,
+      "status": "completed",
+      "updated_at": "2026-01-01T00:00:00.000Z",
+      "cached_input_tokens": 0
+    },
+    "pr": {
+      "repo": "owner/repo",
+      "number": 1,
+      "summary_comment_id": "summary",
+      "static_pending": 0
+    },
+    "finding": {
+      "fingerprint": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "comment_id": "comment",
+      "last_seen_at": null,
+      "outcome_revision": 0
+    },
+    "indexes": [
+      "benchmark_snapshots_lookup_idx",
+      "chunk_results_repo_created_idx",
+      "decisions_question_created_at_idx",
+      "findings_repo_outcome_idx",
+      "retention_actions_run_idx",
+      "retention_commands_pr_idx",
+      "retention_commands_run_idx",
+      "run_events_run_sequence_idx",
+      "runs_started_at_idx",
+      "runs_status_updated_idx",
+      "scan_findings_current_location_idx",
+      "scan_findings_last_run_idx",
+      "scan_findings_repo_status_idx",
+      "tui_actions_open_target_idx",
+      "webhook_deliveries_due_idx",
+      "webhook_deliveries_pr_idx",
+      "webhook_deliveries_received_idx",
+      "webhook_deliveries_status_idx"
+    ]
+  },
+  {
+    "version": 2,
+    "run": {
+      "id": "historic",
+      "tokens_est": 42,
+      "status": "completed",
+      "updated_at": "2026-01-01T00:00:00.000Z",
+      "cached_input_tokens": 0
+    },
+    "pr": {
+      "repo": "owner/repo",
+      "number": 1,
+      "summary_comment_id": "summary",
+      "static_pending": 0
+    },
+    "finding": {
+      "fingerprint": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "comment_id": "comment",
+      "last_seen_at": null,
+      "outcome_revision": 0
+    },
+    "indexes": [
+      "benchmark_snapshots_lookup_idx",
+      "chunk_results_repo_created_idx",
+      "decisions_question_created_at_idx",
+      "findings_repo_outcome_idx",
+      "retention_actions_run_idx",
+      "retention_commands_pr_idx",
+      "retention_commands_run_idx",
+      "run_events_run_sequence_idx",
+      "runs_started_at_idx",
+      "runs_status_updated_idx",
+      "scan_findings_current_location_idx",
+      "scan_findings_last_run_idx",
+      "scan_findings_repo_status_idx",
+      "tui_actions_open_target_idx",
+      "webhook_deliveries_due_idx",
+      "webhook_deliveries_pr_idx",
+      "webhook_deliveries_received_idx",
+      "webhook_deliveries_status_idx"
+    ]
+  },
+  {
+    "version": 7,
+    "run": {
+      "id": "historic",
+      "tokens_est": 42,
+      "status": "completed",
+      "updated_at": "2026-01-01T00:00:00.000Z",
+      "cached_input_tokens": 0
+    },
+    "pr": {
+      "repo": "owner/repo",
+      "number": 1,
+      "summary_comment_id": "summary",
+      "static_pending": 0
+    },
+    "finding": {
+      "fingerprint": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "comment_id": "comment",
+      "last_seen_at": null,
+      "outcome_revision": 0
+    },
+    "indexes": [
+      "benchmark_snapshots_lookup_idx",
+      "chunk_results_repo_created_idx",
+      "decisions_question_created_at_idx",
+      "findings_repo_outcome_idx",
+      "retention_actions_run_idx",
+      "retention_commands_pr_idx",
+      "retention_commands_run_idx",
+      "run_events_run_sequence_idx",
+      "runs_started_at_idx",
+      "runs_status_updated_idx",
+      "scan_findings_current_location_idx",
+      "scan_findings_last_run_idx",
+      "scan_findings_repo_status_idx",
+      "tui_actions_open_target_idx",
+      "webhook_deliveries_due_idx",
+      "webhook_deliveries_pr_idx",
+      "webhook_deliveries_received_idx",
+      "webhook_deliveries_status_idx"
+    ]
+  },
+  {
+    "version": 10,
+    "run": {
+      "id": "historic",
+      "tokens_est": 42,
+      "status": "running",
+      "updated_at": "2026-01-01T00:00:00.000Z",
+      "cached_input_tokens": 0
+    },
+    "pr": {
+      "repo": "owner/repo",
+      "number": 1,
+      "summary_comment_id": "summary",
+      "static_pending": 0
+    },
+    "finding": {
+      "fingerprint": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "comment_id": "comment",
+      "last_seen_at": null,
+      "outcome_revision": 0
+    },
+    "indexes": [
+      "benchmark_snapshots_lookup_idx",
+      "chunk_results_repo_created_idx",
+      "decisions_question_created_at_idx",
+      "findings_repo_outcome_idx",
+      "retention_actions_run_idx",
+      "retention_commands_pr_idx",
+      "retention_commands_run_idx",
+      "run_events_run_sequence_idx",
+      "runs_started_at_idx",
+      "runs_status_updated_idx",
+      "scan_findings_current_location_idx",
+      "scan_findings_last_run_idx",
+      "scan_findings_repo_status_idx",
+      "tui_actions_open_target_idx",
+      "webhook_deliveries_due_idx",
+      "webhook_deliveries_pr_idx",
+      "webhook_deliveries_received_idx",
+      "webhook_deliveries_status_idx"
+    ]
+  },
+  {
+    "version": 11,
+    "run": {
+      "id": "historic",
+      "tokens_est": 42,
+      "status": "running",
+      "updated_at": "2026-01-01T00:00:00.000Z",
+      "cached_input_tokens": 0
+    },
+    "pr": {
+      "repo": "owner/repo",
+      "number": 1,
+      "summary_comment_id": "summary",
+      "static_pending": 0
+    },
+    "finding": {
+      "fingerprint": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "comment_id": "comment",
+      "last_seen_at": null,
+      "outcome_revision": 0
+    },
+    "indexes": [
+      "benchmark_snapshots_lookup_idx",
+      "chunk_results_repo_created_idx",
+      "decisions_question_created_at_idx",
+      "findings_repo_outcome_idx",
+      "retention_actions_run_idx",
+      "retention_commands_pr_idx",
+      "retention_commands_run_idx",
+      "run_events_run_sequence_idx",
+      "runs_started_at_idx",
+      "runs_status_updated_idx",
+      "scan_findings_current_location_idx",
+      "scan_findings_last_run_idx",
+      "scan_findings_repo_status_idx",
+      "tui_actions_open_target_idx",
+      "webhook_deliveries_due_idx",
+      "webhook_deliveries_pr_idx",
+      "webhook_deliveries_received_idx",
+      "webhook_deliveries_status_idx"
+    ]
+  },
+  {
+    "version": 13,
+    "run": {
+      "id": "historic",
+      "tokens_est": 42,
+      "status": "running",
+      "updated_at": "2026-01-01T00:00:00.000Z",
+      "cached_input_tokens": 0
+    },
+    "pr": {
+      "repo": "owner/repo",
+      "number": 1,
+      "summary_comment_id": "summary",
+      "static_pending": 0
+    },
+    "finding": {
+      "fingerprint": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "comment_id": "comment",
+      "last_seen_at": null,
+      "outcome_revision": 0
+    },
+    "indexes": [
+      "benchmark_snapshots_lookup_idx",
+      "chunk_results_repo_created_idx",
+      "decisions_question_created_at_idx",
+      "findings_repo_outcome_idx",
+      "retention_actions_run_idx",
+      "retention_commands_pr_idx",
+      "retention_commands_run_idx",
+      "run_events_run_sequence_idx",
+      "runs_started_at_idx",
+      "runs_status_updated_idx",
+      "scan_findings_current_location_idx",
+      "scan_findings_last_run_idx",
+      "scan_findings_repo_status_idx",
+      "tui_actions_open_target_idx",
+      "webhook_deliveries_due_idx",
+      "webhook_deliveries_pr_idx",
+      "webhook_deliveries_received_idx",
+      "webhook_deliveries_status_idx"
+    ]
+  },
+  {
+    "version": 16,
+    "run": {
+      "id": "historic",
+      "tokens_est": 42,
+      "status": "running",
+      "updated_at": "2026-01-01T00:00:00.000Z",
+      "cached_input_tokens": 0
+    },
+    "pr": {
+      "repo": "owner/repo",
+      "number": 1,
+      "summary_comment_id": "summary",
+      "static_pending": 0
+    },
+    "finding": {
+      "fingerprint": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "comment_id": "comment",
+      "last_seen_at": null,
+      "outcome_revision": 0
+    },
+    "indexes": [
+      "benchmark_snapshots_lookup_idx",
+      "chunk_results_repo_created_idx",
+      "decisions_question_created_at_idx",
+      "findings_repo_outcome_idx",
+      "retention_actions_run_idx",
+      "retention_commands_pr_idx",
+      "retention_commands_run_idx",
+      "run_events_run_sequence_idx",
+      "runs_started_at_idx",
+      "runs_status_updated_idx",
+      "scan_findings_current_location_idx",
+      "scan_findings_last_run_idx",
+      "scan_findings_repo_status_idx",
+      "tui_actions_open_target_idx",
+      "webhook_deliveries_due_idx",
+      "webhook_deliveries_pr_idx",
+      "webhook_deliveries_received_idx",
+      "webhook_deliveries_status_idx"
+    ]
+  },
+  {
+    "version": 17,
+    "run": {
+      "id": "historic",
+      "tokens_est": 42,
+      "status": "running",
+      "updated_at": "2026-01-01T00:00:00.000Z",
+      "cached_input_tokens": 0
+    },
+    "pr": {
+      "repo": "owner/repo",
+      "number": 1,
+      "summary_comment_id": "summary",
+      "static_pending": 0
+    },
+    "finding": {
+      "fingerprint": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "comment_id": "comment",
+      "last_seen_at": null,
+      "outcome_revision": 0
+    },
+    "indexes": [
+      "benchmark_snapshots_lookup_idx",
+      "chunk_results_repo_created_idx",
+      "decisions_question_created_at_idx",
+      "findings_repo_outcome_idx",
+      "retention_actions_run_idx",
+      "retention_commands_pr_idx",
+      "retention_commands_run_idx",
+      "run_events_run_sequence_idx",
+      "runs_started_at_idx",
+      "runs_status_updated_idx",
+      "scan_findings_current_location_idx",
+      "scan_findings_last_run_idx",
+      "scan_findings_repo_status_idx",
+      "tui_actions_open_target_idx",
+      "webhook_deliveries_due_idx",
+      "webhook_deliveries_pr_idx",
+      "webhook_deliveries_received_idx",
+      "webhook_deliveries_status_idx"
+    ]
+  },
+  {
+    "version": 19,
+    "run": {
+      "id": "historic",
+      "tokens_est": 42,
+      "status": "running",
+      "updated_at": "2026-01-01T00:00:00.000Z",
+      "cached_input_tokens": 0
+    },
+    "pr": {
+      "repo": "owner/repo",
+      "number": 1,
+      "summary_comment_id": "summary",
+      "static_pending": 0
+    },
+    "finding": {
+      "fingerprint": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "comment_id": "comment",
+      "last_seen_at": null,
+      "outcome_revision": 0
+    },
+    "indexes": [
+      "benchmark_snapshots_lookup_idx",
+      "chunk_results_repo_created_idx",
+      "decisions_question_created_at_idx",
+      "findings_repo_outcome_idx",
+      "retention_actions_run_idx",
+      "retention_commands_pr_idx",
+      "retention_commands_run_idx",
+      "run_events_run_sequence_idx",
+      "runs_started_at_idx",
+      "runs_status_updated_idx",
+      "scan_findings_current_location_idx",
+      "scan_findings_last_run_idx",
+      "scan_findings_repo_status_idx",
+      "tui_actions_open_target_idx",
+      "webhook_deliveries_due_idx",
+      "webhook_deliveries_pr_idx",
+      "webhook_deliveries_received_idx",
+      "webhook_deliveries_status_idx"
+    ]
+  },
+  {
+    "version": 20,
+    "run": {
+      "id": "historic",
+      "tokens_est": 42,
+      "status": "running",
+      "updated_at": "2026-01-01T00:00:00.000Z",
+      "cached_input_tokens": 0
+    },
+    "pr": {
+      "repo": "owner/repo",
+      "number": 1,
+      "summary_comment_id": "summary",
+      "static_pending": 0
+    },
+    "finding": {
+      "fingerprint": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "comment_id": "comment",
+      "last_seen_at": null,
+      "outcome_revision": 0
+    },
+    "indexes": [
+      "benchmark_snapshots_lookup_idx",
+      "chunk_results_repo_created_idx",
+      "decisions_question_created_at_idx",
+      "findings_repo_outcome_idx",
+      "retention_actions_run_idx",
+      "retention_commands_pr_idx",
+      "retention_commands_run_idx",
+      "run_events_run_sequence_idx",
+      "runs_started_at_idx",
+      "runs_status_updated_idx",
+      "scan_findings_current_location_idx",
+      "scan_findings_last_run_idx",
+      "scan_findings_repo_status_idx",
+      "tui_actions_open_target_idx",
+      "webhook_deliveries_due_idx",
+      "webhook_deliveries_pr_idx",
+      "webhook_deliveries_received_idx",
+      "webhook_deliveries_status_idx"
+    ]
+  },
+  {
+    "version": 22,
+    "run": {
+      "id": "historic",
+      "tokens_est": 42,
+      "status": "running",
+      "updated_at": "2026-01-01T00:00:00.000Z",
+      "cached_input_tokens": 0
+    },
+    "pr": {
+      "repo": "owner/repo",
+      "number": 1,
+      "summary_comment_id": "summary",
+      "static_pending": 0
+    },
+    "finding": {
+      "fingerprint": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "comment_id": "comment",
+      "last_seen_at": null,
+      "outcome_revision": 0
+    },
+    "indexes": [
+      "benchmark_snapshots_lookup_idx",
+      "chunk_results_repo_created_idx",
+      "decisions_question_created_at_idx",
+      "findings_repo_outcome_idx",
+      "retention_actions_run_idx",
+      "retention_commands_pr_idx",
+      "retention_commands_run_idx",
+      "run_events_run_sequence_idx",
+      "runs_started_at_idx",
+      "runs_status_updated_idx",
+      "scan_findings_current_location_idx",
+      "scan_findings_last_run_idx",
+      "scan_findings_repo_status_idx",
+      "tui_actions_open_target_idx",
+      "webhook_deliveries_due_idx",
+      "webhook_deliveries_pr_idx",
+      "webhook_deliveries_received_idx",
+      "webhook_deliveries_status_idx"
+    ]
+  },
+  {
+    "version": 23,
+    "run": {
+      "id": "historic",
+      "tokens_est": 42,
+      "status": "running",
+      "updated_at": "2026-01-01T00:00:00.000Z",
+      "cached_input_tokens": 0
+    },
+    "pr": {
+      "repo": "owner/repo",
+      "number": 1,
+      "summary_comment_id": "summary",
+      "static_pending": 0
+    },
+    "finding": {
+      "fingerprint": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "comment_id": "comment",
+      "last_seen_at": null,
+      "outcome_revision": 0
+    },
+    "indexes": [
+      "benchmark_snapshots_lookup_idx",
+      "chunk_results_repo_created_idx",
+      "decisions_question_created_at_idx",
+      "findings_repo_outcome_idx",
+      "retention_actions_run_idx",
+      "retention_commands_pr_idx",
+      "retention_commands_run_idx",
+      "run_events_run_sequence_idx",
+      "runs_started_at_idx",
+      "runs_status_updated_idx",
+      "scan_findings_current_location_idx",
+      "scan_findings_last_run_idx",
+      "scan_findings_repo_status_idx",
+      "tui_actions_open_target_idx",
+      "webhook_deliveries_due_idx",
+      "webhook_deliveries_pr_idx",
+      "webhook_deliveries_received_idx",
+      "webhook_deliveries_status_idx"
+    ]
+  },
+  {
+    "version": 24,
+    "run": {
+      "id": "historic",
+      "tokens_est": 42,
+      "status": "running",
+      "updated_at": "2026-01-01T00:00:00.000Z",
+      "cached_input_tokens": 0
+    },
+    "pr": {
+      "repo": "owner/repo",
+      "number": 1,
+      "summary_comment_id": "summary",
+      "static_pending": 0
+    },
+    "finding": {
+      "fingerprint": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "comment_id": "comment",
+      "last_seen_at": null,
+      "outcome_revision": 0
+    },
+    "indexes": [
+      "benchmark_snapshots_lookup_idx",
+      "chunk_results_repo_created_idx",
+      "decisions_question_created_at_idx",
+      "findings_repo_outcome_idx",
+      "retention_actions_run_idx",
+      "retention_commands_pr_idx",
+      "retention_commands_run_idx",
+      "run_events_run_sequence_idx",
+      "runs_started_at_idx",
+      "runs_status_updated_idx",
+      "scan_findings_current_location_idx",
+      "scan_findings_last_run_idx",
+      "scan_findings_repo_status_idx",
+      "tui_actions_open_target_idx",
+      "webhook_deliveries_due_idx",
+      "webhook_deliveries_pr_idx",
+      "webhook_deliveries_received_idx",
+      "webhook_deliveries_status_idx"
+    ]
+  },
+  {
+    "version": 25,
+    "run": {
+      "id": "historic",
+      "tokens_est": 42,
+      "status": "running",
+      "updated_at": "2026-01-01T00:00:00.000Z",
+      "cached_input_tokens": 0
+    },
+    "pr": {
+      "repo": "owner/repo",
+      "number": 1,
+      "summary_comment_id": "summary",
+      "static_pending": 0
+    },
+    "finding": {
+      "fingerprint": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "comment_id": "comment",
+      "last_seen_at": null,
+      "outcome_revision": 0
+    },
+    "indexes": [
+      "benchmark_snapshots_lookup_idx",
+      "chunk_results_repo_created_idx",
+      "decisions_question_created_at_idx",
+      "findings_repo_outcome_idx",
+      "retention_actions_run_idx",
+      "retention_commands_pr_idx",
+      "retention_commands_run_idx",
+      "run_events_run_sequence_idx",
+      "runs_started_at_idx",
+      "runs_status_updated_idx",
+      "scan_findings_current_location_idx",
+      "scan_findings_last_run_idx",
+      "scan_findings_repo_status_idx",
+      "tui_actions_open_target_idx",
+      "webhook_deliveries_due_idx",
+      "webhook_deliveries_pr_idx",
+      "webhook_deliveries_received_idx",
+      "webhook_deliveries_status_idx"
+    ]
+  },
+  {
+    "version": 26,
+    "run": {
+      "id": "historic",
+      "tokens_est": 42,
+      "status": "running",
+      "updated_at": "2026-01-01T00:00:00.000Z",
+      "cached_input_tokens": 0
+    },
+    "pr": {
+      "repo": "owner/repo",
+      "number": 1,
+      "summary_comment_id": "summary",
+      "static_pending": 0
+    },
+    "finding": {
+      "fingerprint": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "comment_id": "comment",
+      "last_seen_at": null,
+      "outcome_revision": 0
+    },
+    "indexes": [
+      "benchmark_snapshots_lookup_idx",
+      "chunk_results_repo_created_idx",
+      "decisions_question_created_at_idx",
+      "findings_repo_outcome_idx",
+      "retention_actions_run_idx",
+      "retention_commands_pr_idx",
+      "retention_commands_run_idx",
+      "run_events_run_sequence_idx",
+      "runs_started_at_idx",
+      "runs_status_updated_idx",
+      "scan_findings_current_location_idx",
+      "scan_findings_last_run_idx",
+      "scan_findings_repo_status_idx",
+      "tui_actions_open_target_idx",
+      "webhook_deliveries_due_idx",
+      "webhook_deliveries_pr_idx",
+      "webhook_deliveries_received_idx",
+      "webhook_deliveries_status_idx"
+    ]
+  },
+  {
+    "version": 27,
+    "run": {
+      "id": "historic",
+      "tokens_est": 42,
+      "status": "running",
+      "updated_at": "2026-01-01T00:00:00.000Z",
+      "cached_input_tokens": 0
+    },
+    "pr": {
+      "repo": "owner/repo",
+      "number": 1,
+      "summary_comment_id": "summary",
+      "static_pending": 0
+    },
+    "finding": {
+      "fingerprint": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "comment_id": "comment",
+      "last_seen_at": null,
+      "outcome_revision": 0
+    },
+    "indexes": [
+      "benchmark_snapshots_lookup_idx",
+      "chunk_results_repo_created_idx",
+      "decisions_question_created_at_idx",
+      "findings_repo_outcome_idx",
+      "retention_actions_run_idx",
+      "retention_commands_pr_idx",
+      "retention_commands_run_idx",
+      "run_events_run_sequence_idx",
+      "runs_started_at_idx",
+      "runs_status_updated_idx",
+      "scan_findings_current_location_idx",
+      "scan_findings_last_run_idx",
+      "scan_findings_repo_status_idx",
+      "tui_actions_open_target_idx",
+      "webhook_deliveries_due_idx",
+      "webhook_deliveries_pr_idx",
+      "webhook_deliveries_received_idx",
+      "webhook_deliveries_status_idx"
+    ]
+  },
+  {
+    "version": 28,
+    "run": {
+      "id": "historic",
+      "tokens_est": 42,
+      "status": "running",
+      "updated_at": "2026-01-01T00:00:00.000Z",
+      "cached_input_tokens": 0
+    },
+    "pr": {
+      "repo": "owner/repo",
+      "number": 1,
+      "summary_comment_id": "summary",
+      "static_pending": 0
+    },
+    "finding": {
+      "fingerprint": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "comment_id": "comment",
+      "last_seen_at": null,
+      "outcome_revision": 0
+    },
+    "indexes": [
+      "benchmark_snapshots_lookup_idx",
+      "chunk_results_repo_created_idx",
+      "decisions_question_created_at_idx",
+      "findings_repo_outcome_idx",
+      "retention_actions_run_idx",
+      "retention_commands_pr_idx",
+      "retention_commands_run_idx",
+      "run_events_run_sequence_idx",
+      "runs_started_at_idx",
+      "runs_status_updated_idx",
+      "scan_findings_current_location_idx",
+      "scan_findings_last_run_idx",
+      "scan_findings_repo_status_idx",
+      "tui_actions_open_target_idx",
+      "webhook_deliveries_due_idx",
+      "webhook_deliveries_pr_idx",
+      "webhook_deliveries_received_idx",
+      "webhook_deliveries_status_idx"
+    ]
+  },
+  {
+    "version": 29,
+    "run": {
+      "id": "historic",
+      "tokens_est": 42,
+      "status": "running",
+      "updated_at": "2026-01-01T00:00:00.000Z",
+      "cached_input_tokens": 0
+    },
+    "pr": {
+      "repo": "owner/repo",
+      "number": 1,
+      "summary_comment_id": "summary",
+      "static_pending": 0
+    },
+    "finding": {
+      "fingerprint": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "comment_id": "comment",
+      "last_seen_at": null,
+      "outcome_revision": 0
+    },
+    "indexes": [
+      "benchmark_snapshots_lookup_idx",
+      "chunk_results_repo_created_idx",
+      "decisions_question_created_at_idx",
+      "findings_repo_outcome_idx",
+      "retention_actions_run_idx",
+      "retention_commands_pr_idx",
+      "retention_commands_run_idx",
+      "run_events_run_sequence_idx",
+      "runs_started_at_idx",
+      "runs_status_updated_idx",
+      "scan_findings_current_location_idx",
+      "scan_findings_last_run_idx",
+      "scan_findings_repo_status_idx",
+      "tui_actions_open_target_idx",
+      "webhook_deliveries_due_idx",
+      "webhook_deliveries_pr_idx",
+      "webhook_deliveries_received_idx",
+      "webhook_deliveries_status_idx"
+    ]
+  },
+  {
+    "version": 30,
+    "run": {
+      "id": "historic",
+      "tokens_est": 42,
+      "status": "running",
+      "updated_at": "2026-01-01T00:00:00.000Z",
+      "cached_input_tokens": 0
+    },
+    "pr": {
+      "repo": "owner/repo",
+      "number": 1,
+      "summary_comment_id": "summary",
+      "static_pending": 0
+    },
+    "finding": {
+      "fingerprint": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "comment_id": "comment",
+      "last_seen_at": null,
+      "outcome_revision": 0
+    },
+    "indexes": [
+      "benchmark_snapshots_lookup_idx",
+      "chunk_results_repo_created_idx",
+      "decisions_question_created_at_idx",
+      "findings_repo_outcome_idx",
+      "retention_actions_run_idx",
+      "retention_commands_pr_idx",
+      "retention_commands_run_idx",
+      "run_events_run_sequence_idx",
+      "runs_started_at_idx",
+      "runs_status_updated_idx",
+      "scan_findings_current_location_idx",
+      "scan_findings_last_run_idx",
+      "scan_findings_repo_status_idx",
+      "tui_actions_open_target_idx",
+      "webhook_deliveries_due_idx",
+      "webhook_deliveries_pr_idx",
+      "webhook_deliveries_received_idx",
+      "webhook_deliveries_status_idx"
+    ]
+  },
+  {
+    "version": 31,
+    "run": {
+      "id": "historic",
+      "tokens_est": 42,
+      "status": "running",
+      "updated_at": "2026-01-01T00:00:00.000Z",
+      "cached_input_tokens": 0
+    },
+    "pr": {
+      "repo": "owner/repo",
+      "number": 1,
+      "summary_comment_id": "summary",
+      "static_pending": 0
+    },
+    "finding": {
+      "fingerprint": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "comment_id": "comment",
+      "last_seen_at": null,
+      "outcome_revision": 0
+    },
+    "indexes": [
+      "benchmark_snapshots_lookup_idx",
+      "chunk_results_repo_created_idx",
+      "decisions_question_created_at_idx",
+      "findings_repo_outcome_idx",
+      "retention_actions_run_idx",
+      "retention_commands_pr_idx",
+      "retention_commands_run_idx",
+      "run_events_run_sequence_idx",
+      "runs_started_at_idx",
+      "runs_status_updated_idx",
+      "scan_findings_current_location_idx",
+      "scan_findings_last_run_idx",
+      "scan_findings_repo_status_idx",
+      "tui_actions_open_target_idx",
+      "webhook_deliveries_due_idx",
+      "webhook_deliveries_pr_idx",
+      "webhook_deliveries_received_idx",
+      "webhook_deliveries_status_idx"
+    ]
+  },
+  {
+    "version": 32,
+    "run": {
+      "id": "historic",
+      "tokens_est": 42,
+      "status": "running",
+      "updated_at": "2026-01-01T00:00:00.000Z",
+      "cached_input_tokens": 0
+    },
+    "pr": {
+      "repo": "owner/repo",
+      "number": 1,
+      "summary_comment_id": "summary",
+      "static_pending": 0
+    },
+    "finding": {
+      "fingerprint": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "comment_id": "comment",
+      "last_seen_at": null,
+      "outcome_revision": 0
+    },
+    "indexes": [
+      "benchmark_snapshots_lookup_idx",
+      "chunk_results_repo_created_idx",
+      "decisions_question_created_at_idx",
+      "findings_repo_outcome_idx",
+      "retention_actions_run_idx",
+      "retention_commands_pr_idx",
+      "retention_commands_run_idx",
+      "run_events_run_sequence_idx",
+      "runs_started_at_idx",
+      "runs_status_updated_idx",
+      "scan_findings_current_location_idx",
+      "scan_findings_last_run_idx",
+      "scan_findings_repo_status_idx",
+      "tui_actions_open_target_idx",
+      "webhook_deliveries_due_idx",
+      "webhook_deliveries_pr_idx",
+      "webhook_deliveries_received_idx",
+      "webhook_deliveries_status_idx"
+    ]
+  }
+]

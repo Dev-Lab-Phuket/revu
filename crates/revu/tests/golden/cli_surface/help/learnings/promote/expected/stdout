@@ -1,0 +1,8 @@
+Usage: revu learnings promote [options] <id>
+
+Options:
+  --repo <path>
+  --scan         use the scan-owner directory store at --repo (or cwd), not
+                 canonical review storage
+  --yes          apply after printing the diff
+  -h, --help     display help for command

@@ -1,0 +1,5 @@
+Usage: revu skills uninstall [options]
+
+Options:
+  --to <target>  claude, opencode, codex, or universal (home-wide)
+  -h, --help     display help for command

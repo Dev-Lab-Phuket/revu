@@ -1,0 +1,48 @@
+Usage: revu [options] [command]
+
+Local PR reviewer. Honours .revu.yaml, with CodeRabbit read-only fallback,
+learns from feedback.
+
+Options:
+  -V, --version                  output the version number
+  --config <path>                config.toml path
+  -h, --help                     display help for command
+
+Commands:
+  skills                         install or remove bundled CLI-only agent skills
+  auth                           owner-local OpenAI Codex authentication
+  init [options]                 create a Direct config template or a repository
+                                 .revu.yaml
+  tui [options]                  open the review dashboard
+  ask [options] <pr> <question>  answer one read-only question about a pull
+                                 request
+  pr [options] <number>          review a pull request (dry-run unless --post or
+                                 repo.post=true)
+  scan [options]                 scan committed HEAD locally; persistence is
+                                 opt-in with --persist
+  branch [options] [ref]         review current branch against base, local
+                                 report only
+  staged [options]               review staged changes, local report only
+  commit [options] <ref>         review a single commit, local report only
+  changes [options]              review all tracked uncommitted changes, local
+                                 report only
+  poll [options]                 review open PRs with new commits for every repo
+                                 with poll=true, then sync feedback
+  webhook                        GitHub webhooks: receive-only, acknowledgements
+                                 or guarded execution
+  runs [options]                 list recent review runs and token costs
+  decisions                      inspect local decision data
+  bench                          record and score inline review-thread
+                                 benchmarks
+  feedback [options] [pr]        classify replies on revu comments, extract
+                                 learnings, ack and resolve
+  learnings                      manage learnings
+  rules [options] <files...>     show which .revu.yaml rules, with CodeRabbit
+                                 fallback, match the given files
+  cache                          manage local chunk cache
+  prune [options]                remove empty stale temporary worktree
+                                 directories; --database opts into artifact
+                                 maintenance
+  doctor [options]               check gh auth, Direct runner, providers,
+                                 optional documentation, and recent token use
+  help [command]                 display help for command

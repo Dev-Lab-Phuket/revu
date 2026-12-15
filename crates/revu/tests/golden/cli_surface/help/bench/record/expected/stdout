@@ -1,0 +1,7 @@
+Usage: revu bench record [options] <pr>
+
+create a golden from current inline review threads; never overwrites
+
+Options:
+  --repo <path>  repo path (default: cwd)
+  -h, --help     display help for command

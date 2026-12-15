@@ -1,0 +1,19 @@
+Usage: revu learnings [options] [command]
+
+manage learnings
+
+Options:
+  -h, --help                               display help for command
+
+Commands:
+  propose [options] <run-id> <finding-id>  preview a read-only local false-positive learning
+  apply [options] <proposal-file>          save an explicitly confirmed local false-positive learning
+  propose-miss [options] <run-id>          offline operator-confirmed missed-finding feedback
+  apply-miss [options] <proposal-file>     offline operator-confirmed missed-finding feedback
+  list-misses [options]                    offline operator-confirmed missed-finding feedback
+  list [options]
+  rm [options] <id>
+  edit [options] <id>
+  promote [options] <id>
+  conflicts [options]
+  help [command]                           display help for command

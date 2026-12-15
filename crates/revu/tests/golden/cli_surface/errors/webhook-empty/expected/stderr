@@ -1,0 +1,15 @@
+Usage: revu webhook [options] [command]
+
+GitHub webhooks: receive-only, acknowledgements or guarded execution
+
+Options:
+  -h, --help                      display help for command
+
+Commands:
+  retry <repo> <pr> <comment-id>  retry terminal reply, acknowledgement and eyes
+                                  cleanup only
+  serve [options]                 receive webhooks only by default; optionally
+                                  acknowledge or execute commands
+  status [options]                show local webhook delivery counts and recent
+                                  metadata
+  help [command]                  display help for command

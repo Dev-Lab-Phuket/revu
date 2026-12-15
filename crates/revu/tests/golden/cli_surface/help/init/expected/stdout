@@ -1,0 +1,9 @@
+Usage: revu init [options]
+
+create a Direct config template or a repository .revu.yaml
+
+Options:
+  --repo      create a minimal .revu.yaml in cwd
+  -h, --help  display help for command
+
+Documentation is opt-in. Set documentation.enabled = true and packages, then set CONTEXT7_API_KEY in the environment; never store the key in config.

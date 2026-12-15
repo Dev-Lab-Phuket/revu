@@ -1,0 +1,145 @@
+{
+  "dry": {
+    "status": "dry-run",
+    "cutoff": "2026-03-02T00:00:00.000Z",
+    "report_scope": "complete",
+    "eligible": {
+      "rows": 206,
+      "payload_bytes": 16778242
+    },
+    "protected_runs": 1,
+    "deleted": {
+      "rows": 0,
+      "payload_bytes": 0
+    },
+    "remaining": 206,
+    "oversized": {
+      "rows": 1,
+      "payload_bytes": 16777217
+    },
+    "deferred_rows": 205,
+    "tombstoned_remaining": {
+      "rows": 0,
+      "payload_bytes": 0
+    }
+  },
+  "first": {
+    "status": "pruned",
+    "cutoff": "2026-03-02T00:00:00.000Z",
+    "report_scope": "sampled",
+    "eligible": {
+      "rows": 198,
+      "payload_bytes": 16778202
+    },
+    "protected_runs": 1,
+    "deleted": {
+      "rows": 100,
+      "payload_bytes": 500
+    },
+    "remaining": 98,
+    "oversized": {
+      "rows": 1,
+      "payload_bytes": 16777217
+    },
+    "deferred_rows": 97,
+    "tombstoned_remaining": {
+      "rows": 98,
+      "payload_bytes": 16777702
+    },
+    "scanned_rows": 200
+  },
+  "firstCursors": [
+    {
+      "name": "chunk_results",
+      "last_rowid": 100
+    },
+    {
+      "name": "reviewer_outputs",
+      "last_rowid": 200
+    },
+    {
+      "name": "run_inputs",
+      "last_rowid": 0
+    }
+  ],
+  "notDue": {
+    "status": "not-due",
+    "cutoff": "2026-03-02T00:00:00.000Z",
+    "report_scope": "sampled",
+    "eligible": {
+      "rows": 0,
+      "payload_bytes": 0
+    },
+    "protected_runs": 0,
+    "deleted": {
+      "rows": 0,
+      "payload_bytes": 0
+    },
+    "remaining": 0,
+    "oversized": {
+      "rows": 0,
+      "payload_bytes": 0
+    },
+    "deferred_rows": 0,
+    "tombstoned_remaining": {
+      "rows": 0,
+      "payload_bytes": 0
+    }
+  },
+  "second": {
+    "status": "pruned",
+    "cutoff": "2026-03-03T00:00:00.000Z",
+    "report_scope": "sampled",
+    "eligible": {
+      "rows": 8,
+      "payload_bytes": 40
+    },
+    "protected_runs": 0,
+    "deleted": {
+      "rows": 8,
+      "payload_bytes": 40
+    },
+    "remaining": 0,
+    "oversized": {
+      "rows": 0,
+      "payload_bytes": 0
+    },
+    "deferred_rows": 0,
+    "tombstoned_remaining": {
+      "rows": 0,
+      "payload_bytes": 0
+    },
+    "scanned_rows": 8
+  },
+  "secondCursors": [
+    {
+      "name": "chunk_results",
+      "last_rowid": 0
+    },
+    {
+      "name": "reviewer_outputs",
+      "last_rowid": 0
+    },
+    {
+      "name": "run_inputs",
+      "last_rowid": 0
+    }
+  ],
+  "remaining": [
+    {
+      "run_id": "old",
+      "n": 98
+    },
+    {
+      "run_id": "protected",
+      "n": 1
+    },
+    {
+      "run_id": "recent",
+      "n": 1
+    }
+  ],
+  "cache_remaining": {
+    "n": 0
+  }
+}

@@ -1,0 +1,1 @@
+{"args": ["auth", "status", "--not-a-flag"]}

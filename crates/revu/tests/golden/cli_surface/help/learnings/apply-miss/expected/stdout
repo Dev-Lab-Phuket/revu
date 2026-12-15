@@ -1,0 +1,9 @@
+Usage: revu learnings apply-miss [options] <proposal-file>
+
+offline operator-confirmed missed-finding feedback
+
+Options:
+  --repo <path>
+  --json              emit one versioned JSON envelope
+  --confirm <digest>
+  -h, --help          display help for command
