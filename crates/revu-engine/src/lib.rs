@@ -9,6 +9,8 @@ pub mod memory;
 pub mod output;
 pub mod providers;
 pub mod rules;
+pub mod runner;
 pub mod stages;
 pub mod state;
+pub mod tools;
 pub mod vcs;

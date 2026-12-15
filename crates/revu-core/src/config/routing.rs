@@ -170,12 +170,19 @@ fn endpoint(raw: &Value, path: &str) -> Result<Value, ConfigError> {
     Ok(result)
 }
 
-fn direct_url(base: &str) -> Option<Url> {
+/// Validate the same endpoint URL at config load and at dispatch.
+pub fn direct_url(base: &str) -> Option<Url> {
     let url = Url::parse(base).ok()?;
-    if !url.username().is_empty()
+    let (_, tail) = base.split_once("://")?;
+    let authority = tail.split('/').next()?;
+    if authority.is_empty()
+        || authority.contains('@')
+        || !url.username().is_empty()
         || url.password().is_some()
         || base.contains(['?', '#', '\\'])
-        || base.chars().any(crate::control::js_whitespace)
+        || base
+            .chars()
+            .any(|c| crate::control::js_whitespace(c) || c.is_ascii_control())
     {
         return None;
     }

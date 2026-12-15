@@ -500,11 +500,12 @@ fn repo_git_patch_failure_and_abort_cleanup() {
         git: &git,
         ..f.ctx()
     };
+    let error = prepare_staged_input(context, f.repo()).unwrap_err();
     assert!(
-        prepare_staged_input(context, f.repo())
-            .unwrap_err()
+        error
             .to_string()
-            .contains("git apply --index --binary failed")
+            .contains("git apply --index --binary failed"),
+        "{error:#?}"
     );
     f.assert_clean();
     let git = wrapper(

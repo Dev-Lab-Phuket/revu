@@ -199,7 +199,6 @@ fn cli_surface_unported_dispatch() {
         &["ask", "1", "What changed?"],
         &["tui", "--attach", "--attach-timeout", "2"],
         &["skills", "install", "--to", "codex", "--force"],
-        &["doctor", "--deep", "--endpoint", "one", "two"],
         &["webhook", "serve"],
         &["runs", "inspect", "first", "--include-output"],
         &["rules", "migrate", "--dir", "subdir", "--yes"],

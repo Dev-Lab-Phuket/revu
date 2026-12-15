@@ -10,26 +10,38 @@ workspace = true
 [dependencies]
 base64.workspace = true
 chrono.workspace = true
-jsonwebtoken.workspace = true
-reqwest.workspace = true
-tokio.workspace = true
-url.workspace = true
 fancy-regex.workspace = true
+fastrand = "2"
+getrandom.workspace = true
 globset.workspace = true
-markdown.workspace = true
-sha1.workspace = true
-sha2.workspace = true
+jsonwebtoken.workspace = true
 libc.workspace = true
+markdown.workspace = true
 regex.workspace = true
+reqwest.workspace = true
 revu-core.workspace = true
 rusqlite.workspace = true
-rustix.workspace = true
+rustix = { workspace = true, features = ["termios"] }
 serde.workspace = true
 serde_json = { workspace = true, features = ["float_roundtrip"] }
 serde_yaml_ng.workspace = true
+sha1.workspace = true
+sha2.workspace = true
 tempfile.workspace = true
 thiserror.workspace = true
+tokio = { workspace = true, features = ["signal"] }
+tokio-util.workspace = true
+url.workspace = true
+
+[features]
+test-support = []
 
 [dev-dependencies]
 jsonschema.workspace = true
 revu-core = { workspace = true, features = ["test-support"] }
+revu-engine = { path = ".", features = ["test-support"] }
+tokio = { workspace = true, features = ["test-util"] }
+
+[[test]]
+name = "codex_mixed_runtime_child"
+path = "../../parity/codex/mixed-runtime/coordinator-child.rs"
