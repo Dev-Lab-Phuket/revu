@@ -66,7 +66,8 @@ async function captureState(temp: string) {
   const version = "v1";
   const sources = [
     { z: [1e-7, 1e21, -0, 1e-6], "\uE000": "BMP", "😀": "astral", a: { z: 2, a: 1 } },
-    ...[3500, 3501, 3502].map((count) => ({ changed_lines: ["a".repeat(count), "界", "🙂", "x"] })),
+    ...[3507, 3508, 3509].map((count) => ({ changed_lines: ["a".repeat(count - 6) + "界", "界", "🙂", "x"] })),
+    { changed_lines: ["a".repeat(3490) + "界", "界", "🙂", "x", "界".repeat(20)] },
     { changed_lines: ["x".repeat(3600)], hunk_headers: ["界".repeat(1200)], rule_ids: ["keep", "x".repeat(3600)] },
     { fixed: "🙂".repeat(901) },
   ];
@@ -105,6 +106,11 @@ async function captureExport(temp: string) {
     seed("tie-old", 2, "tie", "full", "teacher");
     seed("tie-a", 3, "tie", "full", "teacher");
     seed("tie-z", 3, "tie", "skip", "teacher");
+    // UTF-16 tie-breaking and locale order are different from binary SQLite order.
+    seed("Z-collation", 3, "collation-z", "full", "teacher");
+    seed("😀-tie", 3, "unicode-tie", "full", "teacher");
+    seed("\uE000-tie", 3, "unicode-tie", "light", "teacher");
+    seed("a-collation", 3, "collation-a", "light", "teacher");
     db.startRun({ id: "evidence", repo, pr: 1, mode: "pr" });
     raw.run("UPDATE runs SET started_at = ? WHERE id = 'evidence'", [at(1)]);
     raw.run("INSERT OR IGNORE INTO prs(repo, number, updated_at) VALUES (?, 1, ?)", [repo, at(1)]);
