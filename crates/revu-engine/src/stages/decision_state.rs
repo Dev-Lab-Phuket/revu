@@ -113,25 +113,43 @@ pub fn build_decision_state(
     })
 }
 
+pub const CALIBRATION_FILE: &str = "decisions/calibration.json";
+
 pub fn read_decision_calibration(config_dir: &Path) -> Vec<DecisionCalibration> {
-    let Ok(bytes) = std::fs::read(config_dir.join("decisions/calibration.json")) else {
-        return Vec::new();
-    };
-    // Decode each row separately so a syntactically valid but unrepresentable
-    // number (e.g. 1e400) in one row cannot discard the rest of the file.
+    load_decision_calibration(&config_dir.join(CALIBRATION_FILE)).unwrap_or_default()
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum DecisionCalibrationError {
+    #[error(transparent)]
+    Read(#[from] std::io::Error),
+    #[error(transparent)]
+    Parse(#[from] serde_json::Error),
+}
+
+pub fn load_decision_calibration(
+    path: &Path,
+) -> Result<Vec<DecisionCalibration>, DecisionCalibrationError> {
     use serde_json::value::RawValue;
-    let parsed = serde_json::from_slice::<Vec<&RawValue>>(&bytes).or_else(|_| {
+    let bytes = std::fs::read(path)?;
+    // A valid JSON document need not contain usable calibration rows. Keep rows
+    // independent so an unrepresentable number in one row cannot discard the rest.
+    let document = serde_json::from_slice::<&RawValue>(&bytes)?;
+    let entries = if document.get().starts_with('{') {
         #[derive(Deserialize)]
         struct Wrapped<'a> {
             #[serde(borrow)]
-            entries: Vec<&'a RawValue>,
+            entries: Option<&'a RawValue>,
         }
-        serde_json::from_slice::<Wrapped<'_>>(&bytes).map(|file| file.entries)
-    });
-    let Ok(entries) = parsed else {
-        return Vec::new();
+        serde_json::from_str::<Wrapped<'_>>(document.get())
+            .ok()
+            .and_then(|file| file.entries)
+    } else {
+        Some(document)
     };
-    entries
+    Ok(entries
+        .and_then(|raw| serde_json::from_str::<Vec<&RawValue>>(raw.get()).ok())
+        .unwrap_or_default()
         .into_iter()
         .filter_map(|row| {
             let value = serde_json::from_str::<Value>(row.get()).ok()?;
@@ -141,7 +159,7 @@ pub fn read_decision_calibration(config_dir: &Path) -> Vec<DecisionCalibration> 
             serde_json::from_value::<DecisionCalibration>(value).ok()
         })
         .filter(|row| row.temperature.is_finite() && row.temperature > 0.0)
-        .collect()
+        .collect())
 }
 
 pub fn calibration_for<'a>(

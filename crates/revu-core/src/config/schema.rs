@@ -3,6 +3,31 @@ use crate::control::js_whitespace;
 use serde_json::{Map, Value, json};
 use std::collections::HashSet;
 
+pub const DEFAULT_DECISION_HTTP_URL: &str = "http://127.0.0.1:7791";
+
+/// Allow only literal HTTP loopback addresses, not URL-parser aliases or userinfo.
+pub fn parse_decision_http_url(value: &str) -> Option<url::Url> {
+    let authority = value
+        .strip_prefix("http://")?
+        .split(['/', '?', '#'])
+        .next()?;
+    let url = url::Url::parse(value).ok()?;
+    match url.host()? {
+        url::Host::Ipv4(ip) if ip.is_loopback() => {}
+        url::Host::Ipv6(ip) if ip.is_loopback() => {}
+        _ => return None,
+    }
+    let port = authority.strip_prefix(url.host_str()?)?;
+    if !port.is_empty()
+        && !port
+            .strip_prefix(':')
+            .is_some_and(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))
+    {
+        return None;
+    }
+    (url.scheme() == "http" && url.username().is_empty() && url.password().is_none()).then_some(url)
+}
+
 pub(super) fn invalid(path: &str, message: &str) -> ConfigError {
     ConfigError::Invalid(format!("{path}: {message}"))
 }
@@ -758,15 +783,12 @@ fn transform_host(out: &mut Value) -> Result<()> {
     prices
         .entry("deepseek/deepseek-flash")
         .or_insert(json!({"input":0.3,"cached_input":0.006,"output":1.2,"cache_write":0}));
-    const URL: &str = "http://127.0.0.1:7791";
     let decisions = &mut out["decisions"];
     if decisions["backend"] == "laya-http" {
-        let v = decisions["url"].as_str().unwrap_or(URL);
-        if !matches_pattern(
-            r"^http://(?:127(?:\.(?:0|[1-9]\d{0,2})){3}|\[::1\])(?::\d+)?(?:[/#?]|$)",
-            v,
-        ) || url::Url::parse(v).is_err()
-        {
+        let v = decisions["url"]
+            .as_str()
+            .unwrap_or(DEFAULT_DECISION_HTTP_URL);
+        if parse_decision_http_url(v).is_none() {
             return Err(invalid(
                 "decisions.url",
                 "url must be literal HTTP loopback",
@@ -774,7 +796,7 @@ fn transform_host(out: &mut Value) -> Result<()> {
         }
         decisions["url"] = json!(v);
     } else {
-        decisions["url"] = json!(URL);
+        decisions["url"] = json!(DEFAULT_DECISION_HTTP_URL);
     }
     for (i, repo) in out["repos"].as_array_mut().unwrap().iter_mut().enumerate() {
         transform_repo(repo, &format!("repos[{i}]"))?;

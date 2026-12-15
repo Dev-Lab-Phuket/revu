@@ -1,10 +1,10 @@
 //! Connection ownership and SQLite open policy.
 
+pub mod decisions;
 mod migrations;
 mod schema;
 pub mod snapshot;
 pub mod transactions;
-pub mod decisions;
 
 use std::ffi::OsStr;
 use std::fs;

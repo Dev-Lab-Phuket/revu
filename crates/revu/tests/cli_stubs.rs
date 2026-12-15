@@ -126,26 +126,78 @@ fn invalid_decision_export_filters_do_not_touch_state() {
 }
 
 #[test]
+fn doctor_dispatch_reports_invalid_config_without_booting_other_checks() {
+    let output = invoke(&["doctor", "--deep", "--endpoint", "one", "two"]);
+    assert_eq!(output.status.code(), Some(1));
+    assert!(output.stderr.is_empty());
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    assert!(stdout.starts_with("[fail] config: "));
+    assert!(!stdout.contains("decisions-onnx"));
+}
+
+#[test]
+fn decisions_setup_dispatch_validates_backend_before_loading_config() {
+    let output = invoke(&[
+        "decisions",
+        "setup",
+        "--backend",
+        "unknown",
+        "--from",
+        "local",
+    ]);
+    assert_eq!(output.status.code(), Some(1));
+    assert!(output.stdout.is_empty());
+    assert_eq!(output.stderr, b"--backend must be laya-onnx\n");
+}
+
+#[test]
+fn decisions_bundle_doctor_uses_calibration_next_to_explicit_config() {
+    let fixture = TestContext::new().unwrap();
+    let cfg = fixture.repo.join("revu.toml");
+    fs::write(&cfg, "[decisions]\nbackend = 'laya-http'\n").unwrap();
+    let dir = fixture.repo.join("decisions");
+    fs::create_dir(&dir).unwrap();
+    let calibration = dir.join("calibration.json");
+    fs::write(&calibration, r#"{"entries":[
+      {"model":"z","question":"second_sample","options":[],"instructions_version":"2","temperature":1},
+      {"model":"a","question":"verify_prefilter","options":[],"instructions_version":"2","temperature":2},
+      {"model":"z","question":"gate","options":["skip","full","light"],"instructions_version":"2","temperature":3},
+      {"model":"z","question":"gate","options":["skip","full","light"],"instructions_version":"1","temperature":1},
+      {"model":"invalid","question":"gate","options":[],"instructions_version":"2","temperature":1e400}
+    ]}"#).unwrap();
+    let mut child = fixture
+        .spawn(
+            env!("CARGO_BIN_EXE_revu"),
+            &[
+                OsStr::new("--config"),
+                cfg.as_os_str(),
+                OsStr::new("doctor"),
+                OsStr::new("--deep"),
+            ],
+            ChildLimits::default(),
+        )
+        .unwrap();
+    let output = child.wait_output().unwrap();
+    assert!(output.status.success());
+    assert!(output.stderr.is_empty());
+    assert_eq!(
+        String::from_utf8(output.stdout).unwrap(),
+        format!(
+            "[pass] config: loaded 0 repos\n[pass] decision-calibration: {}; valid=4; current=3; models=a:1,z:2\n[pass] decisions-onnx: backend=laya-http; ONNX not selected\n",
+            calibration.display(),
+        )
+    );
+}
+
+#[test]
 fn valid_commands_report_deferred_dispatch_without_side_effects() {
     for (name, args) in [
         ("init", &["init", "--repo"][..]),
         ("pr", &["pr", "1", "--dry-run"]),
         ("branch", &["branch"]),
-        ("doctor", &["doctor", "--deep", "--endpoint", "owner"]),
         ("auth login", &["auth", "login", "openai-codex"]),
         ("webhook serve", &["webhook", "serve"]),
         ("runs inspect", &["runs", "inspect", "example"]),
-        (
-            "decisions setup",
-            &[
-                "decisions",
-                "setup",
-                "--backend",
-                "laya-onnx",
-                "--from",
-                "local",
-            ],
-        ),
         (
             "learnings apply",
             &[

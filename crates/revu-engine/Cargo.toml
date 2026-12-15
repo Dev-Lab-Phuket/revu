@@ -29,7 +29,7 @@ uuid.workspace = true
 reqwest.workspace = true
 tokenizers = { workspace = true, optional = true }
 tokio.workspace = true
-url.workspace = true
 
 [dev-dependencies]
 revu-core = { workspace = true, features = ["test-support"] }
+tokio = { workspace = true, features = ["io-util", "test-util"] }

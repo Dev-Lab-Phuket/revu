@@ -363,12 +363,6 @@ pub(super) fn validate(path: &[&str], args: &ArgMatches) -> Option<Outcome> {
             (days <= 0.0 || days.fract() != 0.0)
                 .then(|| Outcome::error("--days must be a positive integer"))
         }
-        ["decisions", "setup"] => {
-            if value(args, "backend") != Some("laya-onnx") {
-                return Some(Outcome::error("--backend must be laya-onnx"));
-            }
-            (value(args, "from") == Some("")).then(|| Outcome::error("--from is required"))
-        }
         ["bench", "record" | "score"] => review::pr_validation(value(args, "pr")),
         ["feedback"] => review::model_validation(args)
             .or_else(|| review::pr_validation(value(args, "pr").filter(|p| !p.is_empty()))),
