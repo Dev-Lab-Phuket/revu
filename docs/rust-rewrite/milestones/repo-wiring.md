@@ -34,4 +34,10 @@ Reference: `9edfdfb`. Read the engineering brief, proposal §02, base handoff, a
 - Use `TestContext` for HOME, XDG, state and fixture Git repositories; apply overrides only on child commands. No network in captures or tests. Use the base golden harness where executable behavior exists and `ci/accept.sh` for acceptance filters.
 - Use `ctx_shell` when the shell is denied; avoid nested shell wrappers. For detached jobs capture logs and final exit status under `TMPDIR`. Scratch scripts are for builds, tests or analysis; use edit tools for project changes.
 
-T1: `cargo check --workspace --locked` passed before feature implementation. Existing unimplemented CLI handlers were not changed. Context7 was quota-limited; new dependency APIs were not verified there.
+## Narrow verification
+
+- T1 landed as `bc3f571` after `cargo check --workspace --locked` passed, before primitive implementation. The CLI stub integration test passed with dispatch unchanged.
+- `bash ci/accept.sh repo_git --offline -p revu-engine --test repo_foundation`: 6 passed; one ignored probe runs as a child of the ambient-environment test.
+- `bash ci/accept.sh <filter> --offline -p revu --test golden` for `repo_git`, `repo_rules` and `repo_chunks`: one passing seed each. The chunk seed checks digest and boundary consistency; executing the Rust chunk/GFM port against the vectors belongs to its feature owner.
+- Focused Clippy on `repo_foundation` and `golden` passed with `-D warnings`. Two fresh captures matched all three checked-in vectors byte for byte. The protected reference paths were unchanged from `9edfdfb`.
+- No real providers, network operations or inference were used during fixtures or captures. Context7 was quota-limited; new dependency APIs were not verified there. Workspace-wide verification belongs to integration.

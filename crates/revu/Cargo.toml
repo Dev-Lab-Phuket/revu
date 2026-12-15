@@ -18,4 +18,5 @@ serde_json.workspace = true
 [dev-dependencies]
 anyhow.workspace = true
 serde.workspace = true
+sha2.workspace = true
 revu-core = { workspace = true, features = ["test-support"] }

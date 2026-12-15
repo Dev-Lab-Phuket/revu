@@ -1,0 +1,67 @@
+{
+  "identity": [
+    {
+      "repo": "Owner/Repo.Name",
+      "fingerprint": "ABCDEF0123ABCDEF0123ABCDEF0123ABCDEF0123",
+      "marker": "<!-- revu:scan:owner/repo.name:abcdef0123abcdef0123abcdef0123abcdef0123 -->"
+    },
+    {
+      "repo": "OWNER_A/Mixed-Case",
+      "fingerprint": "aBaBaBaBaBaBaBaBaBaBaBaBaBaBaBaBaBaBaBaBaBaBaBaBaBaBaBaBaBaBaBaB",
+      "marker": "<!-- revu:scan:owner_a/mixed-case:abababababababababababababababababababababababababababababababab -->"
+    },
+    {
+      "repo": "one/two/three",
+      "fingerprint": "ABCDEF0123ABCDEF0123ABCDEF0123ABCDEF0123",
+      "error": "invalid repo"
+    },
+    {
+      "repo": "owner/repo\n",
+      "fingerprint": "ABCDEF0123ABCDEF0123ABCDEF0123ABCDEF0123",
+      "error": "invalid repo"
+    },
+    {
+      "repo": "owner/repo",
+      "fingerprint": "gggggggggggggggggggggggggggggggggggggggg",
+      "error": "invalid fingerprint"
+    },
+    {
+      "repo": "owner/repo",
+      "fingerprint": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "error": "invalid fingerprint"
+    },
+    {
+      "repo": "owner/repo",
+      "fingerprint": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n",
+      "error": "invalid fingerprint"
+    }
+  ],
+  "recognition": [
+    {
+      "body": "<!-- revu:scan:owner/repo:abcdef0123abcdef0123abcdef0123abcdef0123 -->",
+      "managed": true
+    },
+    {
+      "body": "prefix <!-- REVU:SCAN:OWNER/REPO:ABCDEF0123ABCDEF0123ABCDEF0123ABCDEF0123 --> suffix",
+      "managed": true
+    },
+    {
+      "body": "<!-- revu:scan:owner/repo:abcdef0123abcdef0123abcdef0123abcdef0123-->",
+      "managed": false
+    },
+    {
+      "body": "<!-- revu:other:owner/repo:abcdef0123abcdef0123abcdef0123abcdef0123 -->",
+      "managed": false
+    },
+    {
+      "body": "<!-- revu:scan:owner//repo:abcdef0123abcdef0123abcdef0123abcdef0123 -->",
+      "managed": false
+    }
+  ],
+  "rule": {
+    "source": "yaml",
+    "path": "src/**",
+    "instructions": "Prefer clear names — use ASCII!\nSecond line",
+    "id": "yaml:src/**#prefer-clear-names-use-ascii"
+  }
+}

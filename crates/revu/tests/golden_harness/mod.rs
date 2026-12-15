@@ -171,6 +171,15 @@ fn compare_status(expected: i32, actual: Option<i32>) -> Result<()> {
     Ok(())
 }
 
+pub fn repo_vector(group: &str) -> Result<serde_json::Value> {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/golden")
+        .join(group)
+        .join("vectors.json");
+    let bytes = fs::read(&path).with_context(|| format!("read {}", path.display()))?;
+    serde_json::from_slice(&bytes).with_context(|| format!("parse {}", path.display()))
+}
+
 fn compare(artifact: &str, expected: &[u8], actual: &[u8]) -> Result<()> {
     if expected != actual {
         let first = expected
