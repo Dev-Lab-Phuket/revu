@@ -16,9 +16,18 @@ Baseline: `9edfdfb`. DirectRunner remains the sole runner; the CLI keeps its exi
 
 ## Additive changes to base-owned files
 
-- `Cargo.toml`: `reqwest` with rustls for HTTP, `tokio` for async I/O and process work, `tokio-util` for cancellation, and `globset` for tool ignore matching.
+- `Cargo.toml`: `reqwest` with rustls for HTTP, `tokio` for async I/O and process work, `tokio-util` for cancellation, and `globset` for tool ignore matching. Enable `preserve_order` on the existing `toml` and `serde_json` dependencies to keep first-match host mappings in their declared order through the base configuration API.
 - `crates/revu-engine/Cargo.toml`: consume the workspace dependencies and existing `sha2` and `url` for registry identity and endpoint validation.
 - `Cargo.lock`: lock the added dependency graph.
 - `crates/revu-engine/src/lib.rs`: expose the engine-owned runner and tool roots; retain the existing state root.
 - The roots declare files assigned to other owners behind disabled cfgs for the initial locked check; remove those guards when integrating their files.
-- `ci/accept.sh` already accepts arbitrary named test filters and rejects empty or failed runs.
+- `crates/revu/tests/golden.rs`: append `direct_identity` to verify the Ask CLI stub through the existing golden harness.
+- `ci/accept.sh` already accepts arbitrary named test filters and rejects empty or failed runs; no new infrastructure or CLI dispatch changes.
+
+## Focused evidence
+
+- Scaffold commit passed `cargo check --workspace --locked` before foundation implementation.
+- Two captures from `9edfdfb` compared byte-identical; no live inference or OAuth was used.
+- `bash ci/accept.sh direct_identity -p revu-engine -p revu` passes the Rust identity and CLI golden cases. `direct_transports`, `direct_sandbox`, and `direct_lifecycle` each run against `-p revu-engine --test direct_foundation`. A deliberately unmatched filter exits 1.
+- The integration transport exercises both API request shapes offline. Provider-specific validation/accounting and individual search, listing, Git, and edit handlers remain integration work for their owners. The sandbox tests validate the shared authority and an injected read handler, not unwired production handlers.
+- The shared HTTP boundary reports only status and validated Retry-After for HTTP errors, not provider error body text. Glob matching covers the captured cases; full picomatch grammar equivalence is not established.
