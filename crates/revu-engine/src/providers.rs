@@ -85,7 +85,7 @@ pub fn build_context_provider(
         config["review"]["escalate_fan_in"].as_i64().unwrap_or(5),
         cancelled,
     );
-    let gitnexus_tools = gitnexus_tools_enabled.then(|| context.bridge(true));
+    let gitnexus_tools = gitnexus_tools_enabled.then(|| context.bridge());
     ContextProviders {
         context: Box::new(context),
         gitnexus_tools,

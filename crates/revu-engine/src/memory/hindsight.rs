@@ -262,8 +262,8 @@ impl HindsightClient {
             b.score
                 .partial_cmp(&a.score)
                 .unwrap_or(std::cmp::Ordering::Equal)
-                .then_with(|| text_order(&a.text, &b.text))
-                .then_with(|| text_order(&a.id, &b.id))
+                .then_with(|| revu_core::control::locale_cmp(&a.text, &b.text))
+                .then_with(|| revu_core::control::locale_cmp(&a.id, &b.id))
         });
         hits.truncate(RECALL_HIT_CAP);
         let status = if notes.is_empty() {
@@ -517,10 +517,6 @@ fn parse_hits(
         });
     }
     Ok(hits)
-}
-
-fn text_order(a: &str, b: &str) -> std::cmp::Ordering {
-    revu_core::control::locale_cmp(a, b)
 }
 
 fn add_note(notes: &mut Vec<String>, value: String) {

@@ -1,9 +1,9 @@
 use super::repo_name;
+use crate::input::git::kill_process_group;
 use revu_core::child_env::{ChildEnv, sanitized_git_env};
 use serde_json::{Value, json};
 use std::{
-    ffi::OsString, future::Future, io, path::Path, pin::Pin, process::Stdio, sync::Arc,
-    time::Duration,
+    ffi::OsString, future::Future, path::Path, pin::Pin, process::Stdio, sync::Arc, time::Duration,
 };
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWriteExt},
@@ -106,7 +106,6 @@ pub struct Gh {
     app: Option<Arc<dyn TokenSource>>,
     pub(super) default_repo: Option<String>,
     timeout: Duration,
-    output_limit: Option<usize>,
     user: tokio::sync::OnceCell<String>,
 }
 
@@ -142,7 +141,6 @@ impl Gh {
             app: None,
             default_repo: None,
             timeout: TIMEOUT,
-            output_limit: None,
             user: Default::default(),
         }
     }
@@ -173,10 +171,6 @@ impl Gh {
 
     pub fn with_timeout(mut self, timeout: Duration) -> Self {
         self.timeout = timeout;
-        self
-    }
-    pub fn with_output_limit(mut self, limit: usize) -> Self {
-        self.output_limit = Some(limit);
         self
     }
 
@@ -340,7 +334,7 @@ impl Gh {
         let stdout = child.stdout.take().expect("piped stdout");
         let stderr = child.stderr.take().expect("piped stderr");
         let stdin = child.stdin.take();
-        let cap = request.output_limit.or(self.output_limit);
+        let cap = request.output_limit;
         let result = cancellable(cancel, async {
             tokio::time::timeout(self.timeout, async {
                 let write_input = async {
@@ -427,13 +421,7 @@ struct Group(Option<u32>);
 impl Group {
     fn stop(&mut self) {
         if let Some(pid) = self.0.take() {
-            let _: io::Result<_> = std::process::Command::new("/bin/kill")
-                .args(["-KILL", "--", &format!("-{pid}")])
-                .env_clear()
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status();
+            kill_process_group(pid);
         }
     }
 }

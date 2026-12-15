@@ -2,8 +2,9 @@ use super::{
     Gh, GhError, PrInfo, PrRef, ProviderError, VcsProvider, json, pr_repo, repo_name, sha,
     transport::Request,
 };
+use crate::diff::parse::safe_source_path;
 use crate::input::git::{Git, GitOptions};
-use revu_core::path::{is_repo_relative_path, parse_github_origin};
+use revu_core::path::parse_github_origin;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{collections::HashSet, path::Path, time::Duration};
@@ -441,11 +442,7 @@ pub struct OriginalExcerpt {
 }
 
 pub(super) fn safe_path(path: &str) -> Result<(), GhError> {
-    if !is_repo_relative_path(path)
-        || path.contains('\\')
-        || revu_core::control::has_ascii_control(path)
-        || path.split('/').any(|part| matches!(part, "" | "." | ".."))
-    {
+    if !safe_source_path(path) || revu_core::control::has_ascii_control(path) {
         return Err(GhError::Invalid("repository path"));
     }
     Ok(())

@@ -798,7 +798,7 @@ fn sha(value: &str) -> Result<String, TransactionError> {
     Ok(normalized)
 }
 
-fn now() -> String {
+pub(super) fn now() -> String {
     DateTime::<Utc>::from(SystemTime::now()).to_rfc3339_opts(SecondsFormat::Millis, true)
 }
 

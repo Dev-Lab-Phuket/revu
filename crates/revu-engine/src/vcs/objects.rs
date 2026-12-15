@@ -1,10 +1,10 @@
 use super::{
     Gh, GhError, WriteOptions, json as parse, pull::safe_path, repo_name, sha, transport::Request,
 };
+use crate::input::git::matches_git_blob_id;
 use chrono::DateTime;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use sha1::{Digest, Sha1};
 use std::collections::HashSet;
 
 const DATA_LIMIT: usize = 1_048_576;
@@ -166,20 +166,10 @@ impl Gh {
                     Some(json!({"content":file.text,"encoding":"utf-8"})),
                     options,
                 )
-                .await
-                .map_err(|error| {
-                    if tree.is_empty() {
-                        error
-                    } else {
-                        partial(error)
-                    }
-                })?;
-            let blob = oid(&value).map_err(partial)?;
-            let mut hash = Sha1::new();
-            hash.update(format!("blob {}\0", file.text.len()));
-            hash.update(file.text.as_bytes());
-            if format!("{:x}", hash.finalize()) != blob {
-                return Err(partial(GhError::Malformed("Git blob SHA mismatch")));
+                .await?;
+            let blob = oid(&value)?;
+            if !matches_git_blob_id(file.text.as_bytes(), blob) {
+                return Err(GhError::Malformed("Git blob SHA mismatch"));
             }
             tree.push(json!({"path":file.path,"mode":file.mode,"type":"blob","sha":blob}));
         }
@@ -191,11 +181,10 @@ impl Gh {
                 Some(json!({"base_tree":base_tree,"tree":tree})),
                 options,
             )
-            .await
-            .map_err(partial)?;
-        let tree_sha = oid(&tree_value).map_err(partial)?;
-        let commit = self.git_data(&repo, &format!("{root}/commits"), "POST", Some(json!({"message":message,"tree":tree_sha,"parents":[parent],"author":author,"committer":author})), options).await.map_err(partial)?;
-        let malformed = || partial(GhError::Malformed("Git commit"));
+            .await?;
+        let tree_sha = oid(&tree_value)?;
+        let commit = self.git_data(&repo, &format!("{root}/commits"), "POST", Some(json!({"message":message,"tree":tree_sha,"parents":[parent],"author":author,"committer":author})), options).await?;
+        let malformed = GhError::Malformed("Git commit");
         if oid(&commit["tree"]).ok() != Some(tree_sha)
             || !one_parent(&commit, parent)
             || !matches!(
@@ -203,7 +192,7 @@ impl Gh {
                 Some("unsigned" | "valid")
             )
         {
-            return Err(malformed());
+            return Err(malformed);
         }
         for field in ["author", "committer"] {
             let received = &commit[field];
@@ -214,11 +203,11 @@ impl Gh {
                 || received["email"].as_str() != Some(&author.email)
                 || date != Some(author_date)
             {
-                return Err(malformed());
+                return Err(malformed);
             }
         }
         Ok(CreatedCommit {
-            commit_sha: oid(&commit).map_err(partial)?.into(),
+            commit_sha: oid(&commit)?.into(),
             tree_sha: tree_sha.into(),
             base_tree_sha: base_tree.into(),
             blob_count: files.len(),
@@ -360,10 +349,4 @@ fn one_parent(value: &Value, parent: &str) -> bool {
     value["parents"]
         .as_array()
         .is_some_and(|parents| parents.len() == 1 && oid(&parents[0]).ok() == Some(parent))
-}
-fn partial(source: GhError) -> GhError {
-    GhError::Partial {
-        effect: "Git objects",
-        source: Box::new(source),
-    }
 }

@@ -10,6 +10,16 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use tempfile::TempDir;
 
+pub fn assert_reaped(file: &Path) {
+    let pid = fs::read_to_string(file)
+        .unwrap_or_else(|error| panic!("missing child PID fixture {}: {error}", file.display()));
+    let output = Command::new("/bin/kill")
+        .args(["-0", pid.trim()])
+        .output()
+        .unwrap();
+    assert!(!output.status.success(), "child {pid} still exists");
+}
+
 pub struct Sandbox {
     root: TempDir,
 }

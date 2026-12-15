@@ -427,15 +427,18 @@ fn finish(
     Ok(Some(stdout))
 }
 
-fn stop_and_reap(child: &mut Child) {
-    // Use the same no-unsafe process group boundary as the base TestContext.
+pub(crate) fn kill_process_group(pid: u32) {
     let _ = Command::new("/bin/kill")
-        .args(["-KILL", "--", &format!("-{}", child.id())])
+        .args(["-KILL", "--", &format!("-{pid}")])
         .env_clear()
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .status();
+}
+
+pub(crate) fn stop_and_reap(child: &mut Child) {
+    kill_process_group(child.id());
     let _ = child.kill();
     let _ = child.wait();
 }

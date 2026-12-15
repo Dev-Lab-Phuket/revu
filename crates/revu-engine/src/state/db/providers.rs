@@ -1,13 +1,12 @@
 //! Provider operations on the existing TypeScript-compatible SQLite schema.
 
-use super::StateDb;
+use super::{StateDb, transactions::now};
+use crate::input::git::is_git_object_id;
 use crate::memory::{RecallHit, RecallSource};
-use chrono::{DateTime, SecondsFormat, Utc};
 use revu_core::control::has_ascii_control;
 use revu_core::state::{IdentityError, normalize_identity_path, normalize_repo};
 use revu_core::types::{Finding, Outcome, Severity};
 use rusqlite::{OptionalExtension, TransactionBehavior, params};
-use std::time::SystemTime;
 
 #[derive(Debug, thiserror::Error)]
 pub enum ProviderStateError {
@@ -167,11 +166,7 @@ impl StateDb {
 }
 
 fn checked_fingerprint(value: &str) -> Result<&str, ProviderStateError> {
-    if matches!(value.len(), 40 | 64)
-        && value
-            .bytes()
-            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
-    {
+    if is_git_object_id(value) {
         Ok(value)
     } else {
         Err(ProviderStateError::Invalid("fingerprint"))
@@ -184,10 +179,6 @@ fn provider_id<'a>(value: &'a str, name: &'static str) -> Result<&'a str, Provid
     } else {
         Ok(value)
     }
-}
-
-fn now() -> String {
-    DateTime::<Utc>::from(SystemTime::now()).to_rfc3339_opts(SecondsFormat::Millis, true)
 }
 
 fn severity_name(severity: Severity) -> &'static str {

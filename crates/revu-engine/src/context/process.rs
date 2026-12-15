@@ -1,3 +1,4 @@
+use crate::input::git::stop_and_reap;
 use std::{
     io::{self, Read, Write},
     os::unix::process::CommandExt,
@@ -143,15 +144,7 @@ fn spawn_reader(
 impl Drop for Process {
     fn drop(&mut self) {
         // A helper can inherit the pipes even after its leader exits.
-        let _ = Command::new("/bin/kill")
-            .args(["-KILL", "--", &format!("-{}", self.child.id())])
-            .env_clear()
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        stop_and_reap(&mut self.child);
     }
 }
 

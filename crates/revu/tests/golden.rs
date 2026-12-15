@@ -97,20 +97,6 @@ fn providers_vcs_selects_gh_or_app_from_trusted_config() {
 }
 
 #[test]
-fn providers_vcs_public_constructor_implements_checkout_provider() {
-    use revu_core::{child_env::ChildEnv, config::parse_config};
-    use revu_engine::{providers::build_github_vcs_provider, vcs::VcsProvider};
-    use std::path::Path;
-
-    let cwd = Path::new("/");
-    let config = parse_config("", None, cwd).unwrap();
-    let provider =
-        build_github_vcs_provider(&config, "unused-gh", &ChildEnv::new(), cwd, None, None)
-            .expect("default provider should construct without invoking gh");
-    let _: &dyn VcsProvider = &provider;
-}
-
-#[test]
 fn providers_memory_docs_hindsight_constructor_falls_back_without_leaking_errors() {
     use revu_core::config::parse_config;
     use revu_engine::{

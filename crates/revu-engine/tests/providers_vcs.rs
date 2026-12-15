@@ -4,11 +4,9 @@ use revu_engine::{state, vcs::*};
 mod provider_vcs_cases;
 mod providers_support;
 
-use providers_support::http;
+use providers_support::{assert_reaped, http};
 use serde_json::{Value, json};
-use std::{
-    fs, future::Future, os::unix::fs::PermissionsExt, path::Path, sync::Arc, time::Duration,
-};
+use std::{fs, future::Future, os::unix::fs::PermissionsExt, sync::Arc, time::Duration};
 
 fn run<T>(future: impl Future<Output = T>) -> T {
     tokio::runtime::Builder::new_current_thread()
@@ -255,7 +253,7 @@ impl TokenSource for Token {
 }
 
 #[test]
-fn providers_vcs_post_launch_abort_timeout_cap_and_invalid_output() {
+fn providers_vcs_post_launch_abort_timeout_and_invalid_output() {
     for script in [
         "/bin/cat >/dev/null; exit 1",
         "/bin/cat >/dev/null; printf 'invalid'",
@@ -319,23 +317,4 @@ fn providers_vcs_post_launch_abort_timeout_cap_and_invalid_output() {
     });
     assert!(matches!(result, Err(GhError::Cancelled)));
     assert_reaped(&fake.path("pid"));
-    let mut fake = Fake::new("printf '%s' \"$$\" > pid; printf '%032d' 0; exec /bin/sleep 30");
-    fake.gh = fake.gh.with_output_limit(8);
-    assert!(matches!(
-        run(fake
-            .gh
-            .resolve_thread(&reference(), "T", WriteOptions::default())),
-        Err(GhError::OutputLimit)
-    ));
-    assert_reaped(&fake.path("pid"));
-}
-
-fn assert_reaped(file: &Path) {
-    let pid = fs::read_to_string(file)
-        .unwrap_or_else(|error| panic!("missing child PID fixture {}: {error}", file.display()));
-    let check = std::process::Command::new("/bin/kill")
-        .args(["-0", &pid])
-        .output()
-        .unwrap();
-    assert!(!check.status.success(), "child {pid} still exists");
 }

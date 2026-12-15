@@ -19,7 +19,6 @@ use tokio::sync::{OnceCell, watch};
 const API: &str = "https://api.github.com";
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
 const REFRESH_MS: i64 = 300_000;
-const RESPONSE_LIMIT: usize = 1_048_576;
 
 #[derive(Clone)]
 pub struct AppAuth(Arc<Inner>);
@@ -382,7 +381,7 @@ impl AppAuth {
             .origin
             .join(path)
             .map_err(|_| GhError::Invalid("GitHub App request path"))?;
-        let mut response = self
+        let response = self
             .0
             .client
             .request(method, url)
@@ -400,17 +399,13 @@ impl AppAuth {
                 status: status.as_u16(),
             });
         }
-        let mut bytes = Vec::new();
-        while let Some(chunk) = response.chunk().await.map_err(http_error)? {
-            if chunk.len() > RESPONSE_LIMIT.saturating_sub(bytes.len()) {
-                return Err(GhError::Failed(
-                    "GitHub App response exceeded the output limit",
-                ));
+        let value: Value = response.json().await.map_err(|error| {
+            if error.is_timeout() {
+                http_error(error)
+            } else {
+                GhError::Malformed("GitHub App JSON")
             }
-            bytes.extend_from_slice(&chunk);
-        }
-        let value: Value =
-            serde_json::from_slice(&bytes).map_err(|_| GhError::Malformed("GitHub App JSON"))?;
+        })?;
         if !value.is_object() {
             return Err(GhError::Malformed("GitHub App JSON"));
         }

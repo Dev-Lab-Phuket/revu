@@ -69,10 +69,10 @@ enum Command {
 }
 
 #[derive(Debug, Default, PartialEq, Eq)]
-pub struct Outcome {
-    pub stdout: String,
-    pub stderr: String,
-    pub code: u8,
+pub(super) struct Outcome {
+    pub(super) stdout: String,
+    pub(super) stderr: String,
+    pub(super) code: u8,
 }
 
 impl Outcome {
@@ -97,14 +97,14 @@ impl Outcome {
     }
 }
 
-pub fn run() -> ExitCode {
+pub(super) fn run() -> ExitCode {
     let outcome = evaluate(std::env::args_os(), std::io::stdout().is_terminal());
     print!("{}", outcome.stdout);
     eprint!("{}", outcome.stderr);
     ExitCode::from(outcome.code)
 }
 
-pub fn evaluate(args: impl IntoIterator<Item = OsString>, tty: bool) -> Outcome {
+pub(super) fn evaluate(args: impl IntoIterator<Item = OsString>, tty: bool) -> Outcome {
     let args: Vec<_> = args.into_iter().collect();
     let mut command = Cli::command();
     presentation::configure(&mut command);

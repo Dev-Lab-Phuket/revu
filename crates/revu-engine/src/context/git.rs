@@ -1,6 +1,6 @@
 use super::{
-    Availability, ContextProvider, PROVIDER_READ_CAP_BYTES, ProviderError, bound_provider_text,
-    process, unavailable,
+    Availability, ContextProvider, PROVIDER_READ_CAP_BYTES, bound_provider_text, process,
+    unavailable,
 };
 use crate::{
     diff::parse::safe_source_path,
@@ -11,6 +11,7 @@ use crate::{
             callers::{CallerEvidence, EvidenceRequest},
             git_options, is_git_object_id,
         },
+        pr_provider::ProviderError,
     },
     output::suggestion_source::read_suggestion_source,
 };
@@ -459,12 +460,9 @@ fn stem(file: &str) -> &str {
 fn discover_tests(cwd: &Path) -> io::Result<Vec<String>> {
     let mut queue = vec![String::new()];
     let mut out = Vec::new();
-    let mut remaining = 100_000usize;
+
     while let Some(dir) = queue.pop() {
         for entry in std::fs::read_dir(cwd.join(&dir))? {
-            remaining = remaining
-                .checked_sub(1)
-                .ok_or_else(|| io::Error::other("test discovery limit"))?;
             let entry = entry?;
             let name = entry.file_name();
             let Some(name) = name.to_str() else {

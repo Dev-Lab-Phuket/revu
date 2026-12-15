@@ -1,9 +1,12 @@
 use super::process::{Cancel, capture, check};
-use crate::input::chunk::js_cmp;
+use crate::{
+    input::chunk::{js_cmp, sha256},
+    memory::learnings::clip_utf16,
+};
 use revu_core::{child_env::ChildEnv, control::js_whitespace, types::ReviewInput};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use sha2::{Digest, Sha256};
+
 use std::{ffi::OsStr, io, process::Command, time::Duration};
 
 pub const QMD_RESULT_LIMIT: usize = 5;
@@ -141,32 +144,18 @@ fn normalize(data: Value) -> Option<QmdEvidence> {
     let payload = format!("{{\"hits\":[{}]}}", keys.join(","));
     Some(QmdEvidence {
         hits,
-        digest: format!("{:x}", Sha256::digest(payload)),
+        digest: sha256(payload),
     })
 }
 
 fn clean(value: &str, max: usize) -> String {
     let value: String = value
         .chars()
-        .map(|c| {
-            if c <= '\u{1f}' || c == '\u{7f}' {
-                ' '
-            } else {
-                c
-            }
-        })
+        .map(|c| if c.is_ascii_control() { ' ' } else { c })
         .collect();
     let value = value
         .replace("<!--", "< !--")
         .replace("-->", "-- >")
         .replace("```", "` ` `");
-    let value = value.trim_matches(js_whitespace);
-    let mut units = 0;
-    value
-        .chars()
-        .take_while(|ch| {
-            units += ch.len_utf16();
-            units <= max
-        })
-        .collect()
+    clip_utf16(value.trim_matches(js_whitespace), max).into()
 }

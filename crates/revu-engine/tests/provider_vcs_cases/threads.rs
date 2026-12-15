@@ -81,14 +81,9 @@ fn providers_vcs_thread_views_preserve_markers_replies_and_root_anchors() {
     respond(
         &fake,
         2,
-        json!({"data":{"node":{"comments":{"nodes":[reply.clone()],"pageInfo":end()}}}}),
-    );
-    respond(
-        &fake,
-        3,
         page(&h, &b, vec![thread("unmarked", reply, end())], end()),
     );
-    respond(&fake, 4, page(&h, &b, vec![], end()));
+    respond(&fake, 3, page(&h, &b, vec![], end()));
     let result = run(fake.gh.list_all_threads(&reference(), None)).unwrap();
     assert!(result.complete, "{:?}", result.reasons);
     assert_eq!(
@@ -109,15 +104,18 @@ fn providers_vcs_thread_views_preserve_markers_replies_and_root_anchors() {
     assert!(t.resolved);
     assert_eq!(
         t.comments.iter().map(|c| c.id.as_str()).collect::<Vec<_>>(),
-        ["root", "reply"]
+        ["root"]
     );
     assert_eq!(result.threads[1].fingerprint, None);
-    assert_eq!(
-        request(&fake, 2)["variables"],
-        json!({"id":"marked","after":"comment-cursor"})
+    assert!(
+        request(&fake, 1)["query"]
+            .as_str()
+            .unwrap()
+            .contains("comments(first: 1)")
     );
-    assert_eq!(request(&fake, 3)["variables"]["after"], "thread-cursor");
-    assert!(request(&fake, 4)["variables"]["after"].is_null());
+    assert_eq!(request(&fake, 2)["variables"]["after"], "thread-cursor");
+    assert!(request(&fake, 3)["variables"]["after"].is_null());
+    assert_eq!(fake.calls().lines().count(), 3);
 }
 
 #[test]

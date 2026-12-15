@@ -5,6 +5,7 @@ use super::{
 use crate::{
     diff::parse::safe_source_path,
     input::{
+        chunk::sha256,
         git::{Git, GitOptions, is_git_object_id, matches_git_blob_id},
         pr_provider::ProviderError,
     },
@@ -16,7 +17,7 @@ use revu_core::{
 };
 use serde::Serialize;
 use serde_json::{Value, json};
-use sha2::{Digest, Sha256};
+
 use std::{
     collections::BTreeSet,
     ffi::OsStr,
@@ -119,8 +120,8 @@ pub fn resolve_snapshot_analyzer(
     let identity = json!([
         "gitnexus-snapshot-v1",
         "1.6.12",
-        hash(read("dist/core/lbug/schema.js")?),
-        hash(read("dist/cli/index.js")?),
+        sha256(read("dist/core/lbug/schema.js")?),
+        sha256(read("dist/cli/index.js")?),
         runtime.len(),
         mtime_ms,
         platform,
@@ -129,7 +130,7 @@ pub fn resolve_snapshot_analyzer(
     Ok(SnapshotAnalyzer {
         node,
         cli,
-        compatibility: hash(identity.to_string()),
+        compatibility: sha256(identity.to_string()),
     })
 }
 
@@ -152,7 +153,7 @@ pub struct SnapshotIdentity {
 
 impl SnapshotIdentity {
     pub fn digest(&self) -> String {
-        hash(serde_json::to_vec(self).expect("UTF-8 snapshot identity"))
+        sha256(serde_json::to_vec(self).expect("UTF-8 snapshot identity"))
     }
 }
 
@@ -750,7 +751,7 @@ fn compatibility(
     {
         return Err("snapshot runtime/schema incompatible");
     }
-    Ok(hash(
+    Ok(sha256(
         json!([
             analyzer.compatibility,
             schema,
@@ -1031,9 +1032,6 @@ fn safe_leaf(root: &Path, relative: &str) -> Result<Option<PathBuf>, &'static st
     }
     Err("snapshot tracked path changed")
 }
-fn hash(bytes: impl AsRef<[u8]>) -> String {
-    format!("{:x}", Sha256::digest(bytes))
-}
 
 #[cfg(test)]
 mod tests {
@@ -1077,7 +1075,7 @@ mod tests {
             r#"{{"version":1,"sourceRepo":"/trusted/checkout","headSha":"{}","treeOid":"{}","analyzerIdentity":"analyzer-v1"}}"#,
             identity.head_sha, identity.tree_oid
         );
-        assert_eq!(digest, hash(expected));
+        assert_eq!(digest, sha256(expected));
         for changed in [
             SnapshotIdentity {
                 source_repo: "/other/checkout".into(),

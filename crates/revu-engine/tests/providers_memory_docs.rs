@@ -15,7 +15,7 @@ use revu_core::{
 use revu_engine::{
     input::git::Git,
     memory::{
-        RecallSource,
+        MemoryProvider, RecallSource,
         file::FileMemory,
         hindsight::{
             HindsightClient, HindsightOptions, HindsightStatus, RetentionPhase, TuiRetention,
@@ -310,16 +310,16 @@ fn providers_memory_docs_file_and_recall() {
     let source = expected[0].clone();
     let lock = lock_connection(&store);
     let start = Instant::now();
-    assert!(local.add_learning_at(source.clone().into(), AT).is_err());
+    assert!(store.add_at(source.clone().into(), AT).is_err());
     assert!((Duration::from_millis(400)..Duration::from_secs(2)).contains(&start.elapsed()));
     assert!(!store.path().exists());
     drop(lock);
     std::thread::scope(|scope| {
-        let a = scope.spawn(|| local.add_learning_at(source.clone().into(), AT).unwrap());
-        let b = scope.spawn(|| local.add_learning_at(source.clone().into(), AT).unwrap());
+        let a = scope.spawn(|| store.add_at(source.clone().into(), AT).unwrap());
+        let b = scope.spawn(|| store.add_at(source.clone().into(), AT).unwrap());
         assert_eq!(a.join().unwrap(), b.join().unwrap());
-        let a = scope.spawn(|| local.record_hit_at("L-0001", UPDATED).unwrap());
-        let b = scope.spawn(|| local.record_hit_at("L-0001", UPDATED).unwrap());
+        let a = scope.spawn(|| store.record_hits_at(&["L-0001"], UPDATED).unwrap());
+        let b = scope.spawn(|| store.record_hits_at(&["L-0001"], UPDATED).unwrap());
         a.join().unwrap();
         b.join().unwrap();
     });
@@ -328,14 +328,23 @@ fn providers_memory_docs_file_and_recall() {
     assert_eq!(store.load().learnings, [first]);
     let before = fs::read(store.path()).unwrap();
     let lock = lock_connection(&store);
-    assert!(local.record_hit_at("L-0001", AT).is_err());
+    assert!(store.record_hits_at(&["L-0001"], AT).is_err());
     assert_eq!(fs::read(store.path()).unwrap(), before);
     drop(lock);
     let mut state = StateDb::open(sandbox.path("state/file-memory.db")).unwrap();
     let finding = finding();
-    local
-        .retain_outcome(&mut state, REPO, &finding, Outcome::Accepted, false)
-        .unwrap();
+    let rt = runtime();
+    assert!(
+        rt.block_on(local.retain_outcome(
+            Some(&mut state),
+            REPO,
+            &finding,
+            Outcome::Accepted,
+            None,
+            None
+        ))
+        .retained
+    );
     state.connection().execute(
         "INSERT INTO tui_actions(id, request_id, session_id, repo, pr, fingerprint, run_id, finding_id,
          author, outcome, phase, expected_revision, before_json, request_json, created_at, updated_at)
@@ -343,15 +352,39 @@ fn providers_memory_docs_file_and_recall() {
          'prepared', 0, '{}', '{}', 'fixture', 'fixture')",
         rusqlite::params![REPO, FP],
     ).unwrap();
-    local
-        .retain_outcome(&mut state, REPO, &finding, Outcome::Rejected, false)
-        .unwrap();
-    local
-        .retain_outcome(&mut state, REPO, &finding, Outcome::Rejected, true)
-        .unwrap();
-    let result = local
-        .recall(&state, REPO, &["file src/main.ts".into()], 5)
-        .unwrap();
+    assert!(
+        rt.block_on(local.retain_outcome(
+            Some(&mut state),
+            REPO,
+            &finding,
+            Outcome::Rejected,
+            None,
+            None
+        ))
+        .retained
+    );
+    let tui = TuiRetention {
+        target_fingerprint: FP,
+        action_id: "act",
+        run_id: "run",
+        phase: RetentionPhase::Apply,
+        author: "fixture",
+    };
+    assert!(
+        rt.block_on(local.retain_outcome(
+            Some(&mut state),
+            REPO,
+            &finding,
+            Outcome::Rejected,
+            None,
+            Some(&tui)
+        ))
+        .retained
+    );
+    let result = rt
+        .block_on(local.recall(Some(&state), REPO, &["file src/main.ts".into()], 5))
+        .unwrap()
+        .hits;
     assert_eq!(
         result.iter().map(|hit| hit.id.as_str()).collect::<Vec<_>>(),
         ["L-0001", FP]
@@ -643,7 +676,7 @@ fn providers_memory_docs_recall_deadline_and_degradation() {
     let origin = server.origin();
     let sandbox = Sandbox::new();
     let local = FileMemory::new(LearningStore::new(&sandbox.path("state/learnings.yaml")).unwrap());
-    fs::write(local.store().path(), YAML).unwrap();
+    fs::write(local.learning_store().path(), YAML).unwrap();
     let configured = |enabled: bool| {
         parse_config(&format!("[memory]\nprovider = 'hindsight'\n[hindsight]\nurl = '{origin}'\nenabled = {enabled}\nrecall_dev_bank = true\n"), None, &sandbox.checkout()).unwrap()
     };

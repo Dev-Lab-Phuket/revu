@@ -7,24 +7,22 @@ use super::{
     unavailable,
 };
 use crate::{
-    context::GitNexusToolBridge,
     diff::parse::safe_source_path,
     input::{
-        chunk::{CallerSite, CallerStatus},
+        chunk::{CallerSite, CallerStatus, js_cmp},
         git::callers::{CallerEvidence, EvidenceRequest},
         pr_provider::ProviderError,
     },
 };
 use revu_core::{
     control::locale_cmp,
+    output::js_number::MAX_SAFE_INTEGER,
     types::{HasTest, ReviewInput, RiskEntry, RiskPriority, RiskReport, Status},
 };
 use serde_json::{Value, json};
 use std::{
     collections::BTreeSet,
-    future::Future,
     path::Path,
-    pin::Pin,
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -41,30 +39,12 @@ const RISK_OUTPUT: usize = 1024 * 1024;
 #[derive(Clone)]
 pub struct SnapshotToolBridge {
     binding: Option<Arc<SnapshotBinding>>,
-    enabled: bool,
     cancelled: Arc<AtomicBool>,
 }
 
 impl SnapshotToolBridge {
-    /// Enable only from the runner's trusted tool policy, never from repo config.
-    pub fn new(
-        binding: Option<Arc<SnapshotBinding>>,
-        enabled: bool,
-        cancelled: Arc<AtomicBool>,
-    ) -> Self {
-        Self {
-            binding,
-            enabled,
-            cancelled,
-        }
-    }
-
     pub fn run(&self, tool: &str, arguments: Value) -> Result<Value, ProviderError> {
-        let Some(binding) = self
-            .binding
-            .as_ref()
-            .filter(|b| self.enabled && b.is_usable())
-        else {
+        let Some(binding) = self.binding.as_ref().filter(|b| b.is_usable()) else {
             return Ok(tool_unavailable());
         };
         let Some((name, args)) = tool_args(tool, &arguments) else {
@@ -83,19 +63,10 @@ impl SnapshotToolBridge {
             Err(_) => Ok(tool_unavailable()),
         }
     }
-}
-
-impl GitNexusToolBridge for SnapshotToolBridge {
-    fn call<'a>(
-        &'a self,
-        tool: &'a str,
-        arguments: Value,
-    ) -> Pin<Box<dyn Future<Output = Result<Value, ProviderError>> + Send + 'a>> {
+    pub async fn call(&self, tool: &str, arguments: Value) -> Result<Value, ProviderError> {
         let bridge = self.clone();
         let tool = tool.to_owned();
-        Box::pin(
-            async move { tokio::task::spawn_blocking(move || bridge.run(&tool, arguments)).await? },
-        )
+        tokio::task::spawn_blocking(move || bridge.run(&tool, arguments)).await?
     }
 }
 
@@ -103,7 +74,7 @@ fn sort_tool_result(value: &mut Value) {
     match value {
         Value::Object(values) => {
             let mut entries: Vec<_> = std::mem::take(values).into_iter().collect();
-            entries.sort_unstable_by(|(a, _), (b, _)| a.encode_utf16().cmp(b.encode_utf16()));
+            entries.sort_unstable_by(|(a, _), (b, _)| js_cmp(a, b));
             for (key, mut value) in entries {
                 sort_tool_result(&mut value);
                 values.insert(key, value);
@@ -196,12 +167,11 @@ impl GitNexusContextProvider {
             cancelled,
         }
     }
-    pub fn bridge(&self, enabled_by_trusted_policy: bool) -> SnapshotToolBridge {
-        SnapshotToolBridge::new(
-            self.binding.clone(),
-            enabled_by_trusted_policy,
-            self.cancelled.clone(),
-        )
+    pub(crate) fn bridge(&self) -> SnapshotToolBridge {
+        SnapshotToolBridge {
+            binding: self.binding.clone(),
+            cancelled: self.cancelled.clone(),
+        }
     }
 
     fn analyze(
@@ -482,7 +452,7 @@ fn normalize(row: &Value) -> Option<Candidate> {
     let line = row["line"]
         .as_u64()
         .or_else(|| row["location"]["line"].as_u64())
-        .filter(|&line| line > 0 && safe_count(line));
+        .filter(|&line| (1..=MAX_SAFE_INTEGER).contains(&line));
     (safe_source_path(&file) && (uid.is_some() || line.is_some())).then_some(Candidate {
         file,
         name,
@@ -551,7 +521,7 @@ fn enrich(
                                 .filter(|path| safe_source_path(path))?;
                             let line = row["line"]
                                 .as_u64()
-                                .filter(|&line| line > 0 && safe_count(line))?;
+                                .filter(|&line| (1..=MAX_SAFE_INTEGER).contains(&line))?;
                             let text = row["excerpt"].as_str()?;
                             Some(CallerSite {
                                 export_name: candidate.name.clone(),
@@ -612,7 +582,7 @@ fn map_impact(
     };
     let direct = data["summary"]["direct"]
         .as_u64()
-        .filter(|&n| safe_count(n));
+        .filter(|&n| n <= MAX_SAFE_INTEGER);
     let generation = data["byDepthCounts"]["1"].as_u64();
     let risk = data["risk"].as_str().unwrap_or("UNKNOWN");
     let mut seen = BTreeSet::new();
@@ -655,9 +625,7 @@ fn map_impact(
     }
     (direct.unwrap_or_default(), complete)
 }
-fn safe_count(value: u64) -> bool {
-    value <= 9_007_199_254_740_991
-}
+
 fn listed<'a>(items: impl Iterator<Item = &'a str>) -> String {
     let mut items = items.collect::<Vec<_>>();
     if items.is_empty() {

@@ -1,25 +1,18 @@
 //! Standalone memory; all learning mutations use the canonical store.
 
-use std::sync::LazyLock;
+use std::{future, sync::LazyLock};
 
 use regex::Regex;
-use revu_core::types::{Finding, Learning, Outcome};
-use thiserror::Error;
+use revu_core::types::{Finding, Outcome};
 
-use crate::state::db::{StateDb, providers::ProviderStateError};
+use crate::state::db::StateDb;
 
 use super::{
     RecallHit, RecallSource,
-    learnings::{AddLearning, LearningError, LearningStore},
+    hindsight::{HindsightStatus, RecallResult, RetainResult, TuiRetention},
+    learnings::LearningStore,
+    provider::{MemoryOperation, MemoryProvider, unavailable_recall},
 };
-
-#[derive(Debug, Error)]
-pub enum FileMemoryError {
-    #[error(transparent)]
-    Learning(#[from] LearningError),
-    #[error(transparent)]
-    State(#[from] ProviderStateError),
-}
 
 #[derive(Clone, Debug)]
 pub struct FileMemory {
@@ -30,46 +23,16 @@ impl FileMemory {
     pub fn new(store: LearningStore) -> Self {
         Self { store }
     }
-    pub fn store(&self) -> &LearningStore {
-        &self.store
-    }
-    pub fn check(&self) -> (bool, &'static str) {
-        (true, "file memory available")
-    }
-    pub fn list_learnings(&self) -> Vec<Learning> {
-        self.store.load().learnings
-    }
-    pub fn match_learnings(&self, files: &[String]) -> Vec<Learning> {
-        self.store.match_many(files, None)
-    }
-    pub fn add_learning(&self, input: AddLearning) -> Result<Learning, LearningError> {
-        self.store.add(input)
-    }
-    pub fn add_learning_at(
-        &self,
-        input: AddLearning,
-        time: &str,
-    ) -> Result<Learning, LearningError> {
-        self.store.add_at(input, time)
-    }
-    pub fn remove_learning(&self, id: &str) -> Result<(), LearningError> {
-        self.store.remove(id)
-    }
-    pub fn record_hit(&self, id: &str) -> Result<(), LearningError> {
-        self.store.record_hits(&[id])
-    }
-    pub fn record_hit_at(&self, id: &str, time: &str) -> Result<(), LearningError> {
-        self.store.record_hits_at(&[id], time)
-    }
 
-    pub fn learning_hits(&self, queries: &[String], limit: usize) -> Vec<RecallHit> {
+    fn learning_hits(&self, queries: &[String], limit: usize) -> Vec<RecallHit> {
         static FILE: LazyLock<Regex> =
             LazyLock::new(|| Regex::new(r"[A-Za-z0-9._/-]+\.[A-Za-z0-9]+").expect("valid regex"));
         let files = queries
             .iter()
             .flat_map(|q| FILE.find_iter(q).map(|m| m.as_str().to_owned()))
             .collect::<Vec<_>>();
-        self.match_learnings(&files)
+        self.store
+            .match_many(&files, None)
             .into_iter()
             .take(limit)
             .map(|learning| {
@@ -87,31 +50,83 @@ impl FileMemory {
             })
             .collect()
     }
+}
 
-    pub fn recall(
-        &self,
-        state: &StateDb,
-        repo: &str,
-        queries: &[String],
-        limit: usize,
-    ) -> Result<Vec<RecallHit>, FileMemoryError> {
-        let mut hits = self.learning_hits(queries, limit);
-        hits.extend(state.recall_outcomes(repo, queries, limit)?);
-        hits.truncate(limit);
-        Ok(hits)
+impl MemoryProvider for FileMemory {
+    fn name(&self) -> &'static str {
+        "file"
     }
 
-    pub fn retain_outcome(
-        &self,
-        state: &mut StateDb,
-        repo: &str,
-        finding: &Finding,
+    fn learning_store(&self) -> &LearningStore {
+        &self.store
+    }
+
+    fn check(&self) -> MemoryOperation<'_, (bool, String)> {
+        Box::pin(future::ready((true, "file memory available".into())))
+    }
+
+    fn recall<'a>(
+        &'a self,
+        state: Option<&'a StateDb>,
+        repo: &'a str,
+        queries: &'a [String],
+        limit: usize,
+    ) -> MemoryOperation<'a, Option<RecallResult>> {
+        Box::pin(async move {
+            if queries.is_empty() {
+                return Some(unavailable_recall());
+            }
+            let mut hits = self.learning_hits(queries, limit);
+            let (status, notes) =
+                match state.map(|state| state.recall_outcomes(repo, queries, limit)) {
+                    Some(Ok(outcomes)) => {
+                        hits.extend(outcomes);
+                        hits.truncate(limit);
+                        (HindsightStatus::Ok, vec![])
+                    }
+                    None => (HindsightStatus::Ok, vec![]),
+                    Some(Err(_)) if hits.is_empty() => (
+                        HindsightStatus::Unavailable,
+                        vec!["local memory unavailable".into()],
+                    ),
+                    Some(Err(_)) => (
+                        HindsightStatus::Partial,
+                        vec!["local outcomes unavailable".into()],
+                    ),
+                };
+            Some(RecallResult {
+                status,
+                hits,
+                notes,
+            })
+        })
+    }
+
+    fn retain_outcome<'a>(
+        &'a self,
+        state: Option<&'a mut StateDb>,
+        repo: &'a str,
+        finding: &'a Finding,
         outcome: Outcome,
-        is_tui: bool,
-    ) -> Result<(), FileMemoryError> {
-        if !is_tui {
-            state.retain_outcome(repo, finding, outcome)?;
-        }
-        Ok(())
+        _note: Option<&'a str>,
+        context: Option<&'a TuiRetention<'_>>,
+    ) -> MemoryOperation<'a, RetainResult> {
+        Box::pin(async move {
+            let retained = context.is_some()
+                || state.is_none_or(|db| db.retain_outcome(repo, finding, outcome).is_ok());
+            let (status, notes) = if retained {
+                (HindsightStatus::Ok, vec![])
+            } else {
+                (
+                    HindsightStatus::Unavailable,
+                    vec!["local memory unavailable".into()],
+                )
+            };
+            RetainResult {
+                status,
+                retained,
+                notes,
+            }
+        })
     }
 }

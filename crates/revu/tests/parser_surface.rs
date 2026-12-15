@@ -1,4 +1,5 @@
-use revu::cli;
+#[path = "../src/cli/mod.rs"]
+mod cli;
 
 fn parse(args: &[&str]) -> cli::Outcome {
     cli::evaluate(

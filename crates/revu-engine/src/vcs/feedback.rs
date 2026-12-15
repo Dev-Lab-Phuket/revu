@@ -3,7 +3,7 @@ use super::{
     publication::validate_body, repo_name, rest_id, slurp, transport::Request,
 };
 use chrono::DateTime;
-use revu_core::scan::issues::{has_scan_issue_identity, scan_issue_marker};
+use revu_core::scan::issues::has_scan_issue_identity;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -121,50 +121,6 @@ impl Gh {
             issues: issues.into_values().collect(),
             complete,
         })
-    }
-
-    pub async fn upsert_scan_issue(
-        &self,
-        repo: &str,
-        fingerprint: &str,
-        title: &str,
-        body: &str,
-        options: WriteOptions<'_>,
-    ) -> Result<Issue, GhError> {
-        let repo = repo_name(repo)?;
-        let marker = scan_issue_marker(&repo, fingerprint)
-            .map_err(|_| GhError::Invalid("scan issue identity"))?;
-        let body = if body.contains(&marker) {
-            body.to_owned()
-        } else {
-            format!("{body}\n\n{marker}")
-        };
-        let inventory = self.list_issues(&repo).await?;
-        let mut matches = inventory
-            .issues
-            .iter()
-            .filter(|issue| issue.body.to_ascii_lowercase().contains(&marker));
-        if let Some(existing) = matches.next() {
-            if matches.next().is_some() {
-                return Err(GhError::Failed("multiple matching scan issues"));
-            }
-            return self
-                .update_issue(
-                    &repo,
-                    existing.number,
-                    IssuePatch {
-                        title: Some(title),
-                        body: Some(&body),
-                        ..IssuePatch::default()
-                    },
-                    options,
-                )
-                .await;
-        }
-        if !inventory.complete {
-            return Err(GhError::Failed("GitHub issue inventory incomplete"));
-        }
-        self.create_issue(&repo, title, Some(&body), options).await
     }
 
     pub async fn create_issue(

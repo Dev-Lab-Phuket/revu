@@ -636,10 +636,7 @@ fn reject_unsafe(path: &Path) -> Result<(), LearningError> {
         Ok(metadata) if !metadata.is_file() => Err(invalid(
             "learning path must be a regular file, not a symlink",
         )),
-        #[cfg(unix)]
-        Ok(metadata) if std::os::unix::fs::MetadataExt::nlink(&metadata) != 1 => {
-            Err(invalid("learning path has multiple links"))
-        }
+
         Ok(_) => Ok(()),
         Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
         Err(err) => Err(err.into()),

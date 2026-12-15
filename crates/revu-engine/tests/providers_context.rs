@@ -1,14 +1,13 @@
 mod providers_support;
 
-use providers_support::Sandbox;
+use providers_support::{Sandbox, assert_reaped};
 use revu_core::{
     config::parse_config,
     types::{DiffHunk, HasTest, ReviewInput, ReviewMode, RiskPriority, Status},
 };
 use revu_engine::{
     context::{
-        ContextProvider, GitContextProvider, GitNexusToolBridge, LEAN_CTX_HINTS,
-        bound_provider_text,
+        ContextProvider, GitContextProvider, LEAN_CTX_HINTS, bound_provider_text,
         gitnexus::GitNexusContextProvider,
         linked::{LinkedOptions, LinkedStatus},
         mcp::McpSession,
@@ -33,7 +32,6 @@ use std::{
     fs, io,
     os::unix::fs::symlink,
     path::{Path, PathBuf},
-    process::{Command, Stdio},
     sync::{Arc, atomic::AtomicBool},
     time::{Duration, Instant},
 };
@@ -292,18 +290,6 @@ fn providers_context_qmd_oracle() {
             .is_none()
     );
     assert!(!cwd.join("request").exists());
-}
-
-fn assert_reaped(path: &Path) {
-    let pid = fs::read_to_string(path).unwrap();
-    assert!(
-        !Command::new("/bin/kill")
-            .args(["-0", pid.trim()])
-            .stderr(Stdio::null())
-            .status()
-            .unwrap()
-            .success()
-    );
 }
 
 #[test]
@@ -639,11 +625,7 @@ fn providers_context_gitnexus() {
         disabled.context.risk_report(&input).unwrap().status,
         Status::Ok
     );
-    let missing = revu_engine::context::gitnexus::SnapshotToolBridge::new(None, true, cancel);
-    assert_eq!(
-        missing.run("context", json!({"name":"prSymbol"})).unwrap()["ok"],
-        false
-    );
+
     binding.dispose().unwrap();
     assert_eq!(binding.cache_identity(), None);
     assert!(!graph.exists());
@@ -684,14 +666,16 @@ fn providers_context_snapshot_partial_limits_and_metadata_invalidation() {
     let SnapshotPreparation::Ready(binding) = prepare_snapshot(&input, opts()).unwrap() else {
         panic!("at-bound snapshot was not ready")
     };
-    let provider = GitNexusContextProvider::new(
-        GitContextProvider::new(&env),
-        Some(binding.clone()),
-        None,
-        5,
+    let config = parse_config("[context]\nprovider = 'gitnexus'\n", None, cwd).unwrap();
+    let providers = build_context_provider(
+        &config,
+        &env,
+        Some(SnapshotPreparation::Ready(binding.clone())),
         Arc::new(AtomicBool::new(false)),
+        true,
+        None,
     );
-    let risk = provider.risk_report(&input).unwrap();
+    let risk = providers.context.risk_report(&input).unwrap();
     assert_eq!(risk.status, Status::Partial);
     assert_eq!(
         risk.entries
@@ -706,7 +690,7 @@ fn providers_context_snapshot_partial_limits_and_metadata_invalidation() {
             .iter()
             .any(|note| note.contains("ingestion incomplete"))
     );
-    let tool = provider.bridge(true);
+    let tool = providers.gitnexus_tools.unwrap();
     let value = tool.run("context", json!({"name":"prSymbol"})).unwrap();
     let value: Value = serde_json::from_str(value["result"].as_str().unwrap()).unwrap();
     let root = Path::new(value["graph"].as_str().unwrap())

@@ -1,4 +1,5 @@
 use super::*;
+use revu_core::scan::issues::scan_issue_marker;
 
 #[test]
 fn providers_vcs_issue_inventory_and_feedback_caps() {
@@ -20,37 +21,38 @@ case "$*" in
 esac"#,
     );
     let fingerprint = "a".repeat(40);
-    let marker = format!("<!-- revu:scan:example/project:{fingerprint} -->");
+    let marker = scan_issue_marker("example/project", &fingerprint).unwrap();
     let issue = |number, title: &str, body: &str| json!({"number":number,"title":title,"body":body,"state":"open","state_reason":null,"html_url":format!("https://github.com/example/project/issues/{number}"),"updated_at":"2026-01-02T03:04:05Z"});
     let fixture_page =
         |name: &str, val: Value| fs::write(fake.path(name), val.to_string()).unwrap();
     fixture_page("new", issue(5, "New", &marker));
     fixture_page("updated", issue(3, "Updated", &marker));
-    fixture_page("issue-1", json!([issue(3, "Old", &marker)]));
+
     run(async {
         assert_eq!(
             fake.gh
-                .upsert_scan_issue(
+                .update_issue(
                     "example/project",
-                    &fingerprint,
-                    "Updated",
-                    "update body",
-                    WriteOptions::default()
+                    3,
+                    IssuePatch {
+                        title: Some("Updated"),
+                        body: Some(&format!("update body\n\n{marker}")),
+                        ..IssuePatch::default()
+                    },
+                    WriteOptions::default(),
                 )
                 .await
                 .unwrap()
                 .number,
             3
         );
-        fixture_page("issue-1", json!([]));
         assert_eq!(
             fake.gh
-                .upsert_scan_issue(
+                .create_issue(
                     "example/project",
-                    &fingerprint,
                     "New",
-                    "body",
-                    WriteOptions::default()
+                    Some(&format!("body\n\n{marker}")),
+                    WriteOptions::default(),
                 )
                 .await
                 .unwrap()
@@ -63,18 +65,7 @@ esac"#,
         let inventory = fake.gh.list_issues("example/project").await.unwrap();
         assert!(!inventory.complete);
         assert_eq!(inventory.issues.first().unwrap().number, 3);
-        assert!(
-            fake.gh
-                .upsert_scan_issue(
-                    "example/project",
-                    &"b".repeat(40),
-                    "New",
-                    "body",
-                    WriteOptions::default()
-                )
-                .await
-                .is_err()
-        );
+
         for page in 2..=21 {
             fixture_page(&format!("issue-{page}"), json!(first));
         }

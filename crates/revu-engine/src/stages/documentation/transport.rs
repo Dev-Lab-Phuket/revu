@@ -440,11 +440,7 @@ fn sanitize(input: &str, key: Option<&str>, max: usize) -> String {
     } else {
         input.into_owned()
     };
-    let mut end = max.min(input.len());
-    while !input.is_char_boundary(end) {
-        end -= 1;
-    }
-    input.truncate(end);
+    input.truncate(input.floor_char_boundary(max));
     input
 }
 

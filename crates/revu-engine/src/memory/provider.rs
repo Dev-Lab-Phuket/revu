@@ -37,100 +37,11 @@ pub trait MemoryProvider: Send + Sync {
     ) -> MemoryOperation<'a, RetainResult>;
 }
 
-fn unavailable_recall() -> RecallResult {
+pub(super) fn unavailable_recall() -> RecallResult {
     RecallResult {
         status: HindsightStatus::Unavailable,
         hits: vec![],
         notes: vec!["recall unavailable".into()],
-    }
-}
-
-impl MemoryProvider for FileMemory {
-    fn name(&self) -> &'static str {
-        "file"
-    }
-
-    fn learning_store(&self) -> &LearningStore {
-        self.store()
-    }
-
-    fn check(&self) -> MemoryOperation<'_, (bool, String)> {
-        let (ok, detail) = self.check();
-        Box::pin(std::future::ready((ok, detail.into())))
-    }
-
-    fn recall<'a>(
-        &'a self,
-        state: Option<&'a StateDb>,
-        repo: &'a str,
-        queries: &'a [String],
-        limit: usize,
-    ) -> MemoryOperation<'a, Option<RecallResult>> {
-        Box::pin(async move {
-            if queries.is_empty() {
-                return Some(unavailable_recall());
-            }
-            let (status, hits, notes) = match state.map(|db| self.recall(db, repo, queries, limit))
-            {
-                Some(Ok(hits)) => (HindsightStatus::Ok, hits, vec![]),
-                None => (
-                    HindsightStatus::Ok,
-                    self.learning_hits(queries, limit),
-                    vec![],
-                ),
-                Some(Err(_)) => {
-                    let hits = self.learning_hits(queries, limit);
-                    if hits.is_empty() {
-                        (
-                            HindsightStatus::Unavailable,
-                            hits,
-                            vec!["local memory unavailable".into()],
-                        )
-                    } else {
-                        (
-                            HindsightStatus::Partial,
-                            hits,
-                            vec!["local outcomes unavailable".into()],
-                        )
-                    }
-                }
-            };
-            Some(RecallResult {
-                status,
-                hits,
-                notes,
-            })
-        })
-    }
-
-    fn retain_outcome<'a>(
-        &'a self,
-        state: Option<&'a mut StateDb>,
-        repo: &'a str,
-        finding: &'a Finding,
-        outcome: Outcome,
-        _note: Option<&'a str>,
-        context: Option<&'a TuiRetention<'_>>,
-    ) -> MemoryOperation<'a, RetainResult> {
-        Box::pin(async move {
-            let retained = state.is_none_or(|db| {
-                self.retain_outcome(db, repo, finding, outcome, context.is_some())
-                    .is_ok()
-            });
-            let (status, notes) = if retained {
-                (HindsightStatus::Ok, vec![])
-            } else {
-                (
-                    HindsightStatus::Unavailable,
-                    vec!["local memory unavailable".into()],
-                )
-            };
-            RetainResult {
-                status,
-                retained,
-                notes,
-            }
-        })
     }
 }
 
@@ -156,7 +67,7 @@ impl MemoryProvider for HindsightMemory {
     }
 
     fn learning_store(&self) -> &LearningStore {
-        self.local.store()
+        self.local.learning_store()
     }
 
     fn check(&self) -> MemoryOperation<'_, (bool, String)> {

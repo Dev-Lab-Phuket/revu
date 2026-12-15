@@ -22,18 +22,10 @@ const ALL_QUERY: &str = r#"query RevuAllReviewThreads($owner: String!, $name: St
     headRefOid baseRefOid
     reviewThreads(first: 100, after: $after) { pageInfo { hasNextPage endCursor }
       nodes { id isResolved isOutdated path line startLine diffSide originalLine originalStartLine
-        comments(first: 100) { pageInfo { hasNextPage endCursor }
-          nodes { id body isMinimized author { __typename login } originalCommit { oid } }
-        }
+        comments(first: 1) { nodes { id body isMinimized author { __typename login } originalCommit { oid } } }
       }
     }
   } }
-}"#;
-const COMMENTS_QUERY: &str = r#"query RevuReviewThreadComments($id: ID!, $after: String) {
-  node(id: $id) { ... on PullRequestReviewThread { comments(first: 100, after: $after) {
-    pageInfo { hasNextPage endCursor }
-    nodes { id body isMinimized author { __typename login } originalCommit { oid } }
-  } } }
 }"#;
 
 #[derive(Debug, PartialEq, Eq)]
@@ -182,7 +174,6 @@ impl Gh {
         };
         let mut cursors = HashSet::new();
         let mut after = None;
-        let mut comment_total = 0;
         'pages: for page in 0..PAGE_LIMIT {
             let value = match self
                 .thread_page(&repo, reference.number, ALL_QUERY, after.as_deref(), cancel)
@@ -224,21 +215,8 @@ impl Gh {
                     result.reasons.push("malformed node");
                     continue;
                 }
-                let mut comments = Vec::new();
-                let stop = self
-                    .all_comments(
-                        &repo,
-                        node,
-                        cancel,
-                        &mut comments,
-                        &mut comment_total,
-                        &mut result.reasons,
-                    )
-                    .await;
+                let comments = parse_comment(root(node), false).into_iter().collect();
                 result.threads.push(parse_thread(node, comments));
-                if stop {
-                    break 'pages;
-                }
                 if result.threads.len() >= THREAD_LIMIT {
                     result.reasons.push("thread cap reached");
                     break 'pages;
@@ -278,78 +256,6 @@ impl Gh {
         }
         result.complete = result.reasons.is_empty();
         Ok(result)
-    }
-
-    async fn all_comments(
-        &self,
-        repo: &str,
-        node: &Value,
-        cancel: Option<&Cancellation>,
-        comments: &mut Vec<ThreadComment>,
-        total: &mut usize,
-        reasons: &mut Vec<&'static str>,
-    ) -> bool {
-        let mut seen = HashSet::new();
-        let mut cursors = HashSet::new();
-        let mut conn = node["comments"].clone();
-        for page in 0..PAGE_LIMIT {
-            let Some(items) = conn["nodes"].as_array() else {
-                reasons.push("malformed node");
-                return false;
-            };
-            for item in items {
-                let Some(comment) = parse_comment(item, false) else {
-                    reasons.push("malformed node");
-                    continue;
-                };
-                if seen.insert(comment.id.clone()) {
-                    if *total >= COMMENTS_LIMIT {
-                        reasons.push("comment cap reached");
-                        return true;
-                    }
-                    *total += 1;
-                    comments.push(comment);
-                }
-            }
-            // Older captures return the root-only connection without pageInfo.
-            if page == 0 && conn.get("pageInfo").is_none() {
-                return false;
-            }
-            let cursor = match next_cursor(&conn, &mut cursors) {
-                Ok(Some(cursor)) => cursor,
-                Ok(None) => return false,
-                Err(reason) => {
-                    reasons.push(reason);
-                    return false;
-                }
-            };
-            if page + 1 == PAGE_LIMIT {
-                reasons.push("comment page cap reached");
-                return false;
-            }
-            if *total >= COMMENTS_LIMIT {
-                reasons.push("comment cap reached");
-                return true;
-            }
-            match self
-                .graphql(
-                    repo,
-                    COMMENTS_QUERY,
-                    json!({"id":node["id"],"after":cursor}),
-                    None,
-                    cancel,
-                )
-                .await
-            {
-                Ok(value) => conn = value["data"]["node"]["comments"].clone(),
-                Err(error) => {
-                    let why = reason(error);
-                    reasons.push(why);
-                    return why == "aborted";
-                }
-            }
-        }
-        false
     }
 
     async fn thread_page(
