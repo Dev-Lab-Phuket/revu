@@ -20,8 +20,6 @@ use ordered::Json;
 use validation::{event, final_result, identifier};
 
 pub const MAX_OUTPUT_EVENT_BYTES: usize = 262_144;
-const MAX_PENDING_EVENT_BYTES: usize = 4 * MAX_OUTPUT_EVENT_BYTES;
-const MAX_PENDING_EVENTS: usize = 256;
 
 #[derive(Debug, Error)]
 pub enum ProtocolError {
@@ -210,10 +208,6 @@ impl OutputEvent {
         self.fields.stringify()
     }
 
-    pub(super) fn write_json_to(&self, out: &mut String) {
-        self.fields.write_to(out);
-    }
-
     pub(crate) fn validated_json(&self) -> Result<String> {
         self.validate()?;
         Ok(self.to_json())
@@ -246,10 +240,7 @@ enum Lifecycle {
 type Persist<'a> = Box<dyn FnMut(&OutputEvent) -> std::result::Result<(), String> + 'a>;
 
 enum Persistence<'a> {
-    Pending {
-        events: Vec<OutputEvent>,
-        bytes: usize,
-    },
+    Pending(Vec<OutputEvent>),
     Attached(Persist<'a>),
     Disabled,
 }
@@ -266,8 +257,6 @@ pub struct JsonEventSink<'a, W, N, D> {
 }
 
 impl<'a, W: Write, N: FnMut() -> String, D: FnMut(&str)> JsonEventSink<'a, W, N, D> {
-    /// Allow late persistence attachment, buffering at most 256 events and 1 MiB
-    /// of encoded payloads. Overflow disables persistence, not stdout.
     pub fn new(run_id: impl Into<String>, now: N, stdout: W, warn: D) -> Self {
         Self::for_format(OutputFormat::StreamJson, run_id, now, stdout, warn)
     }
@@ -287,22 +276,10 @@ impl<'a, W: Write, N: FnMut() -> String, D: FnMut(&str)> JsonEventSink<'a, W, N,
             format,
             warn,
             lifecycle: Lifecycle::Waiting,
-            persistence: Persistence::Pending {
-                events: Vec::new(),
-                bytes: 0,
-            },
+            persistence: Persistence::Pending(Vec::new()),
             warned_oversize: false,
         }
     }
-
-    /// Stream without retaining events or allowing persistence attachment.
-    pub fn stream_only(run_id: impl Into<String>, now: N, stdout: W, warn: D) -> Self {
-        Self {
-            persistence: Persistence::Disabled,
-            ..Self::new(run_id, now, stdout, warn)
-        }
-    }
-
     pub fn set_persistence<E: Display + 'a>(
         &mut self,
         mut persist: impl FnMut(&OutputEvent) -> std::result::Result<(), E> + 'a,
@@ -316,7 +293,7 @@ impl<'a, W: Write, N: FnMut() -> String, D: FnMut(&str)> JsonEventSink<'a, W, N,
                 persist(event).map_err(|e| e.to_string())
             })),
         );
-        if let Persistence::Pending { events, .. } = previous {
+        if let Persistence::Pending(events) = previous {
             for event in events {
                 self.persist_attached(event);
                 if matches!(self.persistence, Persistence::Disabled) {
@@ -395,13 +372,8 @@ impl<'a, W: Write, N: FnMut() -> String, D: FnMut(&str)> JsonEventSink<'a, W, N,
             }
             return;
         }
-        if let Persistence::Pending { events, bytes } = &mut self.persistence {
-            if events.len() >= MAX_PENDING_EVENTS || *bytes + size > MAX_PENDING_EVENT_BYTES {
-                self.disable_persistence("pending event buffer limit exceeded");
-            } else {
-                events.push(event);
-                *bytes += size;
-            }
+        if let Persistence::Pending(events) = &mut self.persistence {
+            events.push(event);
         } else {
             self.persist_attached(event);
         }

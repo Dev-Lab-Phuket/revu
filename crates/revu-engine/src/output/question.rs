@@ -1,10 +1,7 @@
 //! Render literal Ask text and link only validated, pinned citations.
-use super::{
-    github::{GITHUB_COMMENT_BODY_LIMIT, fence},
-    suggestion::MAX_SAFE_INTEGER,
-};
-use revu_core::control::has_unsafe_text_control;
+use super::github::{GITHUB_COMMENT_BODY_LIMIT, fence};
 pub use revu_core::output::wire::{AskCitation, AskResult};
+use revu_core::{control::has_unsafe_text_control, output::js_number::MAX_SAFE_INTEGER};
 use std::fmt::Write;
 
 #[derive(Clone, Copy, Debug, thiserror::Error)]

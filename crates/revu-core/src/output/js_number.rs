@@ -1,5 +1,20 @@
 //! JavaScript number spelling for wire JSON and decimal diagnostics.
 
+pub const MAX_SAFE_INTEGER: u64 = (1 << 53) - 1;
+
+/// Compact JSON with JavaScript's floating-point spelling.
+pub struct JsonFormatter;
+
+impl serde_json::ser::Formatter for JsonFormatter {
+    fn write_f64<W: ?Sized + std::io::Write>(
+        &mut self,
+        writer: &mut W,
+        value: f64,
+    ) -> std::io::Result<()> {
+        writer.write_all(stringify(value).as_bytes())
+    }
+}
+
 /// The JSON.stringify spelling of finite IEEE-754 numbers.
 pub fn stringify(value: f64) -> String {
     if value == 0.0 {

@@ -841,64 +841,6 @@ fn wire_protocol_ask_checks_and_stdout_byte_limit() {
 }
 
 #[test]
-fn wire_protocol_stream_only_and_pending_overflow_keep_streaming() {
-    let written = Cell::new(0);
-    struct CountLines<'a>(&'a Cell<usize>);
-    impl Write for CountLines<'_> {
-        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-            self.0
-                .set(self.0.get() + bytes.iter().filter(|&&b| b == b'\n').count());
-            Ok(bytes.len())
-        }
-        fn flush(&mut self) -> io::Result<()> {
-            Ok(())
-        }
-    }
-    let progress = json!({"type":"run.skipped","reason":"x".repeat(128 * 1024)});
-    let terminal = terminal(&json!({"findings_n":0}));
-    let mut stream = JsonEventSink::stream_only(
-        ID,
-        || TS.into(),
-        CountLines(&written),
-        |m: &str| panic!("{m}"),
-    );
-    stream.emit(&start()).unwrap();
-    stream.emit(&progress).unwrap();
-    stream.set_persistence(|_| -> Result<(), String> { panic!("stream-only persisted") });
-    stream.emit(&terminal).unwrap();
-    assert_eq!(written.get(), 3);
-
-    let warnings = RefCell::new(Vec::new());
-    for progress in [progress, json!({"type":"heartbeat"})] {
-        written.set(0);
-        warnings.borrow_mut().clear();
-        let count = if progress["type"] == "heartbeat" {
-            256
-        } else {
-            8
-        };
-        let mut pending = JsonEventSink::new(
-            ID,
-            || TS.into(),
-            CountLines(&written),
-            |m: &str| warnings.borrow_mut().push(m.to_owned()),
-        );
-        pending.emit(&start()).unwrap();
-        for _ in 0..count {
-            pending.emit(&progress).unwrap();
-        }
-        pending
-            .set_persistence(|_| -> Result<(), String> { panic!("incomplete buffer persisted") });
-        pending.emit(&terminal).unwrap();
-        assert_eq!(written.get(), count + 2);
-        assert_eq!(
-            warnings.borrow().as_slice(),
-            ["warning: event persistence unavailable: pending event buffer limit exceeded"]
-        );
-    }
-}
-
-#[test]
 fn wire_protocol_late_persistence_size_and_failure_do_not_interrupt_stdout() {
     let db = StateDb::open(":memory:").unwrap();
     let warnings = RefCell::new(Vec::new());

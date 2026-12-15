@@ -2,7 +2,10 @@
 
 use std::collections::{BTreeMap, HashSet};
 
-use super::{documentation::locale_order, summary::enum_text};
+use super::{
+    documentation::locale_order,
+    summary::{cell, enum_text, escape_text},
+};
 use revu_core::cost::{AccountingTotals, CostComponents, UsageCostTotals};
 use revu_core::output::js_number::fixed;
 use revu_core::types::{CacheStatus, CacheSummary, Effort, ReviewerInstanceStats};
@@ -269,27 +272,4 @@ fn percent(read: u64, input: u64) -> String {
         (read as f64 / total) * 100.0
     };
     format!("{}%", fixed::<1>(value))
-}
-
-fn cell(text: &str) -> String {
-    escape_text(text).replace('|', "\\|")
-}
-
-fn escape_text(text: &str) -> String {
-    let units: Vec<_> = text.encode_utf16().take(241).collect();
-    let bounded = String::from_utf16_lossy(&units[..units.len().min(240)]);
-    let mut result = String::new();
-    for ch in bounded.chars() {
-        match ch {
-            '\0'..='\u{1f}' | '\u{7f}' => result.push(' '),
-            '&' => result.push_str("&amp;"),
-            '<' => result.push_str("&lt;"),
-            '>' => result.push_str("&gt;"),
-            _ => result.push(ch),
-        }
-    }
-    if units.len() > 240 {
-        result.push('…');
-    }
-    result
 }

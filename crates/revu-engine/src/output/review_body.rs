@@ -2,10 +2,10 @@
 use super::{
     fix_prompt::contains_prose,
     github::{CommentSide, GITHUB_COMMENT_BODY_LIMIT, InlineReviewComment, fence},
-    suggestion::MAX_SAFE_INTEGER,
 };
 use revu_core::{
     control::js_whitespace,
+    output::js_number::MAX_SAFE_INTEGER,
     types::{Finding, Verdict},
 };
 use std::collections::BTreeMap;

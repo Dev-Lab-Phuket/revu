@@ -1,9 +1,10 @@
 //! Validate proposed edits against reviewed source before rendering native suggestions.
 use revu_core::{
+    output::js_number::MAX_SAFE_INTEGER,
     path::is_repo_relative_path,
     types::{Finding, FindingSource, Verdict},
 };
-use std::{cell::OnceCell, collections::BTreeSet};
+use std::collections::BTreeSet;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct SuggestionHunk {
@@ -68,7 +69,6 @@ const START: &str =
     "\n\n<!-- revu-suggestion:v1 -->\n<details>\n<summary>Proposed fix</summary>\n\n";
 const CAUTION: &str = "Mechanically matched to reviewed source; not semantic approval of the fix.";
 const END: &str = "\n<!-- /revu-suggestion:v1 -->";
-pub(crate) const MAX_SAFE_INTEGER: u64 = (1 << 53) - 1;
 
 pub(super) fn eligible(f: &Finding) -> bool {
     f.verdict == Verdict::Real
@@ -116,76 +116,9 @@ fn lines(text: &str) -> Vec<&str> {
         .collect()
 }
 
-struct SourceIndex {
-    // One end offset per line; all ranges refer to the same immutable source.
-    line_ends: Vec<usize>,
-}
-
-impl SourceIndex {
-    fn new(source: &str) -> Self {
-        let mut line_ends = source
-            .bytes()
-            .enumerate()
-            .filter_map(|(i, b)| (b == b'\n').then_some(i))
-            .collect::<Vec<_>>();
-        if !source.is_empty() && !source.ends_with('\n') {
-            line_ends.push(source.len());
-        }
-        Self { line_ends }
-    }
-
-    fn get<'a>(&self, source: &'a str, start: usize, end: usize) -> Option<&'a str> {
-        let first = if start == 0 {
-            0
-        } else {
-            self.line_ends.get(start - 1)? + 1
-        };
-        source.get(first..*self.line_ends.get(end - 1)?)
-    }
-}
-
-pub(super) struct SuggestionSource<S> {
-    text: S,
-    index: OnceCell<Option<SourceIndex>>,
-}
-
-impl<S: AsRef<str>> SuggestionSource<S> {
-    pub(super) fn new(text: S) -> Self {
-        Self {
-            text,
-            index: OnceCell::new(),
-        }
-    }
-
-    fn index(&self) -> Option<&SourceIndex> {
-        self.index
-            .get_or_init(|| {
-                let text = self.text.as_ref();
-                (!text.contains('\r')).then(|| SourceIndex::new(text))
-            })
-            .as_ref()
-    }
-}
-
 pub fn validate_suggestion(
     finding: &Finding,
     source: &str,
-    head_sha: &str,
-    full_hunks: &[SuggestionHunk],
-    added_lines: &BTreeSet<u64>,
-) -> Result<ValidatedSuggestion, SuggestionRejection> {
-    validate_indexed_suggestion(
-        finding,
-        &SuggestionSource::new(source),
-        head_sha,
-        full_hunks,
-        added_lines,
-    )
-}
-
-pub(super) fn validate_indexed_suggestion(
-    finding: &Finding,
-    source: &SuggestionSource<impl AsRef<str>>,
     head_sha: &str,
     full_hunks: &[SuggestionHunk],
     added_lines: &BTreeSet<u64>,
@@ -210,21 +143,20 @@ pub(super) fn validate_indexed_suggestion(
     if old.len() > 8192 || new.len() > 8192 {
         return Err(Limit);
     }
-    if !safe_code(old) || !safe_code(new) {
+    if !safe_code(old) || !safe_code(new) || source.contains('\r') {
         return Err(Unsafe);
     }
-    let index = source.index().ok_or(Unsafe)?;
     let old_lines = lines(old);
     let new_lines = if new.is_empty() { vec![] } else { lines(new) };
     if old_lines.len() > 40 || new_lines.len() > 40 {
         return Err(Limit);
     }
-    let at = usize::try_from(start - 1).ok();
-    let stop = usize::try_from(end).ok();
-    let reviewed = at
-        .zip(stop)
-        .and_then(|(a, b)| index.get(source.text.as_ref(), a, b));
-    if !reviewed.is_some_and(|text| text.split('\n').eq(old_lines.iter().copied())) {
+    let reviewed = lines(source);
+    if source.is_empty()
+        || !reviewed
+            .get(start as usize - 1..end as usize)
+            .is_some_and(|text| text == old_lines)
+    {
         return Err(Source);
     }
     if old_lines == new_lines {

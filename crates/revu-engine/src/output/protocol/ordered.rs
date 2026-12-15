@@ -1,7 +1,8 @@
-//! JSON.stringify property order and number formatting without changing workspace serde features.
+//! JSON.stringify property order and number spelling.
 
-use std::fmt::{self, Write as _};
+use std::fmt;
 
+use revu_core::{output::js_number::JsonFormatter, types::wire_number};
 use serde::{Deserialize, Deserializer, Serialize, Serializer, de, ser};
 
 use super::{ProtocolError, Result};
@@ -22,71 +23,7 @@ impl Json {
     }
 
     pub(super) fn parse(input: &str) -> serde_json::Result<Self> {
-        // Decode number lexemes with Rust's correctly rounded parser. Let serde_json
-        // check the grammar and decode the tree, using exact integer indices as
-        // placeholders so object sorting and duplicate keys still work normally.
-        // Check the original document too: replacing a number can otherwise
-        // turn malformed adjacent tokens into valid JSON.
-        serde_json::from_str::<de::IgnoredAny>(input)?;
-        let mut numbers = Vec::new();
-        let mut rewritten = String::new();
-        let mut copied = 0;
-        let mut bytes = input.bytes().enumerate().peekable();
-        while let Some((start, byte)) = bytes.next() {
-            match byte {
-                b'"' => {
-                    while let Some((_, byte)) = bytes.next() {
-                        match byte {
-                            b'"' => break,
-                            b'\\' => {
-                                bytes.next();
-                            }
-                            _ => (),
-                        }
-                    }
-                }
-                b'-' | b'0'..=b'9' => {
-                    let mut end = start + 1;
-                    while bytes.peek().is_some_and(|&(_, b)| {
-                        matches!(b, b'0'..=b'9' | b'.' | b'e' | b'E' | b'+' | b'-')
-                    }) {
-                        end += 1;
-                        bytes.next();
-                    }
-                    let token = &input[start..end];
-                    let value = token
-                        .parse::<f64>()
-                        .ok()
-                        .filter(|n| n.is_finite())
-                        .ok_or_else(|| {
-                            <serde_json::Error as de::Error>::custom("JSON number out of range")
-                        })?;
-                    rewritten.push_str(&input[copied..start]);
-                    write!(rewritten, "{}", numbers.len()).expect("write to String");
-                    numbers.push(value);
-                    copied = end;
-                }
-                _ => (),
-            }
-        }
-        if numbers.is_empty() {
-            return serde_json::from_str(input);
-        }
-        rewritten.push_str(&input[copied..]);
-        let mut value: Self = serde_json::from_str(&rewritten)?;
-        value.restore_numbers(&numbers);
-        Ok(value)
-    }
-
-    fn restore_numbers(&mut self, numbers: &[f64]) {
-        match self {
-            Self::Number(index) => *index = numbers[*index as usize],
-            Self::Array(values) => values.iter_mut().for_each(|v| v.restore_numbers(numbers)),
-            Self::Object(fields) => fields
-                .iter_mut()
-                .for_each(|(_, v)| v.restore_numbers(numbers)),
-            _ => (),
-        }
+        serde_json::from_str(input)
     }
 
     pub(super) fn default_string(
@@ -134,42 +71,13 @@ impl Json {
     }
 
     pub(super) fn stringify(&self) -> String {
-        let mut out = String::new();
-        self.write_to(&mut out);
-        out
-    }
-
-    pub(super) fn write_to(&self, out: &mut String) {
-        match self {
-            Self::Null => out.push_str("null"),
-            Self::Bool(value) => out.push_str(if *value { "true" } else { "false" }),
-            Self::Number(value) => out.push_str(&revu_core::output::js_number::stringify(*value)),
-            Self::String(value) => {
-                out.push_str(&serde_json::to_string(value).expect("string JSON"))
-            }
-            Self::Array(values) => {
-                out.push('[');
-                for (i, value) in values.iter().enumerate() {
-                    if i > 0 {
-                        out.push(',');
-                    }
-                    value.write_to(out);
-                }
-                out.push(']');
-            }
-            Self::Object(fields) => {
-                out.push('{');
-                for (i, (key, value)) in fields.iter().enumerate() {
-                    if i > 0 {
-                        out.push(',');
-                    }
-                    out.push_str(&serde_json::to_string(key).expect("string JSON"));
-                    out.push(':');
-                    value.write_to(out);
-                }
-                out.push('}');
-            }
-        }
+        let mut bytes = Vec::new();
+        self.serialize(&mut serde_json::Serializer::with_formatter(
+            &mut bytes,
+            JsonFormatter,
+        ))
+        .expect("ordered JSON contains only JSON values");
+        String::from_utf8(bytes).expect("JSON is UTF-8")
     }
 }
 
@@ -247,13 +155,7 @@ impl Serialize for Json {
         match self {
             Self::Null => serializer.serialize_unit(),
             Self::Bool(value) => serializer.serialize_bool(*value),
-            Self::Number(value) => {
-                if value.fract() == 0.0 && value.abs() <= 9_007_199_254_740_991.0 {
-                    serializer.serialize_i64(*value as i64)
-                } else {
-                    serializer.serialize_f64(*value)
-                }
-            }
+            Self::Number(value) => wire_number(value, serializer),
             Self::String(value) => serializer.serialize_str(value),
             Self::Array(values) => values.serialize(serializer),
             Self::Object(fields) => {

@@ -2,6 +2,7 @@
 
 use std::fs::{self, DirBuilder, OpenOptions};
 use std::io::{self, Write};
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Component, Path, PathBuf};
 use std::sync::LazyLock;
 
@@ -12,7 +13,7 @@ use sha2::{Digest, Sha256};
 
 pub const DEBUG_PROMPT_MAX_BYTES: usize = 1024 * 1024;
 pub const DEBUG_RUN_MAX_BYTES: usize = 8 * 1024 * 1024;
-pub const DEBUG_MANIFEST_MAX_BYTES: usize = 2048;
+const DEBUG_MANIFEST_MAX_BYTES: usize = 2048;
 pub const DEBUG_ARTIFACT_WARNING: &str =
     "Debug artifact capture unavailable; review continues unchanged.";
 
@@ -30,14 +31,6 @@ pub struct DebugArtifactSink {
     initialized: bool,
     disabled: bool,
     used: usize,
-}
-
-pub fn create_debug_artifact_sink(
-    state_path: &Path,
-    run_id: &str,
-    review_root: Option<&Path>,
-) -> DebugArtifactSink {
-    DebugArtifactSink::new(state_path, run_id, review_root)
 }
 
 impl DebugArtifactSink {
@@ -110,10 +103,9 @@ impl DebugArtifactSink {
         }
         let text = &redacted[..end];
         let omitted = remaining == 0;
-        let run_id = self.run_id.clone();
         let manifest = Manifest {
             schema: 1,
-            run_id: &run_id,
+            run_id: &self.run_id,
             task_id: input.task_id,
             attempt: input.attempt,
             status: if omitted { "omitted" } else { "captured" },
@@ -127,34 +119,24 @@ impl DebugArtifactSink {
             artifact_digest: (!omitted).then(|| digest(text)),
             artifact_bytes: (!omitted).then_some(text.len()),
         };
-        self.store(&key, &manifest, text)
-    }
-
-    fn store(&mut self, key: &str, manifest: &Manifest<'_>, text: &str) -> io::Result<()> {
-        let json = serde_json::to_vec(manifest).map_err(io::Error::other)?;
+        let json = serde_json::to_vec(&manifest).map_err(io::Error::other)?;
         if json.len() > DEBUG_MANIFEST_MAX_BYTES || self.used + json.len() > DEBUG_RUN_MAX_BYTES {
             return Err(unsafe_path());
         }
-        let root = self.path.parent().ok_or_else(unsafe_path)?;
         if !self.initialized {
+            let root = self.path.parent().ok_or_else(unsafe_path)?;
             directory(root, true)?;
-            private_directory(root)?;
+            if fs::symlink_metadata(root)?.permissions().mode() & 0o777 != 0o700 {
+                return Err(unsafe_path());
+            }
             mkdir(&self.path)?;
             self.initialized = true;
         }
-        directory(&self.path, false)?;
-        private_directory(root)?;
-        private_directory(&self.path)?;
-        let manifest_path = self.path.join(format!("{key}.json"));
-        absent(&manifest_path)?;
-        self.used += json.len();
+        self.used += json.len() + text.len();
         if let Some(basename) = manifest.basename {
-            let artifact = self.path.join(basename);
-            absent(&artifact)?;
-            self.used += text.len();
-            exclusive(&artifact, text.as_bytes())?;
+            exclusive(&self.path.join(basename), text.as_bytes())?;
         }
-        exclusive(&manifest_path, &json)
+        exclusive(&self.path.join(format!("{key}.json")), &json)
     }
 }
 
@@ -211,7 +193,7 @@ fn directory(path: &Path, create: bool) -> io::Result<()> {
     let mut current = PathBuf::new();
     for part in path.components() {
         current.push(part);
-        match metadata(&current) {
+        match fs::symlink_metadata(&current) {
             Ok(stat) if stat.is_dir() => (),
             Ok(_) => return Err(unsafe_path()),
             Err(err) if create && err.kind() == io::ErrorKind::NotFound => mkdir(&current)?,
@@ -221,41 +203,13 @@ fn directory(path: &Path, create: bool) -> io::Result<()> {
     Ok(())
 }
 
-fn metadata(path: &Path) -> io::Result<fs::Metadata> {
-    #[cfg(test)]
-    METADATA_LOOKUPS.with(|count| count.set(count.get() + 1));
-    fs::symlink_metadata(path)
-}
-
-#[cfg(test)]
-thread_local! { static METADATA_LOOKUPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
-
-fn absent(path: &Path) -> io::Result<()> {
-    match metadata(path) {
-        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
-        _ => Err(unsafe_path()),
-    }
-}
-
-#[cfg(unix)]
 fn mkdir(path: &Path) -> io::Result<()> {
     use std::os::unix::fs::DirBuilderExt;
     DirBuilder::new().mode(0o700).create(path)
 }
 
-#[cfg(unix)]
-fn private_directory(path: &Path) -> io::Result<()> {
-    use std::os::unix::fs::PermissionsExt;
-    let stat = metadata(path)?;
-    if !stat.is_dir() || stat.permissions().mode() & 0o777 != 0o700 {
-        return Err(unsafe_path());
-    }
-    Ok(())
-}
-
-#[cfg(unix)]
 fn exclusive(path: &Path, bytes: &[u8]) -> io::Result<()> {
-    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+    use std::os::unix::fs::OpenOptionsExt;
     // The state root is owner-controlled. Concurrent same-owner ancestor swaps are out of scope.
     directory(path.parent().ok_or_else(unsafe_path)?, false)?;
     let mut file = OpenOptions::new()
@@ -269,75 +223,4 @@ fn exclusive(path: &Path, bytes: &[u8]) -> io::Result<()> {
     }
     file.set_permissions(fs::Permissions::from_mode(0o600))?;
     file.write_all(bytes)
-}
-
-#[cfg(not(unix))]
-fn mkdir(_: &Path) -> io::Result<()> {
-    Err(unsafe_path())
-}
-#[cfg(not(unix))]
-fn private_directory(_: &Path) -> io::Result<()> {
-    Err(unsafe_path())
-}
-#[cfg(not(unix))]
-fn exclusive(_: &Path, _: &[u8]) -> io::Result<()> {
-    Err(unsafe_path())
-}
-
-#[cfg(all(test, unix))]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn wire_diagnostics_constructor_does_not_lookup_metadata() {
-        let tmp = tempfile::tempdir().unwrap();
-        let root = tmp.path().canonicalize().unwrap();
-        METADATA_LOOKUPS.with(|count| count.set(0));
-        let mut sink = create_debug_artifact_sink(&root.join("state/state.db"), "wire-run", None);
-        let path = sink.path().to_owned();
-        // Preparing the capture closure must not touch the filesystem, either.
-        let mut dispatch = || {
-            sink.capture(
-                ApplicationPrompt {
-                    task_id: "review:wire",
-                    attempt: 1,
-                    prompt: "fixture",
-                },
-                |_| panic!("unexpected capture warning"),
-            )
-        };
-        assert_eq!(METADATA_LOOKUPS.with(std::cell::Cell::get), 0);
-        assert!(!path.exists());
-        dispatch();
-        assert!(METADATA_LOOKUPS.with(std::cell::Cell::get) > 0);
-        assert_eq!(fs::read_dir(path).unwrap().count(), 2);
-    }
-
-    #[test]
-    fn wire_diagnostics_manifest_limit_is_independent_of_run_budget() {
-        let tmp = tempfile::tempdir().unwrap();
-        let root = tmp.path().canonicalize().unwrap();
-        let mut sink = create_debug_artifact_sink(&root.join("state.db"), "run", None);
-        let task = "é".repeat(DEBUG_MANIFEST_MAX_BYTES);
-        let manifest = Manifest {
-            schema: 1,
-            run_id: "run",
-            task_id: &task,
-            attempt: 1,
-            status: "captured",
-            original_application_digest: digest("x"),
-            original_application_bytes: 1,
-            redacted: false,
-            truncated: false,
-            exact: true,
-            reason: None,
-            basename: Some("test.prompt.txt"),
-            artifact_digest: Some(digest("x")),
-            artifact_bytes: Some(1),
-        };
-        assert!(serde_json::to_vec(&manifest).unwrap().len() > DEBUG_MANIFEST_MAX_BYTES);
-        assert!(sink.store("test", &manifest, "x").is_err());
-        assert_eq!(sink.used, 0);
-        assert!(!sink.path().exists());
-    }
 }

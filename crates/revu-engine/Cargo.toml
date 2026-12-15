@@ -15,7 +15,7 @@ revu-core.workspace = true
 rusqlite.workspace = true
 rustix.workspace = true
 serde.workspace = true
-serde_json.workspace = true
+serde_json = { workspace = true, features = ["float_roundtrip"] }
 sha1.workspace = true
 sha2.workspace = true
 tempfile.workspace = true

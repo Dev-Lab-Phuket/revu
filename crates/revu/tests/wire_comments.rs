@@ -47,6 +47,28 @@ use std::{
 };
 use wire_fixtures::{compare, fixture};
 
+#[test]
+fn wire_comments_fixture_covers_distinct_unicode_lengths() -> anyhow::Result<()> {
+    use revu_engine::output::{github::truncate_github_comment_body, question::question_text};
+
+    let lengths: serde_json::Value = serde_json::from_slice(&fixture("comments/lengths.json"))?;
+    assert_eq!(lengths["question"], question_text("é🦊x <&@>", 2));
+    let input = format!("{}é", "🦊".repeat(15_000));
+    let truncated = truncate_github_comment_body(&input, "…");
+    assert_eq!(lengths["comment_bytes"], truncated.len());
+    assert_eq!(
+        lengths["comment_code_units"],
+        truncated.encode_utf16().count()
+    );
+    assert_eq!(lengths["comment_code_points"], truncated.chars().count());
+    let tail = lengths["comment_tail"]
+        .as_str()
+        .filter(|tail| !tail.is_empty())
+        .ok_or_else(|| anyhow::anyhow!("missing comment_tail in lengths fixture"))?;
+    assert!(truncated.ends_with(tail), "expected comment tail {tail:?}");
+    Ok(())
+}
+
 const HEAD: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 const MARKER: &str = "<!-- revu:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa -->";
 fn finding() -> Finding {

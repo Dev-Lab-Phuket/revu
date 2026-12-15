@@ -57,66 +57,46 @@ type EvidenceMap<'a> = HashMap<&'a str, &'a DocumentationEvidence>;
 
 fn retain_bounded_prefix(output: &mut DocumentationOutput, evidence: &EvidenceMap<'_>) {
     let citations = std::mem::take(&mut output.citations);
-    let mut omitted = DocumentationOmitted {
-        citations: citations.len(),
-        evidence: evidence.len(),
-    };
-    output.omitted = omitted.clone();
-    let mut bytes = json_len(output);
+    let total = citations.len();
     let mut seen = HashSet::new();
+    let mut prefix_bytes = json_len(output);
     let mut retained = Vec::new();
-    let mut added = Vec::new();
     for citation in citations {
-        let mut next = bytes + json_len(&citation) + usize::from(!output.citations.is_empty());
+        prefix_bytes += json_len(&citation) + usize::from(!output.citations.is_empty());
+        let before = retained.len();
         for claim in &citation.claims {
-            if let Some(&item) = evidence.get(claim.evidence_id.as_str())
-                && seen.insert(item.evidence_id.as_str())
-            {
-                next += json_len(item) + usize::from(!retained.is_empty() || !added.is_empty());
-                added.push(item);
+            if seen.insert(claim.evidence_id.clone()) {
+                retained.push(evidence[claim.evidence_id.as_str()]);
             }
         }
-        let remaining = DocumentationOmitted {
-            citations: omitted.citations - 1,
-            evidence: omitted.evidence - added.len(),
+        for (i, item) in retained.iter().enumerate().skip(before) {
+            prefix_bytes += json_len(item) + usize::from(i != 0);
+        }
+        let omitted = DocumentationOmitted {
+            citations: total - output.citations.len() - 1,
+            evidence: evidence.len() - retained.len(),
         };
-        next -= digits(omitted.citations) - digits(remaining.citations) + digits(omitted.evidence)
-            - digits(remaining.evidence);
-        // A new JSON record costs more bytes than its omission count can save,
-        // so no larger prefix can fit once this one exceeds the budget.
-        if next > DOCUMENTATION_OUTPUT_MAX_BYTES {
+        // Include the actual omission counts, not the empty output's two zeros.
+        if prefix_bytes + json_len(&omitted) - json_len(&DocumentationOmitted::default())
+            > DOCUMENTATION_OUTPUT_MAX_BYTES
+        {
+            retained.truncate(before);
             break;
         }
-        bytes = next;
-        omitted = remaining;
         output.citations.push(citation);
-        retained.append(&mut added);
     }
     retained.sort_by(|a, b| locale_order(&a.evidence_id, &b.evidence_id));
+    output.omitted = DocumentationOmitted {
+        citations: total - output.citations.len(),
+        evidence: evidence.len() - retained.len(),
+    };
     output.evidence = retained.into_iter().cloned().collect();
-    output.omitted = omitted;
-}
-
-fn digits(n: usize) -> usize {
-    n.checked_ilog10().unwrap_or(0) as usize + 1
 }
 
 fn json_len(value: &impl serde::Serialize) -> usize {
-    #[derive(Default)]
-    struct ByteCount(usize);
-    impl std::io::Write for ByteCount {
-        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-            self.0 += bytes.len();
-            Ok(bytes.len())
-        }
-
-        fn flush(&mut self) -> std::io::Result<()> {
-            Ok(())
-        }
-    }
-    let mut counter = ByteCount::default();
-    serde_json::to_writer(&mut counter, value).expect("serializable projection");
-    counter.0
+    serde_json::to_vec(value)
+        .expect("serializable projection")
+        .len()
 }
 
 fn project_scope<'a>(

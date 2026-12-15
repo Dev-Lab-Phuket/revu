@@ -1,25 +1,19 @@
 use std::collections::{HashMap, HashSet};
-use std::io::{self, Write};
 
-use revu_core::types::{Finding, FindingKind, FindingSource, Severity, TaskCounts, Verdict};
+use revu_core::{
+    output::js_number::JsonFormatter,
+    types::{Finding, FindingKind, FindingSource, Severity, TaskCounts, Verdict},
+};
 use serde::{Deserialize, Serialize};
-use serde_json::{Serializer, Value, ser::Formatter};
+use serde_json::{Serializer, Value};
 use sha2::{Digest, Sha256};
 
 use super::{DocumentationEvidence, DocumentationHttpCounts, DocumentationLink};
 
-struct IdentityJson;
-
-impl Formatter for IdentityJson {
-    fn write_f64<W: ?Sized + Write>(&mut self, writer: &mut W, value: f64) -> io::Result<()> {
-        writer.write_all(revu_core::output::js_number::stringify(value).as_bytes())
-    }
-}
-
 fn hash(value: &impl Serialize) -> String {
     let mut bytes = Vec::new();
     value
-        .serialize(&mut Serializer::with_formatter(&mut bytes, IdentityJson))
+        .serialize(&mut Serializer::with_formatter(&mut bytes, JsonFormatter))
         .expect("serializable documentation identity");
     format!("{:x}", Sha256::digest(bytes))
 }
@@ -232,12 +226,12 @@ pub fn qualify_documentation(input: &DocumentationInventoryResult) -> Documentat
                         reason: reason.into(),
                     }));
             }
-            Ok(index) => {
+            Ok(_) => {
                 result.findings.push(group[0].finding.clone());
                 result.sidecars.extend(
                     group
                         .into_iter()
-                        .map(|candidate| publication_sidecar(candidate, index)),
+                        .map(|candidate| publication_sidecar(candidate, input)),
                 );
             }
         }
@@ -247,9 +241,8 @@ pub fn qualify_documentation(input: &DocumentationInventoryResult) -> Documentat
 
 #[derive(Default)]
 struct QualificationIndex<'a> {
-    assessments: HashMap<&'a str, (usize, &'a DocumentationAssessment)>,
-    evidence: HashMap<&'a str, (usize, &'a DocumentationEvidence)>,
-    links: HashMap<&'a str, Vec<(usize, &'a DocumentationLink)>>,
+    assessments: HashMap<&'a str, &'a DocumentationAssessment>,
+    evidence: HashMap<&'a str, &'a DocumentationEvidence>,
     pairs: HashSet<(&'a str, &'a str)>,
     conflicts: HashSet<&'a str>,
 }
@@ -304,7 +297,7 @@ impl<'a> QualificationIndex<'a> {
                 return Err("forged documentation candidate");
             }
         }
-        for (position, assessment) in input.assessments.iter().enumerate() {
+        for assessment in &input.assessments {
             let claim_id = assessment.claim_id.as_str();
             let Some(candidate) = claims
                 .get(claim_id)
@@ -312,11 +305,7 @@ impl<'a> QualificationIndex<'a> {
             else {
                 return Err("extra or duplicate documentation assessment");
             };
-            if index
-                .assessments
-                .insert(claim_id, (position, assessment))
-                .is_some()
-            {
+            if index.assessments.insert(claim_id, assessment).is_some() {
                 return Err("extra or duplicate documentation assessment");
             }
             if assessment.candidate_id != candidate.candidate_id
@@ -328,11 +317,10 @@ impl<'a> QualificationIndex<'a> {
         index.evidence = input
             .evidence
             .iter()
-            .enumerate()
-            .map(|(position, item)| (item.evidence_id.as_str(), (position, item)))
+            .map(|item| (item.evidence_id.as_str(), item))
             .collect();
         let mut linked = HashSet::new();
-        for (position, link) in input.links.iter().enumerate() {
+        for link in &input.links {
             let (claim_id, evidence_id) = (link.claim_id.as_str(), link.evidence_id.as_str());
             if !claims.contains_key(claim_id)
                 || !index.evidence.contains_key(evidence_id)
@@ -340,11 +328,7 @@ impl<'a> QualificationIndex<'a> {
             {
                 return Err("foreign or duplicate documentation evidence");
             }
-            index
-                .links
-                .entry(claim_id)
-                .or_default()
-                .push((position, link));
+
             linked.insert(evidence_id);
         }
         if linked.len() != input.evidence.len() {
@@ -414,7 +398,7 @@ fn candidate_reason<'a>(
         }) = index
             .assessments
             .get(claim.claim_id.as_str())
-            .map(|(_, item)| &item.result)
+            .map(|item| &item.result)
         else {
             return Some("missing documentation assessment");
         };
@@ -422,7 +406,7 @@ fn candidate_reason<'a>(
             || !index
                 .evidence
                 .get(evidence_id.as_str())
-                .is_some_and(|(_, item)| {
+                .is_some_and(|item| {
                     item.excerpt == *excerpt
                         && item.version
                             == *claim
@@ -442,41 +426,45 @@ fn candidate_reason<'a>(
 
 fn publication_sidecar(
     candidate: &DocumentationCandidateRecord,
-    index: &QualificationIndex<'_>,
+    input: &DocumentationInventoryResult,
 ) -> DocumentationPublicationSidecar {
-    let claim_ids = candidate.claims.iter().map(|claim| claim.claim_id.as_str());
-    let assessments: Vec<_> = claim_ids
-        .clone()
-        .filter_map(|id| index.assessments.get(id).copied())
+    let claims: HashSet<_> = candidate
+        .claims
+        .iter()
+        .map(|claim| claim.claim_id.as_str())
+        .collect();
+    let assessments: Vec<_> = input
+        .assessments
+        .iter()
+        .filter(|item| claims.contains(item.claim_id.as_str()))
+        .cloned()
         .collect();
     let ids: HashSet<_> = assessments
         .iter()
-        .filter_map(|(_, item)| match &item.result {
+        .filter_map(|item| match &item.result {
             DocumentationDisposition::Affirmative { evidence_id, .. } => Some(evidence_id.as_str()),
             _ => None,
         })
         .collect();
-    let evidence = ids.iter().filter_map(|id| index.evidence.get(id).copied());
-    let links = claim_ids
-        .filter_map(|id| index.links.get(id))
-        .flatten()
-        .copied()
-        .filter(|(_, link)| ids.contains(link.evidence_id.as_str()));
     DocumentationPublicationSidecar {
         candidate_id: candidate.candidate_id.clone(),
         digest: candidate.digest.clone(),
         receipt_digest: candidate.receipt_digest.clone().unwrap_or_default(),
         claims: candidate.claims.clone(),
-        evidence: in_inventory_order(evidence),
-        links: in_inventory_order(links),
-        assessments: in_inventory_order(assessments),
+        evidence: input
+            .evidence
+            .iter()
+            .filter(|item| ids.contains(item.evidence_id.as_str()))
+            .cloned()
+            .collect(),
+        links: input
+            .links
+            .iter()
+            .filter(|item| {
+                claims.contains(item.claim_id.as_str()) && ids.contains(item.evidence_id.as_str())
+            })
+            .cloned()
+            .collect(),
+        assessments,
     }
-}
-
-fn in_inventory_order<'a, T: Clone + 'a>(
-    items: impl IntoIterator<Item = (usize, &'a T)>,
-) -> Vec<T> {
-    let mut items: Vec<_> = items.into_iter().collect();
-    items.sort_unstable_by_key(|(position, _)| *position);
-    items.into_iter().map(|(_, item)| item.clone()).collect()
 }

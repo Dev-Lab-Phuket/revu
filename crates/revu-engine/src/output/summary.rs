@@ -172,7 +172,7 @@ fn html(s: &str) -> String {
         .replace('<', "&lt;")
         .replace('>', "&gt;")
 }
-fn escape_text(s: &str) -> String {
+pub(super) fn escape_text(s: &str) -> String {
     let bound = if s.encode_utf16().count() > 240 {
         format!("{}…", utf16_prefix(s, 240))
     } else {
@@ -180,7 +180,7 @@ fn escape_text(s: &str) -> String {
     };
     html(&bound.replace(|c: char| c < ' ' || c == '\u{7f}', " "))
 }
-fn cell(s: &str) -> String {
+pub(super) fn cell(s: &str) -> String {
     escape_text(s).replace('|', "\\|")
 }
 fn code_text(s: &str) -> String {
@@ -410,11 +410,11 @@ fn uncertainty(f: &Finding) -> String {
         String::new()
     }
 }
-fn collapsed<'a>(
+fn collapsed(
     lines: &mut Vec<String>,
-    locations: &mut Vec<CitationLocation<'a>>,
+    documentation: Option<&DocumentationOutput>,
     title: &str,
-    findings: &'a [Finding],
+    findings: &[Finding],
 ) {
     if findings.is_empty() {
         return;
@@ -427,19 +427,14 @@ fn collapsed<'a>(
     let mut sorted: Vec<_> = findings.iter().collect();
     sorted.sort_by(|a, b| locale_cmp(&a.file, &b.file).then_with(|| a.line.cmp(&b.line)));
     for f in sorted {
-        let mut row = format!(
-            "- `{}:{}` — {}",
+        lines.push(format!(
+            "- `{}:{}` — {}{}{}",
             escape_text(&f.file),
             f.line,
             escape_text(&f.title),
-        );
-        locations.push(CitationLocation {
-            line: lines.len(),
-            offset: row.len(),
-            finding_id: &f.id,
-        });
-        row.push_str(&uncertainty(f));
-        lines.push(row);
+            local_citation(documentation, &f.id),
+            uncertainty(f),
+        ));
         if let Some(s) = f.suggestion.as_deref().filter(|s| !s.is_empty()) {
             lines.extend([
                 String::new(),
@@ -455,54 +450,12 @@ fn collapsed<'a>(
     }
     lines.extend(strings(["", "</details>"]));
 }
-struct CitationLocation<'a> {
-    line: usize,
-    offset: usize,
-    finding_id: &'a str,
-}
-
-// Render fixed lines once; citation trials only measure the variable additions.
-struct SummaryTemplate<'a> {
-    lines: Vec<String>,
-    citations: Vec<CitationLocation<'a>>,
-    walkthrough: Option<(usize, String)>,
-    documentation_line: usize,
-    bytes: usize,
-}
-
-impl SummaryTemplate<'_> {
-    fn documentation(
-        &self,
-        doc: Option<&DocumentationOutput>,
-        inline: &[Finding],
-        omitted: usize,
-    ) -> (Vec<String>, Vec<String>, usize) {
-        let mut section = Vec::new();
-        add_documentation(&mut section, doc, inline, omitted);
-        let citations: Vec<_> = self
-            .citations
-            .iter()
-            .map(|location| local_citation(doc, location.finding_id))
-            .collect();
-        let bytes = section.iter().map(|line| line.len() + 1).sum::<usize>()
-            + citations.iter().map(String::len).sum::<usize>();
-        (section, citations, bytes)
-    }
-
-    fn render(mut self, section: Vec<String>, citations: Vec<String>, walkthrough: bool) -> String {
-        for (location, citation) in self.citations.into_iter().zip(citations) {
-            self.lines[location.line].insert_str(location.offset, &citation);
-        }
-        self.lines
-            .splice(self.documentation_line..self.documentation_line, section);
-        if let Some((at, table)) = self.walkthrough.filter(|_| walkthrough) {
-            self.lines.splice(at..at, [String::new(), table]);
-        }
-        self.lines.join("\n")
-    }
-}
-
-fn summary_template<'a>(input: &PrSummaryInput<'a>) -> SummaryTemplate<'a> {
+fn render_summary(
+    input: &PrSummaryInput<'_>,
+    documentation: Option<&DocumentationOutput>,
+    omitted: usize,
+    walkthrough: bool,
+) -> String {
     let mut lines = strings([
         SUMMARY_MARKER,
         "",
@@ -512,9 +465,9 @@ fn summary_template<'a>(input: &PrSummaryInput<'a>) -> SummaryTemplate<'a> {
         "| --- | ---: |",
     ]);
     count_rows(&mut lines, input);
-    let walkthrough = (!input.walkthrough.is_empty())
-        .then(|| (lines.len(), render_walkthrough_table(input.walkthrough)));
-    let mut citations = Vec::new();
+    if walkthrough && !input.walkthrough.is_empty() {
+        lines.extend([String::new(), render_walkthrough_table(input.walkthrough)]);
+    }
     lines.extend([
         String::new(),
         format!("Inline comments: {}", input.inline.len()),
@@ -534,16 +487,16 @@ fn summary_template<'a>(input: &PrSummaryInput<'a>) -> SummaryTemplate<'a> {
             );
         }
     }
-    collapsed(&mut lines, &mut citations, "Nitpicks", input.nitpicks);
+    collapsed(&mut lines, documentation, "Nitpicks", input.nitpicks);
     collapsed(
         &mut lines,
-        &mut citations,
+        documentation,
         "Outside the diff",
         input.outside_diff,
     );
     collapsed(
         &mut lines,
-        &mut citations,
+        documentation,
         "Unverified findings",
         input.unverified,
     );
@@ -603,11 +556,11 @@ fn summary_template<'a>(input: &PrSummaryInput<'a>) -> SummaryTemplate<'a> {
     }
     collapsed(
         &mut lines,
-        &mut citations,
+        documentation,
         "Findings kept in summary",
         input.inline_overflow,
     );
-    let documentation_line = lines.len();
+    add_documentation(&mut lines, documentation, input.inline, omitted);
     if let Some(a) = format_approval(input.approval) {
         lines.extend([String::new(), a]);
     }
@@ -616,40 +569,25 @@ fn summary_template<'a>(input: &PrSummaryInput<'a>) -> SummaryTemplate<'a> {
         lines.extend([String::new(), "---".into(), footer]);
     }
     lines.push(String::new());
-    let bytes = lines.iter().map(String::len).sum::<usize>() + lines.len() - 1;
-    SummaryTemplate {
-        lines,
-        citations,
-        walkthrough,
-        documentation_line,
-        bytes,
-    }
+    lines.join("\n")
 }
+
 pub fn render_pr_summary(input: &PrSummaryInput<'_>) -> String {
-    let template = summary_template(input);
-    let Some(budget) = GITHUB_COMMENT_BODY_LIMIT.checked_sub(template.bytes) else {
-        return bound_summary(input);
-    };
-    let (section, citations, doc_bytes) =
-        template.documentation(input.documentation, input.inline, 0);
-    if doc_bytes <= budget {
-        let walkthrough_bytes = template
-            .walkthrough
-            .as_ref()
-            .map_or(0, |(_, table)| table.len() + 2);
-        return template.render(section, citations, walkthrough_bytes <= budget - doc_bytes);
+    let full = render_summary(input, input.documentation, 0, true);
+    if full.len() <= GITHUB_COMMENT_BODY_LIMIT {
+        return full;
+    }
+    let compact = render_summary(input, input.documentation, 0, false);
+    if compact.len() <= GITHUB_COMMENT_BODY_LIMIT {
+        return compact;
     }
     if let Some(doc) = input.documentation {
         let (selected, omitted) = select_summary_documentation(doc, |candidate, count| {
-            template
-                .documentation(Some(candidate), input.inline, count)
-                .2
-                <= budget
+            render_summary(input, Some(candidate), count, false).len() <= GITHUB_COMMENT_BODY_LIMIT
         });
-        let (section, citations, doc_bytes) =
-            template.documentation(Some(&selected), input.inline, omitted);
-        if doc_bytes <= budget {
-            return template.render(section, citations, false);
+        let summary = render_summary(input, Some(&selected), omitted, false);
+        if summary.len() <= GITHUB_COMMENT_BODY_LIMIT {
+            return summary;
         }
     }
     bound_summary(input)

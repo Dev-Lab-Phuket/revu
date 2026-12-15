@@ -1,7 +1,6 @@
 //! Read reviewed Git blob contents without following symlinks in the snapshot.
 use super::suggestion::{
-    SuggestionHunk, SuggestionSource, ValidatedSuggestion, eligible, valid_oid, valid_path,
-    validate_indexed_suggestion,
+    SuggestionHunk, ValidatedSuggestion, eligible, valid_oid, valid_path, validate_suggestion,
 };
 use revu_core::types::Finding;
 use rustix::fs::{CWD, Mode, OFlags, openat};
@@ -114,17 +113,7 @@ pub struct PreparedSuggestions {
 }
 
 pub fn prepare_inline_suggestions(input: &PrepareSuggestionsInput<'_>) -> PreparedSuggestions {
-    prepare_with_source(input, |path, blob| {
-        read_suggestion_source(input.cwd, path, Some(blob))
-    })
-}
-
-fn prepare_with_source(
-    input: &PrepareSuggestionsInput<'_>,
-    mut read: impl FnMut(&str, &str) -> Option<String>,
-) -> PreparedSuggestions {
     let mut prepared = PreparedSuggestions::default();
-    let mut sources = BTreeMap::new();
     let mut counts = BTreeMap::<&str, usize>::new();
     let mut count = |key| *counts.entry(key).or_default() += 1;
     let empty = BTreeSet::new();
@@ -151,16 +140,13 @@ fn prepare_with_source(
             count("blob_missing");
             continue;
         };
-        let source = sources
-            .entry((f.file.as_str(), blob.as_str()))
-            .or_insert_with(|| read(&f.file, blob).map(SuggestionSource::new));
-        let Some(source) = source else {
+        let Some(source) = read_suggestion_source(input.cwd, &f.file, Some(blob)) else {
             count("unreadable");
             continue;
         };
-        match validate_indexed_suggestion(
+        match validate_suggestion(
             f,
-            source,
+            &source,
             input.head_sha,
             input
                 .full_hunks
@@ -195,51 +181,6 @@ fn prepare_with_source(
 mod tests {
     use super::*;
     use std::{fs, os::unix::fs::symlink};
-
-    #[test]
-    fn wire_comments_reuses_verified_sources_and_failed_reads() {
-        let head = "a".repeat(40);
-        let blob = "b".repeat(40);
-        let findings: Vec<Finding> = [("src/a", 1), ("src/b", 1), ("src/a", 2), ("src/b", 2)]
-            .into_iter()
-            .enumerate()
-            .map(|(i, (file, line))| {
-                serde_json::from_value(serde_json::json!({
-                    "id": i.to_string(), "source": "correctness", "kind": "bug",
-                    "severity": "high", "file": file, "line": line,
-                    "title": "Fix", "body": "Fix", "suggestion_base": if line == 1 { "first" } else { "last" },
-                    "suggestion": "updated", "confidence": 0.8, "fingerprint": i.to_string(),
-                    "verdict": "real"
-                })).unwrap()
-            })
-            .collect();
-        let input = PrepareSuggestionsInput {
-            cwd: Path::new("."),
-            head_sha: &head,
-            current_head_sha: &head,
-            inline: &findings,
-            full_hunks: &BTreeMap::new(),
-            added_lines: &BTreeMap::new(),
-            head_blobs: Some(&BTreeMap::from([
-                ("src/a".into(), blob.clone()),
-                ("src/b".into(), blob.clone()),
-            ])),
-        };
-        let mut reads = Vec::new();
-        let prepared = prepare_with_source(&input, |path, oid| {
-            assert_eq!(oid, blob);
-            reads.push(path.to_owned());
-            (path == "src/a").then(|| "first\nlast\n".into())
-        });
-        assert_eq!(reads, ["src/a", "src/b"]);
-        assert_eq!(prepared.suggestions.len(), 2);
-        assert_eq!(prepared.suggestions["0"].start(), 1);
-        assert_eq!(prepared.suggestions["2"].start(), 2);
-        assert_eq!(
-            prepared.diagnostic.as_deref(),
-            Some("Inline suggestions: diff_only=2, unreadable=2.")
-        );
-    }
 
     #[test]
     fn wire_comments_pins_ancestor_and_rejects_mutation() {

@@ -226,6 +226,7 @@ fn wire_diagnostics_redacted_artifact_and_manifest_reference_bytes() {
         RUN,
         None,
     );
+    assert!(!sink.path().parent().unwrap().exists());
     let prompt = ["Café 🦊\nAuthorization: ", "Bearer", " fixture-value\n"].concat();
     sink.capture(
         ApplicationPrompt {
