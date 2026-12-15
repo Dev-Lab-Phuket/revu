@@ -7,7 +7,8 @@ use std::{
 
 use serde::{Deserialize, Serialize};
 
-use super::{Error, storage, timestamp};
+use super::{Error, timestamp};
+use crate::state::codex_lock::{inode, open_read, private_file, private_metadata, sync_directory};
 
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -22,15 +23,21 @@ fn required_reset<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<i64>,
 }
 
 pub(super) fn read(path: &Path, uid: u32) -> Result<Option<i64>, Error> {
-    let Some(meta) = storage::private_file(path, uid)? else {
+    let Some(meta) = private_file(path, uid)? else {
         return Ok(None);
     };
     if !(1..=256).contains(&meta.len()) {
         return Err(Error::Storage);
     }
+    let file = open_read(path).map_err(|_| Error::Storage)?;
+    let opened = file.metadata().map_err(|_| Error::Storage)?;
+    if !private_metadata(&opened, uid, false)
+        || (inode(&opened), opened.len()) != (inode(&meta), meta.len())
+    {
+        return Err(Error::Storage);
+    }
     let mut bytes = Vec::new();
-    storage::open_snapshot(path, &meta)?
-        .take(257)
+    file.take(257)
         .read_to_end(&mut bytes)
         .map_err(|_| Error::Storage)?;
     if bytes.len() as u64 != meta.len() {
@@ -45,7 +52,7 @@ pub(super) fn read(path: &Path, uid: u32) -> Result<Option<i64>, Error> {
 
 pub(super) fn write(path: &Path, uid: u32, resets_at: Option<i64>) -> Result<(), Error> {
     let dir = path.parent().ok_or(Error::Storage)?;
-    storage::private_file(path, uid)?;
+    private_file(path, uid)?;
     let mut file = tempfile::Builder::new()
         .prefix(".codex-tmp-subscription-barrier-")
         .tempfile_in(dir)
@@ -61,7 +68,7 @@ pub(super) fn write(path: &Path, uid: u32, resets_at: Option<i64>) -> Result<(),
     file.flush()
         .and_then(|()| file.as_file().sync_all())
         .map_err(|_| Error::Storage)?;
-    storage::private_file(path, uid)?;
+    private_file(path, uid)?;
     file.persist(path).map_err(|_| Error::Storage)?;
-    storage::directory_sync(dir)
+    sync_directory(dir).map_err(|_| Error::Storage)
 }

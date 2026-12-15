@@ -1,12 +1,8 @@
 //! Host-local Codex store and subscription coordinator selection.
 
-use std::{
-    path::{Path, PathBuf},
-    time::Duration,
-};
+use std::path::{Path, PathBuf};
 
 use revu_core::config::Config;
-use tokio_util::sync::CancellationToken;
 
 use super::{
     codex_admission::{AdmissionError, SubscriptionCoordinator},
@@ -94,17 +90,4 @@ impl CodexHost {
                 })
         })
     }
-}
-
-pub async fn visible_cooldown(
-    coordinator: &SubscriptionCoordinator,
-    cancel: &CancellationToken,
-) -> Result<Option<super::codex_admission::Cooldown>, AdmissionError> {
-    coordinator
-        .cooldown(
-            crate::state::subscription::unix_ms(),
-            Duration::from_millis(500),
-            cancel,
-        )
-        .await
 }

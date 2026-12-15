@@ -16,22 +16,7 @@ HERE = Path(__file__).resolve().parent
 spec = importlib.util.spec_from_file_location("codex_mixed_runtime", HERE.parent / "mixed-runtime/run.py")
 mixed = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(mixed)
-fixture = mixed.fixture
-
-
-class Child(mixed.Child):
-    def wait(self, code=0):
-        super().wait(code)
-        # Drain Foundation's reader to EOF before its context closes the pipe.
-        while self.lines.get(timeout=10) is not None:
-            pass
-
-
-def run(commands, root, runtime, action):
-    with Child(commands, root, runtime, action) as child:
-        value = child.message()
-        child.wait()
-        return value
+Child, fixture, run = mixed.Child, mixed.fixture, mixed.run
 
 REPO = HERE.parents[2]
 TARGET = "codex_auth_storage"

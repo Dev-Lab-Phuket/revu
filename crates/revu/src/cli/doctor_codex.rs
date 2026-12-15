@@ -6,25 +6,27 @@ use super::{Outcome, codex_config, flag, value};
 use clap::ArgMatches;
 
 use revu_core::config::Config;
-use revu_engine::runner::{
-    codex_adapter::{Request, user_text},
-    codex_auth::{CodexStatus, status},
-    codex_credentials::{CodexExecutionContext, DEFAULT_AUTH_FILE},
-    codex_lifecycle::{CodexTask, CodexTurn},
-    codex_oauth::ROTATION_WARNING,
-    codex_route::{CodexHost, visible_cooldown},
-    contracts::{RunError, RunUsage},
-    http::HttpClient,
-    routing::TrustedRoutes,
-    usage::UsageAccumulator,
+use revu_engine::{
+    runner::{
+        codex_adapter::{Request, user_text},
+        codex_auth::{CodexStatus, status},
+        codex_credentials::{CodexExecutionContext, CredentialError, DEFAULT_AUTH_FILE},
+        codex_lifecycle::{CodexTask, CodexTurn},
+        codex_oauth::ROTATION_WARNING,
+        codex_route::CodexHost,
+        contracts::{RunError, RunUsage},
+        http::HttpClient,
+        routing::TrustedRoutes,
+        usage::UsageAccumulator,
+    },
+    state::subscription::unix_ms,
 };
 use serde_json::{Value, json};
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
-pub const NATIVE_CHECK: &str = "native:openai-codex";
-pub const NATIVE_DETAIL: &str = "native Codex OAuth and transport available; instructions=registry-exact v1; backend acceptance unverified; live §3 observations unknown";
-const STORAGE: &str = "Codex auth storage unavailable or unsafe; verify ownership, a private directory (0700; chmod 700) and single-link regular file (0600; chmod 600); no symlinks or repository paths";
+const NATIVE_CHECK: &str = "native:openai-codex";
+const NATIVE_DETAIL: &str = "native Codex OAuth and transport available; instructions=registry-exact v1; backend acceptance unverified; live §3 observations unknown";
 const MODEL_REFUSED: &str = "Subscription probe requires --deep, explicit --endpoint and REVU_LIVE_OPENAI_CODEX=1 outside CI; not dispatched";
 const DEEP_REFUSED: &str = "Subscription probe not dispatched: requires non-CI owner-local context, REVU_LIVE_OPENAI_CODEX=1 and explicit --endpoint selection";
 
@@ -65,14 +67,9 @@ pub(super) fn evaluate(path: &[&str], args: &ArgMatches) -> Option<Outcome> {
     };
     Some(runtime.block_on(async {
         let cancel = CancellationToken::new();
-        let mut checks = offline(
-            &config,
-            &home,
-            repository,
-            revu_engine::state::subscription::unix_ms(),
-            &cancel,
-        )
-        .await;
+        let home_auth_file = home.join(DEFAULT_AUTH_FILE);
+        let host = CodexHost::new(&config, home, repository, CodexExecutionContext::OwnerLocal);
+        let mut checks = offline(&config, &host, &home_auth_file, unix_ms(), &cancel).await;
         let trusted = TrustedRoutes::from_config(&config);
         if let Some(refusal) = selection.refusal(&trusted) {
             checks.push(refusal);
@@ -83,9 +80,7 @@ pub(super) fn evaluate(path: &[&str], args: &ArgMatches) -> Option<Outcome> {
                 signal(SignalKind::interrupt()),
                 signal(SignalKind::terminate()),
             ) {
-                let host =
-                    CodexHost::new(&config, home, repository, CodexExecutionContext::OwnerLocal);
-                let work = probes(&config, &host, Arc::new(http), selection, &cancel);
+                let work = probes(&config, &trusted, &host, Arc::new(http), selection, &cancel);
                 tokio::pin!(work);
                 tokio::select! {
                     _ = interrupt.recv() => cancel.cancel(),
@@ -128,10 +123,10 @@ fn render(checks: impl IntoIterator<Item = Check>) -> Outcome {
     Outcome::stdout(text, u8::from(failed))
 }
 
-pub struct Check {
-    pub name: String,
-    pub status: &'static str,
-    pub detail: String,
+struct Check {
+    name: String,
+    status: &'static str,
+    detail: String,
 }
 
 fn check(name: impl Into<String>, status: &'static str, detail: impl Into<String>) -> Check {
@@ -150,25 +145,25 @@ fn state(status: CodexStatus, now_ms: i64) -> &'static str {
     }
 }
 
-pub async fn offline(
+async fn offline(
     config: &Config,
-    home: &Path,
-    repository: Option<&Path>,
+    host: &CodexHost,
+    home_auth_file: &Path,
     now_ms: i64,
     cancel: &CancellationToken,
 ) -> Vec<Check> {
-    let host = CodexHost::new(
-        config,
-        home.into(),
-        repository,
-        CodexExecutionContext::OwnerLocal,
-    );
     let local = host
-        .store(&json!({"auth_file": home.join(DEFAULT_AUTH_FILE)}))
+        .store(&json!({"auth_file": home_auth_file}))
         .and_then(|store| status(&store));
     let mut checks = vec![
         local.map_or_else(
-            |_| check("auth:openai-codex", "warn", STORAGE),
+            |_| {
+                check(
+                    "auth:openai-codex",
+                    "warn",
+                    CredentialError::Storage.to_string(),
+                )
+            },
             |s| check("auth:openai-codex", state(s, now_ms), s.text(now_ms)),
         ),
         check(NATIVE_CHECK, "pass", NATIVE_DETAIL),
@@ -194,7 +189,7 @@ pub async fn offline(
             let state = status(&store).ok()?;
             let cooldown = if store.prepare(false).ok()? {
                 let coordinator = host.coordinator(endpoint, &store).ok()?;
-                visible_cooldown(&coordinator, cancel).await.ok()?
+                coordinator.cooldown(now_ms, Duration::from_millis(500), cancel).await.ok()?
             } else { None };
             let cooldown = cooldown.and_then(|limit| {
                 let date = chrono::DateTime::from_timestamp_millis(limit.resets_at)?;
@@ -202,21 +197,21 @@ pub async fn offline(
             }).unwrap_or_else(|| "none".into());
             Some(check(format!("codex:{name}"), self::state(state, now_ms), format!("{}; max_concurrency={concurrency}; instructions=registry-exact; backend acceptance unverified; cooldown={cooldown}", state.text(now_ms))))
         }.await;
-        checks.push(inspected.unwrap_or_else(|| check(format!("codex:{name}"), "warn", format!("{STORAGE}; max_concurrency={concurrency}; cooldown=unavailable; backend acceptance unverified"))));
+        checks.push(inspected.unwrap_or_else(|| check(format!("codex:{name}"), "warn", format!("{}; max_concurrency={concurrency}; cooldown=unavailable; backend acceptance unverified", CredentialError::Storage))));
     }
     checks
 }
 
-pub struct ProbeSelection<'a> {
-    pub deep: bool,
-    pub owner_opt_in: bool,
-    pub ci: bool,
-    pub endpoints: &'a [String],
-    pub model: Option<&'a str>,
+struct ProbeSelection<'a> {
+    deep: bool,
+    owner_opt_in: bool,
+    ci: bool,
+    endpoints: &'a [String],
+    model: Option<&'a str>,
 }
 
 impl ProbeSelection<'_> {
-    pub fn refusal(&self, trusted: &TrustedRoutes) -> Option<Check> {
+    fn refusal(&self, trusted: &TrustedRoutes) -> Option<Check> {
         if self.endpoints.is_empty() && self.model.is_some_and(|model| trusted.targets_codex(model))
         {
             return Some(check("model-probe", "fail", MODEL_REFUSED));
@@ -233,20 +228,14 @@ impl ProbeSelection<'_> {
     }
 }
 
-pub async fn probes(
+async fn probes(
     config: &Config,
+    trusted: &TrustedRoutes,
     host: &CodexHost,
     http: Arc<HttpClient>,
     selection: ProbeSelection<'_>,
     cancel: &CancellationToken,
 ) -> Vec<Check> {
-    let trusted = TrustedRoutes::from_config(config);
-    if let Some(refusal) = selection.refusal(&trusted) {
-        return vec![refusal];
-    }
-    if !selection.deep {
-        return Vec::new();
-    }
     let mut checks = Vec::new();
     let mut seen = std::collections::HashSet::new();
     for name in selection.endpoints {

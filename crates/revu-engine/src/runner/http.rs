@@ -359,10 +359,8 @@ async fn read_response(
     mut response: Response,
     key: Option<&str>,
 ) -> Result<Vec<u8>, TransportError> {
+    check_redirect(&response)?;
     let status = response.status().as_u16();
-    if matches!(status, 301 | 302 | 303 | 307 | 308) {
-        return Err(TransportError::Redirect);
-    }
     let success = response.status().is_success();
     let retry_after = response
         .headers()

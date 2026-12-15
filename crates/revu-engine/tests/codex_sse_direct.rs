@@ -7,8 +7,8 @@ use std::{
 };
 
 use fixture::{
-    CACHE_KEY, CodexFixture, MODEL, accept, frame, http, message, options, reply_sse, runner,
-    seed_runner_credentials,
+    CACHE_KEY, CodexFixture, MODEL, accept, begin_sse, end_sse, frame, http, message, options,
+    reply_sse, runner, seed_runner_credentials, sse_chunk,
 };
 use revu_engine::{
     runner::{
@@ -35,6 +35,7 @@ async fn codex_sse_direct_native_history_and_affinity() {
     let cancel = CancellationToken::new();
     let serve = async {
         let (mut first, captured) = accept(&world).await;
+        assert_eq!(captured.method, "POST");
         let first_body: Value = serde_json::from_slice(&captured.body).unwrap();
         let session = first_body["prompt_cache_key"].as_str().unwrap();
         assert_eq!(session, CACHE_KEY);
@@ -88,14 +89,11 @@ async fn codex_sse_direct_native_history_and_affinity() {
         body += &frame(
             json!({"type":"response.completed","response":{"output":[reasoning,call],"usage":measured_usage()}}),
         );
-        http::reply(
-            &mut first,
-            "200 OK",
-            "content-type: text/event-stream\r\n",
-            body.as_bytes(),
-        )
-        .await
-        .unwrap();
+        begin_sse(&mut first).await.unwrap();
+        let (head, tail) = body.as_bytes().split_at(7);
+        sse_chunk(&mut first, head).await.unwrap();
+        sse_chunk(&mut first, tail).await.unwrap();
+        end_sse(&mut first).await.unwrap();
         let (mut second, captured) = accept(&world).await;
         let second_body: Value = serde_json::from_slice(&captured.body).unwrap();
         assert_eq!(captured.headers["session_id"], session);

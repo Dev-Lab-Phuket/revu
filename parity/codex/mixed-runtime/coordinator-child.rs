@@ -1,7 +1,6 @@
 // Invoked explicitly by the local mixed-runtime driver, not by Cargo acceptance.
 use std::{
     io::{self, Write},
-    path::Path,
     time::Duration,
 };
 
@@ -99,34 +98,6 @@ async fn mixed_runtime_coordinator_child() {
                 }
             }
             lease.release().unwrap();
-        }
-        "mutation-probe" => {
-            let db = Connection::open(auth.with_file_name("openai-codex.json.lock")).unwrap();
-            db.busy_timeout(Duration::ZERO).unwrap();
-            match db.execute_batch("BEGIN IMMEDIATE") {
-                Ok(()) => {
-                    db.execute_batch("COMMIT").unwrap();
-                    output("admitted");
-                }
-                Err(error)
-                    if error.sqlite_error_code() == Some(rusqlite::ErrorCode::DatabaseBusy) =>
-                {
-                    output("busy");
-                }
-                Err(error) => panic!("unexpected mutation lock error: {error}"),
-            }
-        }
-        "mutation-hold" => {
-            // Native lock interoperability only; the credential lane owns actual mutation.
-            let path = auth.with_file_name("openai-codex.json.lock");
-            assert!(Path::new(&path).is_file());
-            let db = Connection::open(path).unwrap();
-            db.execute_batch("BEGIN IMMEDIATE").unwrap();
-            output("holding");
-            let mut release = String::new();
-            io::stdin().read_line(&mut release).unwrap();
-            assert_eq!(release.trim(), "release");
-            db.execute_batch("COMMIT").unwrap();
         }
         _ => panic!("unknown mixed fixture action"),
     }

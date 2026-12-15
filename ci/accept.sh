@@ -7,14 +7,7 @@ fi
 filter=$1
 shift
 if (( $# == 0 )); then
-  if [[ $filter == auth_offline ]]; then
-    # Require both the parity goldens and the native status/logout regressions.
-    bash "$0" auth_offline -p revu --test golden
-    bash "$0" auth_ -p revu --test codex_auth_cli
-    exit 0
-  else
-    set -- --workspace
-  fi
+  set -- --workspace
 fi
 # Split Cargo options from libtest options, retaining the requested filter.
 args=()

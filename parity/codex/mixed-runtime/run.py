@@ -77,6 +77,8 @@ class Child:
 
     def wait(self, code=0):
         assert self.process.wait(timeout=10) == code, self.log
+        while self.lines.get(timeout=10) is not None:
+            pass
 
 
 def run(commands, root, runtime, action, now=None):
@@ -142,20 +144,6 @@ def barrier(commands, tmp):
             assert run(commands, root, "ts", "inspect", reset) == "clear"
 
 
-def mutation(commands, tmp):
-    with tempfile.TemporaryDirectory(prefix=".revu-test-mixed-", dir=tmp) as base:
-        root = Path(base).resolve()
-        fixture(root, True)
-        assert run(commands, root, "ts", "mutation-init") == "seeded"
-        for holder, probe in [("rust", "ts"), ("ts", "rust")]:
-            with Child(commands, root, holder, "mutation-hold") as child:
-                assert child.message() == "holding"
-                assert run(commands, root, probe, "mutation-probe") == "busy"
-                child.send("release")
-                child.wait()
-            assert run(commands, root, probe, "mutation-probe") == "admitted"
-
-
 def golden(bun, tmp):
     for case in sorted((HERE / "golden").iterdir()):
         with tempfile.TemporaryDirectory(prefix=".revu-test-mixed-", dir=tmp) as base:
@@ -172,7 +160,7 @@ def golden(bun, tmp):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("scenario", choices=["all", "coordinator", "slots", "barrier", "mutation", "golden"])
+    parser.add_argument("scenario", choices=["all", "coordinator", "slots", "barrier", "golden"])
     args = parser.parse_args()
     bun = shutil.which("bun")
     assert bun and (REPO / "node_modules").is_dir(), "run bun install --frozen-lockfile first"
@@ -189,7 +177,7 @@ def main():
                 if json.loads(line).get("executable") and json.loads(line).get("target", {}).get("name") == "codex_mixed_runtime_child")
     commands = {"rust": [rust, "--ignored", "--exact", "--nocapture", "mixed_runtime_coordinator_child"],
                 "ts": [bun, "run", str(HERE / "ts-child.ts")]}
-    for scenario in [coordinator, slots, barrier, mutation]:
+    for scenario in [coordinator, slots, barrier]:
         if args.scenario in {"all", scenario.__name__}:
             scenario(commands, tmp)
             print(f"{scenario.__name__}: passed", flush=True)

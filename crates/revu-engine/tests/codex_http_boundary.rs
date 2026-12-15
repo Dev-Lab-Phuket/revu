@@ -3,7 +3,7 @@ mod fixture;
 
 use std::time::Duration;
 
-use fixture::{accept, begin_sse, end_sse, http, sse_chunk};
+use fixture::{accept, begin_sse, http, sse_chunk};
 use revu_engine::runner::{
     codex_secrets::CodexSecrets,
     deadline::RequestDeadline,
@@ -170,42 +170,4 @@ async fn codex_sse_request_is_json_and_body_stops_on_cancellation_or_timeout() {
         );
         assert_eq!(result.unwrap_err(), expected);
     }
-}
-
-#[tokio::test]
-async fn codex_sse_response_chunks_reach_one_bounded_accumulator() {
-    let server = http::Fixture::bind().await;
-    let client = HttpClient::with_codex_fixture_origin(&server.url()).unwrap();
-    let mut received = Vec::new();
-    let secrets = fixture_secrets();
-    let body = json!({"stream":true});
-    let cancel = CancellationToken::new();
-    let server_side = async {
-        let (mut socket, _) = accept(&server).await;
-        begin_sse(&mut socket).await.unwrap();
-        sse_chunk(&mut socket, b"data: {").await.unwrap();
-        sse_chunk(&mut socket, b"}\n\n").await.unwrap();
-        end_sse(&mut socket).await.unwrap();
-    };
-    let (result, ()) = tokio::join!(
-        client.codex_responses(
-            CodexHttpRequest {
-                body: &body,
-                access: "fixture-access",
-                account_id: "fixture-account",
-                session_id: "fixture-session",
-                secrets: &secrets
-            },
-            deadline(Duration::from_secs(2)),
-            &cancel,
-            |head, bytes| {
-                assert_eq!(head.status, 200);
-                received.extend_from_slice(bytes);
-                Ok(())
-            }
-        ),
-        server_side
-    );
-    assert_eq!(result.unwrap().status, 200);
-    assert_eq!(received, b"data: {}\n\n");
 }

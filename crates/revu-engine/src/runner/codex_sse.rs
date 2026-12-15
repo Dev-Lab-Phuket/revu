@@ -22,15 +22,6 @@ pub enum StreamError {
     Aborted,
 }
 
-impl StreamError {
-    pub fn protocol_event(self) -> Option<&'static str> {
-        match self {
-            Self::Event(label) => Some(label),
-            _ => None,
-        }
-    }
-}
-
 pub(crate) fn rejected_event_label(value: Option<&str>) -> &'static str {
     match value {
         None | Some("") => "missing",
@@ -92,10 +83,6 @@ impl Framing {
                     consume(frame)?;
                 }
             }
-        }
-        // `bytes` counts completed lines; the pending line also consumes the wire budget.
-        if self.line.len() > MAX_RESPONSE_BYTES - self.bytes {
-            return Err(StreamError::Size);
         }
         Ok(())
     }

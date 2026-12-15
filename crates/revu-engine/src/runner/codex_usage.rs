@@ -2,9 +2,7 @@
 
 use serde_json::{Map, Value};
 
-use super::contracts::RunUsage;
-
-pub(crate) const MAX_SAFE_INTEGER: u64 = (1 << 53) - 1;
+use super::{contracts::RunUsage, usage::count as safe_count};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
 #[error("Codex request protocol (usage-validation)")]
@@ -61,11 +59,7 @@ impl NativeUsage {
 }
 
 pub(crate) fn count(value: &Value) -> Option<u64> {
-    if let Some(n) = value.as_u64() {
-        return (n <= MAX_SAFE_INTEGER).then_some(n);
-    }
-    let n = value.as_f64()?;
-    (n >= 0.0 && n <= MAX_SAFE_INTEGER as f64 && n.fract() == 0.0).then_some(n as u64)
+    safe_count(value.as_f64())
 }
 
 fn number(value: Option<&Value>) -> Result<Option<u64>, InvalidUsage> {

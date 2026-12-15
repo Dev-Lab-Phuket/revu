@@ -15,7 +15,8 @@ use chrono::{DateTime, SecondsFormat, Utc};
 use tokio::time::{Instant, sleep_until};
 use tokio_util::sync::CancellationToken;
 
-use storage::{Lock, acquire, private_file, set_cooldown, state, suffix};
+use super::codex_lock::{Lock, private_file, suffix};
+use storage::{acquire, set_cooldown, state};
 
 const SLOT_COUNT: u8 = 32;
 const POLL: Duration = Duration::from_millis(25);
@@ -127,20 +128,20 @@ impl SubscriptionCoordinator {
     }
 
     fn slot_file(&self, slot: u8) -> PathBuf {
-        suffix(&self.auth_file, &format!(".subscription-slot-{slot}.lock"))
+        suffix(&self.auth_file, format!(".subscription-slot-{slot}.lock"))
     }
 
     fn marker_path(&self, slot: u8) -> PathBuf {
         suffix(
             &self.auth_file,
-            &format!(".subscription-slot-{slot}-exhaustion.lock"),
+            format!(".subscription-slot-{slot}-exhaustion.lock"),
         )
     }
 
     fn barrier_path(&self, slot: u8) -> PathBuf {
         suffix(
             &self.auth_file,
-            &format!(".subscription-slot-{slot}-barrier.lock"),
+            format!(".subscription-slot-{slot}-barrier.lock"),
         )
     }
 
@@ -254,12 +255,10 @@ impl SubscriptionCoordinator {
                     Error::Deferred(c) => Error::Deferred(uncertain(c.resets_at)),
                     other => other,
                 })?;
-            gate.db()
-                .execute(
-                    "UPDATE subscription_state SET capacity=? WHERE id=1",
-                    [self.capacity],
-                )
-                .map_err(storage::sql)?;
+            gate.db.execute(
+                "UPDATE subscription_state SET capacity=? WHERE id=1",
+                [self.capacity],
+            )?;
             for slot in slots {
                 slot.lock.commit()?;
             }
@@ -329,7 +328,7 @@ pub struct SubscriptionLease<'a> {
 
 impl SubscriptionLease<'_> {
     pub fn release(self) -> Result<(), Error> {
-        self.slot.lock.commit()
+        Ok(self.slot.lock.commit()?)
     }
 
     /// Publish a crash-safe refusal first, then commit gate state before retiring markers.
@@ -350,8 +349,8 @@ impl SubscriptionLease<'_> {
         let slot_reset = previous.map_or(reset, |value| value.resets_at.max(reset));
         let barrier_reset =
             barrier::read(&path, c.uid)?.map_or(slot_reset, |value| value.max(slot_reset));
+        set_cooldown(&self.slot.lock, Some(uncertain(slot_reset)))?;
         barrier::write(&path, c.uid, Some(barrier_reset))?;
-        let slot_written = set_cooldown(&self.slot.lock, Some(uncertain(slot_reset))).is_ok();
         let deadline = Instant::now().checked_add(timeout).ok_or(Error::Busy)?;
         let remaining = || deadline.saturating_duration_since(Instant::now());
         let coordinator = c.clone();
@@ -365,7 +364,7 @@ impl SubscriptionLease<'_> {
                     previous.map_or(reset, |p| p.resets_at.max(reset)),
                 )),
             )?;
-            marker.commit()
+            Ok(marker.commit()?)
         })
         .await
         .is_ok();
@@ -400,13 +399,13 @@ impl SubscriptionLease<'_> {
             {
                 set_cooldown(&lock, None)?;
             }
-            lock.commit()
+            Ok(lock.commit()?)
         })
         .await?;
         if barrier_reset <= published.resets_at {
             barrier::write(&path, c.uid, None)?;
         }
-        if slot_written && slot_reset <= published.resets_at {
+        if slot_reset <= published.resets_at {
             set_cooldown(&self.slot.lock, None)?;
         }
         if mark {
@@ -419,7 +418,7 @@ impl SubscriptionLease<'_> {
                 {
                     set_cooldown(&marker, None)?;
                 }
-                marker.commit()
+                Ok(marker.commit()?)
             })
             .await?;
         }

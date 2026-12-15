@@ -6,7 +6,14 @@
 - Codex shares the bounded transport backoff with API routes. It respects the retry opt-out and bounded Retry-After, publishes exhaustion before releasing the request lease, and never switches an active run. Fresh admission may freeze an explicit one-hop fallback; the notice is visible before dispatch and both success and failure record the source alias and actual endpoint billing.
 - An explicit cache key controls the request body and both session headers. The first completed native turn records its own cache reads separately from cumulative and partial usage. Credential forms are prepared once per task and reused for response and header inspection.
 - `revu auth` and the Codex portion of `revu doctor` use shared trusted-config loading. The doctor probe requires an explicit endpoint, `--deep`, owner opt-in, and a non-CI process; it drains cancellation and never retries inference or falls back. Subscription polling runs its blocking scans off the async executor. Synchronous route freeze performs a single non-waiting probe and fails closed on contention.
-- Removed duplicate finalizer startup and auth-provider validation. Replaced the policy-only retry assertions with offline runner tests for retry, exhaustion, and fallback. Superseded auth and doctor stub expectations now check real refusal behavior without side effects.
+- Removed duplicate finalizer startup and auth-provider validation. Offline runner tests cover retry, exhaustion, and fallback; auth and doctor tests check refusals without side effects.
+
+## Cutting pass
+
+- Credential mutation, coordinator bootstrap, and subscription slots share one SQLite lock implementation, inode reservation, sidecar validation, and private file helpers. Mutation no longer inspects the contents of its lock-only table beyond the reference's SQLite open and acquisition checks; subscription state still validates its schema and singleton. The on-disk names and formats are unchanged.
+- Removed the extra recovery branch for a failed transactional slot update, the unused SSE diagnostic accessor, redundant byte-cap and panic guards, the doctor cooldown wrapper, duplicate probe setup and preflight, and the Codex-specific acceptance-script dispatch. The separately invoked auth CLI tests remain in the workspace suite.
+- The integrated SSE history test now splits a frame across HTTP chunks and checks the method, replacing the redundant chunk-forwarding test. Mutation exclusion stays in the auth parity driver, which uses the actual Rust mutation implementation; the duplicate coordinator scenario and its raw SQLite child actions were removed.
+- GitNexus indexes the primary checkout, not these Rust worktree changes. Its TypeScript coordinator graph reports critical impact (seven direct callers and seven processes); Rust callers were checked in the worktree. SQLite interoperability and readback were tested in both runtime directions.
 
 ## Known limits (shared with TypeScript)
 
@@ -24,38 +31,36 @@
 
 | Command | Exit | Evidence |
 | --- | ---: | --- |
-| `cargo check --workspace --all-targets --locked` | 0 | All targets compile. |
 | `cargo fmt --all -- --check` | 0 | No format drift. |
 | `cargo clippy --workspace --all-targets --locked -- -D warnings` | 0 | No Clippy errors. Cargo reports existing unused manifest dependencies for the TUI scaffold. |
-| `cargo test --workspace --locked` | 0 | 179 passed, 0 failed, 6 existing ignores. |
+| `cargo test --workspace --locked` | 0 | 178 passed, 0 failed, 6 existing ignores. |
 | `git diff --quiet 9edfdfb HEAD -- src test package.json bun.lock bunfig.toml tsconfig.json biome.json .github/workflows/lint.yml scripts agents prompts themes skills` | 0 | Protected reference unchanged at HEAD; the same comparison against the working tree also passed. |
 | `ci/accept.sh codex_auth` | 0 | 14 passed. |
-| `ci/accept.sh codex_sse` | 0 | 12 passed. |
+| `ci/accept.sh codex_sse` | 0 | 11 passed; chunk forwarding is covered by the integrated history test. |
 | `ci/accept.sh codex_admission` | 0 | 9 passed. |
 | `ci/accept.sh auth_offline -p revu --test golden` | 0 | Offline golden passed. |
+| `ci/accept.sh auth_ -p revu --test codex_auth_cli` | 0 | 3 passed. |
 | `ci/accept.sh direct_identity` | 0 | 6 passed, including the API signature vectors. |
 | `ci/accept.sh direct_transports` | 0 | 18 passed. |
 | `ci/accept.sh direct_sandbox` | 0 | 24 passed. |
 | `ci/accept.sh direct_lifecycle` | 0 | 26 passed. |
 | `git diff --check` | 0 | No whitespace errors. |
-| `PYTHONDONTWRITEBYTECODE=1 python3 parity/codex/mixed-runtime/run.py all` | 0 | Golden, coordinator readback, slots, crash barrier, and mutation exclusion passed. |
+| `PYTHONDONTWRITEBYTECODE=1 python3 parity/codex/mixed-runtime/run.py all` | 0 | Golden, coordinator readback, cross-process slots, and crash barrier passed. |
 | `PYTHONDONTWRITEBYTECODE=1 python3 parity/codex/auth/run.py` | 0 | Auth records, shared mutation lock, and fake-server two-process refresh passed. |
-
-The Rust symbols are absent from the primary GitNexus index; worktree callers were confirmed directly rather than interpreting unknown impact as zero. No commit or remote operation was performed.
 
 ## Stack and size
 
 The port uses reqwest/rustls, Tokio, and bundled SQLite. The binary enables Tokio's signal handling for guarded doctor cancellation; the engine's controlled-clock support remains test-only.
 
-Added Rust source lines relative to `9088c21`, excluding generated fixtures, manifests and scripts. The standalone mixed-runtime child is included as engine test code.
+Added lines relative to `9088c21`, excluding manifests and parity orchestration scripts. Test additions include the handwritten golden case descriptor and Rust and TypeScript mixed-runtime fixture children; generated golden output is separate.
 
-| Crate | Application | Tests |
-| --- | ---: | ---: |
-| `revu-core` | 0 | 0 |
-| `revu-engine` | 5,102 | 2,293 |
-| `revu` | 647 | 229 |
-| `revu-tui` | 0 | 0 |
-| **Total** | **5,749** | **2,522** |
-| Budget | 5,500 | 4,800 |
+| Crate | Application | Tests | Generated |
+| --- | ---: | ---: | ---: |
+| `revu-core` | 0 | 0 | 0 |
+| `revu-engine` | 4,829 | 2,315 | 0 |
+| `revu` | 636 | 230 | 2 |
+| `revu-tui` | 0 | 0 | 0 |
+| **Total** | **5,465** | **2,545** | **2** |
+| Budget | 5,500 | 4,800 | — |
 
-The 249 application lines above estimate are in the integrated native implementation, whose transport framing, private-store checks, and crash-safe SQLite coordination replace the SDK-dependent design. Test additions remain below budget.
+The cutting pass removed 284 application and 69 test additions. Both totals are below budget.

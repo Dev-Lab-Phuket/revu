@@ -118,7 +118,7 @@ impl DirectRunner {
 
     fn codex_notice(&self, notice: CodexNotice<'_>) {
         if let Some(report) = &self.codex_notice {
-            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| report(notice)));
+            report(notice);
         } else if let CodexNotice::Fallback {
             model, from, to, ..
         } = notice

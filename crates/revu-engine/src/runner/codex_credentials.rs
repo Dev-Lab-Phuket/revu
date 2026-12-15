@@ -1,7 +1,6 @@
 //! Owner-local credential storage shared with the TypeScript runner.
 use std::{
-    ffi::{OsStr, OsString},
-    fs::{self, File, Metadata, OpenOptions},
+    fs::{self, Metadata, OpenOptions},
     io::{self, Read, Write},
     os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt},
     path::{Component, Path, PathBuf},
@@ -9,6 +8,10 @@ use std::{
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+
+use crate::state::codex_lock::{
+    inode, open_read, private_file, private_metadata, suffix, sync_directory,
+};
 
 const MAX_BYTES: usize = 16_384;
 pub const DEFAULT_AUTH_FILE: &str = ".config/revu/auth-owner/openai-codex.json";
@@ -216,6 +219,10 @@ impl CodexCredentialStore {
         Ok(())
     }
 
+    pub(crate) fn uid(&self) -> u32 {
+        self.uid
+    }
+
     pub fn path(&self) -> &Path {
         &self.path
     }
@@ -278,11 +285,7 @@ impl CodexCredentialStore {
         if path.parent() != Some(self.directory()) {
             return Err(CredentialError::Storage);
         }
-        let meta = metadata(path)?;
-        if let Some(meta) = &meta {
-            self.validate_metadata(meta, false)?;
-        }
-        Ok(meta)
+        private_file(path, self.uid).map_err(|_| CredentialError::Storage)
     }
 
     fn validate_metadata(
@@ -290,11 +293,7 @@ impl CodexCredentialStore {
         meta: &Metadata,
         allow_unlinked: bool,
     ) -> Result<(), CredentialError> {
-        if meta.is_file()
-            && meta.uid() == self.uid
-            && meta.mode() & 0o7777 == 0o600
-            && (meta.nlink() == 1 || (allow_unlinked && meta.nlink() == 0))
-        {
+        if private_metadata(meta, self.uid, allow_unlinked) {
             Ok(())
         } else {
             Err(CredentialError::Storage)
@@ -461,27 +460,6 @@ fn metadata(path: &Path) -> Result<Option<Metadata>, CredentialError> {
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
         Err(_) => Err(CredentialError::Storage),
     }
-}
-pub(crate) fn inode(meta: &Metadata) -> (u64, u64) {
-    (meta.dev(), meta.ino())
-}
-pub(crate) fn suffix(path: &Path, suffix: impl AsRef<OsStr>) -> PathBuf {
-    let mut out = OsString::from(path);
-    out.push(suffix);
-    out.into()
-}
-pub(crate) fn open_read(path: &Path) -> io::Result<File> {
-    OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-        .open(path)
-}
-pub(crate) fn sync_directory(path: &Path) -> io::Result<()> {
-    OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_DIRECTORY)
-        .open(path)?
-        .sync_all()
 }
 fn random_uuid() -> Result<String, CredentialError> {
     let mut b = [0u8; 16];

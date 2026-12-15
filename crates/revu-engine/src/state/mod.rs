@@ -1,3 +1,4 @@
+pub(crate) mod codex_lock;
 pub mod db;
 pub mod retention;
 pub mod subscription;

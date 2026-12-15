@@ -230,7 +230,7 @@ fn number(value: &Value, key: &str) -> Result<Option<f64>, TransportError> {
         .transpose()
 }
 
-fn count(value: Option<f64>) -> Option<u64> {
+pub(super) fn count(value: Option<f64>) -> Option<u64> {
     value
         .filter(|n| (0.0..=9_007_199_254_740_991.0).contains(n) && n.fract() == 0.0)
         .map(|n| n as u64)
