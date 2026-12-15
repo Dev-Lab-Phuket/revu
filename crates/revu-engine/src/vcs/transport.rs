@@ -1,0 +1,444 @@
+use super::repo_name;
+use revu_core::child_env::{ChildEnv, sanitized_git_env};
+use serde_json::{Value, json};
+use std::{
+    ffi::OsString, future::Future, io, path::Path, pin::Pin, process::Stdio, sync::Arc,
+    time::Duration,
+};
+use tokio::{
+    io::{AsyncRead, AsyncReadExt, AsyncWriteExt},
+    process::Command,
+    sync::watch,
+};
+
+const TIMEOUT: Duration = Duration::from_secs(30);
+
+#[derive(Clone, Debug, thiserror::Error)]
+pub enum GhError {
+    #[error("invalid {0}")]
+    Invalid(&'static str),
+    #[error("gh malformed response: {0}")]
+    Malformed(&'static str),
+    #[error("GitHub write not dispatched: {0}")]
+    NotDispatched(Box<GhError>),
+    #[error("aborted")]
+    Cancelled,
+    #[error("gh timed out after {0}ms")]
+    Timeout(u128),
+    #[error("gh exceeded the output limit")]
+    OutputLimit,
+    #[error("{0}")]
+    Failed(&'static str),
+    #[error("gh failed (exit {code}): {detail}")]
+    Exit { code: i32, detail: String },
+    #[error(
+        "partial GitHub mutation: {effect} may already exist and state remains unadvanced: {source}"
+    )]
+    Partial {
+        effect: &'static str,
+        source: Box<GhError>,
+    },
+    #[error("GitHub App {method} {path} failed: HTTP {status}")]
+    AppHttp {
+        method: &'static str,
+        path: String,
+        status: u16,
+    },
+}
+
+impl GhError {
+    pub fn not_dispatched(&self) -> bool {
+        matches!(self, Self::NotDispatched(_))
+    }
+    pub(super) fn before_dispatch(self, write: bool) -> Self {
+        if write {
+            Self::NotDispatched(Box::new(self))
+        } else {
+            self
+        }
+    }
+}
+
+#[derive(Clone)]
+pub struct Cancellation(watch::Sender<bool>);
+
+impl Default for Cancellation {
+    fn default() -> Self {
+        Self(watch::channel(false).0)
+    }
+}
+
+impl Cancellation {
+    pub fn cancel(&self) {
+        self.0.send_replace(true);
+    }
+    pub fn is_cancelled(&self) -> bool {
+        *self.0.borrow()
+    }
+    async fn wait(&self) {
+        let mut receiver = self.0.subscribe();
+        let _ = receiver.wait_for(|cancelled| *cancelled).await;
+    }
+}
+
+pub type Operation<'a, T> = Pin<Box<dyn Future<Output = Result<T, GhError>> + Send + 'a>>;
+
+pub trait TokenSource: Send + Sync {
+    fn token<'a>(&'a self, repo: &'a str) -> Operation<'a, String>;
+    fn login(&self) -> Operation<'_, String> {
+        Box::pin(async {
+            Err(GhError::Failed(
+                "GitHub App current user identity is not configured",
+            ))
+        })
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+pub struct WriteOptions<'a> {
+    pub cancellation: Option<&'a Cancellation>,
+    pub before_write: Option<&'a (dyn Fn() -> Operation<'a, ()> + Sync)>,
+}
+
+pub struct Gh {
+    bin: OsString,
+    env: ChildEnv,
+    app: Option<Arc<dyn TokenSource>>,
+    pub(super) default_repo: Option<String>,
+    timeout: Duration,
+    output_limit: Option<usize>,
+    user: tokio::sync::OnceCell<String>,
+}
+
+pub(super) struct Request<'a, 'op> {
+    pub args: &'a [&'a str],
+    pub repo: Option<&'a str>,
+    pub cwd: Option<&'a Path>,
+    pub input: Option<Vec<u8>>,
+    pub write: Option<WriteOptions<'op>>,
+    pub cancel: Option<&'op Cancellation>,
+    pub output_limit: Option<usize>,
+}
+
+impl<'a, 'op> Request<'a, 'op> {
+    pub fn new(args: &'a [&'a str], repo: Option<&'a str>) -> Self {
+        Self {
+            args,
+            repo,
+            cwd: None,
+            input: None,
+            write: None,
+            cancel: None,
+            output_limit: None,
+        }
+    }
+}
+
+impl Gh {
+    pub fn new(bin: impl Into<OsString>, env: &ChildEnv) -> Self {
+        Self {
+            bin: bin.into(),
+            env: sanitized_git_env(env),
+            app: None,
+            default_repo: None,
+            timeout: TIMEOUT,
+            output_limit: None,
+            user: Default::default(),
+        }
+    }
+
+    pub fn app(
+        mut self,
+        source: Arc<dyn TokenSource>,
+        default_repo: Option<&str>,
+    ) -> Result<Self, GhError> {
+        self.app = Some(source);
+        self.default_repo = default_repo.map(repo_name).transpose()?;
+        self.user = Default::default();
+        self.env.retain(|key, _| {
+            ![
+                "GH_HOST",
+                "GH_CONFIG_DIR",
+                "GH_REPO",
+                "GH_TOKEN",
+                "GITHUB_TOKEN",
+                "GH_ENTERPRISE_TOKEN",
+                "GITHUB_ENTERPRISE_TOKEN",
+            ]
+            .iter()
+            .any(|name| key == *name)
+        });
+        Ok(self)
+    }
+
+    pub fn with_timeout(mut self, timeout: Duration) -> Self {
+        self.timeout = timeout;
+        self
+    }
+    pub fn with_output_limit(mut self, limit: usize) -> Self {
+        self.output_limit = Some(limit);
+        self
+    }
+
+    pub async fn current_user(&self) -> Result<String, GhError> {
+        self.user
+            .get_or_try_init(|| async {
+                let user = if let Some(app) = &self.app {
+                    app.login().await?
+                } else {
+                    self.exec(Request::new(&["api", "user", "--jq", ".login"], None))
+                        .await?
+                };
+                if user.trim().is_empty() {
+                    return Err(GhError::Failed("gh current user login is empty"));
+                }
+                Ok(user.trim().to_owned())
+            })
+            .await
+            .cloned()
+    }
+
+    pub async fn check(&self) -> Result<&'static str, GhError> {
+        self.exec(Request::new(&["--version"], None)).await?;
+        if self.app.is_some() {
+            return Ok("gh transport ok");
+        }
+        self.exec(Request::new(&["auth", "status"], None)).await?;
+        Ok("gh ok")
+    }
+
+    pub(super) async fn graphql<'op>(
+        &self,
+        repo: &str,
+        query: &str,
+        variables: Value,
+        write: Option<WriteOptions<'op>>,
+        cancel: Option<&'op Cancellation>,
+    ) -> Result<Value, GhError> {
+        let mut request = Request::new(&["api", "graphql", "--input", "-"], Some(repo));
+        request.input = Some(
+            json!({"query":query,"variables":variables})
+                .to_string()
+                .into_bytes(),
+        );
+        request.write = write;
+        request.cancel = cancel;
+        let raw = self.exec(request).await?;
+        let value = super::json(&raw, "GraphQL")?;
+        if !value.is_object()
+            || value
+                .get("errors")
+                .is_some_and(|errors| errors.as_array().is_none_or(|errors| !errors.is_empty()))
+        {
+            return Err(GhError::Failed("gh GraphQL returned errors"));
+        }
+        Ok(value)
+    }
+
+    pub(super) async fn mutation(
+        &self,
+        repo: &str,
+        endpoint: &str,
+        method: &str,
+        value: Option<Value>,
+        options: WriteOptions<'_>,
+    ) -> Result<String, GhError> {
+        let mut args = vec!["api", endpoint, "--method", method];
+        if value.is_some() {
+            args.extend(["--input", "-"]);
+        }
+        let mut request = Request::new(&args, Some(repo));
+        request.input = value.map(|value| value.to_string().into_bytes());
+        request.write = Some(options);
+        self.exec(request).await
+    }
+
+    pub(super) async fn exec(&self, request: Request<'_, '_>) -> Result<String, GhError> {
+        let write = request.write.is_some();
+        let options = request.write.unwrap_or_default();
+        let cancel = options.cancellation.or(request.cancel);
+        let pre = |error: GhError| error.before_dispatch(write);
+        let token = cancellable(cancel, async {
+            match (&self.app, request.repo) {
+                (Some(app), Some(repo)) => {
+                    let repo = repo_name(repo)?;
+                    let token = app
+                        .token(&repo)
+                        .await
+                        .map_err(|_| GhError::Failed("GitHub App token acquisition failed"))?;
+                    if token.trim().is_empty() || revu_core::control::has_ascii_control(&token) {
+                        return Err(GhError::Failed(
+                            "GitHub App auth token supplier returned an invalid token",
+                        ));
+                    }
+                    Ok(Some(token))
+                }
+                (Some(_), None) if request.args != ["--version"] => Err(GhError::Failed(
+                    "GitHub App auth requires a repo for gh transport",
+                )),
+                _ => Ok(None),
+            }
+        })
+        .await
+        .map_err(pre)?;
+        let mut cmd = Command::new(&self.bin);
+        cmd.env_clear()
+            .envs(&self.env)
+            .process_group(0)
+            .kill_on_drop(true);
+        if let Some(token) = &token {
+            cmd.env("GH_TOKEN", token).env("GITHUB_TOKEN", token);
+            // Keep GitHub credentials on github.com even when the checkout or
+            // gh's default config has an Enterprise host.
+            if request.args.first() == Some(&"api") {
+                cmd.args(request.args).args(["--hostname", "github.com"]);
+            } else {
+                if request.args == ["pr", "view", "--json", "number", "--jq", ".number"]
+                    && let Some(repo) = request.repo
+                {
+                    cmd.env("GH_REPO", format!("github.com/{repo}"));
+                }
+                let mut next_is_repo = false;
+                for arg in request.args {
+                    if next_is_repo {
+                        cmd.arg(format!("github.com/{arg}"));
+                    } else {
+                        cmd.arg(arg);
+                    }
+                    next_is_repo = matches!(*arg, "--repo" | "-R");
+                }
+            }
+        } else {
+            cmd.args(request.args);
+        }
+        if let Some(cwd) = request.cwd {
+            cmd.current_dir(cwd);
+        }
+        cmd.stdin(if request.input.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        });
+        cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+        if let Some(before_write) = options.before_write {
+            cancellable(cancel, async {
+                before_write()
+                    .await
+                    .map_err(|_| GhError::Failed("beforeWrite rejected"))
+            })
+            .await
+            .map_err(pre)?;
+        }
+        // Final lifecycle fence: no await or user code between this check and spawn.
+        if cancel.is_some_and(Cancellation::is_cancelled) {
+            return Err(pre(GhError::Cancelled));
+        }
+        let mut child = cmd
+            .spawn()
+            .map_err(|_| pre(GhError::Failed("could not launch gh")))?;
+        let mut group = Group(child.id());
+        let stdout = child.stdout.take().expect("piped stdout");
+        let stderr = child.stderr.take().expect("piped stderr");
+        let stdin = child.stdin.take();
+        let cap = request.output_limit.or(self.output_limit);
+        let result = cancellable(cancel, async {
+            tokio::time::timeout(self.timeout, async {
+                let write_input = async {
+                    if let (Some(mut pipe), Some(input)) = (stdin, request.input) {
+                        pipe.write_all(&input)
+                            .await
+                            .map_err(|_| GhError::Failed("gh stdin failed"))?;
+                    }
+                    Ok(())
+                };
+                let (stdout, stderr, status, ()) = tokio::try_join!(
+                    collect(stdout, cap),
+                    collect(stderr, cap),
+                    async {
+                        child
+                            .wait()
+                            .await
+                            .map_err(|_| GhError::Failed("could not wait for gh"))
+                    },
+                    write_input,
+                )?;
+                if !status.success() {
+                    let raw =
+                        String::from_utf8_lossy(if stderr.is_empty() { &stdout } else { &stderr });
+                    let redacted = if let Some(token) = &token {
+                        raw.replace(token, "[redacted]")
+                    } else {
+                        raw.into_owned()
+                    };
+                    return Err(GhError::Exit {
+                        code: status.code().unwrap_or(-1),
+                        detail: redacted.chars().take(8_000).collect(),
+                    });
+                }
+                String::from_utf8(stdout).map_err(|_| GhError::Malformed("non-UTF-8 output"))
+            })
+            .await
+            .map_err(|_| GhError::Timeout(self.timeout.as_millis()))?
+        })
+        .await;
+        group.stop();
+        let _ = child.start_kill();
+        let _ = child.wait().await;
+        result
+    }
+}
+
+pub(super) async fn cancellable<T>(
+    cancel: Option<&Cancellation>,
+    work: impl Future<Output = Result<T, GhError>>,
+) -> Result<T, GhError> {
+    match cancel {
+        None => work.await,
+        Some(cancel) => {
+            tokio::select! { biased; _ = cancel.wait() => Err(GhError::Cancelled), result = work => result }
+        }
+    }
+}
+
+async fn collect(
+    mut pipe: impl AsyncRead + Unpin,
+    limit: Option<usize>,
+) -> Result<Vec<u8>, GhError> {
+    let mut data = Vec::new();
+    let mut buf = [0; 8192];
+    loop {
+        let count = pipe
+            .read(&mut buf)
+            .await
+            .map_err(|_| GhError::Failed("could not read gh output"))?;
+        if count == 0 {
+            return Ok(data);
+        }
+        if limit.is_some_and(|limit| count > limit.saturating_sub(data.len())) {
+            return Err(GhError::OutputLimit);
+        }
+        data.extend_from_slice(&buf[..count]);
+        // A continuously writable child must not starve cancellation or deadlines.
+        tokio::task::yield_now().await;
+    }
+}
+
+struct Group(Option<u32>);
+impl Group {
+    fn stop(&mut self) {
+        if let Some(pid) = self.0.take() {
+            let _: io::Result<_> = std::process::Command::new("/bin/kill")
+                .args(["-KILL", "--", &format!("-{pid}")])
+                .env_clear()
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+        }
+    }
+}
+impl Drop for Group {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}

@@ -1,0 +1,27 @@
+- id: L-0001
+  kind: rule
+  scope: rule
+  pattern: 'src/**'
+  rule_id: example.rule
+  aliases: [old.rule, older.rule]
+  statement: Keep café boundaries 🦀
+  source:
+    pr: 12
+    thread: thread-1
+    author: fixture
+  hits: 2
+  last_hit: null
+  created: '2026-01-02T03:04:05.000Z'
+- id: L-0002
+  kind: preference
+  scope: repo
+  pattern: '**'
+  statement: Keep public fixtures small.
+  source:
+    pr: 0
+    thread: thread-2
+    author: fixture
+    origin: cli
+  hits: 0
+  last_hit: null
+  created: '2026-01-02T03:04:05.000Z'

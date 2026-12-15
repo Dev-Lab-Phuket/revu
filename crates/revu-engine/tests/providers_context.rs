@@ -1,0 +1,868 @@
+mod providers_support;
+
+use providers_support::Sandbox;
+use revu_core::{
+    config::parse_config,
+    types::{DiffHunk, HasTest, ReviewInput, ReviewMode, RiskPriority, Status},
+};
+use revu_engine::{
+    context::{
+        ContextProvider, GitContextProvider, GitNexusToolBridge, LEAN_CTX_HINTS,
+        bound_provider_text,
+        gitnexus::GitNexusContextProvider,
+        linked::{LinkedOptions, LinkedStatus},
+        mcp::McpSession,
+        qmd::{QMD_TIMEOUT, QmdOptions, qmd_evidence},
+        snapshot::{
+            SnapshotAnalyzer, SnapshotOptions, SnapshotPreparation, prepare_snapshot,
+            resolve_snapshot_analyzer,
+        },
+    },
+    input::{
+        chunk::CallerStatus,
+        git::{
+            Git,
+            callers::{EvidenceLimits, EvidenceRequest},
+        },
+    },
+    providers::build_context_provider,
+    stages::{linked::run_linked_stage, risk::run_risk_stage},
+};
+use serde_json::{Value, json};
+use std::{
+    fs, io,
+    os::unix::fs::symlink,
+    path::{Path, PathBuf},
+    process::{Command, Stdio},
+    sync::{Arc, atomic::AtomicBool},
+    time::{Duration, Instant},
+};
+
+fn env(sandbox: &Sandbox) -> revu_core::child_env::ChildEnv {
+    let mut env = sandbox.env();
+    env.insert(
+        "PATH".into(),
+        std::env::join_paths([
+            sandbox.path("bin"),
+            PathBuf::from("/usr/bin"),
+            PathBuf::from("/bin"),
+        ])
+        .unwrap(),
+    );
+    env
+}
+
+fn git(sandbox: &Sandbox, cwd: &Path, args: &[&str]) -> String {
+    let output = sandbox
+        .command("/usr/bin/git")
+        .current_dir(cwd)
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "git {args:?}: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8(output.stdout).unwrap().trim().into()
+}
+
+fn init(s: &Sandbox, root: &Path) {
+    fs::create_dir_all(root).unwrap();
+    git(s, root, &["init", "-b", "main", "-q"]);
+    git(s, root, &["config", "user.name", "Fixture"]);
+    git(
+        s,
+        root,
+        &["config", "user.email", "fixture@example.invalid"],
+    );
+}
+
+fn commit(s: &Sandbox, root: &Path, title: &str) -> String {
+    git(s, root, &["add", "--all"]);
+    git(s, root, &["commit", "-qm", title]);
+    git(s, root, &["rev-parse", "HEAD"])
+}
+
+fn input(cwd: &Path, base: &str, head: &str, files: &[&str]) -> ReviewInput {
+    ReviewInput {
+        repo: cwd.display().to_string(),
+        cwd: cwd.display().to_string(),
+        mode: ReviewMode::Pr,
+        pr: Some(1),
+        base_sha: base.into(),
+        head_sha: head.into(),
+        hunks: vec![],
+        changed_files: files.iter().map(|s| (*s).into()).collect(),
+        author_instructions: None,
+        source_snapshot: None,
+    }
+}
+
+fn hunk(file: &str, text: &str, line: u64) -> DiffHunk {
+    DiffHunk {
+        file: file.into(),
+        text: text.into(),
+        new_start: line,
+        new_lines: 1,
+        added_lines: vec![line],
+    }
+}
+
+fn callers<'a>(input: &'a ReviewInput) -> EvidenceRequest<'a> {
+    EvidenceRequest {
+        input,
+        files: &input.changed_files,
+        symbols: &[],
+        symbols_complete: true,
+        limits: EvidenceLimits {
+            max_symbols: 10,
+            max_sites_per_symbol: 5,
+            max_bytes: 8000,
+        },
+        cancelled: None,
+    }
+}
+
+#[test]
+fn providers_context_git() {
+    let sandbox = Sandbox::new();
+    let cwd = sandbox.checkout();
+    init(&sandbox, &cwd);
+    fs::write(
+        cwd.join("api.ts"),
+        "// fixture\nexport function changed() {}\n",
+    )
+    .unwrap();
+    fs::write(cwd.join("caller.ts"), "changed();\n").unwrap();
+    let head = commit(&sandbox, &cwd, "reviewed");
+    let mut input = input(&cwd, &head, &head, &["api.ts"]);
+    input
+        .hunks
+        .push(hunk("api.ts", "+export function changed() {}", 2));
+    let rg = sandbox.fake("rg", "if [ \"$1\" = --version ]; then exit 0; fi\nprintf '%s\\n' './api.ts:export function changed() {}' './caller.ts:changed();'");
+    let provider = GitContextProvider::new(&env(&sandbox)).with_executables("/usr/bin/git", rg);
+    assert_eq!(provider.check(&cwd).detail, "git and rg available");
+    assert_eq!(
+        provider.excerpt(&cwd, "api.ts", 2, 0).unwrap(),
+        "2: export function changed() {}"
+    );
+    assert!(provider.excerpt(&cwd, "missing.ts", 1, 0).is_err());
+    assert_eq!(provider.excerpt(&cwd, "api.ts", 100, 0).unwrap(), "");
+    let outside = sandbox.path("secret");
+    fs::write(&outside, "SECRET").unwrap();
+    symlink(&outside, cwd.join("unreadable.ts")).unwrap();
+    assert!(provider.excerpt(&cwd, "unreadable.ts", 1, 0).is_err());
+    assert!(!provider.check(&sandbox.path("missing")).ok);
+    let limited = bound_provider_text("é".repeat(600_000), 1024 * 1024);
+    assert!(
+        limited.len() <= 1024 * 1024
+            && limited.ends_with("[truncated: provider output exceeded 1048576 bytes]")
+    );
+    let report = run_risk_stage(&input, &provider, None);
+    assert_eq!(report.report.status, Status::Partial);
+    assert_eq!(report.report.entries[0].fan_in, -1);
+    assert_eq!(report.report.entries[0].priority, RiskPriority::Medium);
+    assert_eq!(report.findings[0].rule_id.as_deref(), Some("risk:test-gap"));
+    assert_eq!(report.findings[0].line, 2);
+    let sites = provider.caller_evidence(callers(&input)).unwrap();
+    assert_eq!(sites.status, CallerStatus::Ok);
+    assert_eq!(sites.sites.len(), 1);
+    assert_eq!(sites.sites[0].file, "caller.ts");
+    fs::write(cwd.join("api.test.ts"), "test('api')\n").unwrap();
+    let report = run_risk_stage(&input, &provider, None);
+    assert_eq!(report.report.entries[0].has_test, HasTest::Yes);
+    assert!(report.findings.is_empty());
+    fs::remove_file(cwd.join("api.test.ts")).unwrap();
+    fs::remove_file(cwd.join("api.ts")).unwrap();
+    symlink(&outside, cwd.join("api.ts")).unwrap();
+    assert!(run_risk_stage(&input, &provider, None).findings.is_empty());
+    let failed =
+        GitContextProvider::new(&env(&sandbox)).with_executables(sandbox.path("missing-git"), "rg");
+    let report = run_risk_stage(&input, &failed, None);
+    assert_eq!(report.report.status, Status::Unavailable);
+    assert!(report.findings.is_empty());
+}
+
+#[test]
+fn providers_context_git_search_no_match_failure_and_ambiguity() {
+    let sandbox = Sandbox::new();
+    let cwd = sandbox.checkout();
+    init(&sandbox, &cwd);
+    fs::write(cwd.join("api.ts"), "export function changed() {}\n").unwrap();
+    let head = commit(&sandbox, &cwd, "reviewed");
+    let mut input = input(&cwd, &head, &head, &["api.ts"]);
+    input
+        .hunks
+        .push(hunk("api.ts", "+export function changed() {}", 1));
+    let fake = sandbox.fake("git-fixture", "for arg in \"$@\"; do if [ \"$arg\" = grep ]; then case $(/bin/cat behavior) in none) exit 1;; error) exit 2;; ambiguous) i=0; while [ \"$i\" -lt 51 ]; do printf 'caller.ts:1:changed()\\n'; i=$((i+1)); done; exit 0;; esac; fi; done\nexec /usr/bin/git \"$@\"");
+    let no = sandbox.fake(
+        "rg-none",
+        "if [ \"$1\" = --version ]; then exit 0; fi; exit 1",
+    );
+    let fail = sandbox.fake(
+        "rg-fail",
+        "if [ \"$1\" = --version ]; then exit 0; fi; exit 2",
+    );
+    for behavior in ["none", "error", "ambiguous"] {
+        fs::write(cwd.join("behavior"), behavior).unwrap();
+        let provider = GitContextProvider::new(&env(&sandbox))
+            .with_executables(&fake, if behavior == "none" { &no } else { &fail });
+        let report = provider.risk_report(&input).unwrap();
+        assert_eq!(report.entries[0].fan_in, -1);
+        assert_eq!(
+            report.entries[0].priority,
+            if behavior == "none" {
+                RiskPriority::Low
+            } else {
+                RiskPriority::Medium
+            }
+        );
+        let callers = provider.caller_evidence(callers(&input)).unwrap();
+        assert_eq!(callers.status, CallerStatus::Partial);
+        assert!(callers.sites.is_empty());
+    }
+}
+
+#[test]
+fn providers_context_qmd_oracle() {
+    let sandbox = Sandbox::new();
+    let cwd = sandbox.checkout();
+    let oracle: Value = serde_json::from_str(include_str!(
+        "../../revu/tests/golden/providers_context/oracle.json"
+    ))
+    .unwrap();
+    fs::write(cwd.join("output"), oracle["qmdResult"].to_string()).unwrap();
+    let exe = sandbox.fake("qmd", "printf '%s\\n' \"$@\" > request\n/bin/cat output");
+    let env = sandbox.env();
+    let files = oracle["changedFiles"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|f| f.as_str().unwrap())
+        .collect::<Vec<_>>();
+    let mut input = input(&cwd, "", "", &files);
+    let options = || QmdOptions {
+        executable: exe.as_os_str(),
+        env: &env,
+        timeout: QMD_TIMEOUT,
+        cancelled: None,
+    };
+    let actual = qmd_evidence(&input, options(), |message| panic!("{message}"))
+        .unwrap()
+        .unwrap();
+    let expected = oracle["qmdRequests"][0]
+        .as_array()
+        .unwrap()
+        .iter()
+        .skip(1)
+        .map(|arg| arg.as_str().unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(
+        fs::read_to_string(cwd.join("request"))
+            .unwrap()
+            .lines()
+            .collect::<Vec<_>>(),
+        expected
+    );
+    assert_eq!(serde_json::to_value(actual).unwrap(), oracle["evidence"]);
+    fs::write(cwd.join("output"), "[]").unwrap();
+    assert!(
+        qmd_evidence(&input, options(), |message| panic!("{message}"))
+            .unwrap()
+            .is_none()
+    );
+    fs::write(cwd.join("output"), "not JSON").unwrap();
+    let mut messages = Vec::new();
+    assert!(
+        qmd_evidence(&input, options(), |message| messages
+            .push(message.to_owned()))
+        .unwrap()
+        .is_none()
+    );
+    assert_eq!(
+        messages,
+        ["qmd context unavailable: unavailable or malformed"]
+    );
+    fs::remove_file(cwd.join("request")).unwrap();
+    input.changed_files = vec!["\r\n".into()];
+    assert!(
+        qmd_evidence(&input, options(), |message| panic!("{message}"))
+            .unwrap()
+            .is_none()
+    );
+    assert!(!cwd.join("request").exists());
+}
+
+fn assert_reaped(path: &Path) {
+    let pid = fs::read_to_string(path).unwrap();
+    assert!(
+        !Command::new("/bin/kill")
+            .args(["-0", pid.trim()])
+            .stderr(Stdio::null())
+            .status()
+            .unwrap()
+            .success()
+    );
+}
+
+#[test]
+fn providers_context_qmd_reaps_timeout_cancellation_and_overflow() {
+    for mode in ["timeout", "cancel", "overflow"] {
+        let sandbox = Sandbox::new();
+        let cwd = sandbox.checkout();
+        let script = if mode == "overflow" {
+            "echo $$ > pid; i=0; while [ \"$i\" -lt 17000 ]; do printf 'x'; i=$((i+1)); done; while :; do :; done"
+        } else {
+            "echo $$ > pid; while :; do :; done"
+        };
+        let exe = sandbox.fake("qmd", script);
+        let env = sandbox.env();
+        let pid = cwd.join("pid");
+        let cancel = || mode == "cancel" && fs::metadata(&pid).is_ok_and(|m| m.len() != 0);
+        let timeout = if mode == "timeout" {
+            Duration::from_millis(500)
+        } else {
+            QMD_TIMEOUT
+        };
+        let start = Instant::now();
+        let mut warnings = Vec::new();
+        let result = qmd_evidence(
+            &input(&cwd, "", "", &["api.ts"]),
+            QmdOptions {
+                executable: exe.as_os_str(),
+                env: &env,
+                timeout,
+                cancelled: Some(&cancel),
+            },
+            |message| warnings.push(message.to_owned()),
+        );
+        if mode == "cancel" {
+            assert_eq!(result.unwrap_err().kind(), io::ErrorKind::Interrupted);
+            assert!(warnings.is_empty());
+        } else {
+            assert!(result.unwrap().is_none());
+            assert_eq!(
+                warnings,
+                ["qmd context unavailable: unavailable or malformed"]
+            );
+        }
+        assert!(start.elapsed() < Duration::from_secs(4));
+        assert_reaped(&pid);
+    }
+}
+
+#[test]
+fn providers_context_linked_checkout() {
+    let sandbox = Sandbox::new();
+    let cwd = sandbox.checkout();
+    let linked = sandbox.path("linked");
+    init(&sandbox, &linked);
+    fs::write(
+        linked.join("consumer.ts"),
+        "retrieveWidget(); const table = widget_records;\n",
+    )
+    .unwrap();
+    let head = commit(&sandbox, &linked, "linked");
+    let env = env(&sandbox);
+    let git_runner = Git::new(&env).with_executable("/usr/bin/git");
+    let mut input = input(&cwd, "", "", &["api.ts", "schema.sql"]);
+    input.hunks = vec![
+        hunk("api.ts", "+export function retrieveWidget() {}", 1),
+        hunk(
+            "schema.sql",
+            "+CREATE TABLE widget_records (id integer);",
+            1,
+        ),
+    ];
+    let rg = sandbox.fake(
+        "linked-rg",
+        "printf '%s\\n' './consumer.ts:1:retrieveWidget(); const table = widget_records;'",
+    );
+    let opts = || LinkedOptions {
+        git: &git_runner,
+        rg: rg.as_os_str(),
+        env: &env,
+        cancelled: None,
+    };
+    let repos = [linked.display().to_string()];
+    let evidence = run_linked_stage(&input, &repos, opts()).unwrap();
+    assert_eq!(evidence.status, LinkedStatus::Ok);
+    assert!(!evidence.exact);
+    assert_eq!(evidence.symbols, ["retrieveWidget", "widget_records"]);
+    assert_eq!(evidence.consumers.len(), 2);
+    assert!(
+        evidence
+            .consumers
+            .iter()
+            .all(|row| row.file == "consumer.ts" && row.line == 1)
+    );
+    assert_eq!(evidence.provenance[0].branch, "main");
+    assert_eq!(evidence.provenance[0].commit, head);
+    assert!(!evidence.provenance[0].dirty);
+    git(&sandbox, &linked, &["checkout", "--detach", "-q"]);
+    let evidence = run_linked_stage(&input, &repos, opts()).unwrap();
+    assert_eq!(evidence.provenance[0].branch, "");
+    fs::write(linked.join("dirty"), "dirty").unwrap();
+    let evidence = run_linked_stage(
+        &input,
+        &[
+            repos[0].clone(),
+            sandbox.path("missing").display().to_string(),
+        ],
+        opts(),
+    )
+    .unwrap();
+    assert_eq!(evidence.status, LinkedStatus::Partial);
+    assert!(evidence.provenance[0].dirty);
+    assert_eq!(evidence.consumers.len(), 2);
+    assert!(!evidence.exact);
+    let none = sandbox.fake("linked-none", "exit 1");
+    let no_matches = run_linked_stage(
+        &input,
+        &repos,
+        LinkedOptions {
+            rg: none.as_os_str(),
+            ..opts()
+        },
+    )
+    .unwrap();
+    assert!(no_matches.consumers.is_empty() && !no_matches.exact);
+    assert!(
+        no_matches
+            .diagnostics
+            .iter()
+            .any(|x| x.contains("not proof"))
+    );
+    assert_eq!(
+        run_linked_stage(&input, &[], opts()).unwrap().status,
+        LinkedStatus::Unavailable
+    );
+    input.hunks.clear();
+    assert_eq!(
+        run_linked_stage(&input, &repos, opts()).unwrap().status,
+        LinkedStatus::Skipped
+    );
+}
+
+fn private_snapshot_fixture() -> (Sandbox, ReviewInput, SnapshotAnalyzer, PathBuf) {
+    let s = Sandbox::new();
+    let repo = s.checkout();
+    init(&s, &repo);
+    fs::write(repo.join("api.ts"), "export function baseSymbol() {}\n").unwrap();
+    let base = commit(&s, &repo, "base");
+    let worktree = s.path("pr-checkout");
+    git(
+        &s,
+        &repo,
+        &[
+            "worktree",
+            "add",
+            "--detach",
+            "-q",
+            worktree.to_str().unwrap(),
+            &base,
+        ],
+    );
+    fs::write(worktree.join("api.ts"), "export function prSymbol() {}\n").unwrap();
+    fs::write(worktree.join("caller.ts"), "prSymbol()\n").unwrap();
+    symlink(repo.join("api.ts"), worktree.join("linked.ts")).unwrap();
+    let head = commit(&s, &worktree, "pr head");
+    let mut input = input(&worktree, &base, &head, &["api.ts"]);
+    input.repo = repo.display().to_string();
+    input
+        .hunks
+        .push(hunk("api.ts", "+export function prSymbol() {}", 1));
+    let python = std::env::split_paths(&std::env::var_os("PATH").unwrap())
+        .map(|p| p.join("python3"))
+        .find(|path| path.is_file())
+        .expect("python3 fixture runtime");
+    let program = s.path("gitnexus-fake.py");
+    fs::write(
+        &program,
+        include_str!("fixtures/providers_context/gitnexus-fake.py"),
+    )
+    .unwrap();
+    let analyzer = SnapshotAnalyzer {
+        node: python,
+        cli: program,
+        compatibility: "fixture".into(),
+    };
+    let registry = s.path("home/fallback.json");
+    fs::write(&registry, "unchanged").unwrap();
+    (s, input, analyzer, registry)
+}
+
+#[test]
+fn providers_context_snapshot_resolves_only_trusted_analyzers() {
+    let s = Sandbox::new();
+    let repo = s.checkout();
+    let review = s.path("pr-checkout");
+    let trusted_bin = s.path("bin");
+    let repo_bin = repo.join("bin");
+    let review_bin = review.join("bin");
+    let install_package = |root: &Path| {
+        fs::create_dir_all(root.join("dist/cli")).unwrap();
+        fs::create_dir_all(root.join("dist/core/lbug")).unwrap();
+        fs::write(
+            root.join("package.json"),
+            r#"{"name":"gitnexus","version":"1.6.12"}"#,
+        )
+        .unwrap();
+        fs::write(root.join("dist/core/lbug/schema.js"), "// fixture schema").unwrap();
+        let cli = root.join("dist/cli/index.js");
+        fs::write(&cli, "// fixture entrypoint").unwrap();
+        cli
+    };
+    let trusted_cli = install_package(&s.path("host-gitnexus"));
+    install_package(&review.join("gitnexus"));
+    let other_cli = install_package(&s.path("other-gitnexus"));
+    let trusted_node = s.fake("node", "exit 99");
+    let trusted_shim = s.fake(
+        "gitnexus",
+        "# aube-bin-shim v1 target=../host-gitnexus/dist/cli/index.js
+exit 99",
+    );
+    // An external canonical target does not make a checkout-controlled PATH entry trusted.
+    for bin in [&repo_bin, &review_bin] {
+        fs::create_dir_all(bin).unwrap();
+        fs::write(bin.join("node"), "checkout runtime").unwrap();
+        symlink(&other_cli, bin.join("gitnexus")).unwrap();
+    }
+
+    let mut input = input(&review, "", "", &[]);
+    input.repo = repo.display().to_string();
+    let mut env = s.env();
+    env.insert(
+        "PATH".into(),
+        std::env::join_paths([&repo_bin, &review_bin, &trusted_bin]).unwrap(),
+    );
+    let resolved = resolve_snapshot_analyzer(&input, &env).unwrap();
+    assert_eq!(resolved.node, trusted_node.canonicalize().unwrap());
+    assert_eq!(resolved.cli, trusted_cli.canonicalize().unwrap());
+
+    // The shim itself still lives outside both trees; its target must be checked too.
+    fs::write(
+        trusted_shim,
+        "# aube-bin-shim v1 target=../pr-checkout/gitnexus/dist/cli/index.js
+",
+    )
+    .unwrap();
+    assert_eq!(
+        resolve_snapshot_analyzer(&input, &env).unwrap_err(),
+        "snapshot unsupported installed CLI entrypoint",
+    );
+}
+
+#[test]
+fn providers_context_gitnexus() {
+    let (s, input, analyzer, host_registry) = private_snapshot_fixture();
+    let mut env = env(&s);
+    env.insert("GH_TOKEN".into(), "must-not-inherit".into());
+    let tmp = s.path("tmp");
+    let opts = || SnapshotOptions {
+        analyzer: &analyzer,
+        host_env: &env,
+        tmp: &tmp,
+        cancelled: None,
+    };
+    let SnapshotPreparation::Ready(binding) = prepare_snapshot(&input, opts()).unwrap() else {
+        panic!("snapshot was not ready")
+    };
+    let cancel = Arc::new(AtomicBool::new(false));
+    let config = parse_config(
+        "[context]\nprovider = 'gitnexus'\n[review]\nescalate_fan_in = 1\n",
+        None,
+        &s.checkout(),
+    )
+    .unwrap();
+    let composed = build_context_provider(
+        &config,
+        &env,
+        Some(SnapshotPreparation::Ready(binding.clone())),
+        cancel.clone(),
+        true,
+        None,
+    );
+    let provider = composed.context;
+    assert_eq!(provider.name(), "gitnexus");
+    let bridge = composed
+        .gitnexus_tools
+        .expect("trusted policy enabled the bridge");
+    let report = provider.risk_report(&input).unwrap();
+    assert_eq!(report.status, Status::Ok, "{:?}", report.notes);
+    assert_eq!(report.entries[0].symbol, "prSymbol");
+    assert_eq!(report.entries[0].priority, RiskPriority::High);
+    let evidence = provider.caller_evidence(callers(&input)).unwrap();
+    assert_eq!(evidence.sites[0].text, "prSymbol()");
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let impact = runtime
+        .block_on(bridge.call("gitnexus_impact", json!({"symbol":"prSymbol"})))
+        .unwrap();
+    let context = runtime
+        .block_on(bridge.call("gitnexus_context", json!({"name":"prSymbol"})))
+        .unwrap();
+    let value: Value = serde_json::from_str(context["result"].as_str().unwrap()).unwrap();
+    assert_eq!(context["result"], impact["result"]);
+    assert_eq!(
+        value.as_object().unwrap().keys().collect::<Vec<_>>(),
+        ["graph", "head", "name"]
+    );
+    for file in ["bad-footer.ts", "oversized.ts"] {
+        let result = runtime
+            .block_on(bridge.call("gitnexus_context", json!({"name":"prSymbol", "file":file})))
+            .unwrap();
+        assert_eq!(result["ok"], false, "{file}");
+    }
+    assert_eq!(value["head"], input.head_sha);
+    let graph = Path::new(value["graph"].as_str().unwrap());
+    assert_ne!(graph, Path::new(&input.cwd));
+    assert!(!graph.join("linked.ts").exists());
+    let SnapshotPreparation::Ready(again) = prepare_snapshot(&input, opts()).unwrap() else {
+        panic!("same input failed")
+    };
+    assert_eq!(again.cache_identity(), binding.cache_identity());
+    again.dispose().unwrap();
+    let disabled = build_context_provider(
+        &config,
+        &env,
+        Some(SnapshotPreparation::Ready(binding.clone())),
+        cancel.clone(),
+        false,
+        None,
+    );
+    assert!(disabled.gitnexus_tools.is_none());
+    assert_eq!(
+        disabled.context.risk_report(&input).unwrap().status,
+        Status::Ok
+    );
+    let missing = revu_engine::context::gitnexus::SnapshotToolBridge::new(None, true, cancel);
+    assert_eq!(
+        missing.run("context", json!({"name":"prSymbol"})).unwrap()["ok"],
+        false
+    );
+    binding.dispose().unwrap();
+    assert_eq!(binding.cache_identity(), None);
+    assert!(!graph.exists());
+    assert_eq!(
+        bridge.run("impact", json!({"symbol":"prSymbol"})).unwrap()["ok"],
+        false
+    );
+    assert_eq!(
+        provider.risk_report(&input).unwrap().status,
+        Status::Unavailable
+    );
+    assert_eq!(fs::read_to_string(host_registry).unwrap(), "unchanged");
+    assert_eq!(
+        git(&s, &s.checkout(), &["rev-parse", "HEAD"]),
+        input.base_sha
+    );
+}
+
+#[test]
+fn providers_context_snapshot_partial_limits_and_metadata_invalidation() {
+    let (s, mut input, analyzer, _) = private_snapshot_fixture();
+    let tmp = s.path("tmp");
+    let env = env(&s);
+    let opts = || SnapshotOptions {
+        analyzer: &analyzer,
+        host_env: &env,
+        tmp: &tmp,
+        cancelled: None,
+    };
+    let cwd = Path::new(&input.cwd);
+    fs::write(
+        cwd.join("api.ts"),
+        "export function prSymbol() {} // ingestion_missing\nexport function secondSymbol() {}\n",
+    )
+    .unwrap();
+    fs::write(cwd.join("at-bound"), vec![0; 512 * 1024]).unwrap();
+    input.head_sha = commit(&s, cwd, "partial and at bound");
+    let SnapshotPreparation::Ready(binding) = prepare_snapshot(&input, opts()).unwrap() else {
+        panic!("at-bound snapshot was not ready")
+    };
+    let provider = GitNexusContextProvider::new(
+        GitContextProvider::new(&env),
+        Some(binding.clone()),
+        None,
+        5,
+        Arc::new(AtomicBool::new(false)),
+    );
+    let risk = provider.risk_report(&input).unwrap();
+    assert_eq!(risk.status, Status::Partial);
+    assert_eq!(
+        risk.entries
+            .iter()
+            .map(|entry| entry.fan_in)
+            .collect::<Vec<_>>(),
+        [1, -1]
+    );
+    assert!(
+        risk.notes
+            .unwrap()
+            .iter()
+            .any(|note| note.contains("ingestion incomplete"))
+    );
+    let tool = provider.bridge(true);
+    let value = tool.run("context", json!({"name":"prSymbol"})).unwrap();
+    let value: Value = serde_json::from_str(value["result"].as_str().unwrap()).unwrap();
+    let root = Path::new(value["graph"].as_str().unwrap())
+        .parent()
+        .unwrap();
+    fs::write(root.join("storage/gitnexus.json"), "{}").unwrap();
+    assert_eq!(binding.cache_identity(), None);
+    assert_eq!(
+        tool.run("context", json!({"name":"prSymbol"})).unwrap()["ok"],
+        false
+    );
+    binding.dispose().unwrap();
+    fs::write(cwd.join("at-bound"), vec![0; 512 * 1024 + 1]).unwrap();
+    input.head_sha = commit(&s, cwd, "over bound");
+    let SnapshotPreparation::Ready(larger) = prepare_snapshot(&input, opts()).unwrap() else {
+        panic!("the per-file analyzer limit is not a snapshot rejection")
+    };
+    assert!(!larger.ingested("at-bound"));
+    larger.dispose().unwrap();
+    fs::create_dir(cwd.join(".gitnexus")).unwrap();
+    fs::write(cwd.join(".gitnexus/meta.json"), "{}").unwrap();
+    input.head_sha = commit(&s, cwd, "mutable analyzer output collision");
+    assert!(matches!(
+        prepare_snapshot(&input, opts()).unwrap(),
+        SnapshotPreparation::Unavailable("unsupported tree or path collision")
+    ));
+    assert_eq!(fs::read_dir(&tmp).unwrap().count(), 0);
+    let cancel = || true;
+    assert!(
+        matches!(prepare_snapshot(&input, SnapshotOptions { cancelled: Some(&cancel), ..opts() }), Err(e) if e.kind() == io::ErrorKind::Interrupted)
+    );
+    assert_eq!(fs::read_dir(&tmp).unwrap().count(), 0);
+}
+
+#[test]
+fn providers_context_prompt_is_bounded_data_only() {
+    let s = Sandbox::new();
+    let cwd = s.checkout();
+    s.fake("lean-ctx", "echo launched > launched; exit 3");
+    let provider = GitNexusContextProvider::new(
+        GitContextProvider::new(&s.env()),
+        None,
+        None,
+        5,
+        Arc::new(AtomicBool::new(false)),
+    );
+    assert_eq!(
+        provider.tool_hints(),
+        "GitNexus provider hints: cheapest first: lean-ctx signatures, lines:N-M, and search each cost 1 weighted read unit; full-file reads cost 3. Use GitNexus impact/routes/tool maps/shape checks only for reviewed diff questions and keep MCP calls read-only and bounded."
+    );
+    assert_eq!(provider.tool_hints(), LEAN_CTX_HINTS);
+    assert!(!cwd.join("launched").exists());
+}
+
+#[test]
+fn providers_context_linked_limits_and_cancellation() {
+    use revu_engine::context::linked::{LINKED_MAX_SYMBOLS, collect_linked_targets};
+    let s = Sandbox::new();
+    let cwd = s.checkout();
+    init(&s, &cwd);
+    fs::write(cwd.join("caller.ts"), "widget00();\n").unwrap();
+    let head = commit(&s, &cwd, "consumer");
+    let mut input = input(&cwd, &head, &head, &["api.ts"]);
+    input.hunks.push(hunk(
+        "api.ts",
+        &(0..35)
+            .map(|i| format!("+export function widget{i:02}() {{}}\n"))
+            .collect::<String>(),
+        1,
+    ));
+    assert_eq!(
+        collect_linked_targets(&input).symbols.len(),
+        LINKED_MAX_SYMBOLS
+    );
+    let env = env(&s);
+    let git_runner = Git::new(&env).with_executable("/usr/bin/git");
+    let probe = s.path("probe");
+    let rg = s.fake("rg-limit", &format!("echo $$ >> '{}'\nprintf '%s\\n' 'caller.ts:1:widget00()' 'caller.ts:2:widget00()' 'caller.ts:3:widget00()' 'caller.ts:4:widget00()' 'caller.ts:5:widget00()' 'caller.ts:6:widget00()'", probe.display()));
+    let opts = || LinkedOptions {
+        git: &git_runner,
+        rg: rg.as_os_str(),
+        env: &env,
+        cancelled: None,
+    };
+    let repos = vec![cwd.display().to_string(); 9];
+    let result = run_linked_stage(&input, &repos, opts()).unwrap();
+    assert_eq!(fs::read_to_string(&probe).unwrap().lines().count(), 8);
+    assert_eq!(result.status, LinkedStatus::Partial);
+    assert!(result.truncated);
+    assert!(result.consumers.len() <= 20);
+    assert!(
+        result
+            .diagnostics
+            .iter()
+            .any(|d| d.contains("consumer matches capped"))
+    );
+    fs::remove_file(&probe).unwrap();
+    let blocked = s.fake(
+        "rg-stop",
+        &format!("echo $$ >> '{}'; while :; do :; done", probe.display()),
+    );
+    let cancelled = || fs::metadata(&probe).is_ok_and(|m| m.len() > 0);
+    let error = run_linked_stage(
+        &input,
+        &repos,
+        LinkedOptions {
+            rg: blocked.as_os_str(),
+            cancelled: Some(&cancelled),
+            ..opts()
+        },
+    )
+    .unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::Interrupted);
+    assert_eq!(fs::read_to_string(&probe).unwrap().lines().count(), 1);
+    assert_reaped(&probe);
+    assert!(git(&s, &cwd, &["status", "--porcelain"]).is_empty());
+}
+
+#[test]
+fn providers_context_mcp_reaps_all_exchanges() {
+    for (mode, body) in [
+        (
+            "success",
+            "printf '%s\\n' '{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{}}'; while :; do :; done",
+        ),
+        (
+            "init-error",
+            "printf '%s\\n' '{\"jsonrpc\":\"2.0\",\"id\":1,\"error\":{}}'; while :; do :; done",
+        ),
+        (
+            "malformed",
+            "printf '%s\\n' '{invalid'; while :; do :; done",
+        ),
+        (
+            "oversized",
+            "printf 'Content-Length: 999999\\r\\n\\r\\n'; while :; do :; done",
+        ),
+        ("timeout", "while :; do :; done"),
+        ("cancel", "while :; do :; done"),
+        ("transport", "exit 7"),
+    ] {
+        let s = Sandbox::new();
+        let cwd = s.checkout();
+        let script = s.fake("mcp", &format!("echo $$ > pid; {body}"));
+        let pid = cwd.join("pid");
+        let cancel = || mode == "cancel" && fs::metadata(&pid).is_ok_and(|m| m.len() > 0);
+        let start = Instant::now();
+        let result = McpSession::start(
+            &mut s.command(script),
+            Duration::from_millis(750),
+            1024,
+            Some(&cancel),
+        );
+        assert_eq!(result.is_ok(), mode == "success", "{mode}");
+        drop(result);
+        assert!(start.elapsed() < Duration::from_secs(3));
+        assert_reaped(&pid);
+    }
+}

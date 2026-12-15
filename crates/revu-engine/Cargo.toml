@@ -8,7 +8,12 @@ rust-version.workspace = true
 workspace = true
 
 [dependencies]
+base64.workspace = true
 chrono.workspace = true
+jsonwebtoken.workspace = true
+reqwest.workspace = true
+tokio.workspace = true
+url.workspace = true
 fancy-regex.workspace = true
 globset.workspace = true
 markdown.workspace = true

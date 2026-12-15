@@ -1,0 +1,158 @@
+{
+  "learningHashes": [
+    {
+      "record": {
+        "id": "L1",
+        "kind": "instruction",
+        "scope": "repo",
+        "pattern": "src/**",
+        "statement": "Keep café boundaries 🦀",
+        "source": {
+          "pr": 12,
+          "thread": "thread-1",
+          "author": "fixture"
+        },
+        "hits": 0,
+        "last_hit": null,
+        "created": "2026-01-02T03:04:05.000Z"
+      },
+      "hash": "f1953ea32cebf658c55882c458f0e029e0bead045b0ef936450e7fe23515e580"
+    },
+    {
+      "record": {
+        "id": "L1",
+        "kind": "instruction",
+        "scope": "repo",
+        "pattern": "src/**",
+        "statement": "Keep café boundaries 🦀",
+        "source": {
+          "pr": 12,
+          "thread": "thread-1",
+          "author": "fixture"
+        },
+        "hits": 2,
+        "last_hit": null,
+        "created": "2026-01-02T03:04:05.000Z",
+        "rule_id": "example.rule",
+        "aliases": [
+          "old.rule",
+          "older.rule"
+        ]
+      },
+      "hash": "a1b1ac662bc46dc8d9c58c327f2f3d836631f86defd88fc2e332bc3bb0c4d7d6"
+    }
+  ],
+  "encodedRepos": [
+    {
+      "repo": "example/project",
+      "key": "example~project"
+    },
+    {
+      "repo": "other/has__separators",
+      "key": "other~has__separators"
+    },
+    {
+      "repo": "Mixed.Case/under_score",
+      "key": "Mixed.Case~under_score"
+    }
+  ],
+  "hindsightRequests": [
+    {
+      "method": "POST",
+      "path": "/v1/default/banks/review%3A%3Aexample__project/memories/recall",
+      "body": {
+        "query": "src/main.ts",
+        "limit": 3
+      }
+    },
+    {
+      "method": "PUT",
+      "path": "/v1/default/banks/review%3A%3Aexample__project",
+      "body": {
+        "name": "review::example__project",
+        "mission": "Store revu review outcomes for this repository.",
+        "disposition": {
+          "skepticism": 1,
+          "literalism": 1,
+          "empathy": 1
+        }
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/v1/default/banks/review%3A%3Aexample__project/memories",
+      "body": {
+        "items": [
+          {
+            "content": "Outcome: accepted File: src/main.ts:7 Rule: bug Title: Fixture Public fixture body  ",
+            "tags": [
+              "outcome",
+              "outcome:accepted",
+              "file:src/main.ts",
+              "rule:bug"
+            ]
+          }
+        ],
+        "sync": true,
+        "operation_id": "b7f899bc-0f5b-4bd6-81d5-34bd24137c86"
+      }
+    },
+    {
+      "method": "PUT",
+      "path": "/v1/default/banks/review%3A%3Aexample__project",
+      "body": {
+        "name": "review::example__project",
+        "mission": "Store revu review outcomes for this repository.",
+        "disposition": {
+          "skepticism": 1,
+          "literalism": 1,
+          "empathy": 1
+        }
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/v1/default/banks/review%3A%3Aexample__project/memories",
+      "body": {
+        "items": [
+          {
+            "content": "Outcome: question File: src/main.ts:7 Rule: bug Title: Fixture Public fixture body Note: Fixture note Source: tui; action: action-1; run: run-1; target: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa; author: fixture; phase: apply; outcome: question; retention: 2",
+            "tags": [
+              "outcome",
+              "outcome:question",
+              "file:src/main.ts",
+              "rule:bug",
+              "source:tui",
+              "target:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+              "action:action-1",
+              "run:run-1",
+              "phase:apply",
+              "author:fixture",
+              "retention:2"
+            ]
+          }
+        ],
+        "sync": true,
+        "operation_id": "c4731cc8-a91d-4b37-8a39-5e86afde2953"
+      }
+    }
+  ],
+  "documentationRequests": [
+    {
+      "path": "/api/v2/libs/search",
+      "query": {
+        "libraryName": "react"
+      },
+      "redirect": "error"
+    },
+    {
+      "path": "/api/v2/context",
+      "query": {
+        "libraryId": "/npm/react/19.0.0",
+        "query": "API reference for probe",
+        "type": "json"
+      },
+      "redirect": "error"
+    }
+  ]
+}

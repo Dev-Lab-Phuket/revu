@@ -1,8 +1,14 @@
 //! Review engine and persistent state.
 
 pub mod cli;
+pub mod context;
 pub mod diff;
+pub mod github_app;
 pub mod input;
+pub mod memory;
 pub mod output;
+pub mod providers;
 pub mod rules;
+pub mod stages;
 pub mod state;
+pub mod vcs;

@@ -1,0 +1,32 @@
+//! File/Hindsight memory providers and learning-context resolution.
+
+pub mod file;
+pub mod hindsight;
+pub mod learning_context;
+pub mod learnings;
+pub mod provider;
+
+pub use provider::MemoryProvider;
+
+pub const RECALL_QUERY_CAP: usize = 8;
+pub(crate) const RECALL_HIT_CAP: usize = 20;
+
+use revu_core::types::wire_number;
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum RecallSource {
+    Review,
+    Dev,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RecallHit {
+    pub id: String,
+    pub text: String,
+    #[serde(serialize_with = "wire_number")]
+    pub score: f64,
+    pub tags: Vec<String>,
+    pub source: RecallSource,
+}

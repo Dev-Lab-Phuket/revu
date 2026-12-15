@@ -31,6 +31,10 @@ url = "2"
 globset = "0.4"
 markdown = "1"
 jsonschema = { version = "0.33", default-features = false }
+base64 = "0.22"
+jsonwebtoken = { version = "11", default-features = false, features = ["use_pem", "rust_crypto"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "stream"] }
+tokio = { version = "1", features = ["io-util", "macros", "process", "rt", "sync", "time"] }
 
 [workspace.lints.rust]
 unsafe_code = "forbid"
