@@ -1,0 +1,9 @@
+{
+  "args": [
+    "decisions",
+    "export",
+    "--question",
+    "second_sample"
+  ],
+  "state_fixture": "seeded.db"
+}

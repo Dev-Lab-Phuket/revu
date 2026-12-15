@@ -1,0 +1,33 @@
+{
+  "version": 1,
+  "model_id": "laya-onnx:typed-decisions@07f6b4269962",
+  "source": {
+    "exporter_commit": "abcdef1",
+    "revision": "1234567",
+    "source_dir": "/fixture/export"
+  },
+  "max_len": 2048,
+  "head_max_len": 40,
+  "files": {
+    "laya.onnx": {
+      "size": 10,
+      "sha256": "445146c9b163c1566916c44c7c75ece53bef39f773e0f0963482111160b07f23"
+    },
+    "laya.onnx.data": {
+      "size": 19,
+      "sha256": "a1a835190daf593217da0383d03dc47644766b60724e1fedd42f420b1a803277"
+    },
+    "laya_config.json": {
+      "size": 35,
+      "sha256": "c3c35419a8cacaed151e761cc9bb65917957e2c6a903bebff1366a8a2ace4e99"
+    },
+    "tokenizer/tokenizer.json": {
+      "size": 3,
+      "sha256": "ca3d163bab055381827226140568f3bef7eaac187cebd76878e0b63e9e442356"
+    },
+    "tokenizer/tokenizer_config.json": {
+      "size": 14,
+      "sha256": "413a64d00c4ea6982a63fd54354be6b1ad7167676e3f76c0c322df25325b5739"
+    }
+  }
+}
