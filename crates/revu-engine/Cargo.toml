@@ -13,10 +13,14 @@ libc.workspace = true
 regex.workspace = true
 revu-core.workspace = true
 rusqlite.workspace = true
+rustix.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+sha1.workspace = true
+sha2.workspace = true
 tempfile.workspace = true
 thiserror.workspace = true
 
 [dev-dependencies]
+jsonschema.workspace = true
 revu-core = { workspace = true, features = ["test-support"] }
