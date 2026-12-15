@@ -11,6 +11,8 @@ use std::path::{Path, PathBuf};
 struct Case {
     args: Vec<String>,
     #[serde(default)]
+    state_fixture: Option<String>,
+    #[serde(default)]
     groups: Vec<String>,
     #[serde(default)]
     normalize: Vec<Normalization>,
@@ -117,14 +119,41 @@ fn run_case(dir: &Path, spec: &Case) -> Result<()> {
         fs::write(dest, data)?;
     }
     let args: Vec<_> = spec.args.iter().map(OsStr::new).collect();
-    let mut child = fixture
-        .spawn_in(
+    let mut child = if let Some(name) = &spec.state_fixture {
+        let name = Path::new(name);
+        ensure!(
+            matches!(
+                name.components().collect::<Vec<_>>().as_slice(),
+                [std::path::Component::Normal(_)]
+            ),
+            "invalid state fixture name"
+        );
+        let db = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../parity/decisions")
+            .join(name);
+        let mut child_args = vec![
+            OsStr::new("-c"),
+            OsStr::new("cp \"$1\" \"$REVU_STATE_PATH\" || exit; shift; exec \"$@\""),
+            OsStr::new("golden-state"),
+            db.as_os_str(),
+            OsStr::new(env!("CARGO_BIN_EXE_revu")),
+        ];
+        child_args.extend(args);
+        fixture.spawn_in(
+            "/bin/sh",
+            &child_args,
+            ChildLimits::default(),
+            &fixture.repo,
+        )
+    } else {
+        fixture.spawn_in(
             env!("CARGO_BIN_EXE_revu"),
             &args,
             ChildLimits::default(),
             &fixture.repo,
         )
-        .context("Rust CLI launch")?;
+    }
+    .context("Rust CLI launch")?;
     let child_root = child.root().to_owned();
     let out = child.wait_output().context("Rust CLI execution")?;
     let normalize = |data: Vec<u8>| {
@@ -143,7 +172,13 @@ fn run_case(dir: &Path, spec: &Case) -> Result<()> {
     compare_files(&expected_files, &actual_files)?;
     let expected_home =
         optional_files(&expected.join("home-files")).context("expected home files")?;
-    let actual_home = optional_files(&child_root).context("actual home files")?;
+    let mut actual_home = optional_files(&child_root).context("actual home files")?;
+    if spec.state_fixture.is_some() {
+        ensure!(
+            actual_home.remove(Path::new("state.db")).is_some(),
+            "seeded database disappeared"
+        );
+    }
     compare_files(&expected_home, &actual_home).context("child HOME/XDG/state artifacts")
 }
 

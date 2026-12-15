@@ -1,6 +1,7 @@
 //! CLI parsing and deterministic validation. Deferred operations never open config or state.
 
 mod maintenance;
+mod decisions;
 mod presentation;
 mod review;
 mod setup;
@@ -124,6 +125,7 @@ pub(super) fn evaluate(args: impl IntoIterator<Item = OsString>, tty: bool) -> O
     let mut outcome = review::validate(&names, leaf, tty, &mut warnings)
         .or_else(|| setup::validate(&names, leaf))
         .or_else(|| maintenance::validate(&names, leaf))
+        .or_else(|| decisions::dispatch(&names, leaf))
         .unwrap_or_else(|| {
             Outcome::error(format!(
                 "revu {}: not yet implemented in the Rust port",
