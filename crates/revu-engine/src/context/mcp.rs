@@ -38,11 +38,34 @@ impl<'a> McpSession<'a> {
         max: usize,
         cancel: Cancel<'a>,
     ) -> Result<Self, McpError> {
+        Self::start_with_spawn_observer(command, timeout, max, cancel, |_| {})
+    }
+
+    #[cfg(feature = "test-support")]
+    pub fn start_observing_spawn(
+        command: &mut Command,
+        timeout: Duration,
+        max: usize,
+        cancel: Cancel<'a>,
+        spawned: impl FnOnce(u32),
+    ) -> Result<Self, McpError> {
+        Self::start_with_spawn_observer(command, timeout, max, cancel, spawned)
+    }
+
+    fn start_with_spawn_observer(
+        command: &mut Command,
+        timeout: Duration,
+        max: usize,
+        cancel: Cancel<'a>,
+        spawned: impl FnOnce(u32),
+    ) -> Result<Self, McpError> {
         if timeout.is_zero() || max == 0 {
             return Err(McpError::Malformed);
         }
+        let process = Process::spawn(command, timeout, true, true, cancel)?;
+        spawned(process.id());
         let mut session = Self {
-            process: Process::spawn(command, timeout, true, true, cancel)?,
+            process,
             cancel,
             max,
             total: 0,

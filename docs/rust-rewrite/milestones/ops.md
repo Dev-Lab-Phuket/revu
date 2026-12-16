@@ -36,19 +36,25 @@ Offline tests do not establish live inference, OAuth, subscription entitlement o
 | `ci/accept.sh ops_learnings` | Exit 0; 23 tests passed |
 | `ci/accept.sh admin_state -p revu --test golden` | Exit 0; 2 tests passed |
 
+### Check repair (round 1)
+
+The MCP and qmd reaping tests originally depended on the child shell writing its own PID before a short deadline. Under scheduler contention a correctly terminated child could be killed before the write. Both tests now get the actual PID from the parent-side spawn handle and require that PID to be gone after return. Cancellation still waits for child readiness; the dedicated timeout cases retain their 750 ms and 500 ms deadlines. Other fixture cases use a separate startup allowance and assert their own terminal outcome. The fixtures block instead of busy-spinning. Production deadlines, output limits, cancellation, and reaping are unchanged.
+
+The unchanged TypeScript GitNexus child-exit and global-budget tests passed (2), as did the qmd timeout/in-flight-abort reaping test (1). The Rust `providers_context` target (11 tests), the `ci/accept.sh providers_context` inventory gate (16 tests), all three operations gates above, and `cargo test --workspace --locked` (497 tests; 12 existing ignores) passed after the repair. Formatting and strict workspace Clippy also passed. Two intermediate workspace runs hit unrelated Git probe deadlines in `repo_git`; those one-second production bounds and their reference expectations were left unchanged and an exact rerun passed. GitNexus could not resolve the Rust symbols in the primary checkout. Worktree inspection confirmed the direct consumers are MCP snapshot sessions and the shared capture paths for qmd, snapshot preparation, and local context search; no production caller contract changed.
+
 ## Size
 
 Added lines from `5e54589`, including comments and blanks, with test-only Rust and handwritten fixture inputs/case definitions counted as tests:
 
 | Crate or area | Application | Tests | Generated fixtures |
 | --- | ---: | ---: | ---: |
-| `revu-engine` | 6,676 | 1,908 | 0 |
+| `revu-engine` | 6,715 | 1,969 | 0 |
 | `revu` | 3,346 | 2,002 | 1,451 |
 | `revu-core`, `revu-tui` | 0 | 0 | 0 |
 | Shared `parity/ops` fixtures | 0 | 13 | 168 |
-| **Total** | **10,022** | **3,923** | **1,619** |
+| **Total** | **10,061** | **3,984** | **1,619** |
 
-The cutting pass removed 298 added application lines and 16 added test lines from the milestone delta. Application code remains 3,522 lines above the 6,500-line estimate: the reference's rules migration authority and journal, triage and archive journals, immutable evidence validation, and doctor routing and diagnostics are required behavior. Tests are below the 5,600-line estimate. The 285 lines of TypeScript/shell fixture capture tooling are separate.
+The cutting pass removed 298 added application lines and 16 added test lines from the milestone delta. Round 1 adds a net 39 application lines and 61 test lines, including the feature-gated observation adapters as test-only. Application code remains 3,561 lines above the 6,500-line estimate: the reference's rules migration authority and journal, triage and archive journals, immutable evidence validation, and doctor routing and diagnostics are required behavior. Tests are below the 5,600-line estimate. The 285 lines of TypeScript/shell fixture capture tooling are separate.
 
 ## Known limits (shared with TypeScript)
 

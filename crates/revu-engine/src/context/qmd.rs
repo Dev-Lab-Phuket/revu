@@ -1,4 +1,4 @@
-use super::process::{Cancel, capture, check};
+use super::process::{Cancel, capture_streams_observing_spawn, check};
 use crate::{
     input::chunk::{js_cmp, sha256},
     memory::learnings::clip_utf16,
@@ -39,14 +39,33 @@ pub struct QmdOptions<'a> {
 pub fn qmd_evidence(
     input: &ReviewInput,
     options: QmdOptions<'_>,
+    warn: impl FnMut(&str),
+) -> io::Result<Option<QmdEvidence>> {
+    evidence_observing_spawn(input, options, warn, |_| {})
+}
+
+#[cfg(feature = "test-support")]
+pub fn qmd_evidence_observing_spawn(
+    input: &ReviewInput,
+    options: QmdOptions<'_>,
+    warn: impl FnMut(&str),
+    spawned: impl FnOnce(u32),
+) -> io::Result<Option<QmdEvidence>> {
+    evidence_observing_spawn(input, options, warn, spawned)
+}
+
+fn evidence_observing_spawn(
+    input: &ReviewInput,
+    options: QmdOptions<'_>,
     mut warn: impl FnMut(&str),
+    spawned: impl FnOnce(u32),
 ) -> io::Result<Option<QmdEvidence>> {
     check(options.cancelled)?;
     let query = qmd_query(&input.changed_files);
     if query.is_empty() {
         return Ok(None);
     }
-    let result = capture(
+    let result = capture_streams_observing_spawn(
         Command::new(options.executable)
             .current_dir(&input.cwd)
             .env_clear()
@@ -55,11 +74,13 @@ pub fn qmd_evidence(
         options.timeout,
         QMD_RAW_STDOUT_MAX_BYTES,
         options.cancelled,
+        false,
+        spawned,
     );
     check(options.cancelled)?;
     let raw = match result {
-        Ok((status, bytes, false)) if status.success() => bytes,
-        Ok((_, _, false)) => {
+        Ok((status, bytes, _, false)) if status.success() => bytes,
+        Ok((_, _, _, false)) => {
             warn("qmd context unavailable: search failed");
             return Ok(None);
         }
