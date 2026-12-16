@@ -17,14 +17,13 @@ use crate::{
             transactions::TransactionError,
         },
     },
-    vcs::WriteOptions,
 };
 
 use super::{
     diagnostic,
     issues::{IssuePlan, IssueProvider, MAX_FINDINGS, Reconciliation, reconcile_scan_issues},
     ownership::{Codeowners, Ownership},
-    resolution::{Evidence, EvidenceCache, PathFate, Resolution},
+    resolution::{Evidence, PathFate, Resolution},
     tree::{ScanTree, TreeError},
 };
 
@@ -55,7 +54,6 @@ pub struct ScanReport<'a> {
     pub exclusions: &'a [String],
     pub findings: &'a [Finding],
     pub complete: bool,
-    pub report_path: &'a Path,
     pub cancel: &'a CancellationToken,
 }
 
@@ -71,7 +69,6 @@ pub struct Persistence<'a> {
 #[derive(Debug, Default)]
 pub struct LocalPersistence {
     pub persisted: usize,
-    pub moved: usize,
     pub fixed: usize,
     pub ownership_diagnostics: Vec<String>,
     pub diagnostics: Vec<String>,
@@ -127,7 +124,6 @@ impl Persistence<'_> {
             .list_scan_findings(report.repo, Some(ScanFindingStatus::Open))?;
         let candidates: Vec<_> = prior.iter().filter(|row| scope.candidate(row)).collect();
         let fates = evidence.fates(&candidates);
-        let mut cache = EvidenceCache::default();
         let mut fixed = Vec::new();
         let mut upserts = Vec::new();
         for row in candidates {
@@ -137,13 +133,12 @@ impl Persistence<'_> {
             if !scope.in_scope(row, fate) {
                 continue;
             }
-            match evidence.resolve_cached(&mut cache, old, fate, report.complete) {
+            match evidence.resolve(old, fate, report.complete) {
                 Resolution::Moved(location) if scope.reviewed(&location.path) => {
                     upserts.push(ScanFinding {
                         current: location,
                         ..row.finding.clone()
                     });
-                    result.moved += 1;
                 }
                 Resolution::Fixed if report.complete => fixed.push(row.finding.fingerprint.clone()),
                 _ => {}
@@ -223,7 +218,6 @@ impl Persistence<'_> {
         github_repo: Option<&str>,
         provider: Option<&P>,
         close_resolved: bool,
-        write: WriteOptions<'_>,
     ) -> Option<Reconciliation> {
         let (true, Some(provider), Some(github_repo)) = (report.complete, provider, github_repo)
         else {
@@ -290,17 +284,10 @@ impl Persistence<'_> {
                     close_resolved,
                 },
                 provider,
-                write,
                 renew,
                 |fingerprint, link| {
-                    self.state.link_leased_scan_issue(
-                        report.repo,
-                        fingerprint,
-                        link,
-                        self.now,
-                        self.owner,
-                        report.head,
-                    )
+                    self.state
+                        .update_scan_finding_issue(report.repo, fingerprint, link, self.now)
                 },
             )
             .await,

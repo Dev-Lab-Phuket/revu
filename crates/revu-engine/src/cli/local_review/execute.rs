@@ -21,7 +21,8 @@ use crate::{
     cli::{
         local_cache::{
             CachedReviewError, PersistLocalCache, PrepareLocalCache, build_cache_for_runner,
-            merge_findings, persist_cache_for_runner, verify_cached_reviews,
+            merge_findings, persist_cache_for_runner, prepare_cache_for_runner, run_cached_reviews,
+            verify_cached_reviews,
         },
         local_cache_fresh::BuildFreshCacheGroups,
         local_learnings::Projection,
@@ -556,29 +557,34 @@ pub(super) async fn review(
             .as_ref()
             .map_or("", |s| s.digest.as_str()),
     );
-    let cache = run.prepare_reviews(
-        &planned,
-        &PrepareLocalCache {
-            input,
-            repo: run.repo,
-            reviewers: &reviewers,
-            rules: &rules,
-            context: pack,
-            profile: &profile,
-            verifier_model,
-            verifier_effort: verifier_effort.as_str(),
-            graph_context_identity: Some(&tool_snapshot),
-            state: None,
-            no_cache: opts.no_cache || scan.is_some(),
-            fresh: opts.fresh,
-            signature_for: None,
-            now: super::wire::utc_now(),
-            cancel: run.cancel,
-        },
-        &runner,
-        &run_options,
-        human,
-    )?;
+    let cache = {
+        let state = run.state();
+        prepare_cache_for_runner(
+            &planned,
+            &PrepareLocalCache {
+                input,
+                repo: run.repo,
+                reviewers: &reviewers,
+                rules: &rules,
+                context: pack,
+                profile: &profile,
+                verifier_model,
+                verifier_effort: verifier_effort.as_str(),
+                graph_context_identity: Some(&tool_snapshot),
+                state: state
+                    .as_deref()
+                    .map(|db| db as &dyn crate::state::db::chunk_cache::CacheState),
+                no_cache: opts.no_cache || scan.is_some(),
+                fresh: opts.fresh,
+                signature_for: None,
+                now: super::wire::utc_now(),
+                cancel: run.cancel,
+            },
+            &runner,
+            human,
+        )
+        .map_err(|_| CallbackError::Cancelled)?
+    };
     let fresh = cache
         .accounting
         .tasks_total
@@ -678,9 +684,10 @@ pub(super) async fn review(
         }
         progress("review", "start");
         events.stage("review", "started", None)?;
-        let result = match run.execute_reviews(&cache, &runner, &run_options).await {
+        run.check_cancelled()?;
+        let result = match run_cached_reviews(&cache, &runner, &run_options).await {
             Ok(result) => result,
-            Err(CallbackError::Stage(CachedReviewError::Stopped(stopped))) => {
+            Err(CachedReviewError::Stopped(stopped)) => {
                 let result = stopped.partial.as_ref();
                 let measured =
                     aggregate_run_costs(&result.reviewer_instances, &models, &prices, &[]);
@@ -697,9 +704,9 @@ pub(super) async fn review(
                 events.stats(&stats);
                 outcome::task_events(events, result, &cache, &planned, &profile)?;
                 events.failure(outcome::review_failure(&stopped));
-                return Err(CallbackError::Stage(CachedReviewError::Stopped(stopped)));
+                return Err(CachedReviewError::Stopped(stopped).into());
             }
-            Err(error) => return Err(error),
+            Err(error) => return Err(error.into()),
         };
         outcome::task_events(events, &result, &cache, &planned, &profile)?;
         progress("review", "end");
@@ -1057,7 +1064,13 @@ pub(super) async fn review(
         scan_scope: scan.map(|_| crate::scan::ScanScope {
             files: input.changed_files.clone(),
             exclusions: exclusions.iter().map(|entry| entry.file.clone()).collect(),
-            runtime: runtime.clone(),
+            fallback_owner: runtime_value["scan_fallback_owner"]
+                .as_str()
+                .map(str::to_owned),
+            publish_issues: configured.is_some_and(|repo| repo["scan_issues"] == true)
+                && runtime_value["scan_issues"] != false,
+            close_resolved: !configured.is_some_and(|repo| repo["scan_close_resolved"] == false)
+                && runtime_value["scan_close_resolved"] != false,
         }),
     };
     run.check_cancelled()?;

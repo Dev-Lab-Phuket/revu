@@ -16,7 +16,7 @@ use revu_engine::{
             ScanWritePlan,
         },
     },
-    vcs::{Issue, IssueInventory, IssuePatch, WriteOptions},
+    vcs::{Issue, IssueInventory, IssuePatch},
 };
 
 const REPO: &str = "owner/repo";
@@ -96,7 +96,6 @@ struct Recording {
     fail: Cell<Option<&'static str>>,
     incomplete: Cell<bool>,
     unavailable: Cell<bool>,
-    after_create: RefCell<Option<Box<dyn FnOnce()>>>,
 }
 
 impl Recording {
@@ -128,21 +127,12 @@ impl IssueProvider for Recording {
             complete: !self.incomplete.get(),
         })
     }
-    async fn create(
-        &self,
-        repo: &str,
-        title: &str,
-        body: &str,
-        _: WriteOptions<'_>,
-    ) -> Result<Issue, Self::Error> {
+    async fn create(&self, repo: &str, title: &str, body: &str) -> Result<Issue, Self::Error> {
         let number = self.items.borrow().keys().next_back().copied().unwrap_or(0) + 1;
         self.record(repo, "create", number)?;
         self.items
             .borrow_mut()
             .insert(number, issue(number, title, body, "open"));
-        if let Some(after_create) = self.after_create.borrow_mut().take() {
-            after_create();
-        }
         Ok(issue(number, title, body, "open"))
     }
     async fn update(
@@ -150,7 +140,6 @@ impl IssueProvider for Recording {
         repo: &str,
         number: u64,
         patch: IssuePatch<'_>,
-        _: WriteOptions<'_>,
     ) -> Result<Issue, Self::Error> {
         self.record(
             repo,
@@ -234,7 +223,6 @@ async fn local_scan_managed_issues() {
     let result = reconcile_scan_issues(
         plan(std::slice::from_ref(&active), std::slice::from_ref(&fixed)),
         &provider,
-        WriteOptions::default(),
         || true,
         |_, _| Ok::<_, &str>(true),
     )
@@ -247,7 +235,6 @@ async fn local_scan_managed_issues() {
     let result = reconcile_scan_issues(
         plan(std::slice::from_ref(&active), &[]),
         &provider,
-        WriteOptions::default(),
         || true,
         |_, _| Ok::<_, &str>(true),
     )
@@ -259,7 +246,6 @@ async fn local_scan_managed_issues() {
     let result = reconcile_scan_issues(
         plan(&[row(finding(9), ScanFindingStatus::Open), active], &[]),
         &provider,
-        WriteOptions::default(),
         || {
             steps.set(steps.get() + 1);
             steps.get() == 1
@@ -285,26 +271,14 @@ async fn local_scan_issue_reconciliation_skips_incomplete_inventory_and_recovers
         close_resolved: false,
     };
     provider.unavailable.set(true);
-    let result = reconcile_scan_issues(
-        plan(),
-        &provider,
-        WriteOptions::default(),
-        || true,
-        |_, _| Ok::<_, &str>(true),
-    )
-    .await;
+    let result =
+        reconcile_scan_issues(plan(), &provider, || true, |_, _| Ok::<_, &str>(true)).await;
     assert_eq!(result.diagnostics, ["issue capability unavailable"]);
     assert!(provider.calls.borrow().is_empty());
     provider.unavailable.set(false);
     provider.incomplete.set(true);
-    let result = reconcile_scan_issues(
-        plan(),
-        &provider,
-        WriteOptions::default(),
-        || true,
-        |_, _| Ok::<_, &str>(true),
-    )
-    .await;
+    let result =
+        reconcile_scan_issues(plan(), &provider, || true, |_, _| Ok::<_, &str>(true)).await;
     assert_eq!(result.diagnostics, ["issue listing incomplete"]);
     assert!(provider.items.borrow().is_empty());
     provider.incomplete.set(false);
@@ -312,7 +286,6 @@ async fn local_scan_issue_reconciliation_skips_incomplete_inventory_and_recovers
     let result = reconcile_scan_issues(
         plan(),
         &provider,
-        WriteOptions::default(),
         || true,
         |_, _| Err::<bool, _>("disk write failed"),
     )
@@ -337,7 +310,6 @@ async fn local_scan_issue_reconciliation_skips_incomplete_inventory_and_recovers
     let result = reconcile_scan_issues(
         plan(),
         &provider,
-        WriteOptions::default(),
         || true,
         |fp, link| {
             linked.push((fp.to_owned(), link.number));
@@ -358,7 +330,6 @@ async fn local_scan_issue_reconciliation_skips_incomplete_inventory_and_recovers
             ..plan()
         },
         &provider,
-        WriteOptions::default(),
         || true,
         |_, _| Ok::<_, &str>(true),
     )
@@ -406,7 +377,6 @@ async fn local_scan_issue_cap_and_fixed_backlog_drain_in_fingerprint_order() {
             close_resolved: true,
         },
         &provider,
-        WriteOptions::default(),
         || true,
         link,
     )
@@ -453,7 +423,6 @@ async fn local_scan_issue_cap_and_fixed_backlog_drain_in_fingerprint_order() {
                 close_resolved: true,
             },
             &provider,
-            WriteOptions::default(),
             || true,
             link,
         )
@@ -462,106 +431,6 @@ async fn local_scan_issue_cap_and_fixed_backlog_drain_in_fingerprint_order() {
         if attempt == 2 {
             assert!(provider.calls.borrow().is_empty());
         }
-    }
-}
-
-#[tokio::test]
-async fn local_scan_lease_takeover_after_successful_create_does_not_save_link() {
-    let provider = Recording::default();
-    let owned = std::rc::Rc::new(Cell::new(true));
-    let owned_after_create = owned.clone();
-    *provider.after_create.borrow_mut() = Some(Box::new(move || owned_after_create.set(false)));
-    let result = reconcile_scan_issues(
-        IssuePlan {
-            repo: REPO,
-            active: &[row(finding(1), ScanFindingStatus::Open)],
-            fixed: &[],
-            close_resolved: true,
-        },
-        &provider,
-        WriteOptions::default(),
-        || owned.get(),
-        |_, _| -> Result<bool, &str> { panic!("stale lease saved issue link") },
-    )
-    .await;
-    assert_eq!(result.status, ReconciliationStatus::Skipped);
-    assert_eq!(
-        *provider.calls.borrow(),
-        [("list".into(), 0), ("create".into(), 1)]
-    );
-    assert!(provider.items.borrow().contains_key(&1));
-}
-
-#[tokio::test]
-async fn local_scan_gh_adapter_fences_writes_after_app_token_wait() {
-    use revu_engine::vcs::{Cancellation, Gh, GhError, Operation, TokenSource};
-    use std::sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-    };
-    use tokio::sync::Notify;
-
-    #[derive(Default)]
-    struct PendingToken {
-        started: Notify,
-        ready: Notify,
-    }
-    impl TokenSource for PendingToken {
-        fn token<'a>(&'a self, _: &'a str) -> Operation<'a, String> {
-            Box::pin(async {
-                self.started.notify_one();
-                self.ready.notified().await;
-                Ok("fixture-token".into())
-            })
-        }
-    }
-    // A child would exit successfully with malformed output; neither case may spawn it.
-    for cancel_write in [false, true] {
-        let source = Arc::new(PendingToken::default());
-        let gh = Gh::new("/usr/bin/true", &Default::default())
-            .app(source.clone(), Some(REPO))
-            .unwrap();
-        let cancel = Cancellation::default();
-        let lease_owned = AtomicBool::new(true);
-        let fence = || -> Operation<'_, ()> {
-            Box::pin(async {
-                if lease_owned.load(Ordering::SeqCst) {
-                    Ok(())
-                } else {
-                    Err(GhError::Failed("lost lease"))
-                }
-            })
-        };
-        let (result, ()) = tokio::time::timeout(std::time::Duration::from_secs(3), async {
-            tokio::join!(
-                IssueProvider::update(
-                    &gh,
-                    REPO,
-                    1,
-                    IssuePatch {
-                        state: Some("closed"),
-                        state_reason: Some("completed"),
-                        ..Default::default()
-                    },
-                    WriteOptions {
-                        cancellation: Some(&cancel),
-                        before_write: Some(&fence)
-                    }
-                ),
-                async {
-                    source.started.notified().await;
-                    if cancel_write {
-                        cancel.cancel();
-                    } else {
-                        lease_owned.store(false, Ordering::SeqCst);
-                    }
-                    source.ready.notify_one();
-                }
-            )
-        })
-        .await
-        .expect("App write did not reach authentication");
-        assert!(result.unwrap_err().not_dispatched());
     }
 }
 
@@ -586,7 +455,6 @@ async fn local_scan_marker_and_managed_section_do_not_authorize_unlinked_issues(
             close_resolved: true,
         },
         &provider,
-        WriteOptions::default(),
         || true,
         |_, _| -> Result<bool, &str> { panic!("unlinked issue was adopted") },
     )

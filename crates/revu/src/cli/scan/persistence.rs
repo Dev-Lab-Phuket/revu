@@ -1,4 +1,3 @@
-use chrono::{SecondsFormat, Utc};
 use revu_core::{control::utf16_prefix, path::parse_github_origin};
 use revu_engine::{
     cli::{
@@ -12,11 +11,11 @@ use revu_engine::{
         persist::{Persistence, ScanReport},
     },
     state::{StateDb, db::transactions::RunStatus},
-    vcs::{Cancellation, GhError, Operation, WriteOptions},
 };
-use serde_json::Value;
-use std::{path::Path, sync::Mutex, time::Duration};
+use std::time::Duration;
 use tokio_util::sync::CancellationToken;
+
+use super::super::utc_now;
 
 pub(super) struct Handler<'a> {
     pub options: &'a Options<'a>,
@@ -27,24 +26,9 @@ pub(super) struct Handler<'a> {
     pub run_id: &'a str,
     pub cancel: &'a CancellationToken,
     pub diagnostic: &'a dyn Fn(&str),
-    pub db_path: &'a Path,
 }
 
 impl Handler<'_> {
-    fn trusted_repo_config(&self) -> &Value {
-        self.options.config["repos"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .find(|item| {
-                item["path"].as_str().is_some_and(|path| {
-                    Path::new(path)
-                        .canonicalize()
-                        .is_ok_and(|path| path == self.options.repo)
-                })
-            })
-            .unwrap_or(&Value::Null)
-    }
     pub async fn after_report(&self, result: &ResultReport) -> Result<(), CallbackError> {
         let Some(report_path) = result.report_path.as_deref() else {
             return Ok(());
@@ -53,8 +37,6 @@ impl Handler<'_> {
             .scan_scope
             .as_ref()
             .ok_or_else(|| CallbackError::Review("scan review scope unavailable".into()))?;
-        let trusted = self.trusted_repo_config();
-        let runtime = scope.runtime.as_ref().unwrap_or(&Value::Null);
         let report = ScanReport {
             run_id: self.run_id,
             repo: self.repo,
@@ -64,74 +46,41 @@ impl Handler<'_> {
             exclusions: &scope.exclusions,
             findings: &result.findings,
             complete: result.status == RunStatus::Completed,
-            report_path,
             cancel: self.cancel,
         };
         let persistence = Persistence {
             git: self.options.git,
             state: self.state,
             owner: self.lease.owner(),
-            now: &now(),
-            lease_now: &now,
-            fallback_owner: runtime["scan_fallback_owner"].as_str(),
+            now: &utc_now(),
+            lease_now: &utc_now,
+            fallback_owner: scope.fallback_owner.as_deref(),
         };
         let mut local = match persistence.commit(&report) {
             Ok(local) => local,
             Err(err) => {
-                (self.diagnostic)(&format!("Local report: {}", report.report_path.display()));
+                (self.diagnostic)(&format!("Local report: {}", report_path.display()));
                 return Err(super::review_error(err, self.cancel));
             }
         };
         let mut diagnostics = Vec::new();
         let mut failed = 0;
-        if trusted["scan_issues"] == true && runtime["scan_issues"] != false {
+        if scope.publish_issues {
             let (identity, provider) = if report.complete {
                 self.issue_provider(&mut diagnostics)
             } else {
                 (None, None)
             };
-            let write_db = StateDb::open(self.db_path).map(Mutex::new);
-            let cancel = self.cancel;
-            let (repo, owner, head) = (self.repo, self.lease.owner(), self.head);
-            let before_write = || -> Operation<'_, ()> {
-                let allowed = !cancel.is_cancelled()
-                    && write_db
-                        .as_ref()
-                        .ok()
-                        .and_then(|db| db.lock().ok())
-                        .is_some_and(|db| {
-                            db.renew_scan_lease(repo, owner, head, &now())
-                                .unwrap_or(false)
-                        })
-                    && !cancel.is_cancelled();
-                Box::pin(async move {
-                    if allowed {
-                        Ok(())
-                    } else {
-                        Err(GhError::Failed("scan write fence rejected"))
-                    }
-                })
-            };
-            let cancellation = Cancellation::default();
-            let reconciliation = persistence.reconcile(
-                &report,
-                &mut local,
-                identity.as_deref(),
-                provider.as_ref(),
-                trusted["scan_close_resolved"] != false && runtime["scan_close_resolved"] != false,
-                WriteOptions {
-                    cancellation: Some(&cancellation),
-                    before_write: Some(&before_write),
-                },
-            );
-            // Keep cancellation tied to the same token without a detached task.
             let result = tokio::select! {
                 biased;
-                _ = cancel.cancelled() => {
-                    cancellation.cancel();
-                    return Err(CallbackError::Cancelled);
-                }
-                result = reconciliation => result,
+                _ = self.cancel.cancelled() => return Err(CallbackError::Cancelled),
+                result = persistence.reconcile(
+                    &report,
+                    &mut local,
+                    identity.as_deref(),
+                    provider.as_ref(),
+                    scope.close_resolved,
+                ) => result,
             };
             diagnostics.append(&mut local.diagnostics);
             if let Some(result) = result {
@@ -215,11 +164,6 @@ impl Handler<'_> {
             }
         }
     }
-}
-
-pub(super) fn now() -> String {
-    chrono::DateTime::<Utc>::from(std::time::SystemTime::now())
-        .to_rfc3339_opts(SecondsFormat::Millis, true)
 }
 
 fn bounded(text: &str) -> String {

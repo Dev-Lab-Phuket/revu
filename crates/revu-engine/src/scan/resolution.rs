@@ -1,10 +1,6 @@
 //! Reanchor prior findings using only bounded, reproducible Git evidence.
 
-use std::{
-    collections::{BTreeMap, HashMap},
-    ops::Range,
-    path::Path,
-};
+use std::{collections::BTreeMap, ops::Range, path::Path};
 
 use crate::{
     diff::parse::{hunk_geometry, parse_unified_diff, safe_source_path},
@@ -42,17 +38,6 @@ pub struct Evidence<'a> {
     pub tree: &'a ScanTree,
     pub cancelled: &'a dyn Fn() -> bool,
 }
-
-// Store only validated line counts and compact hunk geometry, never blob text.
-#[derive(Default)]
-pub(crate) struct EvidenceCache {
-    lines: HashMap<String, Option<u64>>,
-    maps: HashMap<String, HashMap<String, Option<RangeMap>>>,
-    pairs: usize,
-}
-
-const MAX_CACHED_MAPS: usize = 128;
-const MAX_CACHED_BLOBS: usize = 16_384;
 
 impl Evidence<'_> {
     pub fn fates(&self, rows: &[&ScanFindingRow]) -> BTreeMap<String, BTreeMap<String, PathFate>> {
@@ -113,16 +98,6 @@ impl Evidence<'_> {
 
     pub fn resolve(
         &self,
-        location: &ScanLocation,
-        fate: Option<&PathFate>,
-        complete: bool,
-    ) -> Resolution {
-        self.resolve_cached(&mut EvidenceCache::default(), location, fate, complete)
-    }
-
-    pub(crate) fn resolve_cached(
-        &self,
-        cache: &mut EvidenceCache,
         old: &ScanLocation,
         fate: Option<&PathFate>,
         complete: bool,
@@ -149,10 +124,7 @@ impl Evidence<'_> {
                 match self.tree.blobs.get(&old.blob).map(Vec::as_slice) {
                     Some([only]) => path = only,
                     None | Some([]) if complete && fate == Some(&PathFate::Deleted) => {
-                        return if self
-                            .lines(cache, &old.blob)
-                            .is_some_and(|lines| end <= lines)
-                        {
+                        return if self.lines(&old.blob).is_some_and(|lines| end <= lines) {
                             Resolution::Fixed
                         } else {
                             Resolution::Unavailable
@@ -165,7 +137,7 @@ impl Evidence<'_> {
         let Some(oid) = self.tree.paths.get(path) else {
             return Resolution::Unavailable;
         };
-        let Some(new_lines) = self.lines(cache, oid) else {
+        let Some(new_lines) = self.lines(oid) else {
             return Resolution::Unavailable;
         };
         if oid == &old.blob {
@@ -180,31 +152,10 @@ impl Evidence<'_> {
                 ..old.clone()
             });
         }
-        if !self
-            .lines(cache, &old.blob)
-            .is_some_and(|count| end <= count)
-        {
+        if !self.lines(&old.blob).is_some_and(|count| end <= count) {
             return Resolution::Unavailable;
         }
-        if cache.pairs >= MAX_CACHED_MAPS
-            && !cache
-                .maps
-                .get(&old.blob)
-                .is_some_and(|maps| maps.contains_key(oid))
-        {
-            cache.maps.clear();
-            cache.pairs = 0;
-        }
-        let map = cache
-            .maps
-            .entry(old.blob.clone())
-            .or_default()
-            .entry(oid.clone())
-            .or_insert_with(|| {
-                cache.pairs += 1;
-                self.range_map(&old.blob, oid)
-            });
-        let Some(map) = map else {
+        let Some(map) = self.range_map(&old.blob, oid) else {
             return Resolution::Unavailable;
         };
         match map.reanchor(old.line, end, new_lines) {
@@ -219,23 +170,15 @@ impl Evidence<'_> {
         }
     }
 
-    fn lines(&self, cache: &mut EvidenceCache, oid: &str) -> Option<u64> {
-        if let Some(count) = cache.lines.get(oid) {
-            return *count;
-        }
-        let count = read_blob(
+    fn lines(&self, oid: &str) -> Option<u64> {
+        read_blob(
             self.git,
             self.root,
             oid,
             REVIEWED_SOURCE_BYTES,
             self.cancelled,
         )
-        .map(|text| line_count(&text));
-        if cache.lines.len() == MAX_CACHED_BLOBS {
-            cache.lines.clear();
-        }
-        cache.lines.insert(oid.into(), count);
-        count
+        .map(|text| line_count(&text))
     }
 
     fn range_map(&self, old: &str, new: &str) -> Option<RangeMap> {

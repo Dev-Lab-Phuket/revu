@@ -223,29 +223,6 @@ impl StateDb {
         link: &ScanIssueLink,
         now: &str,
     ) -> Result<bool> {
-        self.set_scan_finding_issue(repo, fingerprint, link, now, None)
-    }
-
-    pub(crate) fn link_leased_scan_issue(
-        &self,
-        repo: &str,
-        fingerprint: &str,
-        link: &ScanIssueLink,
-        now: &str,
-        owner: &str,
-        head: &str,
-    ) -> Result<bool> {
-        self.set_scan_finding_issue(repo, fingerprint, link, now, Some((owner, head)))
-    }
-
-    fn set_scan_finding_issue(
-        &self,
-        repo: &str,
-        fingerprint: &str,
-        link: &ScanIssueLink,
-        now: &str,
-        lease: Option<(&str, &str)>,
-    ) -> Result<bool> {
         if link
             .number
             .is_some_and(|n| !(1..=9_007_199_254_740_991).contains(&n))
@@ -266,19 +243,10 @@ impl StateDb {
         if let Some(state) = &link.state {
             bounded_text(state, 64, "issue state")?;
         }
-        let (owner, head) = match lease {
-            Some((owner, head)) => (
-                Some(provider_id(owner, "scan lease owner")?),
-                Some(hex_id(head)?),
-            ),
-            None => (None, None),
-        };
         Ok(self.conn.execute(
             "UPDATE scan_findings SET issue_number = ?1, issue_url = ?2, issue_state = ?3, updated_at = ?4
-             WHERE repo = ?5 AND fingerprint = ?6 AND (?7 IS NULL OR EXISTS (
-                SELECT 1 FROM scan_leases WHERE repo = ?5 AND owner = ?7 AND head_sha = ?8
-             ))",
-            params![link.number, link.url, link.state, stamp(Some(now))?, repo_key(repo)?, hex_id(fingerprint)?, owner, head],
+             WHERE repo = ?5 AND fingerprint = ?6",
+            params![link.number, link.url, link.state, stamp(Some(now))?, repo_key(repo)?, hex_id(fingerprint)?],
         )? == 1)
     }
 

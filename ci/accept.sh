@@ -33,10 +33,7 @@ case $filter in
   providers_vcs|providers_context|providers_memory_docs)
     inventory="$(dirname -- "$0")/../parity/providers/tests.tsv"
     ;;
-  local_scan)
-    inventory="$(dirname -- "$0")/../parity/local/local_scan/tests.tsv"
-    ;;
-  local_review|local_state_cache)
+  local_review|local_state_cache|local_scan)
     inventory="$(dirname -- "$0")/../parity/local/shared/tests.tsv"
     ;;
   *) exit 0 ;;

@@ -12,7 +12,9 @@ pub mod tree;
 pub struct ScanScope {
     pub files: Vec<String>,
     pub exclusions: Vec<String>,
-    pub runtime: Option<serde_json::Value>,
+    pub fallback_owner: Option<String>,
+    pub publish_issues: bool,
+    pub close_resolved: bool,
 }
 
 fn diagnostic(out: &mut Vec<String>, message: String) {

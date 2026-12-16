@@ -1160,46 +1160,6 @@ async fn local_state_cache_cleanup_warning_preserves_report_error() {
 }
 
 #[tokio::test]
-async fn local_state_cache_oversized_event_does_not_disable_later_persistence() {
-    use revu_engine::{
-        cli::local_runtime::run_review_callback, output::protocol::MAX_OUTPUT_EVENT_BYTES,
-    };
-    let fixture = Fixture::new();
-    let cancel = CancellationToken::new();
-    let mut state = StateDb::open(&fixture.context.state).unwrap();
-    let mut output = Vec::new();
-    let notes = std::cell::RefCell::new(Vec::new());
-    let stamp = || "2025-01-02T03:04:05.000Z".to_owned();
-    run_review_callback(CallbackInput { run_id: "oversized", cancel: &cancel, state: Some(&mut state) },
-        "fixture/local-review", "branch", |m| panic!("{m}"), async |run| {
-            let mut sink = run.event_sink(OutputFormat::StreamJson, stamp, &mut output, |m| notes.borrow_mut().push(m.to_owned()));
-            sink.emit(&json!({"type":"run.started","mode":"branch","repo":run.repo,"profile":"quick","reason":"fixture", "plan":{"chunks":0,"reviewers":[],"samples":{},"review_runs":0}}))?;
-            let long = "x".repeat(MAX_OUTPUT_EVENT_BYTES);
-            for _ in 0..2 { sink.emit(&json!({"type":"run.skipped", "reason":long}))?; }
-            sink.emit(&json!({"type":"stage.completed","stage":"filter"}))?;
-            sink.emit(&json!({"type":"run.completed","stats":{"findings_n":0},"exit_code":0}))?;
-            Ok(())
-        }).await.unwrap();
-    let live = stream(&output);
-    assert_eq!(live.len(), 5);
-    let retained = state
-        .list_output_events("oversized", Default::default())
-        .unwrap();
-    let retained: Vec<_> = retained
-        .iter()
-        .map(|row| serde_json::from_str::<Value>(&row.event.to_json()).unwrap())
-        .collect();
-    assert_eq!(
-        retained,
-        [live[0].clone(), live[3].clone(), live[4].clone()]
-    );
-    assert_eq!(
-        notes.into_inner(),
-        ["warning: event persistence skipped: output event too large"]
-    );
-}
-
-#[tokio::test]
 async fn local_state_cache_run_start_failure_is_stateless() {
     let fixture = Fixture::new();
     let endpoint = Endpoint::start(false);

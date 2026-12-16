@@ -24,7 +24,7 @@ use tokio_util::sync::CancellationToken;
 use super::{
     Outcome,
     doctor::{Configured, configured},
-    flag, local, value,
+    flag, local, utc_now, value,
 };
 
 pub(super) fn dispatch(args: &ArgMatches) -> Outcome {
@@ -141,14 +141,7 @@ async fn run(
             .exit_code);
         }
     };
-    let lease = match ScanLease::begin(
-        &storage,
-        &repo,
-        &head,
-        &persistence::now(),
-        handoff,
-        diagnostic,
-    ) {
+    let lease = match ScanLease::begin(&storage, &repo, &head, &utc_now(), handoff, diagnostic) {
         Ok(lease) => lease,
         Err(LeaseError::Contended) => {
             diagnostic("scan already in progress");
@@ -177,7 +170,6 @@ async fn run(
         run_id: &run_id,
         cancel,
         diagnostic,
-        db_path: &db_path,
     };
     let report = review::run_scan_input(
         &options,

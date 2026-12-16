@@ -4,7 +4,7 @@ use std::{collections::HashSet, future::Future};
 
 use revu_core::{
     control::{js_whitespace, utf16_prefix},
-    scan::issues::{canonical_scan_issue_repo, has_scan_issue_identity, scan_issue_marker},
+    scan::issues::{canonical_scan_issue_repo, scan_issue_marker},
 };
 
 use crate::{
@@ -18,7 +18,6 @@ const START: &str = "<!-- revu:managed:start -->";
 const END: &str = "<!-- revu:managed:end -->";
 const BODY_LIMIT: usize = 60_000;
 pub const MAX_FINDINGS: usize = 100;
-const MAX_UNRELATED: usize = 500;
 const MAX_DIAGNOSTICS: usize = 50;
 
 pub trait IssueProvider {
@@ -33,14 +32,12 @@ pub trait IssueProvider {
         repo: &str,
         title: &str,
         body: &str,
-        options: WriteOptions<'_>,
     ) -> impl Future<Output = Result<Issue, Self::Error>>;
     fn update(
         &self,
         repo: &str,
         number: u64,
         patch: IssuePatch<'_>,
-        options: WriteOptions<'_>,
     ) -> impl Future<Output = Result<Issue, Self::Error>>;
 }
 
@@ -51,14 +48,9 @@ impl IssueProvider for Gh {
         self.list_issues(repo).await
     }
 
-    async fn create(
-        &self,
-        repo: &str,
-        title: &str,
-        body: &str,
-        options: WriteOptions<'_>,
-    ) -> Result<Issue, Self::Error> {
-        self.create_issue(repo, title, Some(body), options).await
+    async fn create(&self, repo: &str, title: &str, body: &str) -> Result<Issue, Self::Error> {
+        self.create_issue(repo, title, Some(body), WriteOptions::default())
+            .await
     }
 
     async fn update(
@@ -66,9 +58,9 @@ impl IssueProvider for Gh {
         repo: &str,
         number: u64,
         patch: IssuePatch<'_>,
-        options: WriteOptions<'_>,
     ) -> Result<Issue, Self::Error> {
-        self.update_issue(repo, number, patch, options).await
+        self.update_issue(repo, number, patch, WriteOptions::default())
+            .await
     }
 }
 
@@ -140,7 +132,6 @@ pub struct IssuePlan<'a> {
 pub async fn reconcile_scan_issues<P: IssueProvider, E: std::fmt::Display>(
     plan: IssuePlan<'_>,
     provider: &P,
-    options: WriteOptions<'_>,
     mut guard: impl FnMut() -> bool,
     mut link: impl FnMut(&str, &ScanIssueLink) -> Result<bool, E>,
 ) -> Reconciliation {
@@ -176,7 +167,7 @@ pub async fn reconcile_scan_issues<P: IssueProvider, E: std::fmt::Display>(
         return result;
     }
     let mut issues = match provider.list(&repo).await {
-        Ok(inventory) if inventory.complete => bound_issues(inventory.issues),
+        Ok(inventory) if inventory.complete => inventory.issues,
         Ok(_) => {
             result.status = ReconciliationStatus::Skipped;
             diagnostic(&mut result.diagnostics, "issue listing incomplete".into());
@@ -260,10 +251,9 @@ pub async fn reconcile_scan_issues<P: IssueProvider, E: std::fmt::Display>(
                 }
             };
             let (op, response) = match operation {
-                Mutation::Create(title, body) => (
-                    "create",
-                    provider.create(&repo, &title, &body, options).await,
-                ),
+                Mutation::Create(title, body) => {
+                    ("create", provider.create(&repo, &title, &body).await)
+                }
                 Mutation::Update(number, title, body) => (
                     "update",
                     provider
@@ -275,7 +265,6 @@ pub async fn reconcile_scan_issues<P: IssueProvider, E: std::fmt::Display>(
                                 body: body.as_deref(),
                                 ..IssuePatch::default()
                             },
-                            options,
                         )
                         .await,
                 ),
@@ -290,14 +279,10 @@ pub async fn reconcile_scan_issues<P: IssueProvider, E: std::fmt::Display>(
                                 state_reason: Some("completed"),
                                 ..IssuePatch::default()
                             },
-                            options,
                         )
                         .await,
                 ),
             };
-            if !result.guard(&mut guard) {
-                return result;
-            }
             match response {
                 Ok(issue) => {
                     match op {
@@ -364,21 +349,7 @@ fn ordered(rows: &[ScanFindingRow]) -> Vec<&ScanFindingRow> {
     rows
 }
 
-fn bound_issues(issues: Vec<Issue>) -> Vec<Issue> {
-    let mut unrelated = 0;
-    issues
-        .into_iter()
-        .filter(|issue| {
-            if issue.body.contains(START) || has_scan_issue_identity(&issue.body) {
-                return true;
-            }
-            unrelated += 1;
-            unrelated <= MAX_UNRELATED
-        })
-        .collect()
-}
-
-pub fn matching_issues<'a>(issues: &'a [Issue], marker: &str) -> Vec<&'a Issue> {
+fn matching_issues<'a>(issues: &'a [Issue], marker: &str) -> Vec<&'a Issue> {
     let mut matches: Vec<_> = issues
         .iter()
         .filter(|issue| issue.body.contains(marker))
@@ -492,11 +463,7 @@ fn bounded_body(value: &str, marker: Option<&str>) -> String {
 }
 
 fn truncate(value: &str, room: usize) -> &str {
-    let mut end = value.len().min(room);
-    while !value.is_char_boundary(end) {
-        end -= 1;
-    }
-    &value[..end]
+    &value[..value.floor_char_boundary(room)]
 }
 
 fn plain(value: &str) -> String {

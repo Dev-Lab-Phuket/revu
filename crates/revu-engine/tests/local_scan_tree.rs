@@ -320,7 +320,6 @@ async fn local_scan_incomplete_does_not_resolve() {
             exclusions,
             findings,
             complete,
-            report_path: &report_path,
             cancel: &cancel,
         })
     };
@@ -364,20 +363,12 @@ async fn local_scan_incomplete_does_not_resolve() {
         exclusions: &["excluded.rs".into()],
         findings: &findings,
         complete: false,
-        report_path: &report_path,
         cancel: &cancel,
     };
     let unusable_gh = revu_engine::vcs::Gh::new("/cannot-exist/gh", &Default::default());
     assert!(
         persistence
-            .reconcile(
-                &report,
-                &mut result,
-                Some(REPO),
-                Some(&unusable_gh),
-                true,
-                Default::default()
-            )
+            .reconcile(&report, &mut result, Some(REPO), Some(&unusable_gh), true,)
             .await
             .is_none()
     );
@@ -419,104 +410,6 @@ async fn local_scan_incomplete_does_not_resolve() {
         ScanFindingStatus::Open
     );
     assert_eq!(fs::read_to_string(report_path).unwrap(), "readable report");
-}
-
-#[test]
-fn local_scan_long_deletion_reuses_git_evidence_across_findings() {
-    use std::os::unix::fs::PermissionsExt;
-
-    let root = tempfile::tempdir().unwrap();
-    let cwd = root.path();
-    init(cwd);
-    fs::write(
-        cwd.join("a.rs"),
-        format!("first\n{}last\n", "x\n".repeat(50_000)),
-    )
-    .unwrap();
-    let old = commit(cwd, "before");
-    fs::write(cwd.join("a.rs"), "first\nlast\n").unwrap();
-    let new = commit(cwd, "delete anchored range");
-    let trace = cwd.join("calls");
-    let wrapper = cwd.join("git-fixture");
-    fs::write(
-        &wrapper,
-        "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$TRACE_FILE\"\nexec git \"$@\"\n",
-    )
-    .unwrap();
-    fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o755)).unwrap();
-    let env = [
-        ("PATH".into(), std::env::var_os("PATH").unwrap()),
-        ("HOME".into(), cwd.join("test-home").into_os_string()),
-        ("TRACE_FILE".into(), trace.clone().into_os_string()),
-    ]
-    .into_iter()
-    .collect();
-    let git = Git::new(&env).with_executable(wrapper);
-    let state = StateDb::open(":memory:").unwrap();
-    let cancel = CancellationToken::new();
-    let persistence = Persistence {
-        git: &git,
-        state: &state,
-        owner: "owner",
-        now: NOW,
-        lease_now: &|| NOW.into(),
-        fallback_owner: None,
-    };
-    let apply = |id: &str, head: &str, findings: &[Finding]| {
-        assert!(
-            state
-                .acquire_scan_lease(REPO, "owner", head, NOW, 1000)
-                .unwrap()
-        );
-        state
-            .start_run(StartRun {
-                id,
-                repo: REPO,
-                mode: "scan",
-                pr: None,
-                pid: None,
-                started_at: Some(NOW),
-                metrics: Default::default(),
-            })
-            .unwrap();
-        persistence
-            .commit(&ScanReport {
-                run_id: id,
-                repo: REPO,
-                root: cwd,
-                head,
-                files: &["a.rs".into()],
-                exclusions: &[],
-                findings,
-                complete: true,
-                report_path: cwd,
-                cancel: &cancel,
-            })
-            .unwrap()
-    };
-    let findings: Vec<_> = (1..=32)
-        .map(|i| Finding {
-            end_line: Some(50_001),
-            ..finding(&format!("{i:040x}"), "a.rs")
-        })
-        .collect();
-    assert_eq!(apply("old", &old, &findings).persisted, findings.len());
-    fs::write(&trace, "").unwrap();
-    assert_eq!(apply("new", &new, &[]).fixed, findings.len());
-    let calls = fs::read_to_string(trace).unwrap();
-    assert_eq!(
-        calls.lines().filter(|line| line.contains(" diff ")).count(),
-        1,
-        "{calls}"
-    );
-    assert_eq!(
-        calls
-            .lines()
-            .filter(|line| line.contains(" cat-file "))
-            .count(),
-        4,
-        "{calls}"
-    );
 }
 
 #[test]

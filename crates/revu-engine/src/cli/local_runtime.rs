@@ -12,16 +12,11 @@ use tokio_util::sync::CancellationToken;
 
 use crate::{
     cli::{
-        local_cache::{
-            CachedReviewError, LocalCachePlan, PrepareLocalCache, prepare_cache_for_runner,
-            run_cached_reviews,
-        },
+        local_cache::CachedReviewError,
         run_completion::{RunInputError, Stage, finish_review_run, put_run_input},
     },
     input::recorded_input::RecordedRunInput,
     output::protocol::{JsonEventSink, ProtocolError},
-    runner::{admission::AdmittedRunner, direct::DirectRunner},
-    stages::review::{PlannedReviews, ReviewRunOptions, ReviewStageResult},
     state::{
         StateDb,
         db::transactions::{FinishRun, RunStatus, StartRun, TransactionError},
@@ -114,58 +109,6 @@ impl LocalRun<'_> {
             .map(|state| put_run_input(state, self.id, input))
             .transpose()
             .map_err(Into::into)
-    }
-
-    /// Bind the reviewer plan to the callback state and frozen routes before
-    /// the lane checks its planned-run guard. No model tasks start here.
-    pub fn prepare_reviews<'p, 'a>(
-        &self,
-        plan: &'p PlannedReviews<'a>,
-        cache: &PrepareLocalCache<'_>,
-        runner: &AdmittedRunner<'_, DirectRunner>,
-        options: &ReviewRunOptions<'_>,
-        warn: impl FnOnce(&str),
-    ) -> Result<LocalCachePlan<'p, 'a>, CallbackError> {
-        self.check_cancelled()?;
-        let state = self.state();
-        prepare_cache_for_runner(
-            plan,
-            &PrepareLocalCache {
-                state: state
-                    .as_deref()
-                    .map(|db| db as &dyn crate::state::db::chunk_cache::CacheState),
-                input: options.input,
-                rules: options.rules,
-                context: options.pack,
-                profile: options.profile,
-                repo: self.repo,
-                cancel: self.cancel,
-                ..*cache
-            },
-            runner,
-            warn,
-        )
-        .map_err(|_| CallbackError::Cancelled)
-    }
-
-    /// Run the same planned tasks, pack and admitted routes after guard checks.
-    pub async fn execute_reviews(
-        &self,
-        cache: &LocalCachePlan<'_, '_>,
-        runner: &AdmittedRunner<'_, DirectRunner>,
-        options: &ReviewRunOptions<'_>,
-    ) -> Result<ReviewStageResult, CallbackError> {
-        self.check_cancelled()?;
-        Ok(run_cached_reviews(
-            cache,
-            runner,
-            &ReviewRunOptions {
-                run_id: Some(self.id),
-                cancel: self.cancel,
-                ..*options
-            },
-        )
-        .await?)
     }
 
     /// Completion uses the accounting from real stage results. Early outcomes
