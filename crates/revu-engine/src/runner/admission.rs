@@ -2,7 +2,7 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet},
-    sync::{Arc, OnceLock},
+    sync::{Arc, Mutex, OnceLock},
 };
 
 use chrono::{DateTime, Utc};
@@ -115,7 +115,26 @@ pub struct AdmittedRunner<'a, R> {
     guards: AdmissionGuards<'a>,
     once: Arc<OnceLock<Result<(), AdmissionError>>>,
     models: Option<BTreeSet<String>>,
-    signatures: BTreeMap<(String, String), Option<String>>,
+    signatures: Arc<Mutex<ExecutionSignatures>>,
+}
+
+type ExecutionSignatures = BTreeMap<(String, String), Option<String>>;
+
+fn record_execution(
+    signatures: &Mutex<ExecutionSignatures>,
+    key: (String, String),
+    signature: Option<String>,
+) {
+    if let Ok(mut signatures) = signatures.lock() {
+        signatures
+            .entry(key)
+            .and_modify(|prior| {
+                if *prior != signature {
+                    *prior = None;
+                }
+            })
+            .or_insert(signature);
+    }
 }
 
 impl<'g, R> AdmittedRunner<'g, R> {
@@ -125,7 +144,7 @@ impl<'g, R> AdmittedRunner<'g, R> {
             guards,
             once: Arc::default(),
             models: None,
-            signatures: BTreeMap::new(),
+            signatures: Arc::default(),
         }
     }
 
@@ -158,7 +177,7 @@ impl AdmittedRunner<'_, super::direct::DirectRunner> {
             guards: self.guards,
             once: self.once.clone(),
             models: self.models.clone(),
-            signatures: BTreeMap::new(),
+            signatures: self.signatures.clone(),
         })
     }
 }
@@ -188,6 +207,8 @@ impl<R: Runner + Send> Runner for AdmittedRunner<'_, R> {
             return None;
         }
         self.signatures
+            .lock()
+            .ok()?
             .get(&(model.into(), agent.into()))
             .cloned()
             .unwrap_or_else(|| self.base.execution_signature(model, agent))
@@ -206,10 +227,13 @@ impl<R: Runner + Send> Runner for AdmittedRunner<'_, R> {
     ) -> BoxFuture<'a, Result<RunResult, RunFailure>> {
         Box::pin(async move {
             let key = (options.model.to_owned(), options.agent.to_owned());
-            self.signatures.insert(key.clone(), None);
-            let failure = |kind| RunFailure {
-                kind,
-                meta: Box::default(),
+            let signatures = &self.signatures;
+            let failure = |kind| {
+                record_execution(signatures, key.clone(), None);
+                RunFailure {
+                    kind,
+                    meta: Box::default(),
+                }
             };
             if options.cancel.is_cancelled() {
                 return Err(failure(RunError::Aborted));
@@ -231,11 +255,15 @@ impl<R: Runner + Send> Runner for AdmittedRunner<'_, R> {
             if let Some(dispatch) = self.guards.on_dispatch {
                 dispatch();
             }
-            let result = self.base.run(options).await?;
+            let result = self.base.run(options).await;
             let executed = self.base.execution_signature(&key.0, &key.1);
-            let stable = if planned == executed { executed } else { None };
-            self.signatures.insert(key, stable);
-            Ok(result)
+            let stable = if result.is_ok() && planned == executed {
+                executed
+            } else {
+                None
+            };
+            record_execution(signatures, key, stable);
+            result
         })
     }
 }

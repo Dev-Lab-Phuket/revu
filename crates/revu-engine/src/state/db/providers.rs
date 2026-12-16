@@ -3,7 +3,6 @@
 use super::{StateDb, transactions::now};
 use crate::input::git::is_git_object_id;
 use crate::memory::{RecallHit, RecallSource};
-use revu_core::control::has_ascii_control;
 use revu_core::state::{IdentityError, normalize_identity_path, normalize_repo};
 use revu_core::types::{Finding, Outcome, Severity};
 use rusqlite::{OptionalExtension, TransactionBehavior, params};
@@ -174,7 +173,7 @@ fn checked_fingerprint(value: &str) -> Result<&str, ProviderStateError> {
 }
 
 fn provider_id<'a>(value: &'a str, name: &'static str) -> Result<&'a str, ProviderStateError> {
-    if value.is_empty() || value.encode_utf16().count() > 255 || has_ascii_control(value) {
+    if !super::valid_provider_id(value) {
         Err(ProviderStateError::Invalid(name))
     } else {
         Ok(value)

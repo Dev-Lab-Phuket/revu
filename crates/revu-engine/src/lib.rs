@@ -1,10 +1,6 @@
 //! Review engine and persistent state.
 
-pub mod bench {
-    pub mod golden {}
-    pub mod record {}
-    pub mod snapshot {}
-}
+pub mod bench;
 pub mod cli;
 pub mod context;
 pub mod diff;

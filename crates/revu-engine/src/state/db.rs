@@ -1,7 +1,7 @@
 //! Connection ownership and SQLite open policy.
 
-pub mod bench {}
-pub mod chunk_cache {}
+pub mod benchmark;
+pub mod chunk_cache;
 pub mod decisions;
 pub mod events;
 mod migrations;
@@ -18,6 +18,12 @@ use std::time::Duration;
 
 use rusqlite::Connection;
 use thiserror::Error;
+
+pub(crate) fn valid_provider_id(value: &str) -> bool {
+    !value.is_empty()
+        && value.encode_utf16().count() <= 255
+        && !revu_core::control::has_ascii_control(value)
+}
 
 pub const SCHEMA_VERSION: i64 = 32;
 const BUSY_TIMEOUT: Duration = Duration::from_secs(5);

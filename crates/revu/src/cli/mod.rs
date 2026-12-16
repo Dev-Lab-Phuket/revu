@@ -1,13 +1,7 @@
 //! CLI parsing and deterministic validation. Deferred operations never open config or state.
 
 mod auth;
-pub mod bench {
-    use super::{ArgMatches, Outcome};
-
-    pub(super) fn dispatch(_path: &[&str], _args: &ArgMatches) -> Option<Outcome> {
-        None
-    }
-}
+mod bench;
 mod decisions;
 mod doctor;
 mod doctor_codex;

@@ -7,6 +7,7 @@ use chrono::{DateTime, SecondsFormat, Utc};
 use revu_core::{
     control::has_ascii_control,
     state::{normalize_identity_path, normalize_repo},
+    types::CacheAccounting,
 };
 use rusqlite::types::Value;
 use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, params, params_from_iter};
@@ -101,6 +102,46 @@ run_metrics! {
     fields { profile: String, cost_usd: f64, cost_complete: bool, cache_status: String,
         stage_attempts_json: String, cost_components_json: String, instance_stats_json: String,
         skipped_json: String, model_stats_json: String }
+}
+
+impl RunMetrics {
+    /// Use the reference JSON in the legacy-named cache_status column.
+    pub fn set_cache_accounting(
+        &mut self,
+        accounting: &CacheAccounting,
+    ) -> Result<(), TransactionError> {
+        let cache = &accounting.cache;
+        let invalid = || self::invalid("invalid cache summary");
+        if cache.reused > cache.total
+            || [cache.miss_components.as_ref(), cache.rejections.as_ref()]
+                .into_iter()
+                .flatten()
+                .any(|parts| {
+                    parts.len() > 64
+                        || parts
+                            .keys()
+                            .any(|key| key.is_empty() || key.encode_utf16().count() > 200)
+                })
+        {
+            return Err(invalid());
+        }
+        let json = serde_json::to_string(cache).map_err(|_| invalid())?;
+        if json.len() > 32 * 1024 {
+            return Err(invalid());
+        }
+        let tasks = || self::invalid("invalid task cache counts");
+        let reused = i64::try_from(accounting.tasks_reused).map_err(|_| tasks())?;
+        let total = i64::try_from(accounting.tasks_total).map_err(|_| tasks())?;
+        if reused > total {
+            return Err(tasks());
+        }
+        let chunks = i64::try_from(cache.reused).map_err(|_| invalid())?;
+        self.cache_status = Some(json);
+        self.chunks_reused = Some(chunks);
+        self.tasks_reused = Some(reused);
+        self.tasks_total = Some(total);
+        Ok(())
+    }
 }
 
 pub struct StartRun<'a> {
@@ -773,7 +814,7 @@ fn natural(value: i64) -> Result<i64, TransactionError> {
 }
 
 pub(super) fn provider_id<'a>(value: &'a str, name: &str) -> Result<&'a str, TransactionError> {
-    if value.is_empty() || value.encode_utf16().count() > 255 || has_ascii_control(value) {
+    if !super::valid_provider_id(value) {
         Err(invalid(format!("invalid {name}: {value}")))
     } else {
         Ok(value)

@@ -637,7 +637,7 @@ async fn stages_pack_review_overlapping_body_and_file_tasks_enforce_reportable_s
         result
             .observations
             .iter()
-            .all(|row| row.finding_ids.len() == 1)
+            .all(|row| row.raw_findings.len() == 1)
     );
     assert!(
         runner.calls[0]

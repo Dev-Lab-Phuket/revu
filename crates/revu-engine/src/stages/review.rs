@@ -877,7 +877,7 @@ fn valid_docs_contract_task(task: &PlannedReviewTask<'_>, contract: &DocsContrac
         && task.chunk.input.hunks == contract.hunks
 }
 
-fn source(reviewer: Reviewer) -> FindingSource {
+pub(crate) fn source(reviewer: Reviewer) -> FindingSource {
     match reviewer {
         Reviewer::Correctness => FindingSource::Correctness,
         Reviewer::Security => FindingSource::Security,
@@ -886,7 +886,7 @@ fn source(reviewer: Reviewer) -> FindingSource {
     }
 }
 
-fn effort_name(effort: Option<Effort>) -> Option<&'static str> {
+pub(crate) fn effort_name(effort: Option<Effort>) -> Option<&'static str> {
     effort.map(|e| match e {
         Effort::Low => "low",
         Effort::Medium => "medium",
@@ -990,7 +990,7 @@ pub struct ReviewObservation {
     pub attempted: bool,
     pub successful: bool,
     pub skip_reason: Option<ReviewSkipReason>,
-    pub finding_ids: Vec<String>,
+    pub raw_findings: Vec<Finding>,
     pub diagnostic: Option<String>,
 }
 
@@ -1035,10 +1035,16 @@ pub async fn run_configured_reviews(
     runners: &mut [&mut dyn Runner],
     options: &ReviewRunOptions<'_>,
 ) -> Result<ReviewStageResult, ReviewStopped> {
-    let PlannedReviews {
-        tasks,
-        sample_plans,
-    } = plan;
+    run_planned_reviews(&plan, runners, options).await
+}
+
+/// Borrow the routing plan so cache completion uses the same task identities.
+pub(crate) async fn run_planned_reviews(
+    plan: &PlannedReviews<'_>,
+    runners: &mut [&mut dyn Runner],
+    options: &ReviewRunOptions<'_>,
+) -> Result<ReviewStageResult, ReviewStopped> {
+    let tasks = plan.tasks.as_slice();
     let mut stage = ReviewStageResult {
         findings: Vec::new(),
         observations: Vec::new(),
@@ -1056,7 +1062,7 @@ pub async fn run_configured_reviews(
         cost_reported: None,
         attempts: 0,
         complete: true,
-        sample_plans,
+        sample_plans: plan.sample_plans.clone(),
     };
     let cancel = options.cancel.child_token();
     let prepared = pack::prepare_input_pack(options.input, options.rules, &options.pack);
@@ -1064,7 +1070,7 @@ pub async fn run_configured_reviews(
     let mut groups: Vec<VecDeque<_>> = Vec::new();
     let mut settled = BTreeMap::new();
     let mut runnable = Vec::new();
-    for task in &tasks {
+    for task in tasks {
         if task.skip_reason.is_some() {
             stage.task_counts.completed += 1;
             stage.observations.push(observation(task, None));
@@ -1094,7 +1100,8 @@ pub async fn run_configured_reviews(
         .unwrap_or(options.profile.max_parallel as usize)
         .max(1)
         .min(runners.len());
-    let mut terminal = (parallel == 0 && !runnable.is_empty()).then_some(RunError::Authority);
+    let mut terminal = (parallel == 0 && !runnable.is_empty() && !cancel.is_cancelled())
+        .then_some(RunError::Authority);
     let mut queue: VecDeque<_> = groups.into();
     let mut warmed = BTreeSet::new();
     let mut in_warmup = BTreeSet::new();
@@ -1250,6 +1257,38 @@ pub async fn run_configured_reviews(
     Ok(stage)
 }
 
+pub(crate) fn review_pack_context<'a>(
+    task: &'a PlannedReviewTask<'_>,
+    input: &ReviewInput,
+    profile: &EffectiveProfile,
+    shared: pack::InputPackContext<'a>,
+) -> (pack::InputPackContext<'a>, usize) {
+    let ordinary = task.docs_contract.is_none();
+    let mut context = pack::InputPackContext {
+        chunk: Some(&task.chunk),
+        reviewer: Some(source(task.config.reviewer)),
+        classifications: shared.classifications.filter(|_| ordinary),
+        full_hunks: shared.full_hunks.filter(|_| ordinary),
+        documentation: task
+            .documentation
+            .map(|d| &d.projection)
+            .filter(|p| !p.claims.is_empty() && p.base_sha == task.chunk.input.base_sha),
+        custom_agent: task.custom_agent,
+        caller_evidence: shared.caller_evidence.filter(|_| {
+            task.custom_agent.is_none()
+                && ordinary
+                && matches!(
+                    task.config.reviewer,
+                    Reviewer::Correctness | Reviewer::Security
+                )
+        }),
+        ..shared
+    };
+    let budget = pack::effective_tool_read_budget(input, &context, Some(profile));
+    context.tool_read_budget = Some(budget);
+    (context, budget)
+}
+
 async fn execute_planned(
     task: &PlannedReviewTask<'_>,
     runner: &mut dyn Runner,
@@ -1278,28 +1317,7 @@ async fn execute_planned(
             ..ReviewExecutionResult::default()
         };
     }
-    let mut context = pack::InputPackContext {
-        chunk: Some(&task.chunk),
-        reviewer: Some(source(task.config.reviewer)),
-        classifications: options.pack.classifications.filter(|_| contract.is_none()),
-        full_hunks: options.pack.full_hunks.filter(|_| contract.is_none()),
-        documentation: task
-            .documentation
-            .map(|d| &d.projection)
-            .filter(|p| !p.claims.is_empty() && p.base_sha == task.chunk.input.base_sha),
-        custom_agent: task.custom_agent,
-        caller_evidence: options.pack.caller_evidence.filter(|_| {
-            task.custom_agent.is_none()
-                && task.docs_contract.is_none()
-                && matches!(
-                    task.config.reviewer,
-                    Reviewer::Correctness | Reviewer::Security
-                )
-        }),
-        ..options.pack
-    };
-    let budget = pack::effective_tool_read_budget(options.input, &context, Some(options.profile));
-    context.tool_read_budget = Some(budget);
+    let (context, budget) = review_pack_context(task, options.input, options.profile, options.pack);
     let mut pack = match options.build_pack.map_or_else(
         || Ok(prepared.render(&context)),
         |build| build(task, &context),
@@ -1456,10 +1474,7 @@ fn observation(
         attempted: result.is_some_and(|r| !r.attempts.is_empty()),
         successful: result.is_some_and(|r| r.complete),
         skip_reason: task.skip_reason,
-        finding_ids: result
-            .into_iter()
-            .flat_map(|r| r.findings.iter().map(|f| f.id.clone()))
-            .collect(),
+        raw_findings: result.map_or_else(Vec::new, |r| r.findings.clone()),
         diagnostic: result.and_then(|r| r.diagnostic.clone()),
     }
 }
@@ -1642,7 +1657,7 @@ fn normalize_ranges(ranges: Vec<LineRange>) -> (Vec<LineRange>, Option<bool>) {
     (out, truncated)
 }
 
-fn merge_ranges(mut ranges: Vec<LineRange>) -> Vec<LineRange> {
+pub(crate) fn merge_ranges(mut ranges: Vec<LineRange>) -> Vec<LineRange> {
     ranges.retain(|r| r.start > 0 && r.end >= r.start && r.end < (1u64 << 53));
     ranges.sort_by_key(|r| (r.start, r.end));
     let mut out: Vec<LineRange> = Vec::new();
@@ -1658,7 +1673,7 @@ fn merge_ranges(mut ranges: Vec<LineRange>) -> Vec<LineRange> {
     out
 }
 
-fn attribution_ranges(chunk: &chunk::ReviewChunk) -> BTreeMap<&str, Vec<LineRange>> {
+pub(crate) fn attribution_ranges(chunk: &chunk::ReviewChunk) -> BTreeMap<&str, Vec<LineRange>> {
     let mut by_file = BTreeMap::<&str, Vec<LineRange>>::new();
     if let Some((file, rows)) = task_projection(chunk) {
         by_file.entry(file).or_default().extend(
@@ -1924,7 +1939,7 @@ pub struct ReviewRouting<'a> {
     pub rules: BTreeMap<String, Vec<MatchedRule>>,
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ReviewSamplePlan {
     pub samples: u64,
     decision_row: Option<String>,

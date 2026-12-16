@@ -15,6 +15,8 @@ use super::StateDb;
 const DAY: f64 = 86_400_000.0;
 const ROW_BUDGET: i64 = 100;
 const BYTE_BUDGET: i64 = 16 * 1024 * 1024;
+// The database contract is narrower than the standalone recorded-input format.
+pub(crate) const RUN_INPUT_STORE_MAX_BYTES: usize = 8_000_000;
 const SCAN_BUDGET: i64 = 200;
 const CACHE_SCAN_BUDGET: i64 = 100;
 const OLD: &str = "r.status = 'completed' AND r.finished_at IS NOT NULL AND julianday(r.finished_at) < julianday(?1) AND julianday(r.updated_at) < julianday(?1)";
@@ -50,6 +52,8 @@ pub enum RetentionError {
     InvalidClock,
     #[error("Saved {} expired under database retention; run summaries and findings remain available", .0.table())]
     Expired(Artifact),
+    #[error("corrupt run input")]
+    CorruptRunInput,
     #[error("database compaction requires --confirm; stop all Revu processes first")]
     ConfirmationRequired,
     #[error("database compaction requires an idle connection")]
@@ -192,15 +196,20 @@ impl StateDb {
     ) -> Result<Option<String>, RetentionError> {
         let tx = self.connection().unchecked_transaction()?;
         assert_artifact_available(&tx, run_id, Artifact::RunInputs)?;
-        let row = tx
+        let row: Option<Option<String>> = tx
             .query_row(
-                "SELECT payload_json FROM run_inputs WHERE run_id = ? AND repo = ? AND digest = ?",
-                params![run_id, repo.to_lowercase(), digest],
+                "SELECT CASE WHEN typeof(payload_json) = 'text' AND length(CAST(payload_json AS BLOB)) <= ?4 THEN payload_json END FROM run_inputs WHERE run_id = ?1 AND repo = ?2 AND digest = ?3",
+                params![run_id, repo.to_lowercase(), digest, RUN_INPUT_STORE_MAX_BYTES],
                 |r| r.get(0),
             )
-            .optional()?;
+            .optional()
+            .map_err(|error| match error {
+                rusqlite::Error::Utf8Error(..) => RetentionError::CorruptRunInput,
+                _ => error.into(),
+            })?;
         tx.commit()?;
-        Ok(row)
+        row.map(|payload| payload.ok_or(RetentionError::CorruptRunInput))
+            .transpose()
     }
 }
 
