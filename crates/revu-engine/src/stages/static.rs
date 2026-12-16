@@ -68,18 +68,13 @@ pub trait ActionsProvider {
         head: &'a str,
         check: &'a str,
     ) -> ActionsFuture<'a, CheckAnnotations>;
-    /// Only providers that enforce archive and extraction limits may implement this.
     fn download_artifact<'a>(
         &'a self,
-        _repo: &'a str,
-        _head: &'a str,
-        _name: &'a str,
-        _destination: &'a Path,
-    ) -> ActionsFuture<'a, ArtifactStatus> {
-        Box::pin(async {
-            Err(std::io::Error::other("bounded artifact download unavailable").into())
-        })
-    }
+        repo: &'a str,
+        head: &'a str,
+        name: &'a str,
+        destination: &'a Path,
+    ) -> ActionsFuture<'a, ArtifactStatus>;
 }
 
 impl ActionsProvider for Gh {

@@ -59,20 +59,7 @@ impl StageAccounting {
         self.reported.add(meta.cost_reported);
         self.usage_complete &= !failed && meta.usage_complete;
         self.steps += meta.steps;
-        self.attempt_costs.push(stage_attempt_cost(
-            StageAttemptCost {
-                usage: meta.usage.clone(),
-                usage_complete: Some(meta.usage_complete),
-                usage_detail_complete: meta.usage_details_complete,
-                billing: meta.billing,
-                backend: None,
-                provider: meta.provider.clone(),
-                endpoint: meta.endpoint.clone(),
-                fallback_from: meta.fallback_from.clone(),
-                cost_reported: meta.cost_reported,
-            },
-            failed,
-        ));
+        self.attempt_costs.push(attempt_cost(meta, failed));
         add_usage(&mut self.usage, &meta.usage);
         self.tokens_est += meta.usage.input
             + meta.usage.cache_read
@@ -92,6 +79,23 @@ impl StageAccounting {
         self.attempt_costs
             .extend(other.attempt_costs.iter().cloned());
     }
+}
+
+pub(super) fn attempt_cost(meta: &RunMeta, failed: bool) -> StageAttemptCost {
+    stage_attempt_cost(
+        StageAttemptCost {
+            usage: meta.usage.clone(),
+            usage_complete: Some(meta.usage_complete),
+            usage_detail_complete: meta.usage_details_complete,
+            billing: meta.billing,
+            backend: None,
+            provider: meta.provider.clone(),
+            endpoint: meta.endpoint.clone(),
+            fallback_from: meta.fallback_from.clone(),
+            cost_reported: meta.cost_reported,
+        },
+        failed,
+    )
 }
 
 pub(super) fn add_usage(total: &mut RunUsage, next: &RunUsage) {

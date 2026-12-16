@@ -23,7 +23,7 @@ use crate::{
     },
 };
 use revu_core::{
-    control::js_whitespace,
+    control::{js_whitespace, utf16_prefix},
     state::{FingerprintInput, finding_fingerprint},
     types::{Learning, ReviewInput, TaskCounts},
 };
@@ -139,10 +139,6 @@ fn prefilter_hunk_lines<'a>(hunks: &'a [DiffHunk], finding: &Finding) -> Option<
         })
         .collect();
     (!lines.is_empty()).then_some(lines)
-}
-
-fn utf16_prefix(value: &str, limit: usize) -> String {
-    String::from_utf16_lossy(&value.encode_utf16().take(limit).collect::<Vec<_>>())
 }
 
 pub const VERIFY_BATCH_SIZE: usize = 5;

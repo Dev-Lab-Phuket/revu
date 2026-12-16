@@ -21,7 +21,7 @@ If the built-in shell is denied, use lean-ctx `ctx_shell`. For a long check, cre
 
 ## Rust acceptance
 
-Use public crate modules and `mod support { pub mod stages; }` for the reusable offline `FakeRunner`, context and PR provider fixtures. Name tests with `stages_pack_review`, `stages_gate_verify`, `stages_static`, or `stages_documentation_equivalence`. Run `ci/accept.sh FILTER` in the real worktree (zero matches are an error). Foundation coverage is narrower than lane parity: the foundation validates shared inputs/types/assets/persistence; lane tests compare their ported behavior to captures.
+Use public crate modules and `mod support { pub mod stages; }` for the reusable offline `FakeRunner`. Name tests with `stages_pack_review`, `stages_gate_verify`, `stages_static`, or `stages_documentation_equivalence`. Run `ci/accept.sh FILTER` in the real worktree (zero matches are an error). Foundation coverage is narrower than lane parity: the foundation validates shared inputs/types/assets/persistence; lane tests compare their ported behavior to captures.
 
 ## Rust-to-TypeScript state readback
 

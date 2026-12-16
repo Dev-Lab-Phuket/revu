@@ -2,7 +2,7 @@
 
 use std::fmt;
 
-use revu_core::{output::js_number::JsonFormatter, types::wire_number};
+use revu_core::{output::js_number::json_stringify, types::wire_number};
 use serde::{Deserialize, Deserializer, Serialize, Serializer, de, ser};
 
 use super::{ProtocolError, Result};
@@ -71,13 +71,7 @@ impl Json {
     }
 
     pub(super) fn stringify(&self) -> String {
-        let mut bytes = Vec::new();
-        self.serialize(&mut serde_json::Serializer::with_formatter(
-            &mut bytes,
-            JsonFormatter,
-        ))
-        .expect("ordered JSON contains only JSON values");
-        String::from_utf8(bytes).expect("JSON is UTF-8")
+        json_stringify(self)
     }
 }
 

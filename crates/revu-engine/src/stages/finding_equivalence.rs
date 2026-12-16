@@ -11,10 +11,9 @@ use std::{
 
 use revu_core::{
     control::js_whitespace,
-    output::js_number::JsonFormatter,
+    output::js_number::json_stringify,
     types::{Finding, FindingSource, Severity, Verdict},
 };
-use serde::Serialize;
 use serde_json::{Value, json};
 
 use super::equivalence_source::{
@@ -69,17 +68,6 @@ pub struct PreparedEquivalence {
     pub eligibility: HashMap<String, EquivalenceEligibility>,
 }
 
-pub(crate) fn js_json(value: &impl Serialize) -> String {
-    let mut bytes = Vec::new();
-    value
-        .serialize(&mut serde_json::Serializer::with_formatter(
-            &mut bytes,
-            JsonFormatter,
-        ))
-        .expect("serializable equivalence projection");
-    String::from_utf8(bytes).expect("JSON is UTF-8")
-}
-
 fn end(finding: &Finding) -> u64 {
     finding.end_line.unwrap_or(finding.line)
 }
@@ -108,7 +96,7 @@ pub fn finding_projection(f: &Finding) -> Value {
 }
 
 pub fn canonical_finding_key(finding: &Finding) -> String {
-    js_json(&finding_projection(finding))
+    json_stringify(&finding_projection(finding))
 }
 
 fn compare_position(a: &Finding, b: &Finding) -> Ordering {
@@ -255,7 +243,7 @@ fn make_pair(
     if left_key.len() > LIMITS.finding_bytes || right_key.len() > LIMITS.finding_bytes {
         return None;
     }
-    let tuple = js_json(&(
+    let tuple = json_stringify(&(
         "finding-equivalence-v1",
         left_key,
         right_key,
@@ -263,7 +251,7 @@ fn make_pair(
         LIMITS,
     ));
     let id = sha256(&tuple);
-    let payload = js_json(
+    let payload = json_stringify(
         &json!({ "pair_id": id, "findings": [finding_projection(left), finding_projection(right)], "source": source }),
     );
     (payload.len() <= LIMITS.pair_bytes).then(|| EquivalencePair {
@@ -280,41 +268,8 @@ fn make_pair(
 
 impl EquivalencePair {
     pub(crate) fn valid(&self) -> bool {
-        self.payload.len() <= LIMITS.pair_bytes
-            && self.left_key.len() <= LIMITS.finding_bytes
-            && self.right_key.len() <= LIMITS.finding_bytes
-            && self.left_key != self.right_key
-            && self.left.file == self.right.file
-            && self.left.kind == self.right.kind
-            && self.left.rule_id == self.right.rule_id
-            && self.left.line.abs_diff(self.right.line) <= 12
-            && self.left_key == canonical_finding_key(&self.left)
+        self.left_key == canonical_finding_key(&self.left)
             && self.right_key == canonical_finding_key(&self.right)
-            && self.source.start > 0
-            && self.source.end >= self.source.start
-            && self.source.end - self.source.start < LIMITS.window_lines
-            && self.source.numbered.len() <= LIMITS.window_bytes
-            && self.source.digest.len() == 64
-            && self
-                .source
-                .digest
-                .bytes()
-                .all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'))
-            && self.source.numbered.split('\n').count() == self.source.end - self.source.start + 1
-            && self
-                .source
-                .numbered
-                .split('\n')
-                .enumerate()
-                .all(|(i, line)| {
-                    line.split_once(": ")
-                        .is_some_and(|(number, _)| number == (self.source.start + i).to_string())
-                })
-            && [&self.left, &self.right].iter().all(|f| {
-                f.line >= self.source.start as u64
-                    && end(f) >= f.line
-                    && end(f) <= self.source.end as u64
-            })
             && make_pair(
                 &self.left,
                 &self.right,

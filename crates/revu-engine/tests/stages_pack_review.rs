@@ -271,8 +271,8 @@ async fn stages_pack_review_integrated_reference_routing_bytes_and_provenance() 
             metrics: RunMetrics::default(),
         })
         .unwrap();
-    result
-        .persist_reviewer_instances(&mut state, "fixture-run")
+    state
+        .replace_reviewer_instances("fixture-run", &result.reviewer_instances)
         .unwrap();
     let saved: String = state
         .connection()

@@ -1,8 +1,6 @@
 //! Shared offline stage fixtures. Import from integration tests with `mod support { pub mod stages; }`.
 #![allow(dead_code)]
 
-pub mod providers;
-
 use std::collections::VecDeque;
 
 use revu_engine::runner::{

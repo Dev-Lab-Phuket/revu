@@ -1,14 +1,6 @@
-mod artifact;
-
 use super::{Gh, GhError, json, repo_name, rest_id, sha, slurp, transport::Request};
 use serde::Deserialize;
 use std::path::Path;
-
-const MAX_ACTIONS_LIST_BYTES: usize = 5_000_000;
-pub(crate) const ARTIFACT_FILE_LIMIT: u64 = 1_000_000;
-pub(crate) const ARTIFACT_TOTAL_LIMIT: u64 = 5_000_000;
-pub(crate) const ARTIFACT_COUNT_LIMIT: usize = 50;
-pub(crate) const ARTIFACT_ENTRY_LIMIT: usize = 4_096;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CheckStatus {
@@ -126,15 +118,20 @@ impl Gh {
     ) -> Result<ArtifactStatus, GhError> {
         let repo = repo_name(repo)?;
         sha(commit)?;
-        let args = [
-            "api",
-            &format!("repos/{repo}/actions/runs?head_sha={commit}&per_page=100"),
-            "--paginate",
-            "--slurp",
-        ];
-        let mut request = Request::new(&args, Some(&repo));
-        request.output_limit = Some(MAX_ACTIONS_LIST_BYTES);
-        let raw = self.exec(request).await?;
+        let dest = destination
+            .to_str()
+            .ok_or(GhError::Invalid("artifact destination"))?;
+        let raw = self
+            .exec(Request::new(
+                &[
+                    "api",
+                    &format!("repos/{repo}/actions/runs?head_sha={commit}&per_page=100"),
+                    "--paginate",
+                    "--slurp",
+                ],
+                Some(&repo),
+            ))
+            .await?;
         let pages = slurp(&raw)?;
         let mut missing = false;
         let mut seen = 0u64;
@@ -155,13 +152,19 @@ impl Gh {
                     .is_some_and(|head| head.eq_ignore_ascii_case(commit))
             }) {
                 let id = rest_id(&run["id"])?;
-                match self
-                    .download_run_artifact(&repo, &id, name, destination)
-                    .await?
-                {
-                    ArtifactStatus::Ok => return Ok(ArtifactStatus::Ok),
-                    ArtifactStatus::Missing => missing = true,
-                    ArtifactStatus::Pending => return Ok(ArtifactStatus::Pending),
+                let args = ["run", "download", &id, "-R", &repo, "-n", name, "-D", dest];
+                let mut request = Request::new(&args, Some(&repo));
+                request.output_limit = Some(8_000);
+                match self.exec(request).await {
+                    Ok(_) => return Ok(ArtifactStatus::Ok),
+                    Err(GhError::Exit { detail, .. })
+                        if ["not found", "no artifact", "no valid artifacts found"]
+                            .iter()
+                            .any(|needle| detail.to_ascii_lowercase().contains(needle)) =>
+                    {
+                        missing = true
+                    }
+                    Err(_) => return Ok(ArtifactStatus::Pending),
                 }
             }
         }

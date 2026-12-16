@@ -6,10 +6,10 @@ use revu_core::types::{Finding, Verdict};
 use serde_json::Value;
 
 use crate::output::documentation::{
-    DocumentationAssessment, DocumentationCandidateKind as Kind,
-    DocumentationCandidateRecord as Candidate, DocumentationInventoryResult,
-    DocumentationPublicationSidecar, DocumentationSuppression, documentation_candidate_digest,
-    documentation_receipt_digest, qualify_documentation as qualify_wire,
+    DocumentationCandidateKind as Kind, DocumentationCandidateRecord as Candidate,
+    DocumentationInventoryResult, DocumentationPublicationSidecar, DocumentationSuppression,
+    documentation_candidate_digest, documentation_receipt_digest,
+    qualify_documentation as qualify_wire,
 };
 
 #[derive(Debug, Default)]
@@ -156,171 +156,111 @@ pub fn qualify_documentation(input: &DocumentationInventoryResult) -> Documentat
     result
 }
 
-/// Apply only assessments bound to an inventory candidate and a final host-assessed finding.
-#[derive(Clone, Debug, PartialEq)]
-struct DocumentationUpdate {
-    pub candidate_id: String,
-    pub group_id: String,
-    pub inventory_digest: String,
-    pub finding: Finding,
-    pub receipt_digest: String,
-    pub assessments: Vec<DocumentationAssessment>,
-}
-
-/// Convert the verifier owner's live or memo-replayed receipts without trusting its
-/// returned candidate roster as authority for publication.
+/// Bind live or memo-replayed receipts to the original inventory and final findings.
 pub fn apply_verifier_documentation(
     input: &mut DocumentationInventoryResult,
     verified: &crate::stages::verify::VerifyStageResult,
 ) {
     use crate::stages::verify::VerifySource;
-    let originals: HashMap<_, _> = input
-        .candidates
-        .iter()
-        .map(|c| (c.candidate_id.as_str(), c))
-        .collect();
-    // Keep every same-ID row so full finding equality remains order-independent.
-    let mut findings_by_id = HashMap::<&str, Vec<&Finding>>::new();
-    for finding in &verified.findings {
-        findings_by_id.entry(&finding.id).or_default().push(finding);
-    }
-    let mut updates = Vec::new();
-    let mut conflicting = HashSet::new();
-    let mut seen = HashMap::new();
+
+    let mut candidates: HashMap<&str, Option<&Candidate>> = HashMap::new();
     for candidate in &verified.documentation.candidates {
-        if seen
-            .insert(candidate.candidate_id.as_str(), candidate)
-            .is_some_and(|prior| prior != candidate)
-        {
-            conflicting.insert(candidate.candidate_id.as_str());
-        }
-        let Some(original) = originals.get(candidate.candidate_id.as_str()) else {
-            continue;
-        };
-        let Some(disposition) = verified.dispositions.get(&original.canonical_finding_id) else {
-            continue;
-        };
-        if !disposition.successful
-            || !matches!(
-                disposition.source,
-                VerifySource::Runner | VerifySource::Memo
-            )
-            || disposition.source == VerifySource::Memo && original.kind != Kind::RepositoryOnly
-            || candidate.group_id != original.group_id
-            || candidate.canonical_finding_id != original.canonical_finding_id
-            || candidate.kind != original.kind
-            || candidate.claims != original.claims
-            || candidate.occurrences != original.occurrences
-            || candidate.digest != documentation_candidate_digest(&candidate.finding)
-            || disposition.verdict != Some(candidate.finding.verdict)
-            || disposition.reason != candidate.finding.verifier_reason
-            || disposition.line != Some(candidate.finding.line)
-            || !findings_by_id
-                .get(candidate.finding.id.as_str())
-                .is_some_and(|rows| rows.contains(&&candidate.finding))
-        {
+        candidates
+            .entry(&candidate.candidate_id)
+            .and_modify(|prior| {
+                if *prior != Some(candidate) {
+                    *prior = None;
+                }
+            })
+            .or_insert(Some(candidate));
+    }
+    const INCOMPLETE: &str = "documentation assessment incomplete";
+    for original in &mut input.candidates {
+        if !original.complete || original.kind == Kind::Unknown {
             continue;
         }
-        let Some(receipt) = &candidate.receipt_digest else {
-            continue;
-        };
-        updates.push(DocumentationUpdate {
-            candidate_id: candidate.candidate_id.clone(),
-            group_id: candidate.group_id.clone(),
-            inventory_digest: original.digest.clone(),
-            finding: candidate.finding.clone(),
-            receipt_digest: receipt.clone(),
-            assessments: verified
+        let update = (|| {
+            let candidate = candidates
+                .get(original.candidate_id.as_str())
+                .copied()
+                .flatten()?;
+            let disposition = verified.dispositions.get(&original.canonical_finding_id)?;
+            let finding = &candidate.finding;
+            let receipt = candidate.receipt_digest.as_ref()?;
+            if !disposition.successful
+                || !matches!(
+                    disposition.source,
+                    VerifySource::Runner | VerifySource::Memo
+                )
+                || disposition.source == VerifySource::Memo && original.kind != Kind::RepositoryOnly
+                || candidate.group_id != original.group_id
+                || candidate.canonical_finding_id != original.canonical_finding_id
+                || candidate.kind != original.kind
+                || candidate.claims != original.claims
+                || candidate.occurrences != original.occurrences
+                || candidate.digest != documentation_candidate_digest(finding)
+                || disposition.verdict != Some(finding.verdict)
+                || disposition.reason != finding.verifier_reason
+                || disposition.line != Some(finding.line)
+                || finding.id != original.canonical_finding_id
+                || finding.verdict == Verdict::False
+                || !verified.findings.contains(finding)
+                || documentation_receipt_digest(finding).as_ref() != Some(receipt)
+            {
+                return None;
+            }
+            let claim_ids: HashSet<_> = original.claims.iter().map(|c| &c.claim_id).collect();
+            let assessments: Vec<_> = verified
                 .documentation
                 .assessments
                 .iter()
                 .filter(|a| {
-                    a.candidate_id == candidate.candidate_id
-                        || original
-                            .claims
-                            .iter()
-                            .any(|claim| claim.claim_id == a.claim_id)
+                    a.candidate_id == original.candidate_id || claim_ids.contains(&a.claim_id)
                 })
-                .cloned()
-                .collect(),
-        });
-    }
-    updates.retain(|update| !conflicting.contains(update.candidate_id.as_str()));
-    apply_documentation_updates(input, &updates);
-}
-
-fn apply_documentation_updates(
-    input: &mut DocumentationInventoryResult,
-    updates: &[DocumentationUpdate],
-) {
-    let mut grouped = HashMap::<&str, Vec<&DocumentationUpdate>>::new();
-    for update in updates {
-        grouped
-            .entry(&update.candidate_id)
-            .or_default()
-            .push(update);
-    }
-    for record in &mut input.candidates {
-        if !record.complete || record.kind == Kind::Unknown {
-            continue;
-        }
-        let existing: Vec<_> = input
-            .assessments
-            .iter()
-            .filter(|a| a.candidate_id == record.candidate_id)
-            .cloned()
-            .collect();
-        let next = grouped.get(record.candidate_id.as_str()).and_then(|items| {
-            let first = items[0];
-            items.iter().all(|item| *item == first).then_some(first)
-        });
-        let next = next.filter(|update| {
-            update.group_id == record.group_id
-                && update.inventory_digest == record.digest
-                && update.finding.id == record.canonical_finding_id
-                && update.finding.verdict != Verdict::False
-                && documentation_receipt_digest(&update.finding).as_deref()
-                    == Some(&update.receipt_digest)
-                && (existing.is_empty() || existing == update.assessments)
-                && update.assessments.len() == record.claims.len()
-                && update
-                    .assessments
-                    .iter()
-                    .map(|a| &a.claim_id)
-                    .collect::<HashSet<_>>()
-                    .len()
-                    == record.claims.len()
-                && update.assessments.iter().all(|a| {
-                    a.candidate_id == record.candidate_id
-                        && a.digest == update.receipt_digest
-                        && record
-                            .claims
-                            .iter()
-                            .any(|claim| claim.claim_id == a.claim_id)
-                })
-        });
-        if let Some(update) = next {
-            record.finding = update.finding.clone();
-            record.digest = documentation_candidate_digest(&record.finding);
-            record.receipt_digest = Some(update.receipt_digest.clone());
-            if existing.is_empty() {
-                input.assessments.extend(update.assessments.iter().cloned());
+                .collect();
+            let mut unassessed = claim_ids;
+            if assessments.iter().any(|a| {
+                a.candidate_id != original.candidate_id
+                    || &a.digest != receipt
+                    || !unassessed.remove(&a.claim_id)
+            }) || !unassessed.is_empty()
+                || assessments.len() != original.claims.len()
+            {
+                return None;
             }
+            let mut existing = input
+                .assessments
+                .iter()
+                .filter(|a| a.candidate_id == original.candidate_id)
+                .peekable();
+            let new_assessments = if existing.peek().is_none() {
+                assessments
+            } else if existing.eq(assessments) {
+                Vec::new()
+            } else {
+                return None;
+            };
+            Some((candidate, new_assessments))
+        })();
+        if let Some((candidate, assessments)) = update {
+            original.finding = candidate.finding.clone();
+            original.digest.clone_from(&candidate.digest);
+            original
+                .receipt_digest
+                .clone_from(&candidate.receipt_digest);
+            input.assessments.extend(assessments.into_iter().cloned());
         } else {
-            record.complete = false;
-            record.suppression_reason = Some("documentation assessment incomplete".into());
+            original.complete = false;
+            original.suppression_reason = Some(INCOMPLETE.into());
         }
     }
-    if input.candidates.iter().any(|record| {
-        record.suppression_reason.as_deref() == Some("documentation assessment incomplete")
-    }) && !input
-        .suppression_reasons
+    if input
+        .candidates
         .iter()
-        .any(|reason| reason == "documentation assessment incomplete")
+        .any(|r| r.suppression_reason.as_deref() == Some(INCOMPLETE))
+        && !input.suppression_reasons.iter().any(|r| r == INCOMPLETE)
     {
-        input
-            .suppression_reasons
-            .push("documentation assessment incomplete".into());
+        input.suppression_reasons.push(INCOMPLETE.into());
     }
     input.complete &= input.candidates.iter().all(|candidate| candidate.complete);
 }

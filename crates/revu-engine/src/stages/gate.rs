@@ -9,14 +9,18 @@ use std::{
 use chrono::{SecondsFormat, Utc};
 use revu_core::{
     control::{js_whitespace, utf16_prefix},
-    cost::{ReportedCostAccumulator, StageAttemptCost, stage_attempt_cost},
+    cost::{ReportedCostAccumulator, StageAttemptCost},
     types::{DiffHunk, RiskEntry, RiskPriority, TaskCounts},
 };
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use tokio_util::sync::CancellationToken;
 
-use super::{accounting::add_usage, delta::DeltaClassification, prompts::GATE};
+use super::{
+    accounting::{add_usage, attempt_cost},
+    delta::DeltaClassification,
+    prompts::GATE,
+};
 use crate::{
     input::selection::FileClassification,
     runner::{
@@ -886,20 +890,7 @@ pub async fn execute_gate(
         }
         reported.add(meta.cost_reported);
         result.cost_reported = reported.cost_reported();
-        let attempt_cost = stage_attempt_cost(
-            StageAttemptCost {
-                usage: meta.usage.clone(),
-                usage_complete: Some(meta.usage_complete),
-                usage_detail_complete: meta.usage_details_complete,
-                billing: meta.billing,
-                backend: None,
-                provider: meta.provider.clone(),
-                endpoint: meta.endpoint.clone(),
-                fallback_from: meta.fallback_from.clone(),
-                cost_reported: meta.cost_reported,
-            },
-            partial,
-        );
+        let attempt_cost = attempt_cost(&meta, partial);
         if stop.is_some() {
             result.failure = batch_failure.clone();
         }

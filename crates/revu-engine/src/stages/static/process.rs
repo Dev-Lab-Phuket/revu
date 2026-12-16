@@ -15,13 +15,11 @@ use revu_core::types::{ReviewInput, StaticResult, StaticStatus};
 use tokio_util::sync::CancellationToken;
 
 use crate::{
-    tools::process::{ProcessError, ProcessOptions, run_process},
-    vcs::{
-        ArtifactStatus, ProviderError,
-        actions::{
-            ARTIFACT_COUNT_LIMIT, ARTIFACT_ENTRY_LIMIT, ARTIFACT_FILE_LIMIT, ARTIFACT_TOTAL_LIMIT,
-        },
+    tools::{
+        path::open_absolute_nofollow,
+        process::{ProcessError, ProcessOptions, run_command},
     },
+    vcs::{ArtifactStatus, ProviderError},
 };
 
 use super::{
@@ -32,6 +30,9 @@ use super::{
 
 const PROCESS_TIMEOUT: Duration = Duration::from_secs(30);
 const OUTPUT_LIMIT: usize = 10_000_000;
+const ARTIFACT_FILE_LIMIT: u64 = 1_000_000;
+const ARTIFACT_TOTAL_LIMIT: u64 = 5_000_000;
+const ARTIFACT_COUNT_LIMIT: usize = 50;
 const DOCKER_ROOT: &str = "/app";
 const ENV_KEYS: [&str; 5] = ["PATH", "HOME", "LANG", "LC_ALL", "TMPDIR"];
 
@@ -140,63 +141,29 @@ pub async fn run_configured_process(
             vec![],
         );
     };
-    // Use a fixed env executable to provide child-only environment with the shared
-    // supervisor; no shell or command interpretation is involved.
-    let program = Path::new(&argv[0]);
     let cwd = Path::new(&input.cwd);
-    let executable = |path: &Path| {
-        use std::os::unix::fs::PermissionsExt;
-        path.metadata()
-            .is_ok_and(|stat| stat.is_file() && stat.permissions().mode() & 0o111 != 0)
-    };
-    let resolved = if argv[0].contains('/') {
-        Some(cwd.join(program))
+    let program = Path::new(&argv[0]);
+    let program = if argv[0].contains('/') {
+        std::path::absolute(cwd.join(program)).unwrap_or_else(|_| cwd.join(program))
     } else {
-        let path = settings
-            .env
-            .get("PATH")
-            .map_or(std::ffi::OsStr::new("/usr/bin:/bin"), OsString::as_os_str);
-        std::env::split_paths(path)
-            .map(|dir| cwd.join(dir).join(program))
-            .find(|path| executable(path))
+        program.to_owned()
     };
-    let Some(program) = resolved
-        .and_then(|path| std::path::absolute(path).ok())
-        .filter(|path| executable(path))
-    else {
-        return result(
-            &tool.name,
-            StaticStatus::Failed,
-            Some("static command failed to start or read output"),
-            vec![],
-        );
-    };
-    let Some(program) = program.to_str() else {
-        return result(
-            &tool.name,
-            StaticStatus::Failed,
-            Some("static command failed to start or read output"),
-            vec![],
-        );
-    };
-    let mut child = vec!["/usr/bin/env".to_owned(), "-i".into(), "--".into()];
-    for key in ENV_KEYS {
-        if let Some(value) = settings
-            .env
-            .get(key)
-            .and_then(|v| v.to_str())
-            .filter(|s| !s.is_empty())
-        {
-            child.push(format!("{key}={value}"));
-        }
-    }
-    child.push(program.to_owned());
-    child.extend(argv.into_iter().skip(1));
-    let args: Vec<_> = child.iter().map(String::as_str).collect();
-    let output = run_process(
-        &args,
+    let mut command = tokio::process::Command::new(program);
+    command
+        .args(&argv[1..])
+        .current_dir(cwd)
+        .env_clear()
+        .envs(ENV_KEYS.iter().filter_map(|&key| {
+            settings
+                .env
+                .get(key)
+                .filter(|v| !v.is_empty())
+                .map(|v| (key, v))
+        }));
+    let output = run_command(
+        command,
         ProcessOptions {
-            cwd: Path::new(&input.cwd),
+            cwd,
             git: false,
             timeout: settings.timeout.min(PROCESS_TIMEOUT),
             max_output_bytes: settings.max_output_bytes.min(OUTPUT_LIMIT),
@@ -300,7 +267,7 @@ pub async fn parse_downloaded_artifact(
         }
         ArtifactStatus::Ok => {}
     }
-    let files = regular_files(temp.path())?;
+    let files = regular_files(&temp.path().canonicalize()?)?;
     if files.is_empty() {
         return Ok(result(
             &tool.name,
@@ -314,12 +281,7 @@ pub async fn parse_downloaded_artifact(
     let mut total = 0_u64;
     for file in files {
         let read = (|| -> std::io::Result<Option<String>> {
-            let mut options = fs::OpenOptions::new();
-            use std::os::unix::fs::OpenOptionsExt;
-            let handle = options
-                .read(true)
-                .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-                .open(file)?;
+            let handle = open_absolute_nofollow(&file)?;
             let stat = handle.metadata()?;
             if !stat.is_file() {
                 return Err(std::io::Error::other("artifact is not a regular file"));
@@ -359,45 +321,20 @@ pub async fn parse_downloaded_artifact(
 }
 
 fn regular_files(root: &Path) -> std::io::Result<Vec<PathBuf>> {
-    // Best-first traversal preserves global UTF-16 order. Bound visited entries
-    // separately: even an ignored entry costs work, and a wide directory can
-    // fill the queue before we select the first report.
-    let mut queue = BTreeMap::new();
-    let mut remaining = ARTIFACT_ENTRY_LIMIT;
-    enqueue(root, &mut queue, &mut remaining)?;
+    let mut directories = vec![root.to_owned()];
     let mut files = Vec::new();
-    while let Some((_, (path, is_directory))) = queue.pop_first() {
-        if is_directory {
-            enqueue(&path, &mut queue, &mut remaining)?;
-        } else {
-            files.push(path);
-            if files.len() == ARTIFACT_COUNT_LIMIT {
-                break;
-            }
-        }
-    }
-    Ok(files)
-}
-
-fn enqueue(
-    dir: &Path,
-    queue: &mut BTreeMap<Vec<u16>, (PathBuf, bool)>,
-    remaining: &mut usize,
-) -> std::io::Result<()> {
-    for entry in fs::read_dir(dir)? {
-        *remaining = remaining
-            .checked_sub(1)
-            .ok_or_else(|| std::io::Error::other("artifact directory entry cap exceeded"))?;
-        let entry = entry?;
-        let ty = entry.file_type()?;
-        if ty.is_file() || ty.is_dir() {
-            let path = entry.path();
-            let mut key: Vec<_> = path.to_string_lossy().encode_utf16().collect();
+    while let Some(dir) = directories.pop() {
+        for entry in fs::read_dir(dir)? {
+            let entry = entry?;
+            let ty = entry.file_type()?;
             if ty.is_dir() {
-                key.push(b'/' as u16);
+                directories.push(entry.path());
+            } else if ty.is_file() {
+                files.push(entry.path());
             }
-            queue.insert(key, (path, ty.is_dir()));
         }
     }
-    Ok(())
+    files.sort_by_cached_key(|path| path.to_string_lossy().encode_utf16().collect::<Vec<_>>());
+    files.truncate(ARTIFACT_COUNT_LIMIT);
+    Ok(files)
 }

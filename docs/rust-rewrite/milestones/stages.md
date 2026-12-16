@@ -7,15 +7,23 @@ this milestone exposes engine entry points and leaves the CLI dispatch unchanged
 ## Integration
 
 - `input::pack` supplies the stable/volatile pack, chunk and whole-comparison rendering, digest framing, and the same task budget used by Direct dispatch. `stages::review` owns task/role/sample routing, format repair, scope, provenance, and reviewer-instance persistence. `stages::custom_agent_tasks` and `stages::delta` are declared from their production parents.
-- Later commands can construct `stages::sessions::StageSessions` with a host-owned `Worktree`, `ToolPolicy`, environment, model roster, and admission guards. It uses `create_runner`, freezes routes once, and forks exclusive Direct sessions with the same route and tool policy. Gate, review, verify, documentation, equivalence, and walkthrough take these sessions through `Runner`. Per-dispatch ownership/daily checks still run, and once-only admission is shared. A loopback test holds both responses until two production sessions have dispatched real packs.
+- Later commands use `create_runner` with a host-owned `Worktree`, `ToolPolicy`, and environment, attach admission, and freeze the model roster once. `AdmittedRunner::fork` supplies exclusive Direct sessions without reselecting routes or tools. Per-dispatch ownership and budget checks still run, and once-only admission is shared. A loopback test holds both responses until two production sessions dispatch real packs.
 - `stages::{gate,verify,filter}` use the existing decision and state adapters. Gates retain safety floors and planned hashes; verifier memo failures fail open without converting them to verdicts. Repository-only and outside-diff dispositions use the placement/filter contract. `feedback::{finding,trust}` only reconstructs and qualifies evidence; it does not publish or mutate threads.
-- `stages::static` declares all four children. The `Gh` adapter reads check annotations and pinned-head artifacts using authenticated, bounded subprocess output. Artifact bytes are treated as data: bounded compressed and decompressed reads, a capped file roster, no archive-controlled output paths, and cleanup in the private temp directory. ZIP support is limited to stored/deflated reports and uses a maintained Rust crate instead of launching an extractor. `host`, `mise`, and `docker` use the shared bounded process runner and do not install toolchains. OSV is allowlist-driven and has an offline transport seam.
+- `stages::static` uses the existing authenticated `Gh` adapter for check annotations and pinned-head `gh run download`. The stage parses the first 50 sorted regular files in a private temporary directory, skips symlinks, and enforces per-report and total read limits. `host`, `mise`, and `docker` use the shared bounded process supervisor and do not install toolchains. OSV is allowlist-driven and has an offline transport seam.
 - Documentation inventory and qualification reuse package discovery, receipt validation/rendering, and the Context7 provider. The stage sends a fixed public-reference query for the approved package/version; unlike the TypeScript symbol-specific query it does not send model-supplied identifiers. Walkthrough uses the same whole-comparison pack and output row type. Equivalence uses reviewed source, existing verifier/filter dispositions and the core cost guard; only affirmative judgments can group findings, and started attempts are charged once.
 - `RunError::CodexAuth` distinguishes a credential or provider-auth failure from protocol errors; typed exhaustion separately preserves known vs. uncertain quota. All model-backed stages use the runner's classification, never message text. Production-path regressions check a provider HTTP 401, an absent store through walkthrough, and fresh-admission-only fallback. Shared code owns stage usage aggregation, terminal classification, fenced JSON extraction, and descriptor-relative no-follow opening. No stage module is feature-gated; tests no longer include production Rust source by path. The parser-surface tests run the actual binary in isolated child environments.
 - Schema remains v32. The state adapters retain explicit gate/verifier verdicts, verdict accounting, and reviewer instances. The foundation's reverse-state readback verified that the pinned TypeScript reader can read Rust-written memos and provenance; the pinned reader still handles the pre-diff-hash gate table repair.
 
-## Known limits (shared with TypeScript)
+## Cutting pass
 
+- Reused the reference artifact download path; removed the parallel REST/ZIP extractor, archive-entry cap, and extractor-only tests. Kept pinned-head selection, annotation fixtures, sorted report selection, byte limits, symlink rejection, and cleanup checks.
+- Removed the stage-specific runner factory and unused provider fakes. Kept the real parallel Direct regression, with shared admission on the existing runner. Reused the process supervisor, no-follow open, UTF-16 truncation, JavaScript JSON formatting, and attempt-cost projection.
+- Removed the delta sweep/heap and extra hunk-geometry guard, retaining bounded classification, indexed overlap lookup, and input order. Removed custom review ID collision recovery in favor of fresh UUIDs, as in TypeScript. Retained raw contributor IDs, fingerprints, and provenance.
+- Removed Rust-only equivalence source-window revalidation beyond the reference's identity checks. Consolidated documentation receipt updates without dropping ownership checks, and removed scaffold tests that only checked fixture contents or fake-runner echo behavior.
+
+## Known limits
+
+- The GitHub CLI owns archive extraction, as in the reference. The stage bounds report reads after extraction; it does not add an archive-level byte or entry limit.
 - Reference parity is the performance and workload bar. This milestone checks selection, batching, request counts and bounds against offline fixtures; it does not claim a speedup, a new workload target, or live recall, entitlement or provider acceptance.
 - Multiple unresolved feedback threads with the same fingerprint select the **last** eligible entry in provider order, matching TypeScript. An earlier resolved or unmarked thread is not eligible.
 - Equivalence checks metadata around each opened file read, then reuses those bytes for its selected pairs. A write after that read can leave later pairs for the same path using the cached snapshot for the rest of the run. Both ports use one snapshot per path (`stages/finding-equivalence.ts` and `stages/finding_equivalence.rs`); no cross-stage lock or new revalidation/recovery protocol was added.
@@ -32,43 +40,32 @@ Use `parity/stages/README.md` for the guarded foundation capture and reverse-sta
 
 ## Size and verification
 
-Counts are added Rust lines versus `f0f01a4`, including new files; fixture JSON is counted separately. Application exceeds the proposal because it includes typed stage orchestration and partial results, shared state adapters, production Direct sessions and bounded artifact transport. The worktree remained local and uncommitted.
+Added physical lines versus `f0f01a4`, not net change. Application excludes Rust test modules. The application is 2,035 lines over the estimate: it retains typed task planning and partial-result accounting, prompt rendering, documentation receipts, static checks and parsers, and the SQLite memo and provenance adapters. Tests are 164 lines below budget.
 
-| Crate | Application | Tests |
-| --- | ---: | ---: |
-| `revu-core` | 13 | 0 |
-| `revu-engine` | 11,716 | 7,429 |
-| `revu` | 0 | 22 |
-| `revu-tui` | 0 | 0 |
-| **Total / budget** | **11,729 / 9,200** | **7,451 / 7,400** |
+| Crate | Application | Tests | Generated fixture lines |
+| --- | ---: | ---: | ---: |
+| `revu-core` | 21 | 0 | 0 |
+| `revu-engine` | 11,214 | 7,214 | 1,656 |
+| `revu` | 0 | 22 | 0 |
+| `revu-tui` | 0 | 0 | 0 |
+| **Total / budget** | **11,235 / 9,200** | **7,236 / 7,400** | **1,656** |
 
-Fixtures: 1,656 JSON lines; capture scripts: 484 lines.
+The 484 lines of parity capture tools are neither application nor fixture data.
 
-Three pre-integration workspace runs also passed (450 passed, 12 ignored each).
-A targeted contention run reproduced a flaky fixture: occupying TCP 1455 caused
-`codex_auth_callback_and_manual_entry_use_original_pkce_and_exact_form` to time out
-waiting for the token exchange. The test now reserves a private ephemeral listener
-and still exercises an actual address-in-use manual fallback, callback validation,
-cleanup and cancellation. The production callback address and OAuth URI are unchanged.
-The contention run passed after the fix. This reproduces a concrete failure mode;
-there is no log identifying whether it caused the originally reported rerun.
+Before cutting, Clippy and the full workspace test suite passed (450 passed, 12 ignored). The implementation run also verified the OAuth callback fixture against an occupied TCP 1455; it now uses a private ephemeral listener without changing the production callback address or OAuth URI. The reverse-state readback above was not rerun during cutting.
 
 | Command | Exit | Result |
 | --- | ---: | --- |
-| `cargo check --workspace --all-targets --locked` | 0 | All targets checked |
 | `cargo fmt --all -- --check` | 0 | Clean |
-| `cargo clippy --workspace --all-targets --locked -- -D warnings` | 0 | No Rust lint errors; only the existing `revu`/`revu-tui` unused manifest dependency warnings |
-| `cargo test --workspace --locked` (three independent runs) | 0 each | 450 passed, 12 ignored, 0 failed each |
-| `git diff --quiet 9edfdfb HEAD -- src test package.json bun.lock bunfig.toml tsconfig.json biome.json .github/workflows/lint.yml scripts agents prompts themes skills` | 0 | Pinned TypeScript paths unchanged in HEAD; also checked against the working tree |
+| `cargo clippy --workspace --all-targets --locked -- -D warnings` | 0 | No Rust lint errors; existing unused manifest dependency warnings remain |
+| `cargo test --workspace --locked` | 0 | 447 passed, 12 ignored, 0 failed |
+| `git diff --quiet 9edfdfb HEAD -- src test package.json bun.lock bunfig.toml tsconfig.json biome.json .github/workflows/lint.yml scripts agents prompts themes skills` | 0 | Pinned TypeScript paths unchanged; also checked against the working tree |
 | `ci/accept.sh stages_pack_review` | 0 | 18 passed |
-| `ci/accept.sh stages_gate_verify` | 0 | 24 passed |
-| `ci/accept.sh stages_static` | 0 | 17 passed |
-| `ci/accept.sh stages_documentation_equivalence` | 0 | 12 passed |
+| `ci/accept.sh stages_gate_verify` | 0 | 23 passed |
+| `ci/accept.sh stages_static` | 0 | 16 passed |
+| `ci/accept.sh stages_documentation_equivalence` | 0 | 11 passed |
 | `ci/accept.sh stages_feedback` | 0 | 3 passed |
 | `ci/accept.sh providers_vcs` | 0 | 20 passed; provider test inventory confirmed |
 | `git diff --check` | 0 | Clean |
 
-The GitNexus index did not resolve the Rust worktree symbols. Direct caller
-inspection traced credential failures through Direct, its admission wrapper and
-the model-backed stage entry points; source-open callers retain their separate
-validation/decoding rules, and Actions downloads are consumed by the static CI stage.
+GitNexus could not resolve the Rust worktree symbols; its zero affected-process count is not coverage. Worktree caller inspection traced the runner fork through the parallel-stage fixture, artifact downloads through the CI stage and VCS fixtures, and the shared JSON serializer through equivalence IDs and wire output. Workspace and focused tests cover those callers.

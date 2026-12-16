@@ -111,11 +111,6 @@ impl DirectRunner {
         self
     }
 
-    /// Use the production HTTPS client with an explicitly authorized Codex host.
-    pub fn with_codex_host(self, host: CodexHost) -> Result<Self, TransportError> {
-        Ok(self.with_codex(host, Arc::new(HttpClient::new()?)))
-    }
-
     pub fn with_codex_notices(
         mut self,
         report: impl Fn(CodexNotice<'_>) + Send + Sync + 'static,

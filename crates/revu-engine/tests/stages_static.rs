@@ -423,112 +423,53 @@ async fn stages_static_artifact_selects_first_fifty_sorted_reports() {
 }
 
 #[tokio::test]
-async fn stages_static_artifact_rejects_oversized_directory_before_parsing_reports() {
+async fn stages_static_gh_artifact_uses_pinned_head_and_bounded_reports() {
     let temp = tempfile::tempdir().unwrap();
-    let paths = (0..=4_096)
-        .map(|i| format!("{i:04}.json"))
-        .collect::<Vec<_>>();
-    let files = paths
-        .iter()
-        .map(|path| (path.as_str(), eslint_report("src.ts")))
-        .collect();
-    let vcs = Vcs::new(CheckStatus::Ok, Download::Files(files));
+    let bin = temp.path().join("gh");
+    let report = temp.path().join("fixture.json");
+    fs::write(&report, eslint_report("hit.ts")).unwrap();
+    let oversized = temp.path().join("oversized.json");
+    fs::File::create(&oversized)
+        .unwrap()
+        .set_len(1_000_001)
+        .unwrap();
+    let head = "a".repeat(40);
+    let runs = json!([{"total_count":2,"workflow_runs":[{"id":8,"head_sha":"b".repeat(40)},{"id":9,"head_sha":head}]}]);
+    fake(
+        &bin,
+        &format!(
+            r#"
+case "$*" in
+  'api repos/fixture/revu/actions/runs?head_sha={head}&per_page=100 --paginate --slurp') printf '%s' '{runs}';;
+  'run download 9 -R fixture/revu -n revu-static-bundle -D '*)
+    /bin/mkdir "$9/nested" && /bin/cp '{}' "$9/nested/report.json" &&
+    /bin/cp '{}' "$9/oversized.json";;
+  *) printf 'unexpected gh arguments\n' >&2; exit 90;;
+esac"#,
+            report.display(),
+            oversized.display()
+        ),
+    );
+    let gh = Gh::new(bin, &Default::default());
     let rows = run_static_stage(
         &[artifact_tool()],
         &input(temp.path(), ReviewMode::Pr, &[]),
         StaticStageOptions {
-            vcs: Some(&vcs),
+            vcs: Some(&gh),
             temp_root: Some(temp.path()),
             ..Default::default()
         },
     )
     .await
     .unwrap();
-    assert_eq!(rows[0].status, StaticStatus::Failed);
+    assert_eq!(rows[0].status, StaticStatus::Ok);
     assert_eq!(
         rows[0].detail.as_deref(),
-        Some("artifact directory entry cap exceeded")
+        Some("artifact byte cap exceeded")
     );
-    assert!(rows[0].findings.is_empty());
-    assert!(!vcs.dirs.borrow()[0].exists());
-}
-
-#[tokio::test]
-async fn stages_static_gh_artifact_bounds_extraction_and_uses_pinned_head() {
-    use std::io::Write as _;
-    use zip::write::SimpleFileOptions;
-
-    let temp = tempfile::tempdir().unwrap();
-    let bin = temp.path().join("gh");
-    let called = temp.path().join("extractor-called");
-    let archive = temp.path().join("artifact.zip");
-    let runs = json!([{"total_count":1,"workflow_runs":[{"id":9,"head_sha":"a".repeat(40)}]}]);
-    let artifacts = json!([{"total_count":1,"artifacts":[{"id":17,"name":"revu-static-bundle","expired":false}]}]);
-    fake(
-        &bin,
-        &format!(
-            r#"
-case "$*" in
-  'api repos/fixture/revu/actions/runs?head_sha={}&per_page=100 --paginate --slurp') printf '%s' '{}';;
-  'api repos/fixture/revu/actions/runs/9/artifacts --method GET -f name=revu-static-bundle -f per_page=100 --paginate --slurp') printf '%s' '{}';;
-  'api repos/fixture/revu/actions/artifacts/17/zip') /bin/cat '{}';;
-  'run download '*) printf called > '{}'; exit 1;;
-  *) exit 1;;
-esac"#,
-            "a".repeat(40),
-            runs,
-            artifacts,
-            archive.display(),
-            called.display()
-        ),
-    );
-    let gh = Gh::new(bin, &Default::default());
-    for malicious in [true, false] {
-        let mut zip = zip::ZipWriter::new(fs::File::create(&archive).unwrap());
-        if malicious {
-            zip.start_file("../escaped", SimpleFileOptions::default())
-                .unwrap();
-            zip.write_all(b"not a report").unwrap();
-        } else {
-            let options =
-                SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
-            zip.start_file("z-large.json", options).unwrap();
-            zip.write_all(&vec![b'a'; 1_000_001]).unwrap();
-            zip.start_file("nested/report.json", options).unwrap();
-            zip.write_all(eslint_report("hit.ts").as_bytes()).unwrap();
-        }
-        zip.finish().unwrap();
-        let rows = run_static_stage(
-            &[artifact_tool()],
-            &input(temp.path(), ReviewMode::Pr, &[]),
-            StaticStageOptions {
-                vcs: Some(&gh),
-                temp_root: Some(temp.path()),
-                ..Default::default()
-            },
-        )
-        .await
-        .unwrap();
-        if malicious {
-            assert_eq!(rows[0].status, StaticStatus::Failed);
-            assert_eq!(
-                rows[0].detail.as_deref(),
-                Some("gh malformed response: artifact path")
-            );
-            assert!(rows[0].findings.is_empty());
-        } else {
-            assert_eq!(rows[0].status, StaticStatus::Ok);
-            assert_eq!(
-                rows[0].detail.as_deref(),
-                Some("artifact byte cap exceeded")
-            );
-            assert_eq!(rows[0].findings.len(), 1);
-            assert_eq!(rows[0].findings[0].file, "hit.ts");
-        }
-        assert!(!called.exists());
-        assert!(!temp.path().join("escaped").exists());
-        assert_eq!(fs::read_dir(temp.path()).unwrap().count(), 2);
-    }
+    assert_eq!(rows[0].findings.len(), 1);
+    assert_eq!(rows[0].findings[0].file, "hit.ts");
+    assert_eq!(fs::read_dir(temp.path()).unwrap().count(), 3);
 }
 
 #[test]

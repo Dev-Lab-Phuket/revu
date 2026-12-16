@@ -2,7 +2,7 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet},
-    sync::OnceLock,
+    sync::{Arc, OnceLock},
 };
 
 use chrono::{DateTime, Utc};
@@ -110,13 +110,10 @@ pub struct DailyBudget<'a> {
     pub limit: f64,
 }
 
-pub(crate) type OnceAdmission = OnceLock<Result<(), AdmissionError>>;
-
 pub struct AdmittedRunner<'a, R> {
     base: R,
     guards: AdmissionGuards<'a>,
-    once: OnceAdmission,
-    shared_once: Option<&'a OnceAdmission>,
+    once: Arc<OnceLock<Result<(), AdmissionError>>>,
     models: Option<BTreeSet<String>>,
     signatures: BTreeMap<(String, String), Option<String>>,
 }
@@ -126,21 +123,10 @@ impl<'g, R> AdmittedRunner<'g, R> {
         Self {
             base,
             guards,
-            once: OnceAdmission::new(),
-            shared_once: None,
+            once: Arc::default(),
             models: None,
             signatures: BTreeMap::new(),
         }
-    }
-
-    pub(crate) fn with_shared_once(
-        base: R,
-        guards: &'g AdmissionGuards<'g>,
-        once: &'g OnceAdmission,
-    ) -> Self {
-        let mut runner = Self::new(base, *guards);
-        runner.shared_once = Some(once);
-        runner
     }
 
     pub fn base(&self) -> &R {
@@ -160,7 +146,20 @@ impl<'g, R> AdmittedRunner<'g, R> {
                 .once
                 .map_or(Ok(()), |admit| admit().map_err(|_| AdmissionError::Once))
         };
-        *self.shared_once.unwrap_or(&self.once).get_or_init(check)
+        *self.once.get_or_init(check)
+    }
+}
+
+impl AdmittedRunner<'_, super::direct::DirectRunner> {
+    /// Fork the admitted routes for a parallel stage task, keeping the guards shared.
+    pub fn fork(&self) -> Result<Self, RouteError> {
+        Ok(Self {
+            base: self.base.fork_frozen()?,
+            guards: self.guards,
+            once: self.once.clone(),
+            models: self.models.clone(),
+            signatures: BTreeMap::new(),
+        })
     }
 }
 

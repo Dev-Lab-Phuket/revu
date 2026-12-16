@@ -112,8 +112,16 @@ pub async fn run_process(
 ) -> Result<ProcessResult, ProcessError> {
     let (program, args) = argv.split_first().ok_or(ProcessError::Io)?;
     let mut command = command(program, options.cwd, options.git);
+    command.args(args);
+    run_command(command, options).await
+}
+
+pub(crate) async fn run_command(
+    mut command: Command,
+    options: ProcessOptions<'_>,
+) -> Result<ProcessResult, ProcessError> {
     command
-        .args(args)
+        .kill_on_drop(true)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());

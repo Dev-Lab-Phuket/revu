@@ -18,13 +18,13 @@ use revu_engine::{
         chunk::{ChunkLimits, ChunkOptions, chunk_review_input},
         pack::InputPackContext,
     },
-    runner::{admission::AdmissionGuards, contracts::Runner, decision::DecisionCancellation},
-    stages::{
-        review::{
-            ReviewConfig, ReviewPlanInput, ReviewRouting, ReviewRunOptions, plan_review_tasks,
-            run_configured_reviews,
-        },
-        sessions::StageSessions,
+    runner::{
+        admission::AdmissionGuards, contracts::Runner, decision::DecisionCancellation,
+        direct::create_runner,
+    },
+    stages::review::{
+        ReviewConfig, ReviewPlanInput, ReviewRouting, ReviewRunOptions, plan_review_tasks,
+        run_configured_reviews,
     },
     tools::policy::{ToolPolicy, Worktree},
 };
@@ -108,21 +108,21 @@ base_url = "{}/v1"
     let on_dispatch = || {
         dispatched.fetch_add(1, Ordering::Relaxed);
     };
-    let sessions = StageSessions::new(
+    let mut a = create_runner(
         &config,
         Worktree::bind(&ctx.repo).unwrap(),
         ToolPolicy::from_config(&config),
-        |_| None,
         None,
-        AdmissionGuards {
-            once: Some(&once),
-            on_dispatch: Some(&on_dispatch),
-            ..Default::default()
-        },
-        &[MODEL],
+        Box::new(|_| None),
     )
-    .unwrap();
-    let (mut a, mut b) = (sessions.session().unwrap(), sessions.session().unwrap());
+    .unwrap()
+    .with_admission(AdmissionGuards {
+        once: Some(&once),
+        on_dispatch: Some(&on_dispatch),
+        ..Default::default()
+    });
+    a.freeze_routes(&[MODEL]).unwrap();
+    let mut b = a.fork().unwrap();
     let signature = a.signature(MODEL, "reviewer").unwrap();
     assert_eq!(
         b.signature(MODEL, "reviewer").as_deref(),

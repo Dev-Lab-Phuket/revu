@@ -2,10 +2,7 @@
 
 use crate::diff::parse::hunk_geometry;
 use revu_core::types::DiffHunk;
-use std::{
-    cmp::Reverse,
-    collections::{BTreeMap, BTreeSet, BinaryHeap},
-};
+use std::collections::{BTreeMap, BTreeSet};
 
 const MAX_CHANGES: usize = 20;
 const FIX_MARGIN: u64 = 10;
@@ -24,8 +21,7 @@ pub enum DeltaClass {
     Substantive,
 }
 
-/// Rows align with the input slice, including repeated hunks. Missing classes
-/// never earn a light override; gate safety floors still apply to known rows.
+/// Rows align with the input slice, including repeated hunks.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct DeltaClassification {
     pub classes: Vec<DeltaClass>,
@@ -38,32 +34,21 @@ impl DeltaClassification {
 }
 
 pub fn classify_delta_hunks(hunks: &[DiffHunk], fixes: &[FixLocation<'_>]) -> DeltaClassification {
-    let mut by_file = BTreeMap::<&str, Vec<(u64, u64)>>::new();
-    for fix in fixes.iter().filter(|fix| fix.next_start <= fix.next_end) {
-        by_file.entry(fix.new_path).or_default().push((
-            fix.next_start.saturating_sub(FIX_MARGIN),
-            fix.next_end.saturating_add(FIX_MARGIN),
-        ));
-    }
-    for spans in by_file.values_mut() {
-        spans.sort_unstable();
-        let mut max_end = 0;
-        for (_, end) in spans {
-            max_end = max_end.max(*end);
-            *end = max_end;
-        }
+    let mut by_file = BTreeMap::<&str, Vec<_>>::new();
+    for fix in fixes {
+        by_file.entry(fix.new_path).or_default().push(fix);
     }
     DeltaClassification {
         classes: hunks
             .iter()
             .map(|hunk| {
-                classify(by_file.get(hunk.file.as_str()).is_some_and(|spans| {
+                classify(by_file.get(hunk.file.as_str()).is_some_and(|fixes| {
                     changed_positions(hunk).is_some_and(|positions| {
                         positions.iter().all(|&line| {
-                            spans
-                                .partition_point(|&(start, _)| start <= line)
-                                .checked_sub(1)
-                                .is_some_and(|index| line <= spans[index].1)
+                            fixes.iter().any(|fix| {
+                                line >= fix.next_start.saturating_sub(FIX_MARGIN)
+                                    && line <= fix.next_end.saturating_add(FIX_MARGIN)
+                            })
                         })
                     })
                 }))
@@ -79,29 +64,43 @@ pub fn classify_scoped_delta_hunks(
     unverifiable_files: &BTreeSet<String>,
 ) -> DeltaClassification {
     let classes = classify_delta_hunks(delta, fixes);
-    let mut by_file = BTreeMap::<&str, DeltaSpans>::new();
+    let mut by_file = BTreeMap::<&str, Vec<_>>::new();
     for (index, hunk) in delta.iter().enumerate() {
         by_file
             .entry(&hunk.file)
             .or_default()
-            .rows
             .push((hunk.new_start, hunk_end(hunk), index));
     }
+    // Prefix maxima make disjoint hunks cheap to skip without reordering the queries.
     for spans in by_file.values_mut() {
-        spans.rows.sort_unstable();
-    }
-    let mut order: Vec<_> = scoped.iter().enumerate().collect();
-    order.sort_unstable_by_key(|(_, hunk)| (hunk.file.as_str(), hunk.new_start));
-    let mut out = vec![DeltaClass::Substantive; scoped.len()];
-    for (index, hunk) in order {
-        if unverifiable_files.contains(&hunk.file) {
-            continue;
-        }
-        if let Some(spans) = by_file.get_mut(hunk.file.as_str()) {
-            out[index] = classify_scope(hunk, spans.overlapping(hunk), delta, &classes);
+        spans.sort_unstable();
+        let mut max_end = 0;
+        for (_, end, _) in spans {
+            max_end = max_end.max(*end);
+            *end = max_end;
         }
     }
-    DeltaClassification { classes: out }
+    DeltaClassification {
+        classes: scoped
+            .iter()
+            .map(|hunk| {
+                if unverifiable_files.contains(&hunk.file) {
+                    return DeltaClass::Substantive;
+                }
+                let Some(spans) = by_file.get(hunk.file.as_str()) else {
+                    return DeltaClass::Substantive;
+                };
+                let first = spans.partition_point(|&(_, max_end, _)| max_end < hunk.new_start);
+                let end = hunk_end(hunk);
+                let overlapping = spans[first..]
+                    .iter()
+                    .take_while(|&&(start, _, _)| start <= end)
+                    .map(|&(_, _, index)| index)
+                    .filter(|&index| hunk_end(&delta[index]) >= hunk.new_start);
+                classify(scope_is_fix_local(hunk, overlapping, delta, &classes))
+            })
+            .collect(),
+    }
 }
 
 fn classify(local: bool) -> DeltaClass {
@@ -117,101 +116,45 @@ fn hunk_end(hunk: &DiffHunk) -> u64 {
         .saturating_add(hunk.new_lines.saturating_sub(1))
 }
 
-#[derive(Default)]
-struct DeltaSpans {
-    rows: Vec<(u64, u64, usize)>,
-    next: usize,
-    active: BTreeSet<(u64, usize)>,
-    ends: BinaryHeap<Reverse<(u64, u64, usize)>>,
-}
-
-impl DeltaSpans {
-    // Queries for a file arrive in start order. Retire expired intervals once;
-    // filter by start as query ends need not be monotonic.
-    fn overlapping(&mut self, hunk: &DiffHunk) -> impl Iterator<Item = usize> + '_ {
-        let end = hunk_end(hunk);
-        while let Some(&(start, stop, index)) = self.rows.get(self.next) {
-            if start > end {
-                break;
-            }
-            self.next += 1;
-            if stop >= hunk.new_start {
-                self.active.insert((start, index));
-                self.ends.push(Reverse((stop, start, index)));
-            }
-        }
-        while let Some(&Reverse((stop, start, index))) = self.ends.peek() {
-            if stop >= hunk.new_start {
-                break;
-            }
-            self.ends.pop();
-            self.active.remove(&(start, index));
-        }
-        self.active
-            .range(..=(end, usize::MAX))
-            .map(|&(_, index)| index)
-    }
-}
-
-fn classify_scope(
+fn scope_is_fix_local(
     hunk: &DiffHunk,
     overlapping: impl Iterator<Item = usize>,
     delta: &[DiffHunk],
     classes: &DeltaClassification,
-) -> DeltaClass {
-    let mut change_count = 0;
-    let mut positions = BTreeSet::new();
-    for (count, index) in overlapping.enumerate() {
-        if count >= MAX_CHANGES || !classes.light_override(index) {
-            return DeltaClass::Substantive;
+) -> bool {
+    let Some(changes) = changed_positions(hunk) else {
+        return false;
+    };
+    let mut positions = Vec::new();
+    for index in overlapping {
+        if !classes.light_override(index) {
+            return false;
         }
-        let Some(changes) = changed_positions(&delta[index]) else {
-            return DeltaClass::Substantive;
-        };
-        change_count += changes.len();
-        if change_count > MAX_CHANGES {
-            return DeltaClass::Substantive;
+        positions.extend(changed_positions(&delta[index]).expect("classified fix-local hunk"));
+        if positions.len() > MAX_CHANGES {
+            return false;
         }
-        positions.extend(changes);
     }
-    classify(
-        !positions.is_empty()
-            && changed_positions(hunk)
-                .is_some_and(|changes| changes.iter().all(|line| positions.contains(line))),
-    )
+    changes.iter().all(|line| positions.contains(line))
 }
 
 fn changed_positions(hunk: &DiffHunk) -> Option<Vec<u64>> {
     let mut rows = hunk.text.lines();
-    let header = hunk_geometry(rows.next()?, false).ok()??;
-    if header.new_start != hunk.new_start || header.new_count != hunk.new_lines {
-        return None;
-    }
-    let mut line = header.new_start;
-    let (mut old, mut new) = (header.old_count, header.new_count);
+    let mut line = hunk_geometry(rows.next()?, false).ok()??.new_start;
     let mut positions = Vec::new();
     for row in rows {
         match row.as_bytes().first() {
             Some(b'+') => {
-                new = new.checked_sub(1)?;
                 positions.push(line);
                 line += 1;
             }
-            Some(b'-') => {
-                old = old.checked_sub(1)?;
-                positions.push(line);
-            }
-            Some(b' ') => {
-                old = old.checked_sub(1)?;
-                new = new.checked_sub(1)?;
-                line += 1;
-            }
-            Some(b'\\') if row == "\\ No newline at end of file" => (),
-            _ => return None,
+            Some(b'-') => positions.push(line),
+            Some(b'\\') => (),
+            _ => line += 1,
         }
         if positions.len() > MAX_CHANGES {
             return None;
         }
     }
-    (old == 0 && new == 0 && !positions.is_empty()).then_some(positions)
+    (!positions.is_empty()).then_some(positions)
 }

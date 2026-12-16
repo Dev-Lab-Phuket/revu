@@ -5,7 +5,11 @@ use std::{
     time::Duration,
 };
 
-use revu_core::{control::js_whitespace, output::js_number::json_sha256, types::TaskCounts};
+use revu_core::{
+    control::js_whitespace,
+    output::js_number::{json_sha256, json_stringify},
+    types::TaskCounts,
+};
 use serde::Deserialize;
 use serde_json::Value;
 use tokio_util::sync::CancellationToken;
@@ -13,7 +17,7 @@ use tokio_util::sync::CancellationToken;
 use super::{
     accounting::StageAccounting,
     equivalence_source::EQUIVALENCE_LIMITS as LIMITS,
-    finding_equivalence::{EquivalencePair, PairVerdict, js_json},
+    finding_equivalence::{EquivalencePair, PairVerdict},
     prompts::VERIFY_EQUIVALENCE,
 };
 use crate::{
@@ -46,7 +50,7 @@ pub fn render_equivalence_prompt(pairs: &[EquivalencePair]) -> Option<String> {
                 .flatten()
         })
         .collect::<Option<Vec<_>>>()?;
-    let prompt = VERIFY_EQUIVALENCE.replacen("{{pairs}}", &js_json(&values), 1);
+    let prompt = VERIFY_EQUIVALENCE.replacen("{{pairs}}", &json_stringify(&values), 1);
     let prompt = prompt.trim_end_matches(js_whitespace);
     (prompt.len() <= LIMITS.request_bytes).then(|| prompt.to_owned())
 }

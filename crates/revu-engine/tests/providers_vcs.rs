@@ -44,14 +44,6 @@ impl Fake {
     fn calls(&self) -> String {
         fs::read_to_string(self.path("calls")).unwrap_or_default()
     }
-    fn artifact_zip(&self) {
-        use std::io::Write as _;
-        let mut zip = zip::ZipWriter::new(fs::File::create(self.path("archive.zip")).unwrap());
-        zip.start_file("report", zip::write::SimpleFileOptions::default())
-            .unwrap();
-        zip.write_all(b"downloaded").unwrap();
-        zip.finish().unwrap();
-    }
 }
 #[test]
 fn providers_vcs_app_oracle() {

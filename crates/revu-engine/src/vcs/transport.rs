@@ -248,11 +248,6 @@ impl Gh {
     }
 
     pub(super) async fn exec(&self, request: Request<'_, '_>) -> Result<String, GhError> {
-        String::from_utf8(self.exec_bytes(request).await?)
-            .map_err(|_| GhError::Malformed("non-UTF-8 output"))
-    }
-
-    pub(super) async fn exec_bytes(&self, request: Request<'_, '_>) -> Result<Vec<u8>, GhError> {
         let write = request.write.is_some();
         let options = request.write.unwrap_or_default();
         let cancel = options.cancellation.or(request.cancel);
@@ -374,7 +369,7 @@ impl Gh {
                         detail: redacted.chars().take(8_000).collect(),
                     });
                 }
-                Ok(stdout)
+                String::from_utf8(stdout).map_err(|_| GhError::Malformed("non-UTF-8 output"))
             })
             .await
             .map_err(|_| GhError::Timeout(self.timeout.as_millis()))?

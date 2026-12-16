@@ -15,17 +15,20 @@ impl serde_json::ser::Formatter for JsonFormatter {
     }
 }
 
-pub fn json_sha256(value: &impl serde::Serialize) -> String {
-    use sha2::{Digest, Sha256};
-
+pub fn json_stringify(value: &(impl serde::Serialize + ?Sized)) -> String {
     let mut bytes = Vec::new();
     value
         .serialize(&mut serde_json::Serializer::with_formatter(
             &mut bytes,
             JsonFormatter,
         ))
-        .expect("serializable JSON identity");
-    format!("{:x}", Sha256::digest(bytes))
+        .expect("serializable JSON");
+    String::from_utf8(bytes).expect("JSON is UTF-8")
+}
+
+pub fn json_sha256(value: &impl serde::Serialize) -> String {
+    use sha2::{Digest, Sha256};
+    format!("{:x}", Sha256::digest(json_stringify(value)))
 }
 
 /// The JSON.stringify spelling of finite IEEE-754 numbers.

@@ -16,7 +16,6 @@ pub mod prompts;
 pub mod recall;
 pub mod review;
 pub mod risk;
-pub mod sessions;
 pub mod r#static;
 pub mod verify;
 pub mod walkthrough;

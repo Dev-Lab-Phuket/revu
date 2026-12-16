@@ -86,15 +86,6 @@ pub struct FindingGroup {
     pub fingerprints: BTreeSet<String>,
 }
 
-impl From<super::finding_equivalence::EquivalentGroup> for FindingGroup {
-    fn from(group: super::finding_equivalence::EquivalentGroup) -> Self {
-        Self {
-            finding: group.finding,
-            fingerprints: group.fingerprints,
-        }
-    }
-}
-
 pub fn filter_findings(input: FilterInput<'_>) -> Result<FilteredFindings, FilterError> {
     Ok(finalize_findings(prepare_findings(input)?, None))
 }

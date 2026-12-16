@@ -493,13 +493,11 @@ case "$*" in
   'api user --jq .login') printf 'ordinary-user\n';;
   --version|'auth status') printf ok;;
   'api repos/'*'/actions/runs?'*) /bin/cat workflow;;
-  'api repos/'*'/actions/runs/44/artifacts '*) printf '%s' '[{"total_count":1,"artifacts":[{"id":45,"name":"report","expired":false}]}]';;
-  'api repos/'*'/actions/artifacts/45/zip '*) /bin/cat archive.zip;;
+  'run download '*) printf artifact;;
   'api graphql '*) /bin/cat >/dev/null; printf '%s' '{"data":{"resolveReviewThread":{"thread":{"isResolved":true}}}}';;
   *) printf '%s' '{"permission":"read"}';;
 esac"#;
     let mut fake = Fake::with_env(script, &ambient);
-    fake.artifact_zip();
     let config = revu_core::config::parse_config(
         "[github]\nauth = 'gh'\n",
         Some(fake.dir.path()),
@@ -574,17 +572,12 @@ esac"#;
                     .resolve_thread(&pr, "T", WriteOptions::default())
                     .await
                     .unwrap();
-                let destination = tempfile::tempdir_in(fake.dir.path()).unwrap();
                 assert_eq!(
                     fake.gh
-                        .download_artifact(repo, &sha, "report", destination.path())
+                        .download_artifact(repo, &sha, "report", fake.dir.path())
                         .await
                         .unwrap(),
                     ArtifactStatus::Ok
-                );
-                assert_eq!(
-                    fs::read(destination.path().join("00.report")).unwrap(),
-                    b"downloaded"
                 );
             }
             assert_eq!(fake.gh.check().await.unwrap(), "gh transport ok");
@@ -592,15 +585,14 @@ esac"#;
         worker.join().unwrap();
     });
     let env = fs::read_to_string(fake.path("env")).unwrap();
-    let expected: Vec<_> = ["target-one|target-one|unset|unset|unset|unset"; 5]
+    let expected: Vec<_> = ["target-one|target-one|unset|unset|unset|unset"; 4]
         .into_iter()
-        .chain(["target-two|target-two|unset|unset|unset|unset"; 5])
+        .chain(["target-two|target-two|unset|unset|unset|unset"; 4])
         .chain(["unset|unset|unset|unset|unset|unset"])
         .collect();
     assert_eq!(env.lines().collect::<Vec<_>>(), expected);
     let calls = fake.calls();
-    assert_eq!(calls.matches("--hostname github.com").count(), 10);
-    assert!(calls.contains("repos/example/project/actions/artifacts/45/zip --hostname github.com"));
-    assert!(calls.contains("repos/other/project/actions/artifacts/45/zip --hostname github.com"));
-    assert!(!calls.contains("run download"));
+    assert_eq!(calls.matches("--hostname github.com").count(), 6);
+    assert!(calls.contains("-R github.com/example/project"));
+    assert!(calls.contains("-R github.com/other/project"));
 }

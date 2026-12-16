@@ -17,7 +17,6 @@ use crate::{
         contracts::{RunLimit, RunUsage},
         http::TransportError,
     },
-    state::db::{StateDb, stages::StageStateError},
 };
 use crate::{
     diff::parse::safe_source_path,
@@ -1020,16 +1019,6 @@ pub struct ReviewStageResult {
     pub sample_plans: BTreeMap<usize, ReviewSamplePlan>,
 }
 
-impl ReviewStageResult {
-    pub fn persist_reviewer_instances(
-        &self,
-        db: &mut StateDb,
-        run_id: &str,
-    ) -> Result<(), StageStateError> {
-        db.replace_reviewer_instances(run_id, &self.reviewer_instances)
-    }
-}
-
 #[derive(Debug, thiserror::Error)]
 #[error("review stopped: {message}")]
 pub struct ReviewStopped {
@@ -1812,7 +1801,6 @@ fn collect_findings(
         }
         group.rows.push((task, finding));
     }
-    let mut used_ids = BTreeSet::new();
     for group in groups {
         let (selected, mut finding) = group.rows[group.winner].clone();
         let lane = selected.custom_agent.map(|a| a.identity.as_str());
@@ -1889,25 +1877,7 @@ fn collect_findings(
                 total as u64
             },
         });
-        if !used_ids.insert(finding.id.clone()) {
-            let raw = finding.id.clone();
-            let mut n = 0;
-            loop {
-                let digest = chunk::sha256(json!([raw, selected.task_id, n]).to_string());
-                finding.id = format!(
-                    "{}-{}-4{}-8{}-{}",
-                    &digest[..8],
-                    &digest[8..12],
-                    &digest[13..16],
-                    &digest[17..20],
-                    &digest[20..32]
-                );
-                if used_ids.insert(finding.id.clone()) {
-                    break;
-                }
-                n += 1;
-            }
-        }
+        finding.id = uuid::Uuid::new_v4().to_string();
         stage.contributors.insert(finding.id.clone(), contributors);
         stage.findings.push(finding);
     }
