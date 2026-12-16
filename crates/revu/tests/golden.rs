@@ -1,6 +1,102 @@
 mod golden_harness;
 
 #[test]
+fn bench_offline() {
+    use revu_core::test_support::{ChildLimits, TestContext};
+    use std::{ffi::OsStr, fs, path::Path};
+
+    let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/golden/bench_offline");
+    let parity = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../parity/bench");
+    let ctx = TestContext::new().unwrap();
+    ctx.git(&["init", "-b", "main"]).unwrap();
+    ctx.git(&["remote", "add", "origin", "git@github.com:owner/repo.git"])
+        .unwrap();
+    let fake_bin = ctx.root().join("bin");
+    fs::create_dir(&fake_bin).unwrap();
+    let fake_gh = fake_bin.join("gh");
+    fs::copy(parity.join("fake-gh.sh"), &fake_gh).unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    fs::set_permissions(&fake_gh, fs::Permissions::from_mode(0o700)).unwrap();
+    let config = ctx.root().join("config.toml");
+    fs::write(&config, "").unwrap();
+    let db = parity.join("bench.db");
+    fs::copy(parity.join("threads.json"), fake_bin.join("threads.json")).unwrap();
+    let run = |name: &str, args: &[&str]| {
+        let mut argv = vec![
+            OsStr::new("-c"),
+            OsStr::new(
+                r#"cp "$1" "$REVU_STATE_PATH" || exit; export PATH="$2:$PATH"; shift 2; exec "$@""#,
+            ),
+            OsStr::new("bench-golden"),
+            db.as_os_str(),
+            fake_bin.as_os_str(),
+            OsStr::new(env!("CARGO_BIN_EXE_revu")),
+            OsStr::new("--config"),
+            config.as_os_str(),
+            OsStr::new("bench"),
+        ];
+        argv.extend(args.iter().map(OsStr::new));
+        let result = ctx
+            .spawn_in("/bin/sh", &argv, ChildLimits::default(), &ctx.repo)
+            .unwrap()
+            .output()
+            .unwrap();
+        let expected = fixtures.join(name);
+        let stdout = String::from_utf8(result.stdout)
+            .unwrap()
+            .replace(ctx.repo.canonicalize().unwrap().to_str().unwrap(), "<repo>");
+        assert_eq!(
+            stdout,
+            fs::read_to_string(expected.join("stdout")).unwrap(),
+            "{name} stdout; stderr: {}",
+            String::from_utf8_lossy(&result.stderr),
+        );
+        assert_eq!(
+            result.stderr,
+            fs::read(expected.join("stderr")).unwrap(),
+            "{name} stderr",
+        );
+        let status = fs::read_to_string(expected.join("status")).unwrap();
+        assert_eq!(
+            result.status.code(),
+            Some(status.trim().parse().unwrap()),
+            "{name} status",
+        );
+    };
+
+    run("record", &["record", "7"]);
+    let golden = ctx.repo.join(".revu/bench/owner/repo/7.yaml");
+    let recorded = fs::read_to_string(&golden).unwrap();
+    let stamp = recorded
+        .lines()
+        .find_map(|line| line.strip_prefix("captured_at: "))
+        .expect("recorded YAML timestamp");
+    assert!(stamp.ends_with('Z') && chrono::DateTime::parse_from_rfc3339(stamp).is_ok());
+    assert_eq!(
+        recorded.replacen(
+            &format!("captured_at: {stamp}"),
+            "captured_at: <timestamp>",
+            1
+        ),
+        fs::read_to_string(fixtures.join("record/recorded.yaml")).unwrap(),
+    );
+    run("record-existing", &["record", "7"]);
+    assert_eq!(fs::read_to_string(&golden).unwrap(), recorded);
+    fs::copy(fixtures.join("score.yaml"), &golden).unwrap();
+    run("score", &["score", "7", "--json"]);
+    run("score-text", &["score", "7", "--run", "matching"]);
+    for id in ["stale", "partial", "incomplete"] {
+        run(id, &["score", "7", "--run", id, "--json"]);
+    }
+    fs::copy(
+        fixtures.join("bounded.yaml"),
+        golden.with_file_name("8.yaml"),
+    )
+    .unwrap();
+    run("bounded", &["score", "8"]);
+}
+
+#[test]
 fn auth_offline() {
     golden_harness::run_group("auth_offline").unwrap_or_else(|e| panic!("{e:#}"));
 }

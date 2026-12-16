@@ -1,6 +1,13 @@
 //! CLI parsing and deterministic validation. Deferred operations never open config or state.
 
 mod auth;
+pub mod bench {
+    use super::{ArgMatches, Outcome};
+
+    pub(super) fn dispatch(_path: &[&str], _args: &ArgMatches) -> Option<Outcome> {
+        None
+    }
+}
 mod decisions;
 mod doctor;
 mod doctor_codex;
@@ -130,6 +137,7 @@ pub(super) fn evaluate(args: impl IntoIterator<Item = OsString>, tty: bool) -> O
         .or_else(|| maintenance::validate(&names, leaf))
         .or_else(|| auth::evaluate(&names, leaf, tty))
         .or_else(|| decisions::dispatch(&names, leaf))
+        .or_else(|| bench::dispatch(&names, leaf))
         .or_else(|| (names == ["doctor"]).then(|| doctor::run(leaf)))
         .unwrap_or_else(|| {
             Outcome::error(format!(

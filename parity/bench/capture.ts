@@ -69,7 +69,7 @@ try {
       ["stale", "completed", { head_sha: "c".repeat(40) }],
       ["partial", "partial", {}],
       ["incomplete", "completed", { complete: false, completeness_reasons: ["incomplete review"] }],
-      ["bounded", "completed", { pr: 8, predictions: Array.from({ length: 317 }, (_, i) => ({
+      ["bounded", "completed", { pr: 8, predictions: Array.from({ length: 1_000 }, (_, i) => ({
         ...snapshot.predictions[0]!, file: `src/other-${String(i).padStart(3, "0")}.ts`, line: i + 1,
       })) }],
     ] as const) {
@@ -111,7 +111,7 @@ try {
   const golden = parseGolden({ version: 1, repo: slug, pr, head_sha: head, base_sha: base, captured_at: stamp, complete: true, entries: [entry] });
   await rm(recorded);
   await copyFile(await writeGolden(repo, golden), join(goldenDir, "score.yaml"));
-  await copyFile(await writeGolden(repo, { ...golden, pr: 8, entries: Array.from({ length: 317 }, (_, i) => ({
+  await copyFile(await writeGolden(repo, { ...golden, pr: 8, entries: Array.from({ length: 101 }, (_, i) => ({
     ...golden.entries[0]!, thread_id: `thread-${i}`,
   })) }), join(goldenDir, "bounded.yaml"));
   await cli("score", ["score", String(pr), "--json"], 0);

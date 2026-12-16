@@ -1,5 +1,7 @@
 //! Connection ownership and SQLite open policy.
 
+pub mod bench {}
+pub mod chunk_cache {}
 pub mod decisions;
 pub mod events;
 mod migrations;

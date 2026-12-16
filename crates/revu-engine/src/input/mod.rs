@@ -1,6 +1,7 @@
 //! Repository input preparation.
 
 pub mod chunk;
+pub mod chunk_cache {}
 pub mod docs_contract;
 pub mod docs_contract_markdown;
 pub mod docs_drift;

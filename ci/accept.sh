@@ -7,7 +7,10 @@ fi
 filter=$1
 shift
 if (( $# == 0 )); then
-  set -- --workspace
+  case $filter in
+    bench_offline) set -- -p revu --test golden ;;
+    *) set -- --workspace ;;
+  esac
 fi
 # Split Cargo options from libtest options, retaining the requested filter.
 args=()
