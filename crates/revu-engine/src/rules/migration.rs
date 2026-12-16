@@ -79,7 +79,6 @@ pub struct Preview {
     manifest: Manifest,
     before_learning: Option<String>,
     prior_receipt: Option<String>,
-    tracked: BTreeSet<String>,
 }
 
 impl Preview {
@@ -159,7 +158,6 @@ pub fn prepare(root: &Path, dir: Option<&str>, store: &LearningStore) -> Result<
         manifest,
         before_learning: before,
         prior_receipt: prior.map(|(_, text)| text),
-        tracked: inventory.tracked,
     })
 }
 

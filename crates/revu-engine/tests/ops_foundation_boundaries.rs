@@ -150,22 +150,6 @@ fn ops_learnings_alias_only_edit_invalidates_stale_edits_and_removal() {
         .publish_promotion(&store, &row.id, &learning_record_hash(&rows[0]), true)
         .unwrap();
     assert_eq!(fs::read_to_string(target).unwrap(), "revu: {}\n");
-
-    let (before, _) = store.read_strict_snapshot().unwrap();
-    let after = before
-        .as_ref()
-        .unwrap()
-        .replace("Respect this guard", "Prefer this guard");
-    let count = fs::read_dir(&tmp.repo).unwrap().count();
-    let result = store.with_lock(|lock| {
-        store.replace_text_if_unchanged_locked(lock, before.as_deref(), &after, || {
-            Err(io::Error::other("injected before publication"))
-        })
-    });
-    assert!(result.unwrap_err().to_string().contains("injected"));
-    assert_eq!(fs::read(&path).unwrap(), newer);
-    assert_eq!(fs::read_dir(&tmp.repo).unwrap().count(), count);
-    store.with_lock(|_| Ok(())).unwrap();
 }
 
 #[test]

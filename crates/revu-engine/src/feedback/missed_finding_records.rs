@@ -213,12 +213,7 @@ fn safe_directory(path: &Path, create: bool) -> Result<bool, LearningError> {
                 builder.mode(0o700);
             }
             match builder.create(path) {
-                Ok(()) => {
-                    let parent = path.parent().expect("archive directory has a parent");
-                    fs::File::open(parent)
-                        .and_then(|parent| parent.sync_all())
-                        .map_err(LearningError::Uncertain)?;
-                }
+                Ok(()) => (),
                 Err(e) if e.kind() == io::ErrorKind::AlreadyExists => (),
                 Err(e) => return Err(e.into()),
             }

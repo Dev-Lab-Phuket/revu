@@ -1,10 +1,10 @@
-//! Preview-bound publication of `.revu.yaml` and existing `.revu.yml` files.
+//! Preview-bound publication of `.revu.yaml` for init and promotion.
 
 use crate::memory::learnings::{
     LearningError, LearningStore, learning_record_hash, with_filesystem_lock,
 };
 use crate::rules::config::CONFIG_BYTES;
-use revu_core::path::is_repo_relative_path;
+use revu_core::{path::is_repo_relative_path, rules::config::REPO_CONFIG_FILES};
 use std::{
     fs::{self, File, Metadata, OpenOptions},
     io::{self, Read, Write},
@@ -12,12 +12,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-const NAMES: [&str; 4] = [
-    ".revu.yaml",
-    ".revu.yml",
-    ".coderabbit.yaml",
-    ".coderabbit.yml",
-];
+const TARGET: &str = ".revu.yaml";
 const INIT_BODY: &str = "$schema: https://raw.githubusercontent.com/Dev-Lab-Phuket/revu/main/docs/revu.schema.json\nrevu: {}\n";
 
 /// An absent or regular reviewed input. Keep one in the preview for each input
@@ -66,13 +61,13 @@ impl RepoWritePreview {
         let root = std::path::absolute(root)?;
         let parents = ancestors(&root)
             .map_err(|_| io::Error::other(format!("unsafe repository: {}", root.display())))?;
-        let inputs = absent_configs(&root)?;
+        absent_configs(&root)?;
         Ok(Self {
             target: ConfigRevision {
-                path: root.join(NAMES[0]),
+                path: root.join(TARGET),
                 bytes: None,
             },
-            inputs,
+            inputs: Vec::new(),
             parents,
             after: INIT_BODY.into(),
             init: true,
@@ -80,7 +75,7 @@ impl RepoWritePreview {
     }
 
     /// Bind caller-rendered YAML to the target and to the exact inputs used to
-    /// render it. Supply the same snapshots used by the migration/promotion planner.
+    /// render it.
     pub fn new(
         root: &Path,
         relative_target: &str,
@@ -91,10 +86,7 @@ impl RepoWritePreview {
         let root = root.canonicalize()?;
         let path = Path::new(relative_target);
         if !is_repo_relative_path(relative_target)
-            || !matches!(
-                path.file_name().and_then(|name| name.to_str()),
-                Some(".revu.yaml" | ".revu.yml")
-            )
+            || path.file_name().and_then(|name| name.to_str()) != Some(TARGET)
             || root.join(path) != target.path
         {
             return Err(io::Error::other("invalid repository config target"));
@@ -166,7 +158,7 @@ impl RepoWritePreview {
         if !yes {
             return Err(LearningError::Invalid("promotion not confirmed".into()));
         }
-        if self.init || self.path().file_name().and_then(|name| name.to_str()) != Some(NAMES[0]) {
+        if self.init {
             return Err(LearningError::Invalid("invalid promotion target".into()));
         }
         store.with_lock(|lock| {
@@ -187,8 +179,7 @@ impl RepoWritePreview {
     }
 
     /// Declines do not take a lock, create a temporary file, or change the target.
-    /// Init and migration are responsible for obtaining the reference consent
-    /// and displaying their respective diffs before invoking this boundary.
+    /// The caller displays the init diff and obtains consent first.
     pub fn publish(self, approved: bool) -> Result<bool, LearningError> {
         if !approved {
             return Ok(false);
@@ -227,10 +218,11 @@ impl RepoWritePreview {
         self.check_parents()?;
         if self.init {
             absent_configs(parent)?;
-        }
-        self.target.unchanged()?;
-        for input in &self.inputs {
-            input.unchanged()?;
+        } else {
+            self.target.unchanged()?;
+            for input in &self.inputs {
+                input.unchanged()?;
+            }
         }
         if self.target.bytes.is_some() {
             temp.persist(self.path()).map_err(|err| err.error)?;
@@ -260,27 +252,27 @@ fn ancestors(path: &Path) -> io::Result<Vec<(PathBuf, Metadata)>> {
         .collect()
 }
 
-fn absent_configs(root: &Path) -> io::Result<Vec<ConfigRevision>> {
-    NAMES
-        .iter()
-        .map(|name| {
-            let path = root.join(name);
-            match fs::symlink_metadata(&path) {
-                Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                    Ok(ConfigRevision { path, bytes: None })
-                }
-                Err(error) => Err(error),
-                Ok(_) if name.starts_with(".coderabbit.") => Err(io::Error::other(format!(
+fn absent_configs(root: &Path) -> io::Result<()> {
+    for name in REPO_CONFIG_FILES {
+        let path = root.join(name);
+        match fs::symlink_metadata(&path) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => (),
+            Err(error) => return Err(error),
+            Ok(_) if name.starts_with(".coderabbit.") => {
+                return Err(io::Error::other(format!(
                     "CodeRabbit config already exists: {}; run revu rules migrate",
                     path.display()
-                ))),
-                Ok(_) => Err(io::Error::other(format!(
+                )));
+            }
+            Ok(_) => {
+                return Err(io::Error::other(format!(
                     "repository config already exists: {}",
                     path.display()
-                ))),
+                )));
             }
-        })
-        .collect()
+        }
+    }
+    Ok(())
 }
 
 fn read_regular(path: &Path) -> io::Result<Option<Vec<u8>>> {

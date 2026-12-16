@@ -8,7 +8,9 @@ pub use missed::{
 };
 
 use crate::stages::decision_state::canonical_json;
-use revu_core::{control::js_whitespace, output::js_number::MAX_SAFE_INTEGER};
+use revu_core::{
+    control::js_whitespace, output::js_number::MAX_SAFE_INTEGER, path::is_repo_relative_path,
+};
 use rustix::fs::{CWD, Mode, OFlags, openat};
 use serde::Serialize;
 use serde_json::{Map, Value};
@@ -67,14 +69,12 @@ impl LearningProposal {
 }
 
 pub fn exact_learning_pattern(file: &str) -> Result<&str> {
-    let bytes = file.as_bytes();
     if !literal(file, 200)
-        || file.starts_with(['/', '~'])
+        || !is_repo_relative_path(file)
         || file.contains([
             '\\', '*', '?', '[', ']', '{', '}', '(', ')', '!', '+', '@', '|', '"', '$', '^',
         ])
-        || file.split('/').any(|part| matches!(part, "" | "." | ".."))
-        || matches!(bytes, [letter, b':', ..] if letter.is_ascii_alphabetic())
+        || file.split('/').any(|part| matches!(part, "" | "."))
     {
         return Err(ProposalError::UnsafePattern);
     }

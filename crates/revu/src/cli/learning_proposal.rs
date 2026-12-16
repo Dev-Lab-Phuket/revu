@@ -60,34 +60,18 @@ pub(super) fn run(command: &str, args: &ArgMatches) -> Result<Value, String> {
     }
     let run = text(content, "runId")?;
     let finding_id = text(content, "findingId")?;
-    // Qualify saved evidence read-only before opening a mutation-capable connection.
-    let check = |state: &StateDb| -> Result<SavedFinding, String> {
-        let saved = state
-            .read_local_finding(key, run, finding_id)
-            .map_err(message)?;
-        if canonical_json(&saved.finding) != canonical_json(&content["finding"])
-            || saved.fingerprint != content["fingerprint"]
-            || exact_learning_pattern(text(&saved.finding, "file")?).map_err(message)?
-                != content["candidate"]["pattern"]
-        {
-            return Err("saved finding identity mismatch".into());
-        }
-        Ok(saved)
-    };
     let request_id = format!("cli:{}", proposal.digest());
-    let snapshot = StateDb::open_read_only(&path).map_err(message)?;
-    let saved = check(snapshot.state())?;
-    if snapshot
-        .state()
-        .triage_request_phase(&request_id)
-        .map_err(message)?
-        .is_none()
-    {
-        reject_dispute(&saved)?;
-    }
-    drop(snapshot);
     let mut state = StateDb::open(&path).map_err(message)?;
-    let saved = check(&state)?;
+    let saved = state
+        .read_local_finding(key, run, finding_id)
+        .map_err(message)?;
+    if canonical_json(&saved.finding) != canonical_json(&content["finding"])
+        || saved.fingerprint != content["fingerprint"]
+        || exact_learning_pattern(text(&saved.finding, "file")?).map_err(message)?
+            != content["candidate"]["pattern"]
+    {
+        return Err("saved finding identity mismatch".into());
+    }
     let prior = state.triage_request_phase(&request_id).map_err(message)?;
     if prior.is_none() {
         reject_dispute(&saved)?;

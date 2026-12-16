@@ -4,6 +4,7 @@ use std::{
     collections::{BTreeMap, HashSet},
     fs::{self, File},
     io::{self, Read, Write},
+    os::unix::fs::OpenOptionsExt,
     path::{Component, Path, PathBuf},
     time::Duration,
 };
@@ -601,7 +602,7 @@ fn write_records(path: &Path, mut rows: Vec<Learning>) -> Result<(), LearningErr
     atomic_write(path, &text, || Ok(()))
 }
 
-fn atomic_write(
+pub(crate) fn atomic_write(
     path: &Path,
     text: &str,
     before_rename: impl FnOnce() -> io::Result<()>,
@@ -609,16 +610,38 @@ fn atomic_write(
     let parent = path
         .parent()
         .ok_or_else(|| invalid("invalid learning path"))?;
-    let mut tmp = tempfile::Builder::new()
-        .prefix(".learnings.")
-        .suffix(".tmp")
-        .tempfile_in(parent)?;
-    tmp.write_all(text.as_bytes())?;
-    tmp.as_file().sync_all()?;
-    before_rename()?;
-    reject_unsafe(path)?;
-    tmp.persist(path).map_err(|error| error.error)?;
-    File::open(parent)
+    let name = path
+        .file_name()
+        .ok_or_else(|| invalid("invalid learning path"))?;
+    let temporary = parent.join(format!(
+        ".{}.{}.{}.{}.tmp",
+        name.to_string_lossy(),
+        std::process::id(),
+        crate::state::subscription::unix_ms(),
+        uuid::Uuid::new_v4()
+    ));
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&temporary)?;
+    let result = (|| -> Result<(), LearningError> {
+        file.write_all(text.as_bytes())?;
+        file.sync_all()?;
+        before_rename()?;
+        reject_unsafe(path)?;
+        fs::rename(&temporary, path)?;
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(temporary);
+    }
+    result?;
+    sync_written_directory(parent)
+}
+
+pub(crate) fn sync_written_directory(path: &Path) -> Result<(), LearningError> {
+    File::open(path)
         .and_then(|dir| dir.sync_all())
         .map_err(LearningError::Uncertain)
 }

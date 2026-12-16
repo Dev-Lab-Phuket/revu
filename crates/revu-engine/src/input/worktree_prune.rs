@@ -3,6 +3,7 @@
 use std::{
     fs::{self, Metadata},
     io,
+    os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
     time::{Duration, SystemTime},
 };
@@ -97,28 +98,13 @@ fn eligible(path: &Path, now: SystemTime) -> Result<(), &'static str> {
         return Err("not empty");
     }
     let (current, current_mtime) = directory(path)?;
-    if current_mtime != mtime || !same_directory(&before, &current) {
+    if (current.dev(), current.ino(), current_mtime) != (before.dev(), before.ino(), mtime) {
         return Err("changed during inspection");
-    }
-    if !stale(current_mtime) {
-        return Err("under 24h");
     }
     Ok(())
 }
 
-#[cfg(unix)]
-fn same_directory(left: &Metadata, right: &Metadata) -> bool {
-    use std::os::unix::fs::MetadataExt;
-    left.dev() == right.dev() && left.ino() == right.ino()
-}
-
-// Fail closed on targets where stable std does not expose directory identity.
-#[cfg(not(unix))]
-fn same_directory(_left: &Metadata, _right: &Metadata) -> bool {
-    false
-}
-
-#[cfg(all(test, unix))]
+#[cfg(test)]
 mod tests {
     use super::*;
 

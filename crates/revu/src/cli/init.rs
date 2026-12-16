@@ -87,8 +87,7 @@ pub(super) fn dispatch(names: &[&str], args: &ArgMatches) -> Option<Outcome> {
     })
 }
 
-/// The warning is part of the helper result, not CLI output.
-pub(super) fn run_repo(root: &Path, yes: bool) -> io::Result<Option<&'static str>> {
+pub(super) fn run_repo(root: &Path, yes: bool) -> io::Result<()> {
     run_repo_with(root, |diff, path| {
         confirm(diff, &format!("create {}? [y/N] ", path.display()), yes)
     })
@@ -97,11 +96,11 @@ pub(super) fn run_repo(root: &Path, yes: bool) -> io::Result<Option<&'static str
 fn run_repo_with(
     root: &Path,
     confirm: impl FnOnce(&str, &Path) -> io::Result<bool>,
-) -> io::Result<Option<&'static str>> {
+) -> io::Result<()> {
     let preview = RepoWritePreview::init(root)?;
     let approved = confirm(&preview.init_diff(), preview.path())?;
-    let created = preview.publish(approved).map_err(io::Error::other)?;
-    Ok((!created).then_some("repo init declined"))
+    preview.publish(approved).map_err(io::Error::other)?;
+    Ok(())
 }
 
 pub(super) fn confirm(diff: &str, prompt: &str, yes: bool) -> io::Result<bool> {
@@ -155,7 +154,8 @@ fn run_host(args: &ArgMatches) -> Result<Outcome, String> {
         return Err(format!("unsafe engine file: {}", path.display()));
     }
     let mut text = String::new();
-    let mut file = fs::File::open(&safe_path).map_err(|e| e.to_string())?;
+    let mut file =
+        revu_engine::tools::path::open_absolute_nofollow(&safe_path).map_err(|e| e.to_string())?;
     let opened = file.metadata().map_err(|e| e.to_string())?;
     if !opened.is_file() || (metadata.dev(), metadata.ino()) != (opened.dev(), opened.ino()) {
         return Err(format!("config changed: {}", path.display()));
@@ -174,41 +174,25 @@ fn write_template(path: &Path) -> io::Result<bool> {
     use std::sync::atomic::{AtomicU64, Ordering};
     static SEQUENCE: AtomicU64 = AtomicU64::new(0);
     let parent = path.parent().expect("config parent");
-    for _ in 0..32 {
-        let sequence = SEQUENCE.fetch_add(1, Ordering::Relaxed);
-        let temporary = parent.join(format!(".revu-init-{}-{sequence}.tmp", std::process::id()));
-        let mut file = match fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&temporary)
-        {
-            Ok(file) => file,
-            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
-            Err(error) => return Err(error),
-        };
-        let result = (|| {
-            file.set_permissions(fs::Permissions::from_mode(0o600))?;
-            file.write_all(DEFAULT_CONFIG.as_bytes())?;
-            let opened = file.metadata()?;
-            let staged = fs::symlink_metadata(&temporary)?;
-            if !staged.is_file() || (opened.dev(), opened.ino()) != (staged.dev(), staged.ino()) {
-                return Err(io::Error::other("config template staging file changed"));
+    let sequence = SEQUENCE.fetch_add(1, Ordering::Relaxed);
+    let temporary = parent.join(format!(".revu-init-{}-{sequence}.tmp", std::process::id()));
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&temporary)?;
+    let result = file.write_all(DEFAULT_CONFIG.as_bytes()).and_then(|()| {
+        match fs::hard_link(&temporary, path) {
+            Ok(()) => {
+                file.set_permissions(fs::Permissions::from_mode(0o600))?;
+                Ok(true)
             }
-            match fs::hard_link(&temporary, path) {
-                Ok(()) => Ok(true),
-                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => Ok(false),
-                Err(error) => Err(error),
-            }
-        })();
-        if let (Ok(opened), Ok(staged)) = (file.metadata(), fs::symlink_metadata(&temporary))
-            && (opened.dev(), opened.ino()) == (staged.dev(), staged.ino())
-        {
-            fs::remove_file(&temporary)?;
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => Ok(false),
+            Err(error) => Err(error),
         }
-        return result;
-    }
-    Err(io::Error::other("could not stage config template"))
+    });
+    let _ = fs::remove_file(&temporary);
+    result
 }
 
 fn system_alias(path: &Path) -> PathBuf {
@@ -254,7 +238,7 @@ fn secure_directory(path: &Path) -> io::Result<()> {
     }
     let path_for_open = system_alias(path);
     let expected = fs::symlink_metadata(&path_for_open)?;
-    let directory = fs::File::open(&path_for_open)?;
+    let directory = revu_engine::tools::path::open_absolute_nofollow(&path_for_open)?;
     let opened = directory.metadata()?;
     if !expected.is_dir()
         || !opened.is_dir()
@@ -311,28 +295,13 @@ mod tests {
     use revu_core::test_support::TestContext;
 
     #[test]
-    fn admin_files_repo_init_reports_decline_to_helper_only() -> io::Result<()> {
-        let sandbox = TestContext::new()?;
-        let warning = run_repo_with(&sandbox.repo, |diff, path| {
-            assert!(diff.starts_with(&format!("--- {}\n+++ {}\n", path.display(), path.display())));
-            assert!(diff.contains("+revu: {}\n+"));
-            assert!(!path.exists());
-            Ok(false)
-        })?;
-        assert_eq!(warning, Some("repo init declined"));
-        assert!(!sandbox.repo.join(".revu.yaml").exists());
-        Ok(())
-    }
-
-    #[test]
     fn admin_files_repo_init_publishes_only_after_affirmative_preview() -> io::Result<()> {
         let sandbox = TestContext::new()?;
-        let result = run_repo_with(&sandbox.repo, |diff, path| {
+        run_repo_with(&sandbox.repo, |diff, path| {
             assert!(diff.contains("+revu: {}\n+"));
             assert!(!path.exists());
             Ok(true)
         })?;
-        assert_eq!(result, None);
         assert_eq!(fs::read(sandbox.repo.join(".revu.yaml"))?, b"$schema: https://raw.githubusercontent.com/Dev-Lab-Phuket/revu/main/docs/revu.schema.json\nrevu: {}\n");
         Ok(())
     }

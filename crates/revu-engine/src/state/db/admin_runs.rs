@@ -9,31 +9,7 @@ use revu_core::{
 use rusqlite::Row;
 use serde_json::{Map, Value, json};
 
-use super::{StateDb, snapshot::StateSnapshot};
-use crate::state::retention::{PruneOptions, RetentionError, RetentionReport};
-
-impl StateSnapshot {
-    pub fn preview_retention(
-        &self,
-        mut options: PruneOptions,
-    ) -> Result<RetentionReport, RetentionError> {
-        options.dry_run = true;
-        options.automatic = false;
-        // The snapshot connection itself is read-only and owns the private copy.
-        // Reopen that same detached copy read-only to use the retention transaction API.
-        let path = self
-            .state()
-            .connection()
-            .path()
-            .ok_or(rusqlite::Error::InvalidPath(std::path::PathBuf::new()))?;
-        let mut connection = rusqlite::Connection::open_with_flags(
-            path,
-            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
-        )?;
-        connection.execute_batch("PRAGMA trusted_schema = OFF; PRAGMA query_only = ON")?;
-        crate::state::retention::prune_artifacts(&mut connection, options)
-    }
-}
+use super::StateDb;
 
 const SUMMARY_FIELDS: &str = "id, started_at, repo, pr, mode, profile, planned, completed, \
     successful, failed, chunks_reused, tasks_reused, tasks_total, findings_n, tokens_input, \

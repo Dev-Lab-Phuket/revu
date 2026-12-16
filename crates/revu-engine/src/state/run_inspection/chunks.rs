@@ -3,10 +3,7 @@ use std::collections::HashMap;
 use serde_json::{Value, json};
 
 use crate::{
-    input::{
-        recorded_input::{RecordedRunInput, parse_recorded_run_input, recorded_run_input_digest},
-        rerun::rerun_manifest_v3_digest,
-    },
+    input::{recorded_input::RecordedRunInput, rerun::rerun_manifest_v3_digest},
     state::{StateDb, retention::RetentionError},
 };
 
@@ -18,7 +15,7 @@ pub(super) fn project(
     state: &StateDb,
     id: &str,
     repo: &str,
-    events: &[(i64, Value)],
+    events: &[(u64, Value)],
 ) -> Vec<Value> {
     let mut inputs = HashMap::new();
     let mut chunks: Vec<Value> = events
@@ -95,17 +92,10 @@ fn chunk<'a>(
 }
 
 fn input(state: &StateDb, id: &str, repo: &str, digest: &str) -> Input {
-    let payload = match state.get_run_input_payload(id, repo, digest) {
-        Ok(Some(payload)) => payload,
-        Ok(None) => return Ok(None),
-        Err(RetentionError::Expired(_)) => return Err("artifacts-expired"),
-        Err(_) => return Err("input-corrupt"),
-    };
-    let input = parse_recorded_run_input(payload.as_bytes()).map_err(|_| "input-corrupt")?;
-    if input.repo != repo.to_lowercase()
-        || recorded_run_input_digest(&input).as_deref() != Ok(digest)
-    {
-        return Err("input-corrupt");
-    }
-    Ok(Some(input))
+    state
+        .get_run_input(id, repo, digest)
+        .map_err(|error| match error {
+            RetentionError::Expired(_) => "artifacts-expired",
+            _ => "input-corrupt",
+        })
 }

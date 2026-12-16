@@ -1,11 +1,11 @@
-use std::fs::{File, OpenOptions};
-use std::io::Write;
-
 use chrono::{SecondsFormat, Utc};
 use revu_core::types::{Learning, LearningKind, LearningOrigin, LearningScope, LearningSource};
 use serde_json::Value;
 
-use crate::memory::learnings::{EnsureResult, LearningLock, LearningStore, with_filesystem_lock};
+use crate::memory::learnings::{
+    EnsureResult, LearningLock, LearningStore, atomic_write, sync_written_directory,
+    with_filesystem_lock,
+};
 use crate::stages::decision_state::canonical_json;
 
 use super::*;
@@ -19,7 +19,7 @@ impl MissArchive {
         confirmation: &str,
         revalidate: impl FnOnce(&Path, &MissProposal) -> Result<(), LearningError>,
     ) -> Result<MissCommit, LearningError> {
-        self.apply_inner(store, proposal, confirmation, revalidate, |_| Ok(()))
+        self.apply_inner(store, proposal, confirmation, revalidate, || Ok(()))
     }
 
     fn apply_inner(
@@ -28,7 +28,7 @@ impl MissArchive {
         proposal: &MissProposal,
         confirmation: &str,
         revalidate: impl FnOnce(&Path, &MissProposal) -> Result<(), LearningError>,
-        before_publish: impl FnOnce(&Path) -> io::Result<()>,
+        before_publish: impl FnOnce() -> io::Result<()>,
     ) -> Result<MissCommit, LearningError> {
         proposal.confirm(confirmation).map_err(invalid)?;
         let saved = proposal.as_json();
@@ -61,7 +61,7 @@ impl MissArchive {
                     return Err(invalid("miss record conflict"));
                 }
                 if let MissArchiveEntry::Record { learning_id, .. } = prior {
-                    sync_directory(&dir)?;
+                    sync_written_directory(&dir)?;
                     return Ok(result(learning_id.clone(), true));
                 }
             }
@@ -77,11 +77,11 @@ impl MissArchive {
             store.with_lock(|lock| {
                 revalidate(&self.state_path, proposal)?;
                 if prior.is_none() {
-                    write_entry(&path, &proposal.reservation(&at).map_err(invalid)?, |_| {
+                    atomic_write(&path, &proposal.reservation(&at).map_err(invalid)?, || {
                         Ok(())
                     })?;
                 } else {
-                    sync_directory(&dir)?;
+                    sync_written_directory(&dir)?;
                 }
                 let learning_id = candidate
                     .map(|candidate| publish_learning(store, lock, proposal, candidate, &at))
@@ -89,7 +89,7 @@ impl MissArchive {
                 let record = proposal
                     .record(learning_id.as_deref(), &at)
                     .map_err(invalid)?;
-                write_entry(&path, &record, before_publish)?;
+                atomic_write(&path, &record, before_publish)?;
                 Ok(result(learning_id, false))
             })
         })
@@ -130,7 +130,7 @@ fn publish_learning(
         {
             return Err(invalid("half-applied learning conflict"));
         }
-        sync_directory(
+        sync_written_directory(
             store
                 .path()
                 .parent()
@@ -175,55 +175,6 @@ fn publish_learning(
     Ok(id)
 }
 
-fn sync_directory(path: &Path) -> Result<(), LearningError> {
-    File::open(path)
-        .and_then(|dir| dir.sync_all())
-        .map_err(LearningError::Uncertain)
-}
-
-fn write_entry(
-    path: &Path,
-    text: &str,
-    before_rename: impl FnOnce(&Path) -> io::Result<()>,
-) -> Result<(), LearningError> {
-    let parent = path.parent().expect("archive directory");
-    let name = path.file_name().expect("archive entry").to_string_lossy();
-    let tmp = parent.join(format!(
-        ".{name}.{}.{}.{}.tmp",
-        std::process::id(),
-        chrono::DateTime::<Utc>::from(std::time::SystemTime::now()).timestamp_millis(),
-        uuid::Uuid::new_v4()
-    ));
-    let mut options = OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
-    }
-    let mut file = options.open(&tmp)?;
-    let publish = || {
-        file.write_all(text.as_bytes())?;
-        file.sync_all()?;
-        before_rename(path)?;
-        match fs::symlink_metadata(path) {
-            Ok(info) if !info.is_file() => {
-                return Err(invalid("unexpected or unsafe miss record entry"));
-            }
-            Ok(_) => (),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => (),
-            Err(e) => return Err(e.into()),
-        }
-        fs::rename(&tmp, path)?;
-        Ok(())
-    };
-    if let Err(error) = publish() {
-        let _ = fs::remove_file(tmp);
-        return Err(error);
-    }
-    sync_directory(parent)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -248,7 +199,7 @@ mod tests {
             &proposal,
             proposal.digest(),
             |_, _| Ok(()),
-            |_| Err(io::Error::other("injected archive rename failure")),
+            || Err(io::Error::other("injected archive rename failure")),
         );
         assert!(
             result

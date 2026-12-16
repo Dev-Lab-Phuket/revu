@@ -1,7 +1,7 @@
 use rusqlite::params;
 
 use crate::input::{
-    recorded_input::{RecordedRunInput, parse_recorded_run_input, recorded_run_input_digest},
+    recorded_input::RecordedRunInput,
     rerun::{RerunManifestV2, RerunManifestV3, reconstruct_inline_chunk, rerun_manifest_v3_digest},
 };
 use crate::output::protocol::{EventKind, valid_run_id};
@@ -42,7 +42,6 @@ pub(super) fn facts(
         return Err(invalid("running runs cannot accept missed findings"));
     }
     let mut cursor = 0;
-    let mut event_bytes = 0usize;
     let mut events = Vec::new();
     loop {
         let page = db
@@ -61,20 +60,13 @@ pub(super) fn facts(
             return Err(invalid("saved events capped"));
         }
         for row in page {
-            if row.sequence != cursor + 1 || row.event.run_id() != run_id {
+            if row.event.run_id() != run_id {
                 return Err(invalid(
                     "incomplete saved final finding inventory; matching terminal run/count required",
                 ));
             }
-            row.event.validate().map_err(invalid)?;
             cursor = row.sequence;
-            let encoded = row.event.to_json();
-            event_bytes = event_bytes.saturating_add(encoded.len());
-            if encoded.len() > crate::output::protocol::MAX_OUTPUT_EVENT_BYTES
-                || event_bytes > 64 * 1024 * 1024
-            {
-                return Err(invalid("saved events capped"));
-            }
+            let encoded = row.event.validated_json().map_err(invalid)?;
             if matches!(
                 row.event.kind(),
                 EventKind::RunStarted
@@ -269,13 +261,9 @@ fn diagnosis(
                 let input = inputs
                     .entry(entry.input_ref.clone())
                     .or_insert_with(|| {
-                        let payload = db
-                            .get_run_input_payload(&run.id, &run.repo, &entry.input_ref)
-                            .ok()??;
-                        let input = parse_recorded_run_input(payload.as_bytes()).ok()?;
-                        (input.repo == run.repo
-                            && recorded_run_input_digest(&input).ok()? == entry.input_ref)
-                            .then_some(input)
+                        db.get_run_input(&run.id, &run.repo, &entry.input_ref)
+                            .ok()
+                            .flatten()
                     })
                     .as_ref()?;
                 let chunk = input

@@ -10,7 +10,7 @@ use crate::{
     memory::learnings::{
         EnsureResult, LearningLock, LearningStore, parse_strict_learning_text, with_filesystem_lock,
     },
-    rules::repo_write::{ConfigRevision, RepoWritePreview},
+    rules::repo_write::ConfigRevision,
     tools::path::open_absolute_nofollow,
 };
 use revu_core::path::is_repo_relative_path;
@@ -81,7 +81,6 @@ pub(super) fn publish(preview: Preview, store: &LearningStore) -> Result<usize> 
             if text != preview.before_learning
                 || plan.read_set != read_set
                 || plan.inventory_hash != digest
-                || inventory.tracked != preview.tracked
             {
                 return Err(error("migration changed; re-preview"));
             }
@@ -173,10 +172,7 @@ fn execute(
             return Err(error("migration conflict: learning authority"));
         }
         let updated =
-            store.replace_text_if_unchanged_locked(lock, Some(current), approved, || {
-                check_journal(journal, &prior).map_err(io::Error::other)?;
-                authority(plan).map(|_| ()).map_err(io::Error::other)
-            })?;
+            store.replace_text_if_unchanged_locked(lock, Some(current), approved, || Ok(()))?;
         if updated == EnsureResult::Conflict {
             return Err(error("migration conflict: learning store"));
         }
@@ -190,9 +186,8 @@ fn execute(
         if store.read_strict_snapshot_locked(lock)?.0 != plan.learning_store.after_text {
             return Err(error("migration conflict: learning store"));
         }
-        authority(plan)?;
-        publish_config(plan, config)?;
-        sync_output(config)?;
+        safe_ancestors(&config.destination)?;
+        with_filesystem_lock(&config.destination, || publish_config(plan, config))?;
         plan.configs[index].completed = true;
         prior = write(journal, plan, Some(&prior))?;
     }
@@ -233,67 +228,29 @@ fn authority(plan: &Manifest) -> Result<Inventory> {
 }
 
 fn publish_config(plan: &Manifest, config: &ConfigChange) -> Result<()> {
+    authority(plan)?;
     match destination(config)? {
-        Destination::Output => return Ok(()),
+        Destination::Output => return sync_output(config),
         Destination::Conflict => return Err(error("migration conflict: destination")),
         Destination::Absent => (),
     }
-    let root = &plan.repo_root;
-    let target = ConfigRevision::read(config.destination.clone())?;
-    if target.bytes().is_some() {
-        return if destination(config)? == Destination::Output {
-            Ok(())
-        } else {
-            Err(error("migration conflict: destination"))
-        };
-    }
     let parent = config.destination.parent().expect("configuration parent");
-    let source = ConfigRevision::read(config.source.clone())?;
-    if source
-        .bytes()
-        .map(|bytes| hash(&String::from_utf8_lossy(bytes)))
-        .as_deref()
-        != Some(&config.source_hash)
-    {
-        return Err(error("migration conflict: inputs changed"));
-    }
-    let mut inputs = vec![source];
-    for name in [".revu.yml", ".coderabbit.yaml", ".coderabbit.yml"] {
-        let path = parent.join(name);
-        if path == config.source {
-            continue;
+    let mut temp = tempfile::Builder::new()
+        .prefix(".revu-migrate-")
+        .suffix(".tmp")
+        .tempfile_in(parent)?;
+    temp.write_all(config.after_text.as_bytes())?;
+    temp.as_file().sync_all()?;
+    safe_ancestors(&config.destination)?;
+    if let Err(err) = temp.persist_noclobber(&config.destination) {
+        if err.error.kind() != io::ErrorKind::AlreadyExists {
+            return Err(err.error.into());
         }
-        let revision = ConfigRevision::read(path)?;
-        let relative = rel(root, revision.path())?;
-        let current_hash = revision
-            .bytes()
-            .map(|bytes| hash(&String::from_utf8_lossy(bytes)));
-        if plan
-            .read_set
-            .iter()
-            .find(|entry| entry.path == relative)
-            .is_none_or(|entry| entry.hash != current_hash)
-        {
-            return Err(error("migration conflict: inputs changed"));
+        if destination(config)? != Destination::Output {
+            return Err(error("migration conflict: destination"));
         }
-        inputs.push(revision);
     }
-    let preview = RepoWritePreview::new(
-        root,
-        rel(root, &config.destination)?,
-        target,
-        inputs,
-        config.after_text.clone(),
-    )?;
-    authority(plan)?;
-    match preview.publish(true) {
-        Ok(_) => Ok(()),
-        Err(failure) => match destination(config)? {
-            Destination::Output => Ok(()),
-            Destination::Conflict => Err(error("migration conflict: destination")),
-            Destination::Absent => Err(failure),
-        },
-    }
+    sync_output(config)
 }
 
 #[derive(PartialEq, Eq)]

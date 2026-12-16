@@ -4,14 +4,13 @@ mod conflicts;
 
 use std::{
     env,
-    ffi::OsString,
     io::{self, Write},
     path::{Path, PathBuf},
 };
 
 use clap::ArgMatches;
 use revu_core::{
-    config::{Config, load_config},
+    config::Config,
     types::{Learning, LearningOrigin, LearningScope},
 };
 use revu_engine::{
@@ -25,7 +24,7 @@ use revu_engine::{
 };
 use serde_json::Value;
 
-use super::{Outcome, flag, presentation::json_error, value};
+use super::{Outcome, doctor, flag, presentation::json_error, value};
 
 pub(super) struct LocalContext {
     pub(super) learning: LearningContext,
@@ -40,25 +39,12 @@ impl LocalContext {
         scan: bool,
         git_root_patterns: bool,
     ) -> Result<Self, String> {
-        let cwd = env::current_dir().map_err(message)?;
-        let home = env::var_os("HOME").map(PathBuf::from);
-        let xdg = env::var_os("XDG_CONFIG_HOME").map(PathBuf::from);
-        let explicit = args
-            .try_get_one::<OsString>("config")
-            .ok()
-            .flatten()
-            .map(Path::new);
-        let expanded =
-            explicit.and_then(|path| Some(home.as_ref()?.join(path.strip_prefix("~").ok()?)));
-        let config = load_config(
-            expanded.as_deref().or(explicit),
-            home.as_deref(),
-            xdg.as_deref(),
-            &cwd,
-        )
-        .map_err(message)?;
-        let config_home =
-            xdg.unwrap_or_else(|| home.as_deref().unwrap_or(Path::new(".")).join(".config"));
+        let doctor::Configured {
+            config, home, cwd, ..
+        } = doctor::configured(args)?;
+        let config_home = env::var_os("XDG_CONFIG_HOME")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| home.as_deref().unwrap_or(Path::new(".")).join(".config"));
         let git = Git::default();
         let learning = resolve_learning_context(
             &config,

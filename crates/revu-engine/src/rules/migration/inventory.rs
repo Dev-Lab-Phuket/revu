@@ -23,7 +23,6 @@ pub(super) struct Inventory {
     pub(super) root: PathBuf,
     pub(super) nodes: BTreeMap<String, Node>,
     pub(super) witnesses: BTreeSet<String>,
-    pub(super) tracked: BTreeSet<String>,
     hashes: BTreeMap<String, Option<String>>,
     boundaries: Vec<String>,
 }
@@ -51,9 +50,6 @@ impl Inventory {
         let mut index = 0;
         while let Some(dir) = directories.get(index).cloned() {
             index += 1;
-            if index > 100_000 {
-                return Err(error("repository inventory exceeds migration limit"));
-            }
             for entry in fs::read_dir(&dir)? {
                 let entry = entry?;
                 if matches!(entry.file_name().to_str(), Some(".git" | ".revu"))
@@ -93,7 +89,6 @@ impl Inventory {
             .map_err(|_| error("unable to inventory tracked files"))?
             .ok_or_else(|| error("unable to inventory tracked files"))?;
         let mut witnesses = BTreeSet::new();
-        let mut tracked = BTreeSet::new();
         for path in tracked_output
             .split('\0')
             .filter(|path| is_repo_relative_path(path) && !artifact(path))
@@ -107,13 +102,11 @@ impl Inventory {
                 witnesses.insert(path.to_owned());
             }
             hashes.insert(path.to_owned(), content_hash);
-            tracked.insert(path.to_owned());
         }
         Ok(Self {
             root: root.to_owned(),
             nodes,
             witnesses,
-            tracked,
             hashes,
             boundaries,
         })

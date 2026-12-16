@@ -81,7 +81,7 @@ pub(super) fn resolve(
 
 /// Open a validated absolute path without following a symlink in any component.
 /// Nonblocking protects callers until they have verified the opened file type.
-pub(crate) fn open_absolute_nofollow(path: &Path) -> io::Result<File> {
+pub fn open_absolute_nofollow(path: &Path) -> io::Result<File> {
     let invalid = || io::Error::new(io::ErrorKind::InvalidInput, "invalid absolute source path");
     if !path.is_absolute() {
         return Err(invalid());

@@ -1,8 +1,8 @@
 use std::time::Duration;
 
 use crate::input::git::{Git, GitOptions, is_git_object_id, tree_fields};
-use crate::memory::learnings::clip_utf16;
 use crate::runner::http::redact_secrets;
+use revu_core::control::utf16_prefix;
 
 use super::*;
 
@@ -90,7 +90,7 @@ pub(super) fn read(
             let marker = "\n[Reported range truncated]";
             excerpt = format!(
                 "{label}{}{marker}",
-                clip_utf16(&target, budget - marker.len())
+                utf16_prefix(&target, budget - marker.len())
             );
         } else {
             let context = redact_secrets(&format!(
@@ -100,7 +100,7 @@ pub(super) fn read(
             ));
             excerpt = format!(
                 "{label}{target}{}",
-                clip_utf16(&context, budget - target_len)
+                utf16_prefix(&context, budget - target_len)
             );
         }
     }

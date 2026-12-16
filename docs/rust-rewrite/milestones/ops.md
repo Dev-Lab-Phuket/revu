@@ -1,14 +1,16 @@
 # Rust operations milestone
 
-TypeScript reference: `9edfdfb`. Worktree: `rust-ops`, based on `5e54589`. The lead owns committing and publishing the milestone.
+TypeScript reference: `9edfdfb`. Worktree: `rust-ops`, based on `5e54589`. The cutting pass is committed locally; the lead owns publication.
 
 ## Integrated behavior
 
 - CLI parsing and validation precede dispatch. `init` previews repository config before consent or creates/validates host configuration; `skills` installs or removes the three embedded assets without loading config. `rules` queries effective config and pinned ignore inputs; `rules migrate` uses the durable migration receipt, resume and compare-and-swap checks. `.coderabbit.yaml` and its aliases are inputs only.
 - `learnings` uses the existing canonical review or scan-owner store, including aliases, locked edit/removal, promotion and bounded conflict assessment. False-positive proposals use exact confirmation and immutable stored finding evidence; apply routes through the engine triage journal. Missed findings use pinned blob and run evidence with a local archive and offline replay. Triage apply, undo, recovery and retention are engine operations; the CLI uses them for local proposal apply and does not add a new public triage command.
 - `runs` reports recorded usage and cost; `runs inspect` projects metadata and opt-in retained output without re-running cache planning. `cache clear` uses the engine's chunk-result storage method. Manual database pruning uses the existing retention API, with detached snapshots for preview; compaction requires confirmation. Automatic maintenance is implemented but must be started only by later review/poll entry points. `doctor` runs provider and accounting checks, uses the real pack/role/finding parser for an explicitly requested model probe, and keeps Codex diagnostics owner-guarded with no fallback.
-- Removed the earlier init route and redundant proposal pre-read. Classifier calls and strict fenced decoding are shared by feedback and learning-conflict assessment, and one transport redactor now serves retained outputs, inspection, debug captures and missed-finding excerpts. Model inventory discovery reuses the engine's bounded HTTP client; no new CLI `reqwest` dependency, runner interface change, or lockfile update was needed.
-- The primary-checkout GitNexus index could not resolve the Rust worktree symbols (impact unknown); worktree searches and compiled tests confirmed module, dispatcher, redaction and tool call sites. Local/PR reviews, scan, ask, bench, feedback delivery, fix, poll, webhook and TUI remain later-milestone work.
+- Classifier calls and strict fenced decoding are shared by feedback and learning-conflict assessment, and one transport redactor serves retained outputs, inspection, debug captures and missed-finding excerpts. Model inventory discovery uses the existing bounded HTTP client. No dependency or lockfile changes.
+- Cutting pass: removed skill directory revision tracking and two-file staging, the init helper-only warning and custom staging retries, and the extra state snapshot before confirmed proposal apply. Skills keep all-entry preflight, content rechecks, no-follow reads, atomic replacement, and ownership checks. Migration keeps manifest recovery, locking, authority checks, and destination no-clobber publication; it no longer layers a second generic preview on publication.
+- Run inspection reuses paged event replay; inspection and miss evidence share stored-input verification. Detached retention previews no longer reopen their snapshot. The learning store and miss archive share atomic text publication without changing the archive's temporary-file name format. Removed redundant tests of the dropped skill/init behavior and duplicate atomic-write failure assertions.
+- The primary-checkout GitNexus index did not resolve the Rust worktree symbols; graph output with zero symbols is not evidence of no impact. Worktree search established the directly affected skills/init, migration, triage proposal, archive and state inspection callers, with their existing integration tests retained. Local/PR reviews, scan, ask, bench, feedback delivery, fix, poll, webhook and TUI remain later-milestone work.
 
 ## Offline reference fixtures
 
@@ -26,10 +28,9 @@ Offline tests do not establish live inference, OAuth, subscription entitlement o
 
 | Check | Result |
 | --- | --- |
-| `cargo check --workspace --all-targets --locked` | Exit 0 |
-| `cargo fmt --all -- --check` | Exit 0 |
+| `cargo fmt --all` and `cargo fmt --all -- --check` | Exit 0 |
 | `cargo clippy --workspace --all-targets --locked -- -D warnings` | Exit 0; Cargo still reports the pre-existing unused TUI manifest dependencies |
-| `cargo test --workspace --locked` | Exit 0; 499 passed, 12 existing ignored. An earlier run failed in the unchanged `providers_context_mcp_reaps_all_exchanges` fixture (child PID file absent); its exact rerun passed without code or test changes. |
+| `cargo test --workspace --locked` | Exit 0; 497 passed, 12 existing ignored. Before the cut: 499 passed, 12 ignored. |
 | `git diff --quiet 9edfdfb HEAD -- src test package.json bun.lock bunfig.toml tsconfig.json biome.json .github/workflows/lint.yml scripts agents prompts themes skills` | Exit 0; the same path comparison against the working tree also passed |
 | `ci/accept.sh admin_files -p revu --test golden` | Exit 0; 5 tests passed |
 | `ci/accept.sh ops_learnings` | Exit 0; 23 tests passed |
@@ -37,7 +38,17 @@ Offline tests do not establish live inference, OAuth, subscription entitlement o
 
 ## Size
 
-Added Rust lines (including comments, excluding fixture data): approximately 3,660 application / 1,890 test in `revu`, and 6,760 application / 1,910 test in `revu-engine`; no application or test additions in `revu-core` or `revu-tui`. Application code exceeds the 6,500-line estimate; the combined lanes include full migration publication/recovery, triage and archive journals, immutable input projection and doctor orchestration. Tests are below the 5,600-line estimate. Fixture payloads and TypeScript capture scripts are separate.
+Added lines from `5e54589`, including comments and blanks, with test-only Rust and handwritten fixture inputs/case definitions counted as tests:
+
+| Crate or area | Application | Tests | Generated fixtures |
+| --- | ---: | ---: | ---: |
+| `revu-engine` | 6,676 | 1,908 | 0 |
+| `revu` | 3,346 | 2,002 | 1,451 |
+| `revu-core`, `revu-tui` | 0 | 0 | 0 |
+| Shared `parity/ops` fixtures | 0 | 13 | 168 |
+| **Total** | **10,022** | **3,923** | **1,619** |
+
+The cutting pass removed 298 added application lines and 16 added test lines from the milestone delta. Application code remains 3,522 lines above the 6,500-line estimate: the reference's rules migration authority and journal, triage and archive journals, immutable evidence validation, and doctor routing and diagnostics are required behavior. Tests are below the 5,600-line estimate. The 285 lines of TypeScript/shell fixture capture tooling are separate.
 
 ## Known limits (shared with TypeScript)
 

@@ -48,7 +48,6 @@ pub(super) fn run(args: &ArgMatches) -> Outcome {
         let dry_run = flag(args, "dry_run");
         let options = PruneOptions {
             policy: policy(&loaded)?,
-            dry_run,
             ..PruneOptions::default()
         };
         let (report, pruned) = if dry_run {

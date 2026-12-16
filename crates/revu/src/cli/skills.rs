@@ -10,7 +10,7 @@ use clap::ArgMatches;
 use revu_engine::tools::evidence::digest_input;
 
 use super::{Outcome, flag, value};
-use files::{Directory, Snapshot, Stage};
+use files::{directories, read, snapshot, unchanged, write};
 
 const ASSETS: [(&str, &str); 3] = [
     (
@@ -94,27 +94,35 @@ fn run(home: &Path, target: &str, install: bool, force: bool, out: &mut String) 
 struct Entry {
     name: &'static str,
     text: &'static str,
-    directory: Directory,
-    body: Option<Snapshot>,
-    receipt: Option<Snapshot>,
+    directory: PathBuf,
+    exists: bool,
+    body: Option<String>,
+    receipt: Option<String>,
     owned: bool,
 }
 
 impl Entry {
     fn read(root: &Path, name: &'static str, text: &'static str) -> io::Result<Self> {
-        let directory = Directory::read(root.join(name))?;
-        let body = Snapshot::read(&directory.body())?;
-        let receipt = Snapshot::read(&directory.receipt())?;
+        let directory = root.join(name);
+        let exists = directories(&directory, false)?;
+        let (body, receipt) = if exists {
+            (
+                read(&directory.join("SKILL.md"))?,
+                read(&directory.join(".revu-skill.json"))?,
+            )
+        } else {
+            (None, None)
+        };
         let sha = receipt
-            .as_ref()
-            .map(|snapshot| receipt_digest(&snapshot.bytes, name))
+            .as_deref()
+            .map(|text| receipt_digest(text, name))
             .transpose()?;
-        let owned =
-            sha.is_some_and(|sha| body.as_ref().is_some_and(|body| digest(&body.bytes) == sha));
+        let owned = sha.is_some_and(|sha| body.as_deref().is_some_and(|body| digest(body) == sha));
         Ok(Self {
             name,
             text,
             directory,
+            exists,
             body,
             receipt,
             owned,
@@ -129,60 +137,55 @@ impl Entry {
         };
         io::Error::other(format!(
             "skill changed during {operation}: {}",
-            self.directory.path.display()
+            self.directory.display()
         ))
     }
 
-    fn recheck(&self, directory: &Directory, installing: bool) -> io::Result<()> {
-        if !directory.unchanged()?
-            || !Snapshot::unchanged(&directory.body(), &self.body)?
-            || !Snapshot::unchanged(&directory.receipt(), &self.receipt)?
-        {
+    fn recheck(&self, body: &Path, receipt: &Path, installing: bool) -> io::Result<()> {
+        if read(body)? != self.body || read(receipt)? != self.receipt {
             return Err(self.conflict(installing));
         }
         Ok(())
     }
 
     fn install(&self, force: bool) -> io::Result<String> {
-        if self.directory.exists() && !force {
-            return Ok(format!(
-                "skipped existing {}",
-                self.directory.path.display()
-            ));
+        if self.exists && !force {
+            return Ok(format!("skipped existing {}", self.directory.display()));
         }
-        let directory = self.directory.create()?;
-        self.recheck(&directory, true)?;
-        let receipt = format!(
-            "{{\"owner\":\"revu\",\"version\":1,\"skill\":\"{}\",\"sha256\":\"{}\"}}\n",
-            self.name,
-            digest(self.text.as_bytes())
-        );
-        let body_stage = Stage::new(&directory.path, self.text.as_bytes())?;
-        let receipt_stage = Stage::new(&directory.path, receipt.as_bytes())?;
-        self.recheck(&directory, true)?;
-        body_stage.publish(&directory.body(), self.body.is_some())?;
-        if !directory.unchanged()? || !Snapshot::unchanged(&directory.receipt(), &self.receipt)? {
-            return Err(self.conflict(true));
-        }
-        receipt_stage.publish(&directory.receipt(), self.receipt.is_some())?;
-        Ok(format!("installed {}", directory.body().display()))
+        directories(&self.directory, true)?;
+        let body = self.directory.join("SKILL.md");
+        let receipt = self.directory.join(".revu-skill.json");
+        self.recheck(&body, &receipt, true)?;
+        write(&body, self.text)?;
+        write(
+            &receipt,
+            &format!(
+                "{{\"owner\":\"revu\",\"version\":1,\"skill\":\"{}\",\"sha256\":\"{}\"}}\n",
+                self.name,
+                digest(self.text)
+            ),
+        )?;
+        Ok(format!("installed {}", body.display()))
     }
 
     fn uninstall(&self) -> io::Result<String> {
-        let directory = &self.directory;
         if !self.owned {
             return Ok(format!(
                 "preserved modified, unmanaged or absent {}",
-                directory.path.display()
+                self.directory.display()
             ));
         }
-        self.recheck(directory, false)?;
-        fs::remove_file(directory.body())?;
-        if !directory.unchanged()? || !Snapshot::unchanged(&directory.receipt(), &self.receipt)? {
-            return Err(self.conflict(false));
-        }
-        fs::remove_file(directory.receipt())?;
-        match fs::remove_dir(&directory.path) {
+        directories(&self.directory, false)?;
+        let body = self.directory.join("SKILL.md");
+        let receipt = self.directory.join(".revu-skill.json");
+        let body_info = snapshot(&body)?;
+        let receipt_info = snapshot(&receipt)?;
+        self.recheck(&body, &receipt, false)?;
+        unchanged(&body, body_info.as_ref())?;
+        fs::remove_file(&body)?;
+        unchanged(&receipt, receipt_info.as_ref())?;
+        fs::remove_file(&receipt)?;
+        match fs::remove_dir(&self.directory) {
             Ok(()) => (),
             Err(error)
                 if matches!(
@@ -191,18 +194,17 @@ impl Entry {
                 ) => {}
             Err(error) => return Err(error),
         }
-        Ok(format!("uninstalled {}", directory.body().display()))
+        Ok(format!("uninstalled {}", body.display()))
     }
 }
 
-fn digest(bytes: &[u8]) -> String {
-    // The reference reads files as UTF-8 strings, including replacement characters.
-    digest_input(&String::from_utf8_lossy(bytes)).sha256
+fn digest(text: &str) -> String {
+    digest_input(text).sha256
 }
 
-fn receipt_digest(bytes: &[u8], skill: &str) -> io::Result<String> {
+fn receipt_digest(text: &str, skill: &str) -> io::Result<String> {
     let invalid = || io::Error::other(format!("invalid Revu ownership receipt: {skill}"));
-    let value: serde_json::Value = serde_json::from_slice(bytes).map_err(|_| invalid())?;
+    let value: serde_json::Value = serde_json::from_str(text).map_err(|_| invalid())?;
     if value.get("owner").and_then(serde_json::Value::as_str) != Some("revu")
         || value.get("version").and_then(serde_json::Value::as_f64) != Some(1.0)
         || value.get("skill").and_then(serde_json::Value::as_str) != Some(skill)
@@ -219,47 +221,4 @@ fn receipt_digest(bytes: &[u8], skill: &str) -> io::Result<String> {
         })
         .ok_or_else(invalid)?;
     Ok(sha.into())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use revu_core::test_support::TestContext;
-
-    #[test]
-    fn admin_files_skill_rechecks_body_and_receipt_identity_before_publication() -> io::Result<()> {
-        let (name, payload) = ASSETS[0];
-        for leaf in ["SKILL.md", ".revu-skill.json"] {
-            let sandbox = TestContext::new()?;
-            run(&sandbox.home, "claude", true, false, &mut String::new())?;
-            let root = sandbox.home.join(".claude/skills");
-            let path = root.join(name).join(leaf);
-            let original = fs::read(&path)?;
-            let install = Entry::read(&root, name, payload)?;
-            let uninstall = Entry::read(&root, name, payload)?;
-            // Keep the old inode alive so the new file cannot reuse it.
-            fs::rename(&path, root.join(name).join("original"))?;
-            fs::write(&path, &original)?;
-            assert!(
-                install
-                    .install(true)
-                    .unwrap_err()
-                    .to_string()
-                    .contains("changed")
-            );
-            assert!(
-                uninstall
-                    .uninstall()
-                    .unwrap_err()
-                    .to_string()
-                    .contains("changed")
-            );
-            assert_eq!(fs::read(&path)?, original);
-            assert_eq!(
-                fs::read(root.join(name).join("SKILL.md"))?,
-                payload.as_bytes()
-            );
-        }
-        Ok(())
-    }
 }

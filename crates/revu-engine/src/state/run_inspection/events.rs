@@ -1,35 +1,34 @@
 use serde_json::{Value, json};
 
-use crate::{
-    output::protocol::{MAX_OUTPUT_EVENT_BYTES, OutputEvent},
-    state::StateDb,
-};
+use crate::state::{StateDb, db::events::OutputEventPage};
 
 use super::{LIMIT, fields};
 
-type Events = Vec<(i64, Value)>;
+type Events = Vec<(u64, Value)>;
 
 pub(super) fn read(state: &StateDb, id: &str) -> (Events, bool, &'static str) {
     let load = || -> Result<(Events, bool), Box<dyn std::error::Error>> {
-        // Do not allocate an oversized persisted event. Validate the first page;
-        // the next row is only decoded to distinguish corruption from a cap.
-        let mut stmt = state.connection().prepare("SELECT sequence, CASE WHEN length(CAST(event_json AS BLOB)) <= ?2 THEN event_json END FROM run_events WHERE run_id = ?1 AND sequence > 0 ORDER BY sequence LIMIT ?3")?;
-        let mut entries = stmt.query((id, MAX_OUTPUT_EVENT_BYTES, LIMIT + 1))?;
-        let mut events = Vec::new();
-        while let Some(row) = entries.next()? {
-            let sequence = row.get(0)?;
-            let raw: String = row.get(1)?;
-            if events.len() == LIMIT {
-                let _: Value = serde_json::from_str(&raw)?;
-                return Ok((events, true));
-            }
-            let event = OutputEvent::from_json(&raw)?;
-            if event.run_id() != id {
+        let page = |after, limit| {
+            state.list_output_events(
+                id,
+                OutputEventPage {
+                    after,
+                    limit: Some(limit),
+                },
+            )
+        };
+        let rows = page(None, LIMIT as f64)?;
+        let capped = rows.len() == LIMIT
+            && !page(rows.last().map(|row| row.sequence as f64), 1.0)?.is_empty();
+        let mut events = Vec::with_capacity(rows.len());
+        for row in rows {
+            let raw = row.event.validated_json()?;
+            if row.event.run_id() != id {
                 return Err("event saved under a different run".into());
             }
-            events.push((sequence, serde_json::from_str(&event.to_json())?));
+            events.push((row.sequence, serde_json::from_str(&raw)?));
         }
-        Ok((events, false))
+        Ok((events, capped))
     };
     match load() {
         Ok((events, capped)) => (events, capped, "available"),
@@ -37,7 +36,7 @@ pub(super) fn read(state: &StateDb, id: &str) -> (Events, bool, &'static str) {
     }
 }
 
-pub(super) fn metadata((sequence, event): &(i64, Value)) -> Value {
+pub(super) fn metadata((sequence, event): &(u64, Value)) -> Value {
     let kind = event["type"].as_str().unwrap_or_default();
     let mut row = fields(event, &["type", "ts"]);
     row.insert("sequence".into(), json!(sequence));
@@ -79,7 +78,7 @@ pub(super) fn metadata((sequence, event): &(i64, Value)) -> Value {
     Value::Object(row)
 }
 
-pub(super) fn failure((_, event): &(i64, Value)) -> Option<Value> {
+pub(super) fn failure((_, event): &(u64, Value)) -> Option<Value> {
     if event["type"] != "task.completed" || event["failed"] != true {
         return None;
     }

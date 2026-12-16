@@ -4,12 +4,17 @@ use std::collections::BTreeSet;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use chrono::{DateTime, SecondsFormat, Utc};
-use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, params};
+use rusqlite::{Connection, OptionalExtension, Row, Transaction, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-use super::StateDb;
-use crate::runner::http::redact_secrets;
+use super::{StateDb, db::snapshot::StateSnapshot};
+use crate::{
+    input::recorded_input::{
+        RecordedRunInput, parse_recorded_run_input, recorded_run_input_digest,
+    },
+    runner::http::redact_secrets,
+};
 
 const DAY: f64 = 86_400_000.0;
 const ROW_BUDGET: i64 = 100;
@@ -61,6 +66,8 @@ pub enum RetentionError {
     Busy,
     #[error(transparent)]
     Sqlite(#[from] rusqlite::Error),
+    #[error("invalid stored run input")]
+    RunInput,
 }
 
 #[derive(Debug, Deserialize)]
@@ -143,6 +150,17 @@ pub struct RetentionReport {
     pub tombstoned_remaining: PayloadCount,
 }
 
+impl StateSnapshot {
+    pub fn preview_retention(
+        &self,
+        mut options: PruneOptions,
+    ) -> Result<RetentionReport, RetentionError> {
+        options.dry_run = true;
+        options.automatic = false;
+        prune_artifacts(self.state().connection(), options)
+    }
+}
+
 impl StateDb {
     pub fn prune_artifacts(
         &mut self,
@@ -191,7 +209,7 @@ impl StateDb {
     ) -> Result<Option<String>, RetentionError> {
         let tx = self.connection().unchecked_transaction()?;
         assert_artifact_available(&tx, run_id, Artifact::RunInputs)?;
-        let row = tx
+        let payload = tx
             .query_row(
                 "SELECT payload_json FROM run_inputs WHERE run_id = ? AND repo = ? AND digest = ?",
                 params![run_id, repo.to_lowercase(), digest],
@@ -199,7 +217,27 @@ impl StateDb {
             )
             .optional()?;
         tx.commit()?;
-        Ok(row)
+        Ok(payload)
+    }
+
+    pub(crate) fn get_run_input(
+        &self,
+        run_id: &str,
+        repo: &str,
+        digest: &str,
+    ) -> Result<Option<RecordedRunInput>, RetentionError> {
+        self.get_run_input_payload(run_id, repo, digest)?
+            .map(|text| {
+                let input = parse_recorded_run_input(text.as_bytes())
+                    .map_err(|_| RetentionError::RunInput)?;
+                if input.repo != repo.to_lowercase()
+                    || recorded_run_input_digest(&input).as_deref() != Ok(digest)
+                {
+                    return Err(RetentionError::RunInput);
+                }
+                Ok(input)
+            })
+            .transpose()
     }
 }
 
@@ -249,8 +287,8 @@ fn date(ms: f64) -> Result<String, RetentionError> {
     Ok(dt.to_rfc3339_opts(SecondsFormat::Millis, true))
 }
 
-pub fn prune_artifacts(
-    c: &mut Connection,
+fn prune_artifacts(
+    c: &Connection,
     options: PruneOptions,
 ) -> Result<RetentionReport, RetentionError> {
     if !(1..=3650).contains(&options.policy.days) {
@@ -283,11 +321,14 @@ pub fn prune_artifacts(
         deferred_rows: 0,
         tombstoned_remaining: PayloadCount::default(),
     };
-    let tx = c.transaction_with_behavior(if options.dry_run {
-        TransactionBehavior::Deferred
-    } else {
-        TransactionBehavior::Immediate
-    })?;
+    let tx = Transaction::new_unchecked(
+        c,
+        if options.dry_run {
+            TransactionBehavior::Deferred
+        } else {
+            TransactionBehavior::Immediate
+        },
+    )?;
     if options.automatic && !options.policy.enabled {
         report.status = RetentionStatus::Disabled;
     } else if options.automatic && not_due(&tx, now)? {
