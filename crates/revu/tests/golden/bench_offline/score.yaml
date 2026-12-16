@@ -1,0 +1,30 @@
+base_sha: bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
+captured_at: 2026-01-01T00:00:00.000Z
+complete: true
+entries:
+  - alternate_locations:
+      - file: src/moved.ts
+        line: 12
+    body: |-
+      Fixture title
+      Fixture evidence
+    comment_id: comment
+    end_line: 7
+    file: src/original.ts
+    fingerprint: null
+    line: 6
+    minimized: false
+    original_commit: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+    original_line: 5
+    outdated: false
+    resolved: false
+    side: RIGHT
+    source: octo
+    source_kind: human
+    thread_id: thread
+    title: Fixture title
+    verdict: real
+head_sha: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+pr: 7
+repo: owner/repo
+version: 1
