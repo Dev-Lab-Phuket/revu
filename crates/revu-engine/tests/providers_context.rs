@@ -459,10 +459,28 @@ fn private_snapshot_fixture() -> (Sandbox, ReviewInput, SnapshotAnalyzer, PathBu
     input
         .hunks
         .push(hunk("api.ts", "+export function prSymbol() {}", 1));
+    // A PATH entry can be a launcher (such as macOS /usr/bin/python3),
+    // not the interpreter whose executable path appears in the receipt.
     let python = std::env::split_paths(&std::env::var_os("PATH").unwrap())
-        .map(|p| p.join("python3"))
-        .find(|path| path.is_file())
-        .expect("python3 fixture runtime");
+        .filter(|dir| dir.is_absolute())
+        .map(|dir| dir.join("python3"))
+        .find_map(|launcher| {
+            let output = s
+                .command(launcher)
+                .args(["-I", "-S", "-c", "import sys; print(sys.executable)"])
+                .output()
+                .ok()?;
+            if !output.status.success() {
+                return None;
+            }
+            let executable = Path::new(std::str::from_utf8(&output.stdout).ok()?.trim());
+            executable
+                .is_absolute()
+                .then_some(executable)?
+                .canonicalize()
+                .ok()
+        })
+        .expect("python3 fixture interpreter must be available in the sandbox");
     let program = s.path("gitnexus-fake.py");
     fs::write(
         &program,
