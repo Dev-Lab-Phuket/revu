@@ -1,7 +1,10 @@
 //! Render literal Ask text and link only validated, pinned citations.
 use super::github::{GITHUB_COMMENT_BODY_LIMIT, fence};
 pub use revu_core::output::wire::{AskCitation, AskResult};
-use revu_core::{control::has_unsafe_text_control, output::js_number::MAX_SAFE_INTEGER};
+use revu_core::{
+    control::{has_unsafe_text_control, plain_text},
+    output::js_number::MAX_SAFE_INTEGER,
+};
 use std::fmt::Write;
 
 #[derive(Clone, Copy, Debug, thiserror::Error)]
@@ -9,11 +12,8 @@ use std::fmt::Write;
 pub struct QuestionIdentityError;
 
 pub fn question_text(value: &str, max: usize) -> String {
-    value
-        .replace("\r\n", "\n")
-        .replace('\r', "\n")
+    plain_text(value)
         .chars()
-        .filter(|c| !has_unsafe_text_control(c.encode_utf8(&mut [0; 4])))
         .take(max)
         .collect::<String>()
         .replace('&', "&amp;")

@@ -229,7 +229,6 @@ fn decisions_bundle_doctor_uses_calibration_next_to_explicit_config() {
 fn valid_commands_report_deferred_dispatch_without_side_effects() {
     for (name, args) in [
         ("init", &["init", "--repo"][..]),
-        ("pr", &["pr", "1", "--dry-run"]),
         ("webhook serve", &["webhook", "serve"]),
         ("runs inspect", &["runs", "inspect", "example"]),
         (

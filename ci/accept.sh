@@ -18,33 +18,30 @@ done
 if (( $# )); then shift; fi
 output=$(mktemp)
 trap 'rm -f -- "$output"' EXIT
+inventory=
 case $filter in
-  providers_vcs|providers_context|providers_memory_docs|local_review|local_state_cache|local_scan)
-    # Render full passing test names even when a caller supplies --quiet.
-    set -- "$@" --format pretty
-    ;;
+  providers_vcs|providers_context|providers_memory_docs) inventory=providers ;;
+  local_review|local_state_cache|local_scan) inventory=local/shared ;;
+  pr_review|pr_fixcheck|ask_offline) inventory=pull ;;
 esac
+if [[ -n $inventory ]]; then
+  # Render full passing test names even when a caller supplies --quiet.
+  set -- "$@" --format pretty
+fi
 cargo test --locked "${args[@]}" -- "$filter" "$@" 2>&1 | tee "$output"
 if ! awk '/^test result: / { ran += $4 + $6 } END { exit !(ran > 0) }' "$output"; then
   printf 'No tests ran for filter: %s\n' "$filter" >&2
   exit 1
 fi
-case $filter in
-  providers_vcs|providers_context|providers_memory_docs)
-    inventory="$(dirname -- "$0")/../parity/providers/tests.tsv"
-    ;;
-  local_review|local_state_cache|local_scan)
-    inventory="$(dirname -- "$0")/../parity/local/shared/tests.tsv"
-    ;;
-  *) exit 0 ;;
-esac
+[[ -n $inventory ]] || exit 0
+inventory="$(dirname -- "$0")/../parity/$inventory/tests.tsv"
 awk -v gate="$filter" '
   FILENAME == ARGV[1] { if ($1 == gate) expected[$2] = 1; next }
   $1 == "test" && $3 == "..." && $4 == "ok" { passed[$2] = 1 }
   END {
     for (test in expected) {
       count++
-      if (!passed[test]) {
+      if (!index(test, gate) || !passed[test]) {
         printf "Missing passing %s case: %s\n", gate, test > "/dev/stderr"
         failed = 1
       } else {

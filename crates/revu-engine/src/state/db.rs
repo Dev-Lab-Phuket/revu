@@ -1,9 +1,11 @@
 //! Connection ownership and SQLite open policy.
 
+pub mod ask;
 pub mod benchmark;
 pub mod chunk_cache;
 pub mod decisions;
 pub mod events;
+pub mod fixcheck;
 mod migrations;
 pub mod providers;
 pub mod scan;

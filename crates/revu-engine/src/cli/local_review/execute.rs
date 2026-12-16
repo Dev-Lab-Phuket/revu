@@ -28,6 +28,7 @@ use crate::{
         local_learnings::Projection,
         local_runtime::{CallbackError, LocalRun},
         run_completion::Stage,
+        strings,
     },
     input::{
         chunk::{ChunkLimits, ChunkOptions, chunk_review_input},
@@ -51,7 +52,7 @@ use crate::{
         report::{ReportOptions, has_at_or_above, render_terminal, write_markdown_report},
         summary::{FooterOptions, ProfileOptions},
     },
-    providers::{build_context_provider, build_memory_provider, recall_local_review},
+    providers::{build_context_provider, build_memory_provider, recall_review},
     rules::coderabbit::{MatchRulesOptions, match_rules_with_diagnostics},
     runner::{
         admission::AdmissionGuards, contracts::Runner, decision::DecisionCancellation,
@@ -498,7 +499,7 @@ pub(super) async fn review(
             input,
             rules.values().flatten().map(|rule| rule.rule_id.as_str()),
         );
-        let fetch = recall_local_review(
+        let fetch = recall_review(
             config,
             state.as_deref(),
             run.repo,
@@ -1139,15 +1140,6 @@ pub(super) async fn review(
     }
     events.finish(&stats, exit, partial)?;
     Ok(result)
-}
-
-fn strings(value: &Value) -> Vec<String> {
-    value
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(|value| value.as_str().map(str::to_owned))
-        .collect()
 }
 
 fn stage_for(reviewer: Reviewer) -> ModelStage {

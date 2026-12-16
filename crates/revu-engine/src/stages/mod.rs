@@ -10,6 +10,7 @@ pub mod equivalence;
 pub mod equivalence_source;
 pub mod filter;
 pub mod finding_equivalence;
+pub mod fixcheck;
 pub mod gate;
 pub mod linked;
 pub mod prompts;

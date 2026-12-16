@@ -1,0 +1,75 @@
+#!/bin/sh
+set -eu
+[ -n "${PULL_FIXTURE:?}" ]
+case "$1:$2" in
+  pr:view)
+    case " $* " in
+      ' pr view 7 --repo owner/repo --json '*)
+        if [ -f "$PULL_FIXTURE/reviewer-started" ] && [ -f "$PULL_FIXTURE/pr-later.json" ]; then
+          printf 'pr view later\n' >> "$PULL_FIXTURE/reads"
+          exec /bin/cat "$PULL_FIXTURE/pr-later.json"
+        fi
+        printf 'pr view\n' >> "$PULL_FIXTURE/reads"
+        exec /bin/cat "$PULL_FIXTURE/pr.json" ;;
+    esac ;;
+  pr:checkout)
+    [ "$#" -eq 8 ] && [ "$3:$4:$5:$6:$7" = '7:--repo:owner/repo:--detach:--worktree' ] || exit 125
+    case "$8" in */tmp/revu-pr-*/repo) ;; *) exit 125 ;; esac
+    case "$8" in "$HOME"/*|"${HOME#/private}"/*) ;; *) exit 125 ;; esac
+    head=$(/usr/bin/git rev-parse HEAD)
+    printf 'pr checkout\n' >> "$PULL_FIXTURE/reads"
+    exec /usr/bin/git worktree add --detach -- "$8" "$head" ;;
+  api:graphql)
+    payload=$(/bin/cat)
+    case "$payload $*" in
+      *addPullRequestReviewThreadReply*|*resolveReviewThread*)
+        exec /bin/sh "$PULL_FIXTURE/fixcheck-gh" "$@" <<EOF
+$payload
+EOF
+        ;;
+      *reviewThreads*)
+        if [ -f "$PULL_FIXTURE/threads.json" ]; then exec /bin/cat "$PULL_FIXTURE/threads.json"; fi
+        printf '{"data":{"repository":{"pullRequest":{"reviewThreads":{"pageInfo":{"hasNextPage":false},"nodes":[]}}}}}\n'; exit 0 ;;
+    esac ;;
+  api:user)
+    [ -f "$HOME/allow-post" ] || exit 125
+    printf 'fixture-reviewer\n'; exit 0 ;;
+  api:repos/owner/repo/commits/*/check-runs)
+    printf '{"check_runs":[{"id":55,"name":"fixture-ci","status":"completed","conclusion":"success","output":{"annotations_count":1}}]}\n'; exit 0 ;;
+  api:repos/owner/repo/check-runs/55/annotations)
+    printf '[[{"path":"package.json","start_line":3,"end_line":3,"annotation_level":"warning","message":"Dependency annotation from trusted CI"}]]\n'; exit 0 ;;
+  api:repos/owner/repo/issues/7/comments|api:repos/owner/repo/issues/comments/101)
+    [ -f "$PULL_FIXTURE/allow-post" ] || { printf 'fixture posting disabled\n' >&2; exit 125; }
+    case " $* " in
+      *' --method POST '*|*' -X POST '*|*' --method PATCH '*|*' -X PATCH '*)
+        printf 'sticky\n' >> "$PULL_FIXTURE/writes"
+        /bin/cat > "$PULL_FIXTURE/sticky-request"
+        [ ! -f "$PULL_FIXTURE/fail-sticky" ] || exit 1
+        printf '{"id":101}\n' ;;
+      *) printf '[]\n' ;;
+    esac
+    exit 0 ;;
+  api:repos/owner/repo/pulls/7/reviews)
+    [ -f "$HOME/allow-post" ] || exit 125
+    printf 'review\n' >> "$PULL_FIXTURE/writes"
+    /bin/cat > "$PULL_FIXTURE/review-request"
+    if [ -f "$PULL_FIXTURE/cancel-post" ]; then
+      printf 'dispatched\n' > "$PULL_FIXTURE/review-dispatched"
+      /bin/sleep 90
+    fi
+    printf '{"id":202}\n'; exit 0 ;;
+  api:repos/owner/repo/pulls/7/reviews/202/comments)
+    [ -f "$HOME/allow-post" ] || exit 125
+    markers=$(/usr/bin/grep -o 'revu:[0-9a-f]\{40\}' "$PULL_FIXTURE/review-request" | /usr/bin/sort -u)
+    printf '[['
+    id=301
+    for marker in $markers; do
+      [ "$id" = 301 ] || printf ','
+      printf '{"id":%s,"body":"<!-- %s -->"}' "$id" "$marker"
+      id=$((id + 1))
+    done
+    printf ']]\n'; exit 0 ;;
+esac
+printf '%s\n' "$*" >> "$PULL_FIXTURE/unexpected"
+printf 'unexpected gh command: %s\n' "$*" >&2
+exit 125

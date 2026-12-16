@@ -11,7 +11,7 @@ use super::git::local::{
     optional_blobs, required, review_input,
 };
 use super::git::snapshot::RecordedSnapshotCapture;
-use super::pr_provider::{PrRef, VcsProvider};
+use super::pr_provider::{PrInfo, PrRef, VcsProvider};
 use super::selection::{SelectionOptions, select_review_input};
 use super::worktree::{Worktree, WorktreeKind};
 use crate::cli::local_repo::local_review_root;
@@ -46,6 +46,7 @@ pub struct HunkSpan {
 
 #[derive(Debug)]
 pub struct PreparedPrInput {
+    pub reference: PrRef,
     pub prepared: PreparedInput,
     pub scope: PrScope,
     pub scope_reason: String,
@@ -69,6 +70,136 @@ pub fn prepare_pr_input(
     provider: &dyn VcsProvider,
     options: &PreparePrOptions<'_>,
 ) -> Result<PreparedPrInput, PrepareError> {
+    with_pinned_pr(
+        context,
+        cwd,
+        request,
+        provider,
+        options.fetch_timeout,
+        |repo, origin, info, checkout, base, head| {
+            let cwd = checkout.cwd();
+            let range = [base.as_str(), head.as_str()];
+            let changes = comparison_changes(context, cwd, &range)?;
+            let changed = changed_paths(&changes);
+            let full_hunks = comparison_hunks(context, cwd, &range)?;
+            let tree = context.git.resolve_tree(cwd, &head, context.options)?;
+            let blobs = optional_blobs(context, cwd, &tree, &changed)?;
+            let mut chosen = scope(
+                context,
+                Comparison {
+                    cwd,
+                    base: &base,
+                    head: &head,
+                    tree: &tree,
+                    blobs: blobs.as_ref(),
+                    full_hunks: &full_hunks,
+                },
+                options,
+            )?;
+            let mut input = review_input(
+                repo,
+                cwd,
+                ReviewMode::Pr,
+                base,
+                info.head_sha.clone(),
+                std::mem::take(&mut chosen.hunks),
+                changed,
+            );
+            input.pr = Some(info.number);
+            if chosen.scope == PrScope::Incremental {
+                let reason = if options.fresh {
+                    Some("re-review requested with --fresh".to_owned())
+                } else if is_stronger_profile(options.requested_profile, options.reviewed_profile) {
+                    Some(format!(
+                        "profile {} stronger than last reviewed {}",
+                        options.requested_profile.unwrap_or_default(),
+                        options.reviewed_profile.unwrap_or_default()
+                    ))
+                } else {
+                    None
+                };
+                if let Some(reason) = reason {
+                    let selection = &options.selection_options;
+                    let eligible = !select_review_input(
+                        context.git,
+                        &input,
+                        SelectionOptions {
+                            review_ignore: selection.review_ignore,
+                            repo_ignore: selection.repo_ignore,
+                            full_hunks: selection.full_hunks,
+                        },
+                    )
+                    .input
+                    .hunks
+                    .is_empty();
+                    if !eligible {
+                        chosen = Scoped::full(&full_hunks, reason);
+                        input.hunks = std::mem::take(&mut chosen.hunks);
+                    }
+                }
+            }
+            let mut spans = BTreeMap::<String, Vec<HunkSpan>>::new();
+            for hunk in full_hunks.iter().filter(|hunk| hunk.new_lines > 0) {
+                spans.entry(hunk.file.clone()).or_default().push(HunkSpan {
+                    start: hunk.new_start,
+                    end: hunk.new_start + hunk.new_lines - 1,
+                });
+            }
+            let added = full_added_lines(&full_hunks);
+            Ok((
+                input, changes, tree, blobs, chosen, spans, added, origin, info,
+            ))
+        },
+    )
+    .map(
+        |(
+            (
+                input,
+                prepared_changes,
+                reviewed_tree,
+                head_blobs,
+                chosen,
+                full_hunk_spans,
+                full_added_lines,
+                origin,
+                info,
+            ),
+            checkout,
+        )| PreparedPrInput {
+            reference: PrRef {
+                repo: origin,
+                number: info.number,
+            },
+            prepared: PreparedInput {
+                input,
+                prepared_changes,
+                reviewed_tree,
+                head_blobs,
+                checkout,
+                snapshot: RecordedSnapshotCapture::unsupported(),
+            },
+            scope: chosen.scope,
+            scope_reason: chosen.reason,
+            target_base_sha: info.base_sha,
+            full_hunk_spans,
+            full_added_lines,
+            scoped_files: chosen.files,
+            delta_hunks: chosen.delta_hunks,
+            delta_unverifiable_files: chosen.unverifiable,
+        },
+    )
+}
+
+/// Materialize and verify the same exact checkout for every read-only PR comparison.
+/// A consumer chooses how much of the comparison to read before taking ownership.
+pub(crate) fn with_pinned_pr<T>(
+    context: PrepareContext<'_>,
+    cwd: &Path,
+    request: PrRequest<'_>,
+    provider: &dyn VcsProvider,
+    fetch_timeout: Option<Duration>,
+    prepare: impl FnOnce(&Path, String, PrInfo, &Worktree, String, String) -> Result<T, PrepareError>,
+) -> Result<(T, Worktree), PrepareError> {
     let repo = local_review_root(context.git, cwd, context.options)?;
     let origin = required(context.git.text(
         &repo,
@@ -94,6 +225,12 @@ pub fn prepare_pr_input(
         .pr_info(reference)
         .map_err(PrepareError::Provider)?;
     assert_repo(&origin, &info.repo)?;
+    if info.number != reference.number {
+        return Err(PrepareError::Message(format!(
+            "PR metadata number mismatch: expected {}, got {}",
+            reference.number, info.number
+        )));
+    }
     check_cancelled(context.options.cancelled)?;
     let checkout = Worktree::create(&repo, context.tmp, WorktreeKind::Pr, &info.head_sha)?;
     let result = (|| {
@@ -113,7 +250,7 @@ pub fn prepare_pr_input(
             cwd,
             &info.base_sha,
             &info.base_ref,
-            options.fetch_timeout.unwrap_or(FETCH_TIMEOUT),
+            fetch_timeout.unwrap_or(FETCH_TIMEOUT),
             context.options,
         )?;
         let base = context.git.merge_base(
@@ -122,104 +259,12 @@ pub fn prepare_pr_input(
             &head,
             context.options,
         )?;
-        let range = [base.as_str(), head.as_str()];
-        let changes = comparison_changes(context, cwd, &range)?;
-        let changed = changed_paths(&changes);
-        let full_hunks = comparison_hunks(context, cwd, &range)?;
-        let tree = context.git.resolve_tree(cwd, &head, context.options)?;
-        let blobs = optional_blobs(context, cwd, &tree, &changed)?;
-        let mut chosen = scope(
-            context,
-            Comparison {
-                cwd,
-                base: &base,
-                head: &head,
-                tree: &tree,
-                blobs: blobs.as_ref(),
-                full_hunks: &full_hunks,
-            },
-            options,
-        )?;
-        let mut input = review_input(
-            &repo,
-            cwd,
-            ReviewMode::Pr,
-            base,
-            info.head_sha.clone(),
-            std::mem::take(&mut chosen.hunks),
-            changed,
-        );
-        input.pr = Some(info.number);
-        if chosen.scope == PrScope::Incremental {
-            let reason = if options.fresh {
-                Some("re-review requested with --fresh".to_owned())
-            } else if is_stronger_profile(options.requested_profile, options.reviewed_profile) {
-                Some(format!(
-                    "profile {} stronger than last reviewed {}",
-                    options.requested_profile.unwrap_or_default(),
-                    options.reviewed_profile.unwrap_or_default()
-                ))
-            } else {
-                None
-            };
-            if let Some(reason) = reason {
-                let selection = &options.selection_options;
-                let eligible = !select_review_input(
-                    context.git,
-                    &input,
-                    SelectionOptions {
-                        review_ignore: selection.review_ignore,
-                        repo_ignore: selection.repo_ignore,
-                        full_hunks: selection.full_hunks,
-                    },
-                )
-                .input
-                .hunks
-                .is_empty();
-                if !eligible {
-                    chosen = Scoped::full(&full_hunks, reason);
-                    input.hunks = std::mem::take(&mut chosen.hunks);
-                }
-            }
-        }
-        let mut spans = BTreeMap::<String, Vec<HunkSpan>>::new();
-        for hunk in full_hunks.iter().filter(|hunk| hunk.new_lines > 0) {
-            spans.entry(hunk.file.clone()).or_default().push(HunkSpan {
-                start: hunk.new_start,
-                end: hunk.new_start + hunk.new_lines - 1,
-            });
-        }
-        let added = full_added_lines(&full_hunks);
+        let output = prepare(&repo, origin, info, &checkout, base, head)?;
         check_cancelled(context.options.cancelled)?;
-        Ok((input, changes, tree, blobs, chosen, spans, added))
+        Ok(output)
     })();
     match result {
-        Ok((
-            input,
-            prepared_changes,
-            reviewed_tree,
-            head_blobs,
-            chosen,
-            full_hunk_spans,
-            full_added_lines,
-        )) => Ok(PreparedPrInput {
-            prepared: PreparedInput {
-                input,
-                prepared_changes,
-                reviewed_tree,
-                head_blobs,
-                checkout,
-                snapshot: RecordedSnapshotCapture::unsupported(),
-            },
-            scope: chosen.scope,
-            scope_reason: chosen.reason,
-            target_base_sha: info.base_sha,
-            full_hunk_spans,
-            full_added_lines,
-            scoped_files: chosen.files,
-            delta_hunks: chosen.delta_hunks,
-            delta_unverifiable_files: chosen.unverifiable,
-        }),
+        Ok(output) => Ok((output, checkout)),
         Err(error) => {
             checkout.cleanup_after_failure(context.git, context.diagnostic);
             Err(error)

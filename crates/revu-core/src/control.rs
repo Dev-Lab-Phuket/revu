@@ -8,10 +8,21 @@ pub fn has_ascii_control(value: &str) -> bool {
     value.bytes().any(|b| b.is_ascii_control())
 }
 
+fn unsafe_text_control(ch: char) -> bool {
+    ch.is_control() && !matches!(ch, '\t' | '\n' | '\r')
+}
+
 pub fn has_unsafe_text_control(value: &str) -> bool {
+    value.chars().any(unsafe_text_control)
+}
+
+pub fn plain_text(value: &str) -> String {
     value
+        .replace("\r\n", "\n")
+        .replace('\r', "\n")
         .chars()
-        .any(|ch| ch.is_control() && !matches!(ch, '\t' | '\n' | '\r'))
+        .filter(|&ch| !unsafe_text_control(ch))
+        .collect()
 }
 
 /// Slice by UTF-16 code units, replacing a split surrogate on UTF-8 output.

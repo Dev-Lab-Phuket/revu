@@ -211,7 +211,7 @@ pub struct PostedFinding<'a> {
     pub current_blob: Option<&'a str>,
 }
 
-#[derive(Serialize)]
+#[derive(PartialEq, Eq, Serialize)]
 pub struct FindingRecord {
     pub fingerprint: String,
     pub comment_id: String,
@@ -567,7 +567,9 @@ fn required_run(
     posted: Option<(&str, i64)>,
 ) -> Result<RunRecord, TransactionError> {
     get_run(conn, id)?
-        .filter(|r| posted.is_none_or(|(repo, pr)| r.repo == repo && r.pr == Some(pr)))
+        .filter(|r| {
+            posted.is_none_or(|(repo, pr)| r.mode == "pr" && r.repo == repo && r.pr == Some(pr))
+        })
         .ok_or_else(|| missing_run(id, posted))
 }
 
@@ -715,65 +717,80 @@ fn upsert_finding(
     Ok(())
 }
 
-fn validate_continuity(continuity: &ReviewedContinuity<'_>) -> Result<(), TransactionError> {
+pub fn parse_reviewed_blobs(raw: &str) -> Option<BTreeMap<String, String>> {
+    decode_reviewed_blobs(raw).ok()
+}
+
+fn decode_reviewed_blobs(raw: &str) -> Result<BTreeMap<String, String>, TransactionError> {
     #[derive(Deserialize)]
     #[serde(deny_unknown_fields)]
     struct Blobs {
         version: u8,
         blobs: BTreeMap<String, String>,
     }
+    let bad = || invalid("invalid reviewed blobs");
+    if raw.len() > 2 * 1024 * 1024 {
+        return Err(bad());
+    }
+    let blob: Blobs = serde_json::from_str(raw).map_err(|_| bad())?;
+    if blob.version != 1 || serialize_reviewed_blobs(&blob.blobs)? != raw {
+        return Err(bad());
+    }
+    Ok(blob.blobs)
+}
+
+pub fn serialize_reviewed_blobs(
+    blobs: &BTreeMap<String, String>,
+) -> Result<String, TransactionError> {
+    let bad = || invalid("invalid reviewed blobs");
+    if blobs.len() > 10_000
+        || blobs.keys().any(|p| {
+            has_ascii_control(p) || p.split('/').any(|part| matches!(part, "" | "." | ".."))
+        })
+    {
+        return Err(bad());
+    }
+    // JSON.stringify orders array-index keys numerically before all
+    // other keys, which the reference sorts by UTF-16 code units.
+    let array_index = |key: &str| {
+        key.parse::<u32>()
+            .ok()
+            .filter(|n| *n != u32::MAX && n.to_string() == key)
+    };
+    let mut entries: Vec<_> = blobs.iter().collect();
+    entries.sort_by(|(a, _), (b, _)| match (array_index(a), array_index(b)) {
+        (Some(a), Some(b)) => a.cmp(&b),
+        (Some(_), None) => std::cmp::Ordering::Less,
+        (None, Some(_)) => std::cmp::Ordering::Greater,
+        (None, None) => a.encode_utf16().cmp(b.encode_utf16()),
+    });
+    let mut encoded = String::from(r#"{"version":1,"blobs":{"#);
+    let mut width = None;
+    for (index, (path, value)) in entries.into_iter().enumerate() {
+        if oid(value, "blob").is_err()
+            || width.replace(value.len()).is_some_and(|w| w != value.len())
+        {
+            return Err(bad());
+        }
+        if index > 0 {
+            encoded.push(',');
+        }
+        encoded.push_str(&serde_json::to_string(path).map_err(|_| bad())?);
+        encoded.push_str(":\"");
+        encoded.push_str(value);
+        encoded.push('"');
+    }
+    encoded.push_str("}}");
+    if encoded.len() > 2 * 1024 * 1024 {
+        return Err(bad());
+    }
+    Ok(encoded)
+}
+
+fn validate_continuity(continuity: &ReviewedContinuity<'_>) -> Result<(), TransactionError> {
     let blobs = continuity
         .blobs_json
-        .map(|raw| {
-            let bad = || invalid("invalid reviewed blobs");
-            if raw.len() > 2 * 1024 * 1024 {
-                return Err(bad());
-            }
-            let blob: Blobs = serde_json::from_str(raw).map_err(|_| bad())?;
-            if blob.version != 1
-                || blob.blobs.len() > 10_000
-                || blob.blobs.keys().any(|p| {
-                    has_ascii_control(p) || p.split('/').any(|part| matches!(part, "" | "." | ".."))
-                })
-            {
-                return Err(bad());
-            }
-            // JSON.stringify orders array-index keys numerically before all
-            // other keys, which the reference sorts by UTF-16 code units.
-            let array_index = |key: &str| {
-                key.parse::<u32>()
-                    .ok()
-                    .filter(|n| *n != u32::MAX && n.to_string() == key)
-            };
-            let mut entries: Vec<_> = blob.blobs.iter().collect();
-            entries.sort_by(|(a, _), (b, _)| match (array_index(a), array_index(b)) {
-                (Some(a), Some(b)) => a.cmp(&b),
-                (Some(_), None) => std::cmp::Ordering::Less,
-                (None, Some(_)) => std::cmp::Ordering::Greater,
-                (None, None) => a.encode_utf16().cmp(b.encode_utf16()),
-            });
-            let mut encoded = String::from(r#"{"version":1,"blobs":{"#);
-            let mut width = None;
-            for (index, (path, value)) in entries.into_iter().enumerate() {
-                if oid(value, "blob").is_err()
-                    || width.replace(value.len()).is_some_and(|w| w != value.len())
-                {
-                    return Err(bad());
-                }
-                if index > 0 {
-                    encoded.push(',');
-                }
-                encoded.push_str(&serde_json::to_string(path).map_err(|_| bad())?);
-                encoded.push_str(":\"");
-                encoded.push_str(value);
-                encoded.push('"');
-            }
-            encoded.push_str("}}");
-            if encoded != raw {
-                return Err(bad());
-            }
-            Ok(blob.blobs)
-        })
+        .map(decode_reviewed_blobs)
         .transpose()?;
     let mut width = None;
     for id in [continuity.base_sha, continuity.tree_sha]
@@ -793,11 +810,11 @@ fn invalid(message: impl Into<String>) -> TransactionError {
     TransactionError::Invalid(message.into())
 }
 
-fn repo(value: &str) -> Result<String, TransactionError> {
+pub(super) fn repo(value: &str) -> Result<String, TransactionError> {
     normalize_repo(value).map_err(|error| invalid(error.to_string()))
 }
 
-fn pr_number(value: i64) -> Result<i64, TransactionError> {
+pub(super) fn pr_number(value: i64) -> Result<i64, TransactionError> {
     if value <= 0 {
         Err(invalid(format!("invalid PR number: {value}")))
     } else {
@@ -821,7 +838,7 @@ pub(super) fn provider_id<'a>(value: &'a str, name: &str) -> Result<&'a str, Tra
     }
 }
 
-fn oid<'a>(value: &'a str, name: &str) -> Result<&'a str, TransactionError> {
+pub(super) fn oid<'a>(value: &'a str, name: &str) -> Result<&'a str, TransactionError> {
     if !matches!(value.len(), 40 | 64)
         || !value
             .bytes()
@@ -833,7 +850,7 @@ fn oid<'a>(value: &'a str, name: &str) -> Result<&'a str, TransactionError> {
     }
 }
 
-fn sha(value: &str) -> Result<String, TransactionError> {
+pub(super) fn sha(value: &str) -> Result<String, TransactionError> {
     let normalized = value.to_ascii_lowercase();
     oid(&normalized, "sha").map_err(|_| invalid(format!("invalid sha: {value}")))?;
     Ok(normalized)

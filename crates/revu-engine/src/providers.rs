@@ -122,7 +122,7 @@ pub fn build_memory_provider(
 }
 
 /// CLI recall is independently enabled from the learning/retention provider.
-pub async fn recall_local_review(
+pub(crate) async fn recall_review(
     config: &Config,
     state: Option<&StateDb>,
     repo: &str,

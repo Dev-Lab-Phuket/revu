@@ -1,21 +1,15 @@
 use std::collections::{BTreeMap, BTreeSet};
 
-use revu_core::{
-    cost::{Prices, calculate_cost},
-    runner::RunUsage,
-    types::Billing,
-};
-use serde::Deserialize;
-use serde_json::Value;
+use revu_core::{cost::Prices, types::Billing};
 
 use crate::{
     cli::{
         local_cache::LocalCachePlan,
         local_runtime::{CallbackError, LocalRun},
+        review_history::median_task_cost,
     },
     runner::contracts::Runner,
     stages::review::PlannedReviews,
-    state::StateDb,
 };
 
 use super::review_error;
@@ -77,42 +71,4 @@ pub(super) fn estimate_cost(
         total += median("verifier", verifier_model).unwrap_or_default() * verifier_runs as f64;
     }
     Some(total)
-}
-
-fn median_task_cost(
-    state: &StateDb,
-    repo: &str,
-    reviewer: &str,
-    model: &str,
-    prices: &Prices,
-) -> rusqlite::Result<Option<f64>> {
-    let mut query = state.connection().prepare(
-        "SELECT item.value FROM runs,
-         json_each(CASE WHEN json_valid(instance_stats_json) THEN instance_stats_json END) AS item
-         WHERE runs.status = 'completed' AND runs.repo = ?1
-           AND CASE WHEN item.type = 'object' THEN
-             json_extract(item.value, '$.reviewer') = ?2
-             AND json_extract(item.value, '$.model') = ?3
-           ELSE 0 END
-         ORDER BY finished_at DESC LIMIT 20",
-    )?;
-    let rows = query.query_map([repo, reviewer, model], |row| row.get::<_, String>(0))?;
-    let mut costs = Vec::new();
-    for row in rows {
-        let Ok(instance) = serde_json::from_str::<Value>(&row?) else {
-            continue;
-        };
-        if instance["usage_complete"].as_bool() != Some(true) {
-            continue;
-        }
-        let Ok(usage) = RunUsage::deserialize(&instance["usage"]) else {
-            continue;
-        };
-        let cost = calculate_cost(Some(model), &usage, prices);
-        if cost.priced && cost.cost_usd.is_finite() {
-            costs.push(cost.cost_usd);
-        }
-    }
-    costs.sort_by(f64::total_cmp);
-    Ok(costs.get(costs.len() / 2).copied())
 }
