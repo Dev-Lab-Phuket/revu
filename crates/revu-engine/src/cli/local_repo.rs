@@ -9,16 +9,20 @@ use std::time::{Duration, Instant};
 
 const PROBE_TIMEOUT: Duration = Duration::from_secs(1);
 
+/// Discover the checkout root using the caller's Git limits. The shorter
+/// best-effort legacy scan budget is passed explicitly by that caller.
 pub fn local_review_root(
     git: &Git,
     cwd: &Path,
     options: GitOptions<'_>,
 ) -> Result<PathBuf, GitError> {
+    let defaults = crate::input::git::git_options(16_384);
     let output = git.text(
         cwd,
         &["rev-parse", "--show-toplevel"],
         GitOptions {
-            timeout: Some(options.timeout.unwrap_or(PROBE_TIMEOUT).min(PROBE_TIMEOUT)),
+            timeout: options.timeout.or(defaults.timeout),
+            stdout_limit: options.stdout_limit.or(defaults.stdout_limit),
             ..options
         },
     )?;

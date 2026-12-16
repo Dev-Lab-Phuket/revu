@@ -486,6 +486,37 @@ fn wrapper(f: &Fixture, body: &str) -> Git {
 }
 
 #[test]
+fn repo_git_checkout_discovery_uses_the_callers_deadline() {
+    let f = Fixture::new();
+    f.write("nested/file", "base\n");
+    f.commit("base");
+    let cwd = f.repo().join("nested");
+    let git = wrapper(
+        &f,
+        r#"
+if [ "$7 $8" = 'rev-parse --show-toplevel' ]; then
+    /bin/sleep 1.1
+fi"#,
+    );
+    let short = GitOptions {
+        timeout: Some(Duration::from_millis(50)),
+        ..GitOptions::default()
+    };
+    assert!(matches!(
+        local_review_root(&git, &cwd, short),
+        Err(revu_engine::input::git::GitError::Timeout { millis: 50, .. })
+    ));
+    assert_eq!(
+        local_review_root(&git, &cwd, GitOptions::default()).unwrap(),
+        f.repo()
+    );
+    assert_eq!(
+        local_review_root(&git, &cwd, f.ctx().options).unwrap(),
+        f.repo()
+    );
+}
+
+#[test]
 fn repo_git_patch_failure_and_abort_cleanup() {
     let f = Fixture::new();
     initial_changes(&f);

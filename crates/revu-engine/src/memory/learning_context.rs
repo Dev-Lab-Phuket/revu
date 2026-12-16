@@ -5,12 +5,14 @@ use std::time::Duration;
 
 use revu_core::{
     config::{Config, resolve_repo_runtime_config},
-    input::repo_identity::repo_key,
     path::canonical_path,
 };
 
 use super::learnings::{LearningError, LearningStore};
-use crate::input::git::{Git, GitOptions};
+use crate::{
+    cli::local_repo::{local_review_root, safe_repo_key},
+    input::git::{Git, GitOptions},
+};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum LearningMode {
@@ -48,43 +50,28 @@ pub fn resolve_learning_context(
         None,
         &std::env::current_dir()?,
     );
-    let read_git = |cwd: &Path, args: &[&str]| {
-        git.text(
-            cwd,
-            args,
-            GitOptions {
-                timeout: Some(Duration::from_secs(1)),
-                stdout_limit: Some(16_384),
-                ..Default::default()
-            },
-        )
-        .ok()
-        .flatten()
+    let git_options = GitOptions {
+        timeout: Some(Duration::from_secs(1)),
+        stdout_limit: Some(16_384),
+        ..Default::default()
     };
-    let git_root = read_git(&invoked_path, &["rev-parse", "--show-toplevel"]).and_then(|text| {
-        text.strip_suffix('\n')
-            .map(|root| canonical_path(root, None, &invoked_path))
-    });
-    let key = |cwd: &Path| {
-        repo_key(
-            cwd,
-            read_git(cwd, &["config", "--get", "remote.origin.url"]).as_deref(),
-        )
-    };
+    let git_root = local_review_root(git, &invoked_path, git_options).ok();
+    let key = |cwd: &Path| safe_repo_key(git, cwd, git_options);
     let repo_path = git_root
         .as_ref()
         .filter(|root| {
             options.canonical
                 && options
                     .repo_key
-                    .is_none_or(|requested| key(root) == requested)
+                    .is_none_or(|requested| key(root).is_ok_and(|key| key == requested))
         })
         .unwrap_or(&invoked_path)
         .clone();
     let policy_path = repo_path.clone();
-    let repo_key = options
-        .repo_key
-        .map_or_else(|| key(&repo_path), str::to_owned);
+    let repo_key = options.repo_key.map_or_else(
+        || key(&repo_path).map_err(|error| LearningError::Io(std::io::Error::other(error))),
+        |requested| Ok(requested.to_owned()),
+    )?;
     let configured = config["repos"]
         .as_array()
         .into_iter()

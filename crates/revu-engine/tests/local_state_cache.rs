@@ -1210,6 +1210,22 @@ fn local_state_cache_legacy_learnings() {
     let alias = repo.join("legacy");
     fs::create_dir(&alias).unwrap();
     let key = repo_key(repo, None);
+    // A slow checkout lookup must not silently drop the current directory's
+    // legacy store. Keep the real repository and delay only that Git probe.
+    use std::os::unix::fs::PermissionsExt;
+    let wrapper = f.context.root().join("slow-git");
+    fs::write(
+        &wrapper,
+        r#"#!/bin/sh
+if [ "$7 $8" = 'rev-parse --show-toplevel' ]; then
+    /bin/sleep 1.1
+fi
+exec /usr/bin/git "$@"
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o700)).unwrap();
+    let git = Git::new(&f.env).with_executable(&wrapper);
     let store = |path: &Path| {
         LearningStore::for_repo(
             LearningMode::User,
@@ -1231,7 +1247,7 @@ fn local_state_cache_legacy_learnings() {
     let memory = FileMemory::new(primary.clone());
     let projection = Projection::load(
         &memory,
-        &f.git,
+        &git,
         &key,
         (repo, &alias),
         &f.context.xdg_config,
