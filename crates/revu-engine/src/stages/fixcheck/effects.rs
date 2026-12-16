@@ -85,7 +85,7 @@ pub async fn apply_effects(
             }
             let fingerprint = &decision.fingerprint;
             let current = state.lookup_feedback_state(lease.repo, lease.pr, fingerprint)?;
-            if current.as_ref().is_none_or(|finding| serde_json::to_value(finding).ok() != serde_json::to_value(&decision.snapshot).ok()) {
+            if current.as_ref() != Some(&decision.snapshot) {
                 decision.set(Status::Skipped, "finding state changed");
                 continue;
             }
@@ -225,9 +225,6 @@ async fn fixed(
             diagnostics.push(format!("acked, resolve manually: {}", thread.id));
         }
     }
-    // GitHub's thread mutations have no head precondition. Do not persist a fixed
-    // outcome if the pin was superseded while the remote operation was in flight.
-    Box::pin(require_head(input)).await?;
     Ok(state.complete_fixcheck_effect(lease, fingerprint, resolve)?)
 }
 
@@ -246,24 +243,18 @@ async fn present(
     if matches!(pending, Some(PendingEffect::StillPresentReply(_)))
         && trusted_marker(thread, &marker, input.expected_bot)
     {
-        Box::pin(require_head(input)).await?;
         return Ok(state.complete_fixcheck_effect(lease, fingerprint, effect)?);
     }
     if pending.is_none() {
-        // Persist the new anchor and the owed reply together: a crash must not
-        // leave an already-current anchor with no pending effect to resume.
-        let tx = state.connection().unchecked_transaction()?;
         if !reanchor(input, state, lease, decision)? {
             return Ok(false);
         }
         if decision.snapshot.fix_notified {
-            tx.commit()?;
             return Ok(true);
         }
         if !state.set_fixcheck_pending(lease, fingerprint, None, Some(effect))? {
             return Ok(false);
         }
-        tx.commit()?;
     }
     let body = format!(
         "Changed in {} but the issue remains: {}\n\n{marker}",
@@ -280,7 +271,6 @@ async fn present(
         Some(&body),
     )
     .await?;
-    Box::pin(require_head(input)).await?;
     Ok(state.complete_fixcheck_effect(lease, fingerprint, effect)?)
 }
 

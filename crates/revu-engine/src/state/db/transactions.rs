@@ -211,7 +211,7 @@ pub struct PostedFinding<'a> {
     pub current_blob: Option<&'a str>,
 }
 
-#[derive(Serialize)]
+#[derive(PartialEq, Eq, Serialize)]
 pub struct FindingRecord {
     pub fingerprint: String,
     pub comment_id: String,

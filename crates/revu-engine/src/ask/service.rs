@@ -12,7 +12,7 @@ use std::{
 use revu_core::{
     child_env::ChildEnv,
     config::Config,
-    control::js_whitespace,
+    control::{js_whitespace, plain_text},
     cost::{
         Prices, StageAttemptCost, StageCostInput, UsageCostTotals, aggregate_run_costs,
         stage_attempt_cost,
@@ -25,7 +25,7 @@ use revu_core::{
 };
 use tokio_util::sync::CancellationToken;
 
-use super::citations::{self, sanitize};
+use super::citations;
 use crate::{
     diff::parse::{changed_paths, parse_unified_diff},
     input::{
@@ -50,16 +50,15 @@ use crate::{
     },
     state::db::{
         StateDb,
-        ask::AskReceipt,
+        ask::ask_run_metrics,
         state_path,
-        transactions::{FinishRun, RunMetrics, RunStatus},
+        transactions::{FinishRun, RunStatus},
     },
     tools::policy::{ToolPolicy, Worktree},
-    vcs::{GhError, PrRef},
+    vcs::{GhError, PrRef, pull::PR_FIELDS},
 };
 
 const ASK_PROMPT: &str = include_str!("../../../../prompts/ask.md");
-const PR_FIELDS: &str = "number,baseRefName,baseRefOid,headRefName,headRefOid,author,headRepository,headRepositoryOwner,isCrossRepository,isDraft,state";
 pub const QUESTION_MAX: usize = 2_000;
 pub const ASK_MAX_TURNS: usize = 20;
 // Leave headroom for Git headers and for omitting oversized blocks while retaining
@@ -222,7 +221,7 @@ pub async fn ask_with_runner(
     outcome.result.cost_usd = totals.totals.cost.cost_usd;
     outcome.result.cost_complete = totals.totals.cost.cost_complete;
 
-    run.finish(&mut outcome, model, &totals);
+    run.finish(&mut outcome, &totals);
     if let Some(input) = run.input.take()
         && let Err(error) = input.checkout.cleanup(&git)
     {
@@ -239,7 +238,7 @@ pub async fn ask_with_runner(
             error => error.to_string(),
         };
         receipt_failed(&mut outcome.result, &format!("cleanup failed: {detail}"));
-        run.finish(&mut outcome, model, &totals);
+        run.finish(&mut outcome, &totals);
     }
     outcome
 }
@@ -653,7 +652,7 @@ impl AskRun {
         )
     }
 
-    fn finish(&mut self, outcome: &mut AskOutcome, model: &str, totals: &UsageCostTotals) {
+    fn finish(&mut self, outcome: &mut AskOutcome, totals: &UsageCostTotals) {
         let (Some(state), Some(id)) = (&mut self.state, &outcome.run_id) else {
             return;
         };
@@ -663,67 +662,20 @@ impl AskRun {
             AskStatus::Aborted => RunStatus::Aborted,
             AskStatus::Failed => RunStatus::Failed,
         };
-        let receipt = AskReceipt {
+        let metrics = ask_run_metrics(self.ran, status, self.tokens_est, totals);
+        let finish = |status| FinishRun {
             status,
-            ran: self.ran,
-            model,
-            tokens_est: self.tokens_est,
-            accounting: totals,
+            metrics: metrics.clone(),
+            ..Default::default()
         };
-        if let Err(error) = state.finish_ask_run(id, receipt) {
+        if let Err(error) = state.finish_run(id, finish(status)) {
             let initial = bounded(&format!("accounting failed: {error}"));
-            let message = match state.finish_run(
-                id,
-                FinishRun {
-                    status: RunStatus::Failed,
-                    metrics: receipt_metrics(self.ran, status, self.tokens_est, totals),
-                    ..FinishRun::default()
-                },
-            ) {
+            let message = match state.finish_run(id, finish(RunStatus::Failed)) {
                 Ok(()) => initial,
                 Err(error) => format!("{initial}; recovery failed: {error}"),
             };
             receipt_failed(&mut outcome.result, &message);
         }
-    }
-}
-
-// Recovery changes only status: the reference retries the originally computed counts.
-fn receipt_metrics(
-    ran: bool,
-    status: RunStatus,
-    tokens_est: u64,
-    accounting: &UsageCostTotals,
-) -> RunMetrics {
-    let totals = &accounting.totals;
-    let count = |n| i64::try_from(n).ok();
-    RunMetrics {
-        tokens_est: count(tokens_est),
-        tokens_input: count(totals.tokens_input),
-        tokens_cache_read: count(totals.tokens_cache_read),
-        tokens_cache_write: count(totals.tokens_cache_write),
-        tokens_output: count(totals.tokens_output),
-        tokens_reasoning: count(totals.tokens_reasoning),
-        cost_usd: Some(totals.cost.cost_usd),
-        cost_complete: Some(totals.cost.cost_complete),
-        cost_components_json: totals
-            .cost_components
-            .as_ref()
-            .map(serde_json::to_string)
-            .transpose()
-            .ok()
-            .flatten(),
-        stage_attempts_json: accounting
-            .stage_attempts
-            .as_ref()
-            .map(serde_json::to_string)
-            .transpose()
-            .ok()
-            .flatten(),
-        completed: Some(i64::from(ran)),
-        successful: Some(i64::from(ran && status == RunStatus::Completed)),
-        failed: Some(i64::from(ran && status == RunStatus::Failed)),
-        ..RunMetrics::default()
     }
 }
 
@@ -786,7 +738,7 @@ fn origin_error(error: GitError) -> Failure {
 }
 
 fn bounded(message: &str) -> String {
-    sanitize(message).chars().take(1_000).collect()
+    plain_text(message).chars().take(1_000).collect()
 }
 
 fn receipt_failed(result: &mut AskResult, message: &str) {

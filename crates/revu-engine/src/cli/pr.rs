@@ -37,7 +37,6 @@ use crate::{
         },
         local_cache_fresh::BuildFreshCacheGroups,
         local_repo::local_review_root,
-        pull_input::PullInput,
     },
     input::{
         chunk::{ChunkLimits, ChunkOptions, chunk_review_input},
@@ -46,7 +45,7 @@ use crate::{
             local::{PrepareContext, required},
         },
         pack::InputPackContext,
-        pr::{PrRequest, PrScope, PreparePrOptions, PreparedPrInput},
+        pr::{PrRequest, PrScope, PreparePrOptions, PreparedPrInput, prepare_pr_input},
         selection::{SelectionOptions, TrivialReason, detect_trivial_change, select_review_input},
     },
     output::{
@@ -64,7 +63,7 @@ use crate::{
         report::render_verifier_uncertainty,
         summary::{
             PrSummaryInput, ProfileOptions, RecallSummary, ScopeOptions, SinceLastReview,
-            StageFailure, StaticContext,
+            StageFailure, StaticContext, enum_text,
         },
     },
     providers::build_github_vcs_provider,
@@ -95,7 +94,7 @@ use crate::{
     },
     state::{
         StateDb,
-        db::transactions::{FinishRun, RunMetrics, RunStatus, StartRun},
+        db::transactions::{FinishRun, RunMetrics, RunStatus, StartRun, parse_reviewed_blobs},
     },
     tools::policy::{ToolPolicy, Worktree},
     vcs::{Gh, PrRef},
@@ -134,15 +133,6 @@ pub struct PrOutput {
     pub stdout: String,
     pub stderr: String,
     pub code: u8,
-}
-
-pub async fn run_pr(options: PrOptions<'_>) -> Result<PrOutput> {
-    let mut stream = Vec::new();
-    let mut result = run_pr_with_events(options, &mut stream).await?;
-    if !stream.is_empty() {
-        result.stdout = String::from_utf8(stream)?;
-    }
-    Ok(result)
 }
 
 pub async fn run_pr_with_events(options: PrOptions<'_>, stream: impl Write) -> Result<PrOutput> {
@@ -251,23 +241,29 @@ pub async fn run_pr_with_events(options: PrOptions<'_>, stream: impl Write) -> R
             options: git_options,
             diagnostic: &warn,
         };
+        let prior = prior.as_ref();
+        let blobs = prior
+            .and_then(|p| p.reviewed_blobs_json.as_deref())
+            .and_then(parse_reviewed_blobs);
         let prepare = PreparePrOptions {
+            incremental_from: prior.and_then(|p| p.last_reviewed_sha.as_deref()),
+            reviewed_base_sha: prior.and_then(|p| p.last_reviewed_base_sha.as_deref()),
+            reviewed_tree_oid: prior.and_then(|p| p.last_reviewed_tree.as_deref()),
+            reviewed_profile: prior.and_then(|p| p.last_reviewed_profile.as_deref()),
+            reviewed_blobs: blobs.as_ref(),
             full: options.full,
             fresh: options.fresh,
             requested_profile: Some(&profile.name),
             selection_options: selection(),
             ..Default::default()
         };
-        let input = if let Some(prior) = &prior {
-            PullInput::new(&provider).prepare_review(context, &root, &reference, prepare, prior)?
-        } else {
-            PullInput::new(&provider).prepare(
-                context,
-                &root,
-                PrRequest::Ref(&reference),
-                &prepare,
-            )?
-        };
+        let input = prepare_pr_input(
+            context,
+            &root,
+            PrRequest::Ref(&reference),
+            &provider,
+            &prepare,
+        )?;
         let selected = select_review_input(&git, &input.prepared.input, selection());
         let result = review_pinned(
             &options,
@@ -278,7 +274,7 @@ pub async fn run_pr_with_events(options: PrOptions<'_>, stream: impl Write) -> R
             &input,
             selected,
             repository.as_ref(),
-            prior.as_ref(),
+            prior,
             &mut events,
             &mut started,
             &mut measured,
@@ -553,7 +549,7 @@ async fn review_pinned(
                     options.overrides,
                 )?,
                 effort: serde_json::from_value(
-                    review_cfg["reviewer_effort"][enum_label(reviewer)].clone(),
+                    review_cfg["reviewer_effort"][enum_text(reviewer)].clone(),
                 )
                 .ok(),
                 required: reviewer == Reviewer::Correctness,
@@ -704,7 +700,6 @@ async fn review_pinned(
     }
     let mut runner = direct.with_admission(AdmissionGuards::default());
     runner.freeze_routes(&routes)?;
-    let cache_read = CacheReads { state, warn };
     let cache = prepare_cache_for_runner(
         &planned,
         &PrepareLocalCache {
@@ -717,7 +712,7 @@ async fn review_pinned(
             verifier_model: verifier,
             verifier_effort: None,
             graph_context_identity: None,
-            state: Some(&cache_read),
+            state: Some(state),
             no_cache: options.no_cache,
             fresh: options.fresh,
             signature_for: None,
@@ -755,7 +750,7 @@ async fn review_pinned(
         }
         let tasks = task_counts
             .into_iter()
-            .map(|(reviewer, count)| format!("{} {count}", enum_label(reviewer)))
+            .map(|(reviewer, count)| format!("{} {count}", enum_text(reviewer)))
             .collect::<Vec<_>>()
             .join(", ");
         let cap = if task_timeout != TIMEOUT {
@@ -796,7 +791,7 @@ async fn review_pinned(
                 != Some(revu_core::types::Billing::Subscription)
             {
                 *estimates
-                    .entry((enum_label(task.config.reviewer), task.config.model))
+                    .entry((enum_text(task.config.reviewer), task.config.model))
                     .or_insert(0_u64) += 1;
             }
         }
@@ -980,7 +975,7 @@ async fn review_pinned(
         let prompt = crate::input::pack::assemble_input_pack(input, &rules.rules, context);
         if let Some(artifacts) = &artifacts {
             use crate::stages::prompts;
-            let role = enum_label(task.config.reviewer);
+            let role = enum_text(task.config.reviewer);
             let instructions = match task.config.reviewer {
                 Reviewer::Correctness => prompts::CORRECTNESS,
                 Reviewer::Guidelines => prompts::GUIDELINES,
@@ -1344,7 +1339,13 @@ async fn review_pinned(
     let extra = &verifier_accounting.attempt_costs[baseline.attempt_costs.len()..];
     for attempt in extra {
         let reported = attempt.cost_reported;
-        measured.add(&attempt.usage, &zero_counts(), reported, reported, 1);
+        measured.add(
+            &attempt.usage,
+            &TaskCounts::default(),
+            reported,
+            reported,
+            1,
+        );
     }
     measured.counts = all_tasks;
     measured.cost = Some(aggregate_run_costs(
@@ -1525,7 +1526,7 @@ async fn review_pinned(
         .iter()
         .filter_map(|observation| {
             observation.diagnostic.as_ref().map(|message| StageFailure {
-                stage: format!("review:{}", enum_label(observation.reviewer)),
+                stage: format!("review:{}", enum_text(observation.reviewer)),
                 message: message.clone(),
             })
         })
@@ -1608,7 +1609,7 @@ async fn review_pinned(
         };
         let static_tools = summary_static(&static_results);
         let recall = recall.as_ref().map(|result| RecallSummary {
-            status: enum_label(result.status),
+            status: enum_text(result.status),
             hits: result.hits.len(),
             notes: result.notes.clone(),
         });
@@ -1946,15 +1947,6 @@ fn summary_static(results: &[revu_core::types::StaticResult]) -> Vec<StaticConte
         .collect()
 }
 
-fn zero_counts() -> TaskCounts {
-    TaskCounts {
-        planned: 0,
-        completed: 0,
-        successful: 0,
-        failed: 0,
-    }
-}
-
 fn empty_plan() -> OutputPlan {
     OutputPlan {
         chunks: 0,
@@ -2007,66 +1999,11 @@ fn median_task_cost(
     costs.get(costs.len() / 2).copied()
 }
 
-/// One failed lookup must not discard independently valid hits.
-struct CacheReads<'a> {
-    state: &'a StateDb,
-    warn: &'a dyn Fn(&str),
-}
-
-impl crate::state::db::chunk_cache::CacheState for CacheReads<'_> {
-    fn get_chunk_result(
-        &self,
-        repo: &str,
-        key: &str,
-        now: chrono::DateTime<Utc>,
-    ) -> std::result::Result<
-        Option<crate::state::db::chunk_cache::ChunkResult>,
-        crate::state::db::chunk_cache::ChunkCacheError,
-    > {
-        match self.state.get_chunk_result(repo, key, now) {
-            Ok(row) => Ok(row),
-            Err(_) => {
-                (self.warn)("Chunk cache lookup failed; reviewing affected chunk.");
-                Ok(None)
-            }
-        }
-    }
-
-    fn latest_key_components_by_bucket(
-        &self,
-        repo: &str,
-        now: chrono::DateTime<Utc>,
-    ) -> std::result::Result<
-        BTreeMap<String, crate::input::chunk_cache::ChunkCacheKeyComponents>,
-        crate::state::db::chunk_cache::ChunkCacheError,
-    > {
-        Ok(self
-            .state
-            .latest_key_components_by_bucket(repo, now)
-            .unwrap_or_default())
-    }
-
-    fn put_verified_chunk_result(
-        &self,
-        input: &crate::state::db::chunk_cache::ChunkResult,
-    ) -> std::result::Result<(), crate::state::db::chunk_cache::ChunkCacheError> {
-        self.state.put_verified_chunk_result(input)
-    }
-}
-
 fn scope_name(scope: PrScope) -> &'static str {
     match scope {
         PrScope::Full => "full",
         PrScope::Incremental => "incremental",
     }
-}
-
-fn enum_label(value: impl serde::Serialize) -> String {
-    serde_json::to_value(value)
-        .expect("enum serializes")
-        .as_str()
-        .expect("enum label")
-        .to_owned()
 }
 
 fn now() -> String {
@@ -2094,7 +2031,7 @@ fn dry_run_text(findings: &[Finding], inline: usize, overflow: usize, verify: bo
     lines.extend(findings.iter().map(|finding| {
         format!(
             "{} {}:{} {}{}",
-            enum_label(finding.severity),
+            enum_text(finding.severity),
             finding.file,
             finding.line,
             finding.title,
@@ -2104,6 +2041,7 @@ fn dry_run_text(findings: &[Finding], inline: usize, overflow: usize, verify: bo
     lines.join("\n")
 }
 
+#[derive(Default)]
 struct Accounting {
     usage: RunUsage,
     counts: TaskCounts,
@@ -2114,27 +2052,6 @@ struct Accounting {
     cache: Option<revu_core::types::CacheAccounting>,
     prefix: Option<(u64, u64)>,
     static_checks: Vec<revu_core::types::StaticCheckStat>,
-}
-
-impl Default for Accounting {
-    fn default() -> Self {
-        Self {
-            usage: RunUsage::default(),
-            counts: TaskCounts {
-                planned: 0,
-                completed: 0,
-                successful: 0,
-                failed: 0,
-            },
-            known_cost: 0.0,
-            incomplete_cost: false,
-            cost: None,
-            attempts: 0,
-            cache: None,
-            prefix: None,
-            static_checks: Vec::new(),
-        }
-    }
 }
 
 impl Accounting {

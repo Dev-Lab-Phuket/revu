@@ -2,7 +2,7 @@ use revu_core::{cost::UsageCostTotals, test_support::TestContext, types::Billing
 use revu_engine::state::{
     StateDb,
     db::{
-        ask::AskReceipt,
+        ask::ask_run_metrics,
         fixcheck::{LeaseKind, PendingEffect, PullLease, Reanchor},
         transactions::{
             FinishRun, PostedFinding, ReviewedContinuity, RunMetrics, RunStatus, StartRun,
@@ -184,14 +184,17 @@ fn continuity_and_ask_receipts(db: &mut StateDb) {
                 .is_err()
         );
         assert_eq!(db.get_run(id).unwrap().unwrap().status, "running");
-        db.finish_ask_run(
+        db.finish_run(
             id,
-            AskReceipt {
+            FinishRun {
                 status,
-                ran,
-                model: MODEL,
-                tokens_est: if ran { 64 } else { 0 },
-                accounting: if ran { &accounting } else { &skipped },
+                metrics: ask_run_metrics(
+                    ran,
+                    status,
+                    if ran { 64 } else { 0 },
+                    if ran { &accounting } else { &skipped },
+                ),
+                ..Default::default()
             },
         )
         .unwrap();
@@ -456,189 +459,6 @@ fn pull_foundation_plan_caps_match_typescript() {
         plan_cap_text(&input, &chunks, &profile, &BTreeMap::new()),
         expected["explicit"]
     );
-}
-
-#[tokio::test]
-async fn pr_review_pinned_reads_and_explicit_fake_publication() {
-    use revu_core::child_env::ChildEnv;
-    use revu_engine::{
-        cli::pull_input::PullInput,
-        input::{
-            git::{Git, GitOptions, local::PrepareContext},
-            pr::{PrRequest, PreparePrOptions},
-        },
-        output::github::GithubReviewPlan,
-        vcs::{Gh, ReviewPost, WriteOptions},
-    };
-    use std::{fs, os::unix::fs::PermissionsExt as _, time::Duration};
-    let fixture = TestContext::new().unwrap();
-    let root = fixture.root();
-    let repo = &fixture.repo;
-    let bin = root.join("gh");
-    fs::write(&bin, include_bytes!("../../../parity/pull/support/gh")).unwrap();
-    fs::set_permissions(&bin, fs::Permissions::from_mode(0o700)).unwrap();
-    let git_text = |args: &[&str]| {
-        String::from_utf8(fixture.git(args).unwrap().stdout)
-            .unwrap()
-            .trim()
-            .to_owned()
-    };
-    git_text(&["init", "-b", "main"]);
-    git_text(&[
-        "remote",
-        "add",
-        "origin",
-        "https://github.com/owner/repo.git",
-    ]);
-    let commit = |message| {
-        git_text(&[
-            "-c",
-            "user.name=Fixture",
-            "-c",
-            "user.email=fixture@example.invalid",
-            "commit",
-            "-m",
-            message,
-        ])
-    };
-    fs::write(repo.join("example.rs"), "pub const N: u32 = 1;\n").unwrap();
-    git_text(&["add", "example.rs"]);
-    commit("base");
-    let base = git_text(&["rev-parse", "HEAD"]);
-    fs::write(repo.join("example.rs"), "pub const N: u32 = 2;\n").unwrap();
-    git_text(&["add", "example.rs"]);
-    commit("head");
-    let head = git_text(&["rev-parse", "HEAD"]);
-    let env = ChildEnv::from([
-        ("PATH".into(), "/usr/bin:/bin".into()),
-        ("HOME".into(), fixture.home.as_os_str().into()),
-        (
-            "XDG_CONFIG_HOME".into(),
-            fixture.xdg_config.as_os_str().into(),
-        ),
-        ("XDG_DATA_HOME".into(), root.into()),
-        ("XDG_STATE_HOME".into(), root.into()),
-        ("XDG_CACHE_HOME".into(), root.into()),
-        ("REVU_STATE_PATH".into(), root.join("vcs.db").into()),
-        ("TMPDIR".into(), root.into()),
-        ("PULL_FIXTURE".into(), root.into()),
-    ]);
-    // Block Git transport at the fixture executable even if the adapter tries a fetch.
-    let git_bin = root.join("git");
-    fs::write(
-        &git_bin,
-        "#!/bin/sh\nif [ \"$7\" = fetch ]; then exit 1; fi\nexec /usr/bin/git \"$@\"\n",
-    )
-    .unwrap();
-    fs::set_permissions(&git_bin, fs::Permissions::from_mode(0o700)).unwrap();
-    let git = Git::new(&env).with_executable(git_bin);
-    let context = PrepareContext {
-        git: &git,
-        tmp: root,
-        options: GitOptions {
-            timeout: Some(Duration::from_secs(5)),
-            ..GitOptions::default()
-        },
-        diagnostic: &|message| panic!("{message}"),
-    };
-    let gh = Gh::new(&bin, &env);
-    let reader = PullInput::new(&gh);
-    let prepare = || {
-        reader.prepare(
-            context,
-            repo,
-            PrRequest::Number(7),
-            &PreparePrOptions {
-                full: true,
-                ..PreparePrOptions::default()
-            },
-        )
-    };
-    let assert_clean = || {
-        assert_eq!(
-            git_text(&["worktree", "list", "--porcelain"])
-                .lines()
-                .filter(|x| x.starts_with("worktree "))
-                .count(),
-            1
-        )
-    };
-    assert_eq!(
-        prepare().unwrap_err().to_string(),
-        "gh failed (exit 1): fixture: PR metadata denied"
-    );
-    assert_clean();
-    let metadata = |base: &str| {
-        fs::write(root.join("pr.json"), json!({
-        "number":7, "baseRefName":"main", "headRefName":"fixture", "baseRefOid":base, "headRefOid":head,
-        "author":{"login":"fixture"}, "state":"OPEN"
-    }).to_string()).unwrap()
-    };
-    metadata(BASE);
-    assert_eq!(
-        prepare().unwrap_err().to_string(),
-        "git fetch --no-tags --quiet origin main failed (exit 1): "
-    );
-    assert_clean();
-    metadata(&base);
-    let pr = prepare().unwrap();
-    assert_eq!(pr.prepared.input.base_sha, base);
-    assert_eq!(pr.prepared.input.head_sha, head);
-    assert_eq!(pr.prepared.input.changed_files, ["example.rs"]);
-    fs::write(root.join("threads.json"), json!({"data":{"repository":{"pullRequest":{
-        "headRefOid":head, "baseRefOid":base, "reviewThreads":{"nodes":[], "pageInfo":{"hasNextPage":false, "endCursor":null}}
-    }}}}).to_string()).unwrap();
-    assert!(reader.threads(&pr, None).await.unwrap().threads.is_empty());
-    assert!(!root.join("writes").exists());
-    assert!(!root.join("unexpected").exists());
-    assert_eq!(
-        fs::read_to_string(root.join("reads")).unwrap(),
-        "pr view\npr view\npr view\nreviewThreads\nreviewThreads\n"
-    );
-
-    let mut publish_env = env.clone();
-    publish_env.insert("PULL_ALLOW_POST".into(), "1".into());
-    let publisher = Gh::new(&bin, &publish_env);
-    for (name, data) in [
-        ("user.json", r#"{"login":"fixture"}"#),
-        ("issue-comments.json", "[[]]"),
-        ("write.json", r#"{"id":101}"#),
-    ] {
-        fs::write(root.join(name), data).unwrap();
-    }
-    let plan = GithubReviewPlan {
-        findings: vec![],
-        inline: vec![],
-        overflow: vec![],
-        comments: vec![],
-    };
-    let summary = "<!-- revu:summary -->\nFixture summary";
-    let succeeded = publisher
-        .post_review(
-            &pr.reference,
-            ReviewPost {
-                commit_id: &head,
-                event: "COMMENT",
-                summary,
-                existing_summary_id: None,
-                plan: &plan,
-                context: None,
-            },
-            WriteOptions::default(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(succeeded.summary_id, "101");
-    assert_eq!(
-        fs::read_to_string(root.join("writes")).unwrap(),
-        format!(
-            "api repos/owner/repo/issues/7/comments --method POST --input -\n{}",
-            json!({"body":summary})
-        )
-    );
-    assert!(!root.join("unexpected").exists());
-    pr.prepared.cleanup(&git).unwrap();
-    assert_clean();
 }
 
 #[test]

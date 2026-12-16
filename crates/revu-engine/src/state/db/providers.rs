@@ -180,7 +180,7 @@ fn provider_id<'a>(value: &'a str, name: &'static str) -> Result<&'a str, Provid
     }
 }
 
-fn severity_name(severity: Severity) -> &'static str {
+pub(crate) fn severity_name(severity: Severity) -> &'static str {
     match severity {
         Severity::Critical => "critical",
         Severity::High => "high",

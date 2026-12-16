@@ -16,16 +16,18 @@ use crate::{
     output::{
         github::build_github_review_plan,
         review_body::ReviewBodyContext,
-        suggestion::SuggestionHunk,
         suggestion_source::{PrepareSuggestionsInput, prepare_inline_suggestions},
         summary::{FooterOptions, PrSummaryInput, render_pr_summary},
     },
     state::{
         StateDb,
-        db::fixcheck::{LeaseKind, PullLease},
         db::transactions::{
             FinishRun, PostedFinding, PrState, ReviewedContinuity, SuccessfulPost,
             serialize_reviewed_blobs,
+        },
+        db::{
+            fixcheck::{LeaseKind, PullLease},
+            providers::severity_name,
         },
     },
     vcs::{Gh, GhError, ReviewPost, WriteOptions},
@@ -106,22 +108,6 @@ async fn publish_leased(
         _ = options.cancel.cancelled() => return Err(GhError::Cancelled.into()),
         current = provider.pull_request(reference) => current?,
     };
-    let spans: BTreeMap<_, _> = pinned
-        .full_hunk_spans
-        .iter()
-        .map(|(file, spans)| {
-            (
-                file.clone(),
-                spans
-                    .iter()
-                    .map(|span| SuggestionHunk {
-                        start: span.start,
-                        end: span.end,
-                    })
-                    .collect(),
-            )
-        })
-        .collect();
     let added: BTreeMap<_, BTreeSet<_>> = pinned
         .full_added_lines
         .iter()
@@ -132,7 +118,7 @@ async fn publish_leased(
         head_sha: &reviewed.head_sha,
         current_head_sha: &current.info.head_sha,
         inline: summary.inline,
-        full_hunks: &spans,
+        full_hunks: &pinned.full_hunk_spans,
         added_lines: &added,
         head_blobs: pinned.prepared.head_blobs.as_ref(),
     });
@@ -217,16 +203,10 @@ async fn publish_leased(
             },
         )
         .await?;
-    let severities: Vec<_> = plan
-        .inline
-        .iter()
-        .map(|finding| serde_json::to_value(finding.severity).unwrap())
-        .collect();
     let findings = plan
         .inline
         .iter()
-        .zip(&severities)
-        .filter_map(|(finding, severity)| {
+        .filter_map(|finding| {
             let fingerprint = finding.fingerprint.as_deref()?;
             let comment_id = result.comment_ids.get(fingerprint)?;
             Some(PostedFinding {
@@ -234,7 +214,7 @@ async fn publish_leased(
                 file: &finding.file,
                 line: finding.line as i64,
                 rule_id: finding.rule_id.as_deref(),
-                severity: severity.as_str()?,
+                severity: severity_name(finding.severity),
                 comment_id,
                 thread_id: None,
                 last_seen_comment_id: None,

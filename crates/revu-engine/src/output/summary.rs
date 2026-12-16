@@ -157,7 +157,7 @@ pub struct PrSummaryInput<'a> {
     pub approval: Option<&'a ApprovalResult>,
 }
 
-pub(super) fn enum_text(value: impl Serialize) -> String {
+pub(crate) fn enum_text(value: impl Serialize) -> String {
     match serde_json::to_value(value).expect("wire enum serialization") {
         serde_json::Value::String(s) => s,
         _ => unreachable!("expected wire enum"),

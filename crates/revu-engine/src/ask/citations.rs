@@ -7,7 +7,7 @@ use std::{
 };
 
 use revu_core::{
-    control::{has_control, has_unsafe_text_control, js_whitespace},
+    control::{has_control, js_whitespace, plain_text},
     output::wire::AskCitation,
 };
 use serde_json::Value;
@@ -56,7 +56,7 @@ pub(super) fn parse(text: &str) -> Option<Answer> {
     if !object.is_empty() {
         return None;
     }
-    let mut answer = sanitize(&answer);
+    let mut answer = plain_text(&answer);
     let truncated = answer.char_indices().nth(ANSWER_MAX).map(|(i, _)| i);
     if let Some(index) = truncated {
         answer.truncate(index);
@@ -66,14 +66,6 @@ pub(super) fn parse(text: &str) -> Option<Answer> {
         truncated: truncated.is_some(),
         candidates,
     })
-}
-
-pub(super) fn sanitize(text: &str) -> String {
-    text.replace("\r\n", "\n")
-        .replace('\r', "\n")
-        .chars()
-        .filter(|ch| !has_unsafe_text_control(ch.encode_utf8(&mut [0; 4])))
-        .collect()
 }
 
 pub(super) fn validate(items: Vec<Value>, cwd: &Path) -> io::Result<(Vec<AskCitation>, u64)> {
@@ -112,7 +104,7 @@ fn candidate(raw: Value) -> Option<AskCitation> {
     let quote = match object.remove("quote") {
         None => None,
         Some(Value::String(quote)) => {
-            let quote = sanitize(&quote);
+            let quote = plain_text(&quote);
             if quote.chars().count() > 500 {
                 return None;
             }
@@ -157,9 +149,8 @@ fn check(
         return None;
     }
     if !files.contains_key(&file) {
-        let info = file.metadata().ok()?;
         let limit = FILE_MAX.min(TOTAL_MAX - *used);
-        if limit == 0 || !info.is_file() || info.len() > limit {
+        if limit == 0 {
             return None;
         }
         let reader = open_absolute_nofollow(&file).ok()?;
@@ -173,9 +164,6 @@ fn check(
         let result = reader.read_to_end(&mut contents);
         *used += contents.len() as u64;
         result.ok()?;
-        if reader.limit() == 0 && reader.get_ref().metadata().ok()?.len() > limit {
-            return None;
-        }
         files.insert(
             file.clone(),
             String::from_utf8_lossy(&contents).replace("\r\n", "\n"),

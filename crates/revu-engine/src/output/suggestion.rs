@@ -7,11 +7,7 @@ use revu_core::{
 };
 use std::collections::BTreeSet;
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct SuggestionHunk {
-    pub start: u64,
-    pub end: u64,
-}
+pub use crate::input::pr::HunkSpan as SuggestionHunk;
 
 #[derive(Clone, Debug)]
 pub struct ValidatedSuggestion {
