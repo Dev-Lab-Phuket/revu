@@ -34,9 +34,15 @@ jsonschema = { version = "0.33", default-features = false }
 base64 = "0.22"
 getrandom = "0.4"
 jsonwebtoken = { version = "11", default-features = false, features = ["use_pem", "rust_crypto"] }
-reqwest = { version = "0.13", default-features = false, features = ["form", "json", "rustls", "stream"] }
-tokio = { version = "1", features = ["io-util", "macros", "net", "process", "rt", "sync", "time"] }
+reqwest = { version = "0.13", default-features = false, features = ["blocking", "form", "json", "rustls", "stream"] }
+tokio = { version = "1", features = ["io-util", "macros", "net", "process", "rt", "rt-multi-thread", "sync", "time"] }
 tokio-util = { version = "0.7", features = ["rt"] }
+# ort provides maintained ONNX Runtime bindings with opt-in dynamic loading.
+ort = { version = "=2.0.0-rc.15", default-features = false, features = ["load-dynamic", "api-31"] }
+ryu-js = "1"
+icu_collator = "2"
+tokenizers = { version = "0.22", default-features = false, features = ["fancy-regex"] }
+uuid = { version = "1", features = ["v4"] }
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

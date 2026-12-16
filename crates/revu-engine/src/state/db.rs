@@ -1,5 +1,6 @@
 //! Connection ownership and SQLite open policy.
 
+pub mod decisions;
 pub mod events;
 mod migrations;
 pub mod providers;

@@ -2,7 +2,7 @@
 
 use std::{env, fmt::Write as _, path::Path, sync::Arc, time::Duration};
 
-use super::{Outcome, codex_config, flag, value};
+use super::{Outcome, doctor::Configured, flag, value};
 use clap::ArgMatches;
 
 use revu_core::config::Config;
@@ -30,10 +30,7 @@ const NATIVE_DETAIL: &str = "native Codex OAuth and transport available; instruc
 const MODEL_REFUSED: &str = "Subscription probe requires --deep, explicit --endpoint and REVU_LIVE_OPENAI_CODEX=1 outside CI; not dispatched";
 const DEEP_REFUSED: &str = "Subscription probe not dispatched: requires non-CI owner-local context, REVU_LIVE_OPENAI_CODEX=1 and explicit --endpoint selection";
 
-pub(super) fn evaluate(path: &[&str], args: &ArgMatches) -> Option<Outcome> {
-    if path != ["doctor"] {
-        return None;
-    }
+pub(super) fn run(args: &ArgMatches, loaded: &Configured) -> Outcome {
     let endpoints = args
         .get_many::<String>("endpoint")
         .into_iter()
@@ -47,30 +44,34 @@ pub(super) fn evaluate(path: &[&str], args: &ArgMatches) -> Option<Outcome> {
         endpoints: &endpoints,
         model: value(args, "model_probe"),
     };
-    let Ok((config, home, cwd)) = codex_config(args) else {
-        return Some(render([check(
-            "config",
-            "fail",
-            "Unable to load trusted revu configuration",
-        )]));
+    let Ok(home) = loaded.codex_home() else {
+        return render([check(
+            "auth:openai-codex",
+            "warn",
+            CredentialError::Storage.to_string(),
+        )]);
     };
-    let repository = cwd.ancestors().find(|path| path.join(".git").exists());
+    let config = &loaded.config;
+    let repository = loaded
+        .cwd
+        .ancestors()
+        .find(|path| path.join(".git").exists());
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build();
     let Ok(runtime) = runtime else {
-        return Some(render([check(
+        return render([check(
             "native:openai-codex",
             "fail",
             "Codex runtime unavailable",
-        )]));
+        )]);
     };
-    Some(runtime.block_on(async {
+    runtime.block_on(async {
         let cancel = CancellationToken::new();
         let home_auth_file = home.join(DEFAULT_AUTH_FILE);
-        let host = CodexHost::new(&config, home, repository, CodexExecutionContext::OwnerLocal);
-        let mut checks = offline(&config, &host, &home_auth_file, unix_ms(), &cancel).await;
-        let trusted = TrustedRoutes::from_config(&config);
+        let host = CodexHost::new(config, home, repository, CodexExecutionContext::OwnerLocal);
+        let mut checks = offline(config, &host, &home_auth_file, unix_ms(), &cancel).await;
+        let trusted = TrustedRoutes::from_config(config);
         if let Some(refusal) = selection.refusal(&trusted) {
             checks.push(refusal);
         } else if selection.deep {
@@ -80,7 +81,7 @@ pub(super) fn evaluate(path: &[&str], args: &ArgMatches) -> Option<Outcome> {
                 signal(SignalKind::interrupt()),
                 signal(SignalKind::terminate()),
             ) {
-                let work = probes(&config, &trusted, &host, Arc::new(http), selection, &cancel);
+                let work = probes(config, &trusted, &host, Arc::new(http), selection, &cancel);
                 tokio::pin!(work);
                 tokio::select! {
                     _ = interrupt.recv() => cancel.cancel(),
@@ -105,7 +106,7 @@ pub(super) fn evaluate(path: &[&str], args: &ArgMatches) -> Option<Outcome> {
             }
         }
         render(checks)
-    }))
+    })
 }
 
 fn render(checks: impl IntoIterator<Item = Check>) -> Outcome {

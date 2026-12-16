@@ -363,26 +363,6 @@ pub(super) fn validate(path: &[&str], args: &ArgMatches) -> Option<Outcome> {
             (days <= 0.0 || days.fract() != 0.0)
                 .then(|| Outcome::error("--days must be a positive integer"))
         }
-        ["decisions", "export"] => {
-            if !matches!(
-                value(args, "question"),
-                Some("gate" | "second_sample" | "verify_prefilter" | "reply")
-            ) {
-                return Some(Outcome::error(
-                    "--question must be one of: gate, second_sample, verify_prefilter, reply",
-                ));
-            }
-            value(args, "since")
-                .filter(|s| !s.is_empty())
-                .and_then(since_error)
-                .map(Outcome::error)
-        }
-        ["decisions", "setup"] => {
-            if value(args, "backend") != Some("laya-onnx") {
-                return Some(Outcome::error("--backend must be laya-onnx"));
-            }
-            (value(args, "from") == Some("")).then(|| Outcome::error("--from is required"))
-        }
         ["bench", "record" | "score"] => review::pr_validation(value(args, "pr")),
         ["feedback"] => review::model_validation(args)
             .or_else(|| review::pr_validation(value(args, "pr").filter(|p| !p.is_empty()))),
@@ -420,7 +400,7 @@ pub(super) fn validate(path: &[&str], args: &ArgMatches) -> Option<Outcome> {
     }
 }
 
-fn since_error(text: &str) -> Option<&'static str> {
+pub(super) fn since_error(text: &str) -> Option<&'static str> {
     const FORMAT: &str = "--since must be an ISO date or timestamp with Z or an explicit offset";
     const CALENDAR: &str = "--since must contain a valid calendar date";
     const INVALID: &str = "--since must be a valid ISO date or timestamp";

@@ -18,10 +18,18 @@ pub mod codex_sse;
 pub mod codex_usage;
 pub mod contracts;
 pub mod deadline;
+pub mod decision;
+pub mod decision_factory;
+pub mod decision_onnx;
+#[cfg(feature = "onnx")]
+mod decision_onnx_native;
+pub mod decision_types;
 pub mod direct;
 pub mod finalization;
 pub mod http;
 pub mod json_fence;
+pub mod laya_bundle;
+pub mod laya_protocol;
 pub mod openai_compatible;
 pub mod registry;
 pub mod retry;

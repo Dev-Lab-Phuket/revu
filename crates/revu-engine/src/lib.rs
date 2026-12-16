@@ -3,6 +3,7 @@
 pub mod cli;
 pub mod context;
 pub mod diff;
+pub mod feedback;
 pub mod github_app;
 pub mod input;
 pub mod memory;

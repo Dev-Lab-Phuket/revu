@@ -1,0 +1,67 @@
+{
+  "messages": [
+    {
+      "path": "/health",
+      "method": "GET"
+    },
+    {
+      "path": "/route",
+      "method": "POST",
+      "body": {
+        "state": {
+          "files": [
+            "src/a.ts"
+          ]
+        },
+        "questions": {
+          "gate": {
+            "type": "choice",
+            "instructions": "Choose treatment.",
+            "criteria": {
+              "full": "Review",
+              "skip": "Skip"
+            }
+          },
+          "sample": {
+            "type": "noul",
+            "instructions": "Sample?"
+          }
+        }
+      }
+    }
+  ],
+  "health": {
+    "ok": true,
+    "model": " fixture-sidecar "
+  },
+  "route": {
+    "answers": {
+      "gate": {
+        "type": "choice",
+        "choice": "full",
+        "probabilities": {
+          "full": 0.75,
+          "skip": 0.25
+        }
+      },
+      "sample": {
+        "noul": 0.25
+      }
+    }
+  },
+  "result": {
+    "answers": {
+      "gate": {
+        "probs": {
+          "full": 0.75,
+          "skip": 0.25
+        }
+      },
+      "sample": {
+        "p_true": 0.25
+      }
+    },
+    "latency_ms": 0,
+    "model": "fixture-sidecar"
+  }
+}

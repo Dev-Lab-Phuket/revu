@@ -1,0 +1,10 @@
+{
+  "args": [
+    "decisions",
+    "export",
+    "--question",
+    "gate",
+    "--since",
+    "2026-01-02T00:00:00"
+  ]
+}

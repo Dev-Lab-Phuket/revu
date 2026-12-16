@@ -1,0 +1,18 @@
+{
+  "artifacts": {
+    "laya.onnx": "fake onnx\n",
+    "laya.onnx.data": "fake external data\n",
+    "laya_config.json": "{\"max_len\":2048,\"head_max_len\":40}\n",
+    "tokenizer/tokenizer.json": "{}\n",
+    "tokenizer/tokenizer_config.json": "{\"test\":true}\n"
+  },
+  "hashes": [
+    "445146c9b163c1566916c44c7c75ece53bef39f773e0f0963482111160b07f23",
+    "a1a835190daf593217da0383d03dc47644766b60724e1fedd42f420b1a803277",
+    "c3c35419a8cacaed151e761cc9bb65917957e2c6a903bebff1366a8a2ace4e99",
+    "ca3d163bab055381827226140568f3bef7eaac187cebd76878e0b63e9e442356",
+    "413a64d00c4ea6982a63fd54354be6b1ad7167676e3f76c0c322df25325b5739"
+  ],
+  "model_id": "laya-onnx:typed-decisions@07f6b4269962",
+  "reversed_model_id": "laya-onnx:typed-decisions@373bd58d0480"
+}

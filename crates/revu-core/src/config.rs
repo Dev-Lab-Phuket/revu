@@ -9,6 +9,7 @@ pub use repo::{
     resolve_repo_runtime_config,
 };
 pub use routing::{DIRECT_MIGRATION, direct_url};
+pub use schema::{DEFAULT_DECISION_HTTP_URL, parse_decision_http_url};
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::fs;

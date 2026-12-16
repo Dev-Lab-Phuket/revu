@@ -54,11 +54,14 @@ pub(super) fn evaluate(path: &[&str], args: &ArgMatches, tty: bool) -> Option<Ou
         ));
     }
     let endpoint = value(args, "endpoint");
-    let outcome = match super::codex_config(args) {
-        Ok((config, home, cwd)) => execute(
+    let configured = super::doctor::configured(args)
+        .map_err(|_| CredentialError::Storage)
+        .and_then(|loaded| loaded.codex_home().map(|home| (loaded, home)));
+    let outcome = match configured {
+        Ok((loaded, home)) => execute(
             command,
             endpoint,
-            configured_stores(&config, &home, &cwd, endpoint),
+            configured_stores(&loaded.config, &home, &loaded.cwd, endpoint),
         ),
         Err(_) if *command == "login" => {
             finish(false, format!("Codex login failed; {RETRY_LOGIN}"))
