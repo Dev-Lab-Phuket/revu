@@ -75,13 +75,15 @@ esac"#;
                 commit_id: "head-fixture",
                 event: "COMMENT",
                 summary: "summary\n\n<!-- revu:summary -->",
-                existing_summary_id: None,
+                // A stale receipt pointing at another author's marker is not authority.
+                existing_summary_id: Some("99"),
                 plan: &plan,
                 context: None,
             },
             WriteOptions::default(),
         ));
         let calls = fake.calls();
+        assert!(calls.contains("/issues/12/comments --paginate --slurp"));
         assert!(!calls.contains("/comments/99 --method PATCH"));
         if markers == 2 {
             assert!(result.is_err());

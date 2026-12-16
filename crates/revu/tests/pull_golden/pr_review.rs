@@ -1,0 +1,785 @@
+//! Closed non-TUI replay of pinned TypeScript PR router captures.
+
+use std::{
+    ffi::OsStr,
+    fs,
+    io::{BufRead, BufReader, Read, Write},
+    net::{Ipv4Addr, TcpListener},
+    path::Path,
+    thread,
+    time::{Duration, Instant},
+};
+
+use revu_core::test_support::{ChildLimits, TestContext};
+use revu_engine::state::{
+    StateDb,
+    db::transactions::{FinishRun, PostedFinding, RunStatus, StartRun, SuccessfulPost},
+};
+use serde_json::{Value, json};
+
+const EMPTY_RESPONSE: &str = "<!-- lenses -->\ncontracts: checked, none\nlifecycle: checked, none\nerror flow: checked, none\nplaceholders/drift: checked, none\npersistence: checked, none\nconcurrency/ordering: checked, none\ninputs and boundaries: checked, none\n<!-- /lenses -->\n```json\n[]\n```";
+
+#[test]
+fn pr_review_invalid_number() {
+    let _slot = super::fixture_slot();
+    crate::golden_harness::run_pull_case("pr_review_invalid_number").unwrap();
+}
+
+#[test]
+fn pr_review_router_rejections_match_typescript() {
+    for spec in vectors().into_iter().filter(|spec| spec["status"] == 1) {
+        let (output, requests) = run(&spec);
+        assert_eq!(output.status.code(), Some(1), "{}", spec["name"]);
+        assert_eq!(output.stdout, spec["stdout"].as_str().unwrap().as_bytes());
+        assert_eq!(output.stderr, spec["stderr"].as_str().unwrap().as_bytes());
+        assert!(requests.is_empty());
+    }
+}
+
+#[test]
+fn pr_review_local_reports_and_pinned_inputs() {
+    for spec in vectors().into_iter().filter(|spec| {
+        matches!(
+            spec["name"].as_str(),
+            Some(
+                "text"
+                    | "fix-prompt"
+                    | "json"
+                    | "stream"
+                    | "forced-trivial"
+                    | "post-dry"
+                    | "post"
+                    | "no-op"
+                    | "fresh"
+            )
+        )
+    }) {
+        let (output, requests) = run(&spec);
+        assert_eq!(
+            output.status.code(),
+            Some(0),
+            "{}: {}",
+            spec["name"],
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(
+            requests
+                .iter()
+                .map(|request| &request["model"])
+                .collect::<Vec<_>>(),
+            spec["models"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .collect::<Vec<_>>(),
+            "{}: {}",
+            spec["name"],
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let stdout = String::from_utf8(output.stdout).unwrap();
+        let expected = spec["stdout"].as_str().unwrap();
+        match spec["name"].as_str().unwrap() {
+            "json" => {
+                let expected: Value = serde_json::from_str(expected).unwrap();
+                let actual: Value = serde_json::from_str(&stdout).unwrap();
+                for key in ["base_sha", "head_sha", "repo", "pr"] {
+                    assert_eq!(actual["run"][key], expected["run"][key], "{key}");
+                }
+                assert_eq!(
+                    actual["findings"][0]["fingerprint"],
+                    expected["findings"][0]["fingerprint"]
+                );
+                assert!(
+                    requests[0]["messages"]
+                        .to_string()
+                        .contains("Check only the changed line")
+                );
+            }
+            "stream" | "post" | "no-op" | "fresh" => {
+                let events: Vec<Value> = stdout
+                    .lines()
+                    .map(|line| serde_json::from_str(line).unwrap())
+                    .collect();
+                let first: Value = serde_json::from_str(expected.lines().next().unwrap()).unwrap();
+                for key in ["base_sha", "head_sha", "scope", "scope_reason"] {
+                    assert_eq!(events[0][key], first[key], "{key}");
+                }
+                let terminal = events.last().unwrap();
+                assert_eq!(terminal["type"], "run.completed");
+                let reference: Value =
+                    serde_json::from_str(expected.lines().last().unwrap()).unwrap();
+                assert_eq!(terminal["exit_code"], reference["exit_code"]);
+                if spec["name"] == "no-op" {
+                    assert_eq!(events.len(), 3);
+                    assert_eq!(events[1]["type"], "run.skipped");
+                    assert_eq!(terminal["nothing_reviewed"], true);
+                    assert_eq!(terminal["reviewed_files"], 0);
+                }
+                if spec["name"] == "fresh" {
+                    assert_eq!(terminal["stats"]["cache"]["reason"], "--no-cache");
+                    assert_eq!(terminal["stats"]["tasks_reused"], 0);
+                }
+                assert_eq!(
+                    events
+                        .iter()
+                        .filter(|event| matches!(
+                            event["type"].as_str(),
+                            Some("run.completed" | "run.failed")
+                        ))
+                        .count(),
+                    1
+                );
+            }
+            _ => assert_eq!(stdout, expected, "{}", spec["name"]),
+        }
+        assert!(
+            !requests[0]["messages"]
+                .to_string()
+                .contains("dirty caller contents")
+        );
+    }
+}
+
+#[test]
+fn pr_review_refuses_excess_verifier_batches() {
+    let spec = json!({"name":"verify-cap","scenario":"verify-cap","args":["7","--dry-run","--output-format","stream-json"],"writes":""});
+    let (output, requests) = run(&spec);
+    assert_eq!(
+        output.status.code(),
+        Some(2),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        requests.len(),
+        1,
+        "{}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+    let terminal: Value = serde_json::from_str(
+        String::from_utf8(output.stdout)
+            .unwrap()
+            .lines()
+            .last()
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(terminal["stats"]["refusal"]["planned"], 4);
+}
+
+#[test]
+fn pr_review_publication_fences_and_receipts() {
+    for (scenario, writes, code) in [
+        ("partial-post", "review\nsticky\n", 1),
+        ("continuity-race", "", 1),
+        ("stable-suggestion", "review\nsticky\n", 0),
+        ("head-race", "review\nsticky\n", 0),
+        ("unverified-post", "review\nsticky\n", 0),
+        ("trivial-static", "review\nsticky\n", 0),
+    ] {
+        let mut args = vec!["7", "--post", "--output-format", "stream-json"];
+        if scenario == "unverified-post" {
+            args.extend(["--profile", "triage"]);
+        }
+        let spec = json!({"name":scenario,"scenario":scenario,"args":args,"writes":writes});
+        let (output, _) = run(&spec);
+        assert_eq!(
+            output.status.code(),
+            Some(code),
+            "{scenario}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+}
+
+#[test]
+fn pr_review_live_stream_and_read_only_static() {
+    for scenario in ["stream-live", "unsafe-static", "approval", "rejected"] {
+        let spec = json!({"name":scenario,"scenario":scenario,"args":["7","--dry-run","--profile","triage","--output-format","stream-json"],"writes":""});
+        let (output, requests) = run(&spec);
+        assert_eq!(
+            output.status.code(),
+            Some(0),
+            "{scenario}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(requests.len(), 1);
+    }
+}
+
+#[test]
+fn pr_review_cancel_during_publication_keeps_receipts_unadvanced() {
+    let spec = json!({"name":"cancel-post","scenario":"cancel-post","args":["7","--post","--output-format","stream-json"],"writes":"review\n"});
+    let (output, requests) = run(&spec);
+    assert_eq!(output.status.code(), Some(1));
+    assert_eq!(requests.len(), 1);
+}
+
+#[test]
+fn pr_review_fix_check_writes_only_before_late_cost_refusal() {
+    for (name, scenario, writes, requests_expected) in [
+        ("early-fix-refusal", "early-fix-refusal", "", 0),
+        (
+            "late-fix-refusal",
+            "late-fix-refusal",
+            "reply\nresolve\n",
+            1,
+        ),
+        ("dry-fix-refusal", "late-fix-refusal", "", 1),
+    ] {
+        let mut args = vec!["7", "--post", "--output-format", "stream-json"];
+        if name == "dry-fix-refusal" {
+            args.push("--dry-run");
+        }
+        let spec = json!({"name":name,"scenario":scenario,"args":args,"writes":writes});
+        let (output, requests) = run(&spec);
+        assert_eq!(
+            output.status.code(),
+            Some(2),
+            "{scenario}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(requests.len(), requests_expected);
+    }
+}
+
+fn model_response(count: usize, high: bool) -> String {
+    let findings: Vec<_> = (0..count).map(|i| json!({
+        "id":format!("00000000-0000-4000-8000-{i:012}"), "source":"correctness", "kind":"bug",
+        "severity":if high { "high" } else { "medium" }, "file":"source.txt", "line":2, "title":format!("Issue {i}"), "rule_id":format!("fixture:{i}"),
+        "body":format!("This changed value causes issue {i}."), "confidence":0.95, "verdict":"n/a",
+        "suggestion":"value: 8", "suggestion_base":"value: 7"
+    })).collect();
+    EMPTY_RESPONSE.replace("[]", &json!(findings).to_string())
+}
+
+fn vectors() -> Vec<Value> {
+    serde_json::from_str(include_str!("../golden/pr_review/cli.json")).unwrap()
+}
+
+const FIXED_FP: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+const LIVE_FP: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+
+fn seed(root: &Path, rejected: bool) {
+    let metadata: Value = serde_json::from_slice(&fs::read(root.join("pr.json")).unwrap()).unwrap();
+    let base = metadata["baseRefOid"].as_str().unwrap();
+    let mut state = StateDb::open(root.join("state.db")).unwrap();
+    let number = if rejected { 41 } else { 7 };
+    let rejected_fp = revu_core::state::finding_fingerprint(revu_core::state::FingerprintInput {
+        repo: "owner/repo",
+        file: "source.txt",
+        rule_id: Some("fixture:0"),
+        kind: "bug",
+        line_text: "value: 7",
+    })
+    .unwrap();
+    let finding = |fingerprint, file, line, thread_id| PostedFinding {
+        fingerprint,
+        file,
+        line,
+        rule_id: None,
+        severity: "medium",
+        comment_id: "2",
+        thread_id,
+        last_seen_comment_id: None,
+        current_sha: Some(base),
+        current_blob: None,
+    };
+    let findings = if rejected {
+        vec![finding(&rejected_fp, "source.txt", 2, None)]
+    } else {
+        vec![
+            finding(FIXED_FP, "deleted.txt", 1, Some("thread-1")),
+            finding(LIVE_FP, "source.txt", 2, Some("thread-2")),
+        ]
+    };
+    state
+        .start_run(StartRun {
+            id: "seed",
+            repo: "owner/repo",
+            pr: Some(number),
+            mode: "pr",
+            started_at: None,
+            pid: None,
+            metrics: Default::default(),
+        })
+        .unwrap();
+    state
+        .record_successful_post(SuccessfulPost {
+            repo: "owner/repo",
+            pr: number,
+            head_sha: base,
+            summary_comment_id: "101",
+            run_id: "seed",
+            findings: &findings,
+            static_pending: false,
+            summary_markdown: None,
+            continuity: Default::default(),
+            finish: FinishRun {
+                status: RunStatus::Completed,
+                ..Default::default()
+            },
+        })
+        .unwrap();
+    if rejected {
+        state
+            .connection()
+            .execute("UPDATE findings SET outcome='rejected' WHERE pr=41", [])
+            .unwrap();
+    } else {
+        let thread = |id, fp, path, line| json!({"id":id,"isResolved":false,"viewerCanResolve":true,"path":path,"line":line,"comments":{"pageInfo":{"hasNextPage":false},"nodes":[{"id":format!("root-{id}"),"body":format!("Original issue\n\n<!-- revu:{fp} -->"),"createdAt":"2026-01-01T00:00:00Z","path":path,"author":{"__typename":"User","login":"fixture-reviewer"}}]}});
+        let nodes = [
+            thread("thread-1", FIXED_FP, "deleted.txt", 1),
+            thread("thread-2", LIVE_FP, "source.txt", 2),
+        ];
+        fs::write(root.join("threads.json"), json!({"data":{"repository":{"pullRequest":{"reviewThreads":{"pageInfo":{"hasNextPage":false},"nodes":nodes}}}}}).to_string()).unwrap();
+    }
+}
+
+fn run(spec: &Value) -> (std::process::Output, Vec<Value>) {
+    let _slot = super::fixture_slot();
+    let fixture = TestContext::new().unwrap();
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let port = listener.local_addr().unwrap().port().to_string();
+    let (root_tx, root_rx) = std::sync::mpsc::channel::<(std::path::PathBuf, u32)>();
+    let scenario = spec["scenario"].as_str().unwrap().to_owned();
+    let serve = thread::spawn(move || {
+        let (root, pid) = root_rx.recv().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(70);
+        let mut requests = Vec::<Value>::new();
+        while Instant::now() < deadline {
+            if scenario == "cancel-post" && root.join("review-dispatched").exists() {
+                assert!(
+                    std::process::Command::new("/bin/kill")
+                        .args(["-TERM", &pid.to_string()])
+                        .status()
+                        .unwrap()
+                        .success()
+                );
+                return requests;
+            }
+            let mut stream = match listener.accept() {
+                Ok((stream, _)) => stream,
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                    thread::sleep(Duration::from_millis(20));
+                    continue;
+                }
+                Err(error) => panic!("{error}"),
+            };
+            stream
+                .set_read_timeout(Some(Duration::from_secs(3)))
+                .unwrap();
+            let mut reader = BufReader::new(&mut stream);
+            let mut first = String::new();
+            match reader.read_line(&mut first) {
+                Ok(0) => continue,
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                    ) =>
+                {
+                    continue;
+                }
+                result => {
+                    result.unwrap();
+                }
+            }
+            if first == "QUIT\n" {
+                return requests;
+            }
+            let recall =
+                first.starts_with("POST /v1/default/banks/") && first.contains("/memories/recall ");
+            assert!(
+                recall || first.starts_with("POST /v1/chat/completions "),
+                "{first}"
+            );
+            let mut length = None;
+            loop {
+                let mut line = String::new();
+                assert_ne!(reader.read_line(&mut line).unwrap(), 0);
+                if line == "\r\n" {
+                    break;
+                }
+                if let Some((_, value)) = line.to_ascii_lowercase().split_once("content-length:") {
+                    length = Some(value.trim().parse().unwrap());
+                }
+            }
+            let mut body = vec![0; length.unwrap()];
+            reader.read_exact(&mut body).unwrap();
+            let body: Value = serde_json::from_slice(&body).unwrap();
+            if recall {
+                assert!(body["query"].is_string());
+                stream
+                    .write_all(
+                        b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    )
+                    .unwrap();
+                continue;
+            }
+            requests.push(body);
+            if scenario == "continuity-race" {
+                let metadata: Value =
+                    serde_json::from_slice(&fs::read(root.join("pr.json")).unwrap()).unwrap();
+                let mut state = StateDb::open(root.join("state.db")).unwrap();
+                state
+                    .start_run(StartRun {
+                        id: "newer",
+                        repo: "owner/repo",
+                        pr: Some(7),
+                        mode: "pr",
+                        started_at: None,
+                        pid: None,
+                        metrics: Default::default(),
+                    })
+                    .unwrap();
+                state
+                    .record_successful_post(SuccessfulPost {
+                        repo: "owner/repo",
+                        pr: 7,
+                        head_sha: FIXED_FP,
+                        summary_comment_id: "543",
+                        run_id: "newer",
+                        findings: &[],
+                        static_pending: false,
+                        summary_markdown: Some("newer summary"),
+                        continuity: revu_engine::state::db::transactions::ReviewedContinuity {
+                            base_sha: metadata["baseRefOid"].as_str(),
+                            ..Default::default()
+                        },
+                        finish: FinishRun {
+                            status: RunStatus::Completed,
+                            ..Default::default()
+                        },
+                    })
+                    .unwrap();
+            }
+            if scenario == "head-race" {
+                fs::write(root.join("reviewer-started"), "").unwrap();
+            }
+            if scenario == "stream-live" {
+                let deadline = Instant::now() + Duration::from_secs(3);
+                while !root.join("first-event").exists() && Instant::now() < deadline {
+                    thread::sleep(Duration::from_millis(5));
+                }
+                let first: Value = serde_json::from_slice(
+                    &fs::read(root.join("first-event"))
+                        .expect("run.started must reach stdout before the reviewer returns"),
+                )
+                .unwrap();
+                assert_eq!(first["type"], "run.started");
+            }
+            let response = match scenario.as_str() {
+                "late-fix-refusal" => format!(
+                    "```json\n[{{\"id\":\"{LIVE_FP}\",\"status\":\"unsure\",\"reason\":\"fixture\",\"reason_source\":\"repository\",\"evidence_claims\":[]}}]\n```"
+                ),
+                "head-race" | "stable-suggestion" if requests.len() > 1 => {
+                    let messages = requests.last().unwrap()["messages"].as_array().unwrap();
+                    let id = messages
+                        .iter()
+                        .filter_map(|m| m["content"].as_str())
+                        .find_map(|text| {
+                            text.split_once("\"id\":")
+                                .and_then(|(_, rest)| rest.trim_start().strip_prefix('"'))
+                                .and_then(|rest| rest.split_once('"'))
+                                .map(|(id, _)| id)
+                        })
+                        .unwrap();
+                    json!([{"id":id,"verdict":"real","line":2,"reason":"confirmed","reason_source":"repository","evidence_claims":[]}]).to_string()
+                }
+                "head-race" | "stable-suggestion" => model_response(1, true),
+                "unverified-post" | "rejected" => model_response(1, false),
+                "verify-cap" => model_response(11, false),
+                _ => EMPTY_RESPONSE.to_owned(),
+            };
+            let mut body = json!({"choices":[{"message":{"content":response},"finish_reason":"stop"}],"usage":{"prompt_tokens":10,"completion_tokens":4,"prompt_tokens_details":{"cached_tokens":0},"completion_tokens_details":{"reasoning_tokens":0}}});
+            if scenario == "late-fix-refusal" {
+                body["cost"] = json!(1.0);
+            }
+            let body = body.to_string();
+            write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+        }
+        requests
+    });
+    let assets = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../parity/pull/pr_review");
+    let launcher = assets.join("run.sh");
+    let mut args = vec![
+        launcher.as_os_str(),
+        assets.as_os_str(),
+        OsStr::new(&port),
+        OsStr::new(spec["scenario"].as_str().unwrap()),
+        OsStr::new(env!("CARGO_BIN_EXE_revu")),
+        OsStr::new("rust"),
+        OsStr::new("pr"),
+    ];
+    args.extend(
+        spec["args"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|arg| OsStr::new(arg.as_str().unwrap())),
+    );
+    let limits = ChildLimits {
+        timeout: Duration::from_secs(60),
+        ..Default::default()
+    };
+    let mut child = fixture
+        .spawn_in("/bin/sh", &args, limits, &fixture.repo)
+        .unwrap();
+    let root = child.root().to_owned();
+    root_tx.send((root.clone(), child.id())).unwrap();
+    if matches!(
+        spec["scenario"].as_str().unwrap(),
+        "early-fix-refusal" | "late-fix-refusal" | "rejected"
+    ) {
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while !root.join("needs-seed").exists() {
+            assert!(
+                Instant::now() < deadline,
+                "{}: launcher did not request state seed",
+                spec["name"]
+            );
+            if child.try_wait().unwrap().is_some() {
+                let output = child.wait_output().unwrap();
+                panic!(
+                    "{}: launcher did not request state seed ({:?}): {}",
+                    spec["name"],
+                    output.status.code(),
+                    String::from_utf8_lossy(&output.stderr)
+                );
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        seed(&root, spec["scenario"] == "rejected");
+        fs::write(root.join("seeded"), "").unwrap();
+    }
+    let output = child.wait_output();
+    if let Ok(mut control) =
+        std::net::TcpStream::connect((Ipv4Addr::LOCALHOST, port.parse().unwrap()))
+    {
+        let _ = control.write_all(b"QUIT\n");
+    }
+    let requests = serve.join().unwrap();
+    let output = output.unwrap_or_else(|error| panic!("{}: {error}", spec["name"]));
+    assert!(!root.join("unexpected").exists());
+    assert_eq!(
+        fs::read_to_string(root.join("writes")).unwrap_or_default(),
+        spec["writes"].as_str().unwrap(),
+        "{}: {}",
+        spec["name"],
+        String::from_utf8_lossy(&output.stderr)
+    );
+    if spec["name"] == "post" {
+        let review: Value =
+            serde_json::from_slice(&fs::read(root.join("review-request")).unwrap()).unwrap();
+        let expected: Value = serde_json::from_str(spec["review"].as_str().unwrap()).unwrap();
+        let first: Value =
+            serde_json::from_slice(output.stdout.split(|&b| b == b'\n').next().unwrap()).unwrap();
+        let run_id = first["run_id"].as_str().unwrap();
+        assert_eq!(
+            review["body"].as_str().unwrap().replace(run_id, "<run-id>"),
+            expected["body"].as_str().unwrap(),
+            "submitted review body"
+        );
+        for key in ["commit_id", "event", "comments"] {
+            assert_eq!(review[key], expected[key], "{key}");
+        }
+        let sticky: Value =
+            serde_json::from_slice(&fs::read(root.join("sticky-request")).unwrap()).unwrap();
+        let expected_sticky: Value =
+            serde_json::from_str(spec["sticky"].as_str().unwrap()).unwrap();
+        assert_eq!(
+            sticky["body"].as_str().unwrap().replace(run_id, "<run-id>"),
+            expected_sticky["body"].as_str().unwrap(),
+            "sticky summary body"
+        );
+        let db = revu_engine::state::StateDb::open(root.join("state.db")).unwrap();
+        let pr = db.get_pr_state("owner/repo", 7).unwrap().unwrap();
+        assert_eq!(
+            pr.last_reviewed_sha.as_deref(),
+            review["commit_id"].as_str()
+        );
+        assert_eq!(pr.summary_comment_id.as_deref(), Some("101"));
+        assert_eq!(pr.summary_markdown.as_deref(), sticky["body"].as_str());
+        let receipt = db.get_run(run_id).unwrap().unwrap();
+        assert_eq!(receipt.metrics.prefix_cache_hits, Some(0));
+        assert_eq!(receipt.metrics.prefix_cache_measured, Some(1));
+        assert_eq!(db.list_open_findings("owner/repo", 7).unwrap().len(), 1);
+    } else if spec["name"] == "continuity-race" {
+        let db = StateDb::open(root.join("state.db")).unwrap();
+        let row = db.get_pr_state("owner/repo", 7).unwrap().unwrap();
+        assert_eq!(row.last_reviewed_sha.as_deref(), Some(FIXED_FP));
+        assert_eq!(row.summary_markdown.as_deref(), Some("newer summary"));
+        assert!(String::from_utf8_lossy(&output.stderr).contains("continuity changed"));
+    } else if matches!(spec["name"].as_str(), Some("partial-post" | "cancel-post")) {
+        let events: Vec<Value> = String::from_utf8_lossy(&output.stdout)
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(events.last().unwrap()["type"], "run.failed");
+        assert!(!events.iter().any(|event| event["type"] == "run.completed"));
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| event["type"] == "run.failed")
+                .count(),
+            1
+        );
+        let db = revu_engine::state::StateDb::open(root.join("state.db")).unwrap();
+        if spec["name"] == "cancel-post" {
+            let terminal = events.last().unwrap();
+            assert_eq!(terminal["status"], "aborted");
+            assert_eq!(terminal["error"], "SIGTERM");
+            let row = db
+                .get_run(terminal["run_id"].as_str().unwrap())
+                .unwrap()
+                .unwrap();
+            assert_eq!(row.status, "aborted");
+            assert_eq!(row.pid, None);
+        }
+        assert!(db.get_pr_state("owner/repo", 7).unwrap().is_none());
+        assert!(db.list_open_findings("owner/repo", 7).unwrap().is_empty());
+    } else if matches!(
+        spec["name"].as_str().unwrap(),
+        "early-fix-refusal" | "late-fix-refusal" | "dry-fix-refusal"
+    ) {
+        let db = StateDb::open(root.join("state.db")).unwrap();
+        let result = db
+            .lookup_feedback_state("owner/repo", 7, FIXED_FP)
+            .unwrap()
+            .unwrap();
+        let late = spec["scenario"] == "late-fix-refusal";
+        assert_eq!(
+            result.outcome.as_deref() == Some("fixed"),
+            spec["name"] == "late-fix-refusal"
+        );
+        let prior = db.get_pr_state("owner/repo", 7).unwrap().unwrap();
+        if spec["name"] != "late-fix-refusal" {
+            assert_eq!(result.current_sha, prior.last_reviewed_sha);
+        }
+        assert_eq!(prior.summary_comment_id.as_deref(), Some("101"));
+        assert!(result.fix_pending_effect.is_none());
+        assert!(!root.join("review-request").exists());
+        assert!(!root.join("sticky-request").exists());
+        let terminal: Value = serde_json::from_str(
+            String::from_utf8_lossy(&output.stdout)
+                .lines()
+                .last()
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            terminal["stats"]["refusal"]["reason"],
+            if late { "cost" } else { "size" }
+        );
+        if late {
+            assert_eq!(terminal["stats"]["cost_usd"], 1.0);
+            assert_eq!(terminal["stats"]["cost_complete"], true);
+        }
+    } else if spec["name"] == "approval" {
+        let terminal: Value = serde_json::from_str(
+            String::from_utf8_lossy(&output.stdout)
+                .lines()
+                .last()
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(terminal["stats"]["approval"]["decision"], "would_approve");
+    } else if spec["name"] == "unsafe-static" {
+        assert!(!root.join("static-executed").exists());
+    } else if spec["name"] == "rejected" {
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            !stdout.contains("Issue 0"),
+            "rejected finding was reported again"
+        );
+    } else if spec["name"] == "trivial-static" {
+        assert!(requests.is_empty());
+        let sticky = fs::read_to_string(root.join("sticky-request")).unwrap();
+        assert!(sticky.contains("fixture-ci"), "{sticky}");
+        assert!(
+            fs::read_to_string(root.join("review-request"))
+                .unwrap()
+                .contains("Dependency annotation from trusted CI")
+        );
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            stdout.contains("dependency-version-only")
+                && stdout.contains("Dependency annotation from trusted CI")
+        );
+    } else if matches!(
+        spec["name"].as_str().unwrap(),
+        "unverified-post" | "head-race" | "stable-suggestion"
+    ) {
+        let review: Value =
+            serde_json::from_slice(&fs::read(root.join("review-request")).unwrap()).unwrap();
+        let comments = review["comments"].as_array().unwrap();
+        if spec["name"] == "stable-suggestion" {
+            assert_eq!(
+                review["event"], "REQUEST_CHANGES",
+                "the head cannot disable blocking policy"
+            );
+            assert!(
+                comments
+                    .iter()
+                    .any(|comment| comment["body"].as_str().unwrap().contains("```suggestion")),
+                "control case must have a valid suggestion: {review}"
+            );
+        } else if spec["name"] == "head-race" {
+            let initial: Value =
+                serde_json::from_slice(&fs::read(root.join("pr.json")).unwrap()).unwrap();
+            let later: Value =
+                serde_json::from_slice(&fs::read(root.join("pr-later.json")).unwrap()).unwrap();
+            assert!(
+                fs::read_to_string(root.join("reads"))
+                    .unwrap()
+                    .contains("pr view later")
+            );
+            assert_ne!(initial["headRefOid"], later["headRefOid"]);
+            assert_eq!(review["commit_id"], initial["headRefOid"]);
+            let issue = comments
+                .iter()
+                .find(|c| c["body"].as_str().unwrap().contains("Issue 0"))
+                .unwrap_or_else(|| panic!("{}", String::from_utf8_lossy(&output.stdout)));
+            assert!(!issue["body"].as_str().unwrap().contains("```suggestion"));
+        } else {
+            assert!(
+                comments
+                    .iter()
+                    .all(|c| !c["body"].as_str().unwrap().contains("Issue 0"))
+            );
+            let sticky = fs::read_to_string(root.join("sticky-request")).unwrap();
+            assert!(
+                sticky.contains("Unverified findings")
+                    && sticky.contains("Issue 0")
+                    && sticky.contains("Approval (shadow)"),
+                "{sticky}"
+            );
+            let db = revu_engine::state::StateDb::open(root.join("state.db")).unwrap();
+            assert_eq!(
+                db.list_open_findings("owner/repo", 7).unwrap().len(),
+                1,
+                "only the risk finding should have a receipt"
+            );
+        }
+    } else if spec["name"] == "post-dry" {
+        let db = revu_engine::state::StateDb::open(root.join("state.db")).unwrap();
+        assert!(db.get_pr_state("owner/repo", 7).unwrap().is_none());
+    } else if spec["name"] == "no-op" {
+        let db = revu_engine::state::StateDb::open(root.join("state.db")).unwrap();
+        let state = db.get_pr_state("owner/repo", 7).unwrap().unwrap();
+        let capture: Value =
+            serde_json::from_str(spec["stdout"].as_str().unwrap().lines().next().unwrap()).unwrap();
+        assert_eq!(
+            state.last_reviewed_sha.as_deref(),
+            capture["head_sha"].as_str()
+        );
+        assert_eq!(state.summary_comment_id.as_deref(), Some("101"));
+    }
+    assert_eq!(
+        fs::read_to_string(fixture.repo.join("source.txt")).unwrap(),
+        "dirty caller contents\n"
+    );
+    (output, requests)
+}

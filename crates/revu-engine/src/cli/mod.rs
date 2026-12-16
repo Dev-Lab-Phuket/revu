@@ -1,6 +1,5 @@
 //! Non-presentation command preparation.
 
-pub mod ask;
 pub mod local_cache;
 pub mod local_cache_fresh;
 pub mod local_repo;

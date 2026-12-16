@@ -118,7 +118,7 @@ pub fn build_memory_provider(
     Box::new(local)
 }
 
-fn hindsight_client(
+pub(crate) fn hindsight_client(
     config: &Config,
     repo: &str,
     dev: Option<&str>,

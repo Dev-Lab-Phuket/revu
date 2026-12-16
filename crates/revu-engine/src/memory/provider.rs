@@ -37,7 +37,7 @@ pub trait MemoryProvider: Send + Sync {
     ) -> MemoryOperation<'a, RetainResult>;
 }
 
-pub(super) fn unavailable_recall() -> RecallResult {
+pub(crate) fn unavailable_recall() -> RecallResult {
     RecallResult {
         status: HindsightStatus::Unavailable,
         hits: vec![],

@@ -1,9 +1,99 @@
-//! PR review command entry point.
+//! Non-TUI pull request review entry point.
+
+use std::{
+    env,
+    path::Path,
+    sync::{Arc, OnceLock},
+};
 
 use clap::ArgMatches;
+use revu_core::{
+    model_overrides::parse_model_overrides, output::wire::OutputFormat, path::canonical_path,
+};
+use revu_engine::{
+    cli::pr::{PrOptions, run_pr_with_events},
+    state::state_path,
+};
+use tokio_util::sync::CancellationToken;
 
-use super::Outcome;
+use super::{Outcome, doctor::configured, flag, value};
 
-pub(super) fn run(_args: &ArgMatches) -> Outcome {
-    Outcome::error("revu pr: not yet implemented in the Rust port")
+pub(super) fn run(args: &ArgMatches) -> Outcome {
+    match execute(args) {
+        Ok(outcome) => outcome,
+        Err(error) => Outcome::error(error),
+    }
+}
+
+fn execute(args: &ArgMatches) -> Result<Outcome, Box<dyn std::error::Error>> {
+    let number = value(args, "number")
+        .and_then(|text| text.parse::<u64>().ok())
+        .filter(|&number| number > 0 && i64::try_from(number).is_ok())
+        .ok_or("PR number must be a positive integer")?;
+    let settings = configured(args)?;
+    let home = settings.home.as_deref();
+    let root = value(args, "repo").map_or_else(
+        || settings.cwd.clone(),
+        |repo| canonical_path(repo, home, &settings.cwd),
+    );
+    let state = state_path(
+        home.unwrap_or(Path::new("/")),
+        env::var_os("REVU_STATE_PATH").as_deref(),
+    )?;
+    let format = match value(args, "output_format") {
+        Some("stream-json") => OutputFormat::StreamJson,
+        Some("json") => OutputFormat::Json,
+        _ if flag(args, "json") => OutputFormat::Json,
+        _ => OutputFormat::Text,
+    };
+    let overrides = value(args, "model")
+        .map(parse_model_overrides)
+        .transpose()?
+        .unwrap_or_default();
+    let cancel = CancellationToken::new();
+    let abort_reason = Arc::new(OnceLock::new());
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()?;
+    let result = runtime.block_on(async {
+        let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+        let mut interrupt = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())?;
+        let signal = cancel.clone();
+        let reason = abort_reason.clone();
+        let listener = tokio::spawn(async move {
+            let name = tokio::select! { _ = terminate.recv() => "SIGTERM", _ = interrupt.recv() => "SIGINT" };
+            let _ = reason.set(name);
+            signal.cancel();
+        });
+        let result = run_pr_with_events(PrOptions {
+            config: &settings.config,
+            root: &root,
+            state_path: &state,
+            tmp: &env::temp_dir(),
+            number,
+            profile: value(args, "profile"),
+            prompt: value(args, "prompt").filter(|prompt| !prompt.is_empty()),
+            overrides: &overrides,
+            format,
+            dry_run: flag(args, "dry_run"),
+            post: flag(args, "post"),
+            full: flag(args, "full"),
+            fresh: flag(args, "fresh"),
+            force: flag(args, "force"),
+            no_cache: flag(args, "no_cache"),
+            quiet: flag(args, "quiet"),
+            fix_prompt: flag(args, "fix_prompt"),
+            debug_artifacts: flag(args, "debug_artifacts"),
+            cancel: &cancel,
+            abort_reason: Some(&abort_reason),
+        }, std::io::stdout()).await;
+        listener.abort();
+        Ok::<_, std::io::Error>(result)
+    })??;
+    Ok(Outcome {
+        stdout: result.stdout,
+        stderr: result.stderr,
+        code: result.code,
+    })
 }

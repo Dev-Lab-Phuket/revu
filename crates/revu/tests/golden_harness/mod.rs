@@ -163,7 +163,10 @@ fn run_case_with_pull_fixture(dir: &Path, spec: &Case, pull: bool) -> Result<()>
         fixture.spawn_in(
             "/bin/sh",
             &child_args,
-            ChildLimits::default(),
+            ChildLimits {
+                timeout: std::time::Duration::from_secs(30),
+                ..ChildLimits::default()
+            },
             &fixture.repo,
         )
     } else if let Some(name) = &spec.state_fixture {

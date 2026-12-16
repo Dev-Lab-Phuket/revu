@@ -207,10 +207,7 @@ fn cli_surface_ask_question_refusal() {
 #[test]
 fn cli_surface_unported_dispatch() {
     for args in [
-        &["--config", "nonexistent", "pr", "1", "--dry-run"][..],
-        &["pr", "1", "--config", "nonexistent", "--post"],
-        &["ask", "1", "What changed?"],
-        &["tui", "--attach", "--attach-timeout", "2"],
+        &["tui", "--attach", "--attach-timeout", "2"][..],
         &["skills", "install", "--to", "codex", "--force"],
         &["webhook", "serve"],
         &["runs", "inspect", "first", "--include-output"],

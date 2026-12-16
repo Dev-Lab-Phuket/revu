@@ -1,0 +1,46 @@
+{
+  "unchanged": {
+    "status": "unchanged",
+    "file": "source.txt",
+    "line": 2
+  },
+  "moved": {
+    "status": "moved",
+    "reason": "file renamed",
+    "file": "renamed.txt",
+    "line": 2
+  },
+  "unsure": {
+    "status": "unsure",
+    "reason": "diff mapping unavailable",
+    "file": "source.txt",
+    "line": 2
+  },
+  "no-thread": {
+    "status": "skipped",
+    "reason": "no correlated thread found by fingerprint",
+    "file": "source.txt",
+    "line": 2
+  },
+  "listing-failed": {
+    "status": "skipped",
+    "reason": "thread status unavailable",
+    "file": "source.txt",
+    "line": 2
+  },
+  "fixed": {
+    "status": "fixed",
+    "reason": "flagged code removed",
+    "file": "source.txt"
+  },
+  "lease-held": {
+    "status": "unchanged",
+    "file": "source.txt",
+    "line": 2
+  },
+  "manual": {
+    "status": "fixed",
+    "reason": "flagged code removed",
+    "file": "source.txt"
+  }
+}

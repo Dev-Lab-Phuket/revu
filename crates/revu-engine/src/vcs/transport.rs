@@ -8,8 +8,8 @@ use std::{
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWriteExt},
     process::Command,
-    sync::watch,
 };
+pub use tokio_util::sync::CancellationToken as Cancellation;
 
 const TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -56,28 +56,6 @@ impl GhError {
         } else {
             self
         }
-    }
-}
-
-#[derive(Clone)]
-pub struct Cancellation(watch::Sender<bool>);
-
-impl Default for Cancellation {
-    fn default() -> Self {
-        Self(watch::channel(false).0)
-    }
-}
-
-impl Cancellation {
-    pub fn cancel(&self) {
-        self.0.send_replace(true);
-    }
-    pub fn is_cancelled(&self) -> bool {
-        *self.0.borrow()
-    }
-    async fn wait(&self) {
-        let mut receiver = self.0.subscribe();
-        let _ = receiver.wait_for(|cancelled| *cancelled).await;
     }
 }
 
@@ -389,7 +367,7 @@ pub(super) async fn cancellable<T>(
     match cancel {
         None => work.await,
         Some(cancel) => {
-            tokio::select! { biased; _ = cancel.wait() => Err(GhError::Cancelled), result = work => result }
+            tokio::select! { biased; _ = cancel.cancelled() => Err(GhError::Cancelled), result = work => result }
         }
     }
 }

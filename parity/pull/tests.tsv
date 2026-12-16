@@ -1,0 +1,22 @@
+# gate	libtest name	scenarios
+ask_offline	pull_golden::ask_offline::ask_offline_empty_question	foundation TypeScript empty-question fixture and no side effects
+ask_offline	pull_golden::ask_offline::ask_offline_router_and_question_limits	nonnumeric and nonpositive PR; empty, blank and 2001-code-point refusal before state/VCS/model
+ask_offline	pull_golden::ask_offline::ask_offline_runner_request_model_precedence_and_output_modes	system and user request; pinned comparison; CLI/config/verifier precedence; 2000 non-BMP code points; text/JSON/stream
+ask_offline	pull_golden::ask_offline::ask_offline_invalid_responses_and_truncated_comparison	invalid response JSON and schema; over-budget comparison and terminal stream event
+ask_offline	pull_golden::ask_offline::ask_offline_citation_path_quote_and_read_budgets	canonical pinned citations; character and length rules; answer, candidate, per-file and aggregate bounds
+ask_offline	pull_golden::ask_offline::ask_offline_cost_refusal_unavailable_input_and_timeout	cost refusal with nondispatch receipt; unavailable PR and runner timeout
+ask_offline	pull_golden::ask_offline::ask_offline_cancellation_and_finalization_receipts	mid-run cancellation and partial usage; completion receipt recovery; owned cleanup failure
+ask_offline	pull_golden::ask_offline::ask_offline_runner_limits_and_predispatch_refusal	configured timeout, 20 turns, no write authority, host admission denial before dispatch and receipt
+ask_offline	pull_golden::ask_offline::ask_offline_rejected_citation_reads_and_canonical_path_controls	rejected reads count once; reject controls in symlink targets
+ask_offline	pull_golden::ask_offline::ask_offline_git_comparison_input_limit	bounded raw Git comparison; retain pinned summary and mark omitted diff
+ask_offline	pull_golden::ask_offline::ask_offline_metered_fallback_obeys_cost_guard	persisted Codex cooldown; metered fallback history refuses without dispatch
+pr_review	pull_golden::pr_review::pr_review_invalid_number	foundation router rejection fixture
+pr_review	pull_golden::pr_review::pr_review_router_rejections_match_typescript	router diagnostics and exit status
+pr_review	pull_golden::pr_review::pr_review_local_reports_and_pinned_inputs	pinned comparison, offline local output and dry-run
+pr_review	pull_golden::pr_review::pr_review_refuses_excess_verifier_batches	verifier plan cap refuses before dispatch
+pr_review	pull_golden::pr_review::pr_review_publication_fences_and_receipts	publication eligibility, pin races, receipt recovery and body routing
+pr_review	pull_golden::pr_review::pr_review_live_stream_and_read_only_static	live NDJSON, static policy, approval and rejected findings
+pr_review	pull_golden::pr_review::pr_review_cancel_during_publication_keeps_receipts_unadvanced	SIGTERM after dispatch yields one terminal and no posted continuity
+pr_review	pull_golden::pr_review::pr_review_fix_check_writes_only_before_late_cost_refusal	early versus late refusal and persisted effects
+pr_fixcheck	pr_fixcheck_owner_fences_and_replay	lease ownership, effect fences and replay
+pr_fixcheck	pull_golden::pr_fixcheck::pr_fixcheck_classification_and_replay	reference classification and idempotent effects
