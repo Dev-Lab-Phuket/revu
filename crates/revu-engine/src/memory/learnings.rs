@@ -4,6 +4,7 @@ use std::{
     collections::{BTreeMap, HashSet},
     fs::{self, File},
     io::{self, Read, Write},
+    os::unix::fs::OpenOptionsExt,
     path::{Component, Path, PathBuf},
     time::Duration,
 };
@@ -168,6 +169,13 @@ impl LearningStore {
         snapshot(&self.path)
     }
 
+    pub fn read_strict_snapshot_locked(
+        &self,
+        lock: &LearningLock<'_>,
+    ) -> Result<(Option<String>, Vec<Learning>), LearningError> {
+        snapshot(self.checked_path(lock)?)
+    }
+
     pub fn match_many(&self, files: &[String], rule: Option<&str>) -> Vec<Learning> {
         Self::match_loaded(&self.load().learnings, files, rule)
     }
@@ -208,22 +216,7 @@ impl LearningStore {
         callback: impl FnOnce(&LearningLock<'_>) -> Result<T, LearningError>,
     ) -> Result<T, LearningError> {
         let path = canonical_learning_path(&self.path)?;
-        let sidecar = lock_path(&path);
-        reject_unsafe(&sidecar)?;
-        let mut db = Connection::open_with_flags(
-            &sidecar,
-            OpenFlags::SQLITE_OPEN_READ_WRITE
-                | OpenFlags::SQLITE_OPEN_CREATE
-                | OpenFlags::SQLITE_OPEN_NOFOLLOW,
-        )?;
-        db.busy_timeout(Duration::from_millis(500))?;
-        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        reject_unsafe(&sidecar)?;
-        let result = callback(&LearningLock { path: &path });
-        let released = tx.rollback();
-        let value = result?;
-        released?;
-        Ok(value)
+        with_filesystem_lock(&path, || callback(&LearningLock { path: &path }))
     }
 
     fn checked_path<'a>(&self, lock: &'a LearningLock<'_>) -> Result<&'a Path, LearningError> {
@@ -488,6 +481,49 @@ impl LearningStore {
     }
 }
 
+/// Use the same cross-runtime lock for a learning file or a reviewed config target.
+/// The caller supplies an absolute path with an already verified parent.
+pub(crate) fn with_filesystem_lock<T>(
+    path: &Path,
+    callback: impl FnOnce() -> Result<T, LearningError>,
+) -> Result<T, LearningError> {
+    let sidecar = lock_path(path);
+    let attempts = 50;
+    for attempt in 0..=attempts {
+        reject_unsafe(&sidecar)?;
+        let mut db = Connection::open_with_flags(
+            &sidecar,
+            OpenFlags::SQLITE_OPEN_READ_WRITE
+                | OpenFlags::SQLITE_OPEN_CREATE
+                | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+        )?;
+        db.busy_timeout(Duration::ZERO)?;
+        let tx = match db.transaction_with_behavior(TransactionBehavior::Immediate) {
+            Ok(tx) => tx,
+            Err(err)
+                if attempt < attempts
+                    && matches!(
+                        err.sqlite_error_code(),
+                        Some(
+                            rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked
+                        )
+                    ) =>
+            {
+                std::thread::sleep(Duration::from_millis(10));
+                continue;
+            }
+            Err(err) => return Err(err.into()),
+        };
+        reject_unsafe(&sidecar)?;
+        let result = callback();
+        let released = tx.rollback();
+        let value = result?;
+        released?;
+        return Ok(value);
+    }
+    unreachable!("the final attempt always returns")
+}
+
 fn now() -> String {
     chrono::DateTime::<Utc>::from(std::time::SystemTime::now())
         .to_rfc3339_opts(SecondsFormat::Millis, true)
@@ -566,7 +602,7 @@ fn write_records(path: &Path, mut rows: Vec<Learning>) -> Result<(), LearningErr
     atomic_write(path, &text, || Ok(()))
 }
 
-fn atomic_write(
+pub(crate) fn atomic_write(
     path: &Path,
     text: &str,
     before_rename: impl FnOnce() -> io::Result<()>,
@@ -574,16 +610,38 @@ fn atomic_write(
     let parent = path
         .parent()
         .ok_or_else(|| invalid("invalid learning path"))?;
-    let mut tmp = tempfile::Builder::new()
-        .prefix(".learnings.")
-        .suffix(".tmp")
-        .tempfile_in(parent)?;
-    tmp.write_all(text.as_bytes())?;
-    tmp.as_file().sync_all()?;
-    before_rename()?;
-    reject_unsafe(path)?;
-    tmp.persist(path).map_err(|error| error.error)?;
-    File::open(parent)
+    let name = path
+        .file_name()
+        .ok_or_else(|| invalid("invalid learning path"))?;
+    let temporary = parent.join(format!(
+        ".{}.{}.{}.{}.tmp",
+        name.to_string_lossy(),
+        std::process::id(),
+        crate::state::subscription::unix_ms(),
+        uuid::Uuid::new_v4()
+    ));
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&temporary)?;
+    let result = (|| -> Result<(), LearningError> {
+        file.write_all(text.as_bytes())?;
+        file.sync_all()?;
+        before_rename()?;
+        reject_unsafe(path)?;
+        fs::rename(&temporary, path)?;
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(temporary);
+    }
+    result?;
+    sync_written_directory(parent)
+}
+
+pub(crate) fn sync_written_directory(path: &Path) -> Result<(), LearningError> {
+    File::open(path)
         .and_then(|dir| dir.sync_all())
         .map_err(LearningError::Uncertain)
 }

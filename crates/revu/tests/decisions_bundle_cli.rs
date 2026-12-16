@@ -54,8 +54,10 @@ fn decisions_bundle_default_doctor_reports_unavailable_and_skips_deep() {
         &fixture,
         &["--config", cfg.to_str().unwrap(), "doctor", "--deep"],
     );
-    assert!(output.status.success());
+    assert_eq!(output.status.code(), Some(1));
+    assert!(output.stderr.is_empty());
     let stdout = String::from_utf8(output.stdout).unwrap();
+    assert!(stdout.contains("[fail] runner: no direct models configured"));
     assert!(stdout.contains("[warn] decisions-onnx: backend=laya-onnx"));
     assert!(stdout.contains("bundle=missing; sdk=unavailable"));
     assert!(stdout.contains(COMPILED_ONNX_UNSUPPORTED));

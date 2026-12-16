@@ -400,6 +400,19 @@ pub(super) fn validate(path: &[&str], args: &ArgMatches) -> Option<Outcome> {
     }
 }
 
+pub(super) fn dispatch(path: &[&str], args: &ArgMatches) -> Option<Outcome> {
+    match path {
+        ["runs"] => Some(super::runs::run(args)),
+        ["runs", "inspect"] => Some(super::runs_inspect::run(args)),
+        ["cache", "clear"] => Some(super::cache_clear::run(args)),
+        ["prune"] => Some(super::prune::run(args)),
+        ["rules"] => super::rules::dispatch(path, args),
+        ["rules", "migrate"] => super::rules_migrate::dispatch(path, args),
+        ["learnings", ..] => super::learnings::dispatch(path, args),
+        _ => None,
+    }
+}
+
 pub(super) fn since_error(text: &str) -> Option<&'static str> {
     const FORMAT: &str = "--since must be an ISO date or timestamp with Z or an explicit offset";
     const CALENDAR: &str = "--since must contain a valid calendar date";

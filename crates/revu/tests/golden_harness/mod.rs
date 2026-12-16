@@ -1,3 +1,5 @@
+mod admin_files_reference;
+mod admin_state_reference;
 pub mod local;
 pub mod local_preflight;
 pub mod local_scan;
@@ -90,6 +92,18 @@ pub fn run_group(group: &str) -> Result<()> {
     let codex =
         Path::new(env!("CARGO_MANIFEST_DIR")).join("../../parity/codex/mixed-runtime/golden");
     let mut ran = 0;
+    if matches!(group, "admin_files" | "ops_learnings" | "admin_state") {
+        let ops = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../parity/ops/support/golden")
+            .join(group);
+        let mut ops_cases = Vec::new();
+        discover(&ops, &mut ops_cases)?;
+        for dir in ops_cases {
+            let spec = serde_json::from_slice(&fs::read(dir.join("case.json"))?)?;
+            run_case(&dir, &spec).with_context(|| format!("golden case {}", dir.display()))?;
+            ran += 1;
+        }
+    }
     if group == "auth_offline" {
         let mut auth_cases = Vec::new();
         discover(&codex, &mut auth_cases)?;

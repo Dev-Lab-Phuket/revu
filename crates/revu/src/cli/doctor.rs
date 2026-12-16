@@ -18,7 +18,43 @@ use serde_json::Value;
 use std::env;
 use std::path::{Path, PathBuf};
 
-use super::{Outcome, doctor_codex, flag};
+use super::{Outcome, database_maintenance, doctor_codex, flag, runs, value};
+
+mod discovery;
+mod github;
+mod probe;
+mod readiness;
+mod state;
+
+#[derive(Default)]
+struct CheckOutput {
+    outcome: Outcome,
+}
+
+impl CheckOutput {
+    fn check(
+        &mut self,
+        status: &str,
+        name: impl std::fmt::Display,
+        detail: impl std::fmt::Display,
+    ) {
+        use std::fmt::Write as _;
+        let _ = writeln!(self.outcome.stdout, "[{status}] {name}: {detail}");
+        self.outcome.code |= u8::from(status == "fail");
+    }
+
+    fn append(&mut self, other: Outcome) {
+        self.outcome.stdout.push_str(&other.stdout);
+        self.outcome.stderr.push_str(&other.stderr);
+        self.outcome.code |= other.code;
+    }
+}
+
+fn runtime() -> std::io::Result<tokio::runtime::Runtime> {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+}
 
 pub(super) struct Configured {
     pub config: Config,
@@ -78,23 +114,110 @@ impl Configured {
 }
 
 pub(super) fn run(args: &ArgMatches) -> Outcome {
-    let Ok(loaded) = configured(args) else {
-        return Outcome::stdout(
-            "[fail] config: Unable to load trusted revu configuration\n",
-            1,
-        );
+    let mut output = CheckOutput::default();
+    let model = value(args, "model_probe");
+    let loaded = configured(args);
+    #[cfg(test)]
+    let test_paths = TEST_PATHS.with(|slot| slot.borrow().clone());
+    let gh = "gh";
+    let state_path = None;
+    let temporary = env::temp_dir();
+    #[cfg(test)]
+    let (gh, state_path, temporary) = match &test_paths {
+        Some(paths) => (
+            paths.gh.to_str().expect("UTF-8 fixture gh path"),
+            Some(paths.state.as_path()),
+            paths.cwd.clone(),
+        ),
+        None => (gh, state_path, temporary),
     };
-    let repos = loaded.config["repos"].as_array().map_or(0, Vec::len);
-    let decisions = &loaded.config["decisions"];
-    let options = onnx_options(decisions, loaded.home.as_deref(), &loaded.cwd);
-    let calibration = check_calibration(&loaded.config_dir);
-    let onnx = check(decisions, options, flag(args, "deep"));
-    let mut outcome = doctor_codex::run(args, &loaded);
-    outcome.stdout.insert_str(
-        0,
-        &format!("[pass] config: loaded {repos} repos\n{calibration}{onnx}"),
-    );
-    outcome
+    #[cfg(not(test))]
+    let host_home = env::var_os("HOME").map(PathBuf::from);
+    #[cfg(test)]
+    let host_home = test_paths
+        .as_ref()
+        .map(|paths| paths.home.clone())
+        .or_else(|| env::var_os("HOME").map(PathBuf::from));
+    let home = loaded
+        .as_ref()
+        .ok()
+        .and_then(|loaded| loaded.home.as_deref())
+        .or(host_home.as_deref());
+    let host_cwd = env::current_dir().ok();
+    #[cfg(test)]
+    let host_cwd = test_paths
+        .as_ref()
+        .map(|paths| paths.cwd.clone())
+        .or(host_cwd);
+    let cwd = loaded
+        .as_ref()
+        .ok()
+        .map(|loaded| loaded.cwd.as_path())
+        .or(host_cwd.as_deref());
+    let repository = cwd.and_then(|cwd| cwd.ancestors().find(|path| path.join(".git").exists()));
+    let home_canonical = home
+        .filter(|path| path.is_absolute())
+        .and_then(|path| path.canonicalize().ok());
+    output.append(doctor_codex::auth_checks(
+        home_canonical.as_deref(),
+        repository,
+    ));
+    match &loaded {
+        Ok(loaded) => {
+            let repos = loaded.config["repos"].as_array().map_or(0, Vec::len);
+            output.check("pass", "config", format_args!("loaded {repos} repos"));
+            let mut codex = doctor_codex::run(args, loaded);
+            let codex_model = if let Some(start) = codex.stdout.find("[fail] model-probe:") {
+                Some(codex.stdout.split_off(start))
+            } else {
+                None
+            };
+            output.append(codex);
+            let decisions = &loaded.config["decisions"];
+            let options = onnx_options(decisions, loaded.home.as_deref(), &loaded.cwd);
+            output
+                .outcome
+                .stdout
+                .push_str(&check_calibration(&loaded.config_dir));
+            output
+                .outcome
+                .stdout
+                .push_str(&check(decisions, options, flag(args, "deep")));
+            readiness::run(&mut output, loaded, args);
+            let endpoint_selected = args.get_many::<String>("endpoint").is_some();
+            match runtime() {
+                Ok(runtime) => runtime.block_on(async {
+                    discovery::run(&mut output, &loaded.config).await;
+                    if model.is_none() || endpoint_selected {
+                        github::run(&mut output, loaded, gh).await;
+                    }
+                }),
+                Err(_) if model.is_none() || endpoint_selected => {
+                    output.check("fail", "gh", "gh runtime unavailable")
+                }
+                Err(_) => (),
+            }
+            if let Some(model) = model.filter(|_| !endpoint_selected) {
+                if let Some(refusal) = codex_model {
+                    output.outcome.stdout.push_str(&refusal);
+                } else {
+                    probe::run(&mut output, &loaded.config, model);
+                }
+            } else {
+                readiness::background_services(&mut output, loaded);
+            }
+        }
+        Err(_) => output.check(
+            "fail",
+            "config",
+            "Unable to load trusted revu configuration",
+        ),
+    }
+    // Never open local accounting state for either flavor of model probe.
+    if model.is_none() {
+        state::run(&mut output, home, state_path, &temporary);
+    }
+    output.outcome
 }
 
 fn check_calibration(config_dir: &Path) -> String {
@@ -194,6 +317,8 @@ struct TestPaths {
     home: PathBuf,
     xdg: PathBuf,
     cwd: PathBuf,
+    gh: PathBuf,
+    state: PathBuf,
 }
 
 #[cfg(test)]
@@ -291,11 +416,17 @@ mod tests {
                 }))
             })));
         });
+        let gh = ctx.root().join("fixture-gh");
+        fs::write(&gh, "#!/bin/sh\nexit 0\n").unwrap();
+        use std::os::unix::fs::PermissionsExt as _;
+        fs::set_permissions(&gh, fs::Permissions::from_mode(0o700)).unwrap();
         TEST_PATHS.with(|paths| {
             paths.replace(Some(TestPaths {
                 home: ctx.home.clone(),
                 xdg: ctx.xdg_config.clone(),
                 cwd: ctx.repo.clone(),
+                gh,
+                state: ctx.state.clone(),
             }));
         });
         let outcome = crate::cli::evaluate(
@@ -346,13 +477,25 @@ mod tests {
         let args = ["--config", config.to_str().unwrap(), "doctor", "--deep"];
         for response in [Response::Valid, Response::Invalid, Response::Exception] {
             let result = evaluate(&ctx, &args, response, &dest);
-            assert_eq!(result.code, 0, "{}", result.stderr);
+            assert_eq!(
+                result.code, 1,
+                "unconfigured Direct runner must fail: {}",
+                result.stdout
+            );
+            assert!(
+                result
+                    .stdout
+                    .contains("[fail] runner: no direct models configured")
+            );
             assert!(
                 result
                     .stdout
                     .contains("[pass] decisions-onnx: backend=laya-onnx")
             );
             assert!(result.stdout.contains("bundle=valid; model=laya-onnx:typed-decisions@07f6b4269962; max_len=2048; sdk=available"));
+            assert!(result.stdout.contains("[pass] gh: gh ok"));
+            assert!(result.stdout.contains("[pass] accounting:"));
+            assert!(ctx.state.is_file());
             if matches!(response, Response::Valid) {
                 assert!(
                     result

@@ -150,6 +150,21 @@ fn cli_surface() {
     golden_harness::run_group("cli_surface").unwrap_or_else(|e| panic!("{e:#}"));
 }
 
+#[test]
+fn admin_files() {
+    golden_harness::run_group("admin_files").unwrap_or_else(|e| panic!("{e:#}"));
+}
+
+#[test]
+fn ops_learnings() {
+    golden_harness::run_group("ops_learnings").unwrap_or_else(|e| panic!("{e:#}"));
+}
+
+#[test]
+fn admin_state() {
+    golden_harness::run_group("admin_state").unwrap_or_else(|e| panic!("{e:#}"));
+}
+
 fn vector(group: &str) -> serde_json::Value {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("tests/golden")

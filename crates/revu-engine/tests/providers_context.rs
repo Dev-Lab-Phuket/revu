@@ -1,6 +1,6 @@
 mod providers_support;
 
-use providers_support::{Sandbox, assert_reaped};
+use providers_support::{Sandbox, assert_pid_reaped, assert_reaped};
 use revu_core::{
     config::parse_config,
     types::{DiffHunk, HasTest, ReviewInput, ReviewMode, RiskPriority, Status},
@@ -10,8 +10,8 @@ use revu_engine::{
         ContextProvider, GitContextProvider, LEAN_CTX_HINTS, bound_provider_text,
         gitnexus::GitNexusContextProvider,
         linked::{LinkedOptions, LinkedStatus},
-        mcp::McpSession,
-        qmd::{QMD_TIMEOUT, QmdOptions, qmd_evidence},
+        mcp::{McpError, McpSession},
+        qmd::{QMD_TIMEOUT, QmdOptions, qmd_evidence, qmd_evidence_observing_spawn},
         snapshot::{
             SnapshotAnalyzer, SnapshotOptions, SnapshotPreparation, prepare_snapshot,
             resolve_snapshot_analyzer,
@@ -297,23 +297,24 @@ fn providers_context_qmd_reaps_timeout_cancellation_and_overflow() {
     for mode in ["timeout", "cancel", "overflow"] {
         let sandbox = Sandbox::new();
         let cwd = sandbox.checkout();
-        let script = if mode == "overflow" {
-            "echo $$ > pid; i=0; while [ \"$i\" -lt 17000 ]; do printf 'x'; i=$((i+1)); done; while :; do :; done"
-        } else {
-            "echo $$ > pid; while :; do :; done"
+        let body = match mode {
+            "overflow" => "printf '%17000s' x",
+            "cancel" => ": > ready",
+            _ => "",
         };
-        let exe = sandbox.fake("qmd", script);
+        let exe = sandbox.fake("qmd", &format!("{body}\nexec /bin/sleep 60"));
         let env = sandbox.env();
-        let pid = cwd.join("pid");
-        let cancel = || mode == "cancel" && fs::metadata(&pid).is_ok_and(|m| m.len() != 0);
+        let mut pid = None;
+        let ready = cwd.join("ready");
+        let cancel = || mode == "cancel" && ready.is_file();
         let timeout = if mode == "timeout" {
             Duration::from_millis(500)
         } else {
-            QMD_TIMEOUT
+            Duration::from_secs(10)
         };
         let start = Instant::now();
         let mut warnings = Vec::new();
-        let result = qmd_evidence(
+        let result = qmd_evidence_observing_spawn(
             &input(&cwd, "", "", &["api.ts"]),
             QmdOptions {
                 executable: exe.as_os_str(),
@@ -322,6 +323,7 @@ fn providers_context_qmd_reaps_timeout_cancellation_and_overflow() {
                 cancelled: Some(&cancel),
             },
             |message| warnings.push(message.to_owned()),
+            |spawned| pid = Some(spawned),
         );
         if mode == "cancel" {
             assert_eq!(result.unwrap_err().kind(), io::ErrorKind::Interrupted);
@@ -333,8 +335,13 @@ fn providers_context_qmd_reaps_timeout_cancellation_and_overflow() {
                 ["qmd context unavailable: unavailable or malformed"]
             );
         }
-        assert!(start.elapsed() < Duration::from_secs(4));
-        assert_reaped(&pid);
+        let elapsed = start.elapsed();
+        if mode == "timeout" {
+            assert!((timeout..Duration::from_secs(4)).contains(&elapsed));
+        } else {
+            assert!(elapsed < timeout, "{mode} waited for the deadline");
+        }
+        assert_pid_reaped(pid.unwrap_or_else(|| panic!("{mode}: qmd child did not spawn")));
     }
 }
 
@@ -832,39 +839,68 @@ fn providers_context_mcp_reaps_all_exchanges() {
     for (mode, body) in [
         (
             "success",
-            "printf '%s\\n' '{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{}}'; while :; do :; done",
+            "printf '%s\\n' '{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{}}'",
         ),
         (
             "init-error",
-            "printf '%s\\n' '{\"jsonrpc\":\"2.0\",\"id\":1,\"error\":{}}'; while :; do :; done",
+            "printf '%s\\n' '{\"jsonrpc\":\"2.0\",\"id\":1,\"error\":{}}'",
         ),
-        (
-            "malformed",
-            "printf '%s\\n' '{invalid'; while :; do :; done",
-        ),
-        (
-            "oversized",
-            "printf 'Content-Length: 999999\\r\\n\\r\\n'; while :; do :; done",
-        ),
-        ("timeout", "while :; do :; done"),
-        ("cancel", "while :; do :; done"),
+        ("malformed", "printf '%s\\n' '{invalid'"),
+        ("oversized", "printf 'Content-Length: 999999\\r\\n\\r\\n'"),
+        ("timeout", ""),
+        ("cancel", "IFS= read -r header; : > ready"),
         ("transport", "exit 7"),
     ] {
         let s = Sandbox::new();
-        let cwd = s.checkout();
-        let script = s.fake("mcp", &format!("echo $$ > pid; {body}"));
-        let pid = cwd.join("pid");
-        let cancel = || mode == "cancel" && fs::metadata(&pid).is_ok_and(|m| m.len() > 0);
+        let script = s.fake("mcp", &format!("{body}\nexec /bin/sleep 60"));
+        // The parent knows the PID even if the deadline expires before the shell runs.
+        let mut spawned_pid = None;
+        let ready = s.checkout().join("ready");
+        let cancel = || mode == "cancel" && ready.is_file();
+        let timeout = if mode == "timeout" {
+            Duration::from_millis(750)
+        } else {
+            Duration::from_secs(10)
+        };
         let start = Instant::now();
-        let result = McpSession::start(
+        let result = McpSession::start_observing_spawn(
             &mut s.command(script),
-            Duration::from_millis(750),
+            timeout,
             1024,
             Some(&cancel),
+            |pid| spawned_pid = Some(pid),
         );
-        assert_eq!(result.is_ok(), mode == "success", "{mode}");
-        drop(result);
-        assert!(start.elapsed() < Duration::from_secs(3));
-        assert_reaped(&pid);
+        let pid = spawned_pid.unwrap_or_else(|| panic!("{mode}: MCP child did not spawn"));
+        match (mode, result) {
+            ("success", Ok(_))
+            | ("init-error", Err(McpError::Tool))
+            | ("malformed", Err(McpError::Malformed))
+            | ("oversized", Err(McpError::Overflow)) => (),
+            ("timeout", Err(McpError::Transport(error))) => {
+                assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+            }
+            ("cancel", Err(McpError::Transport(error))) => {
+                assert_eq!(error.kind(), io::ErrorKind::Interrupted);
+            }
+            ("transport", Err(McpError::Transport(error))) => {
+                // Either stdout EOF or the broken write may be observed first.
+                assert!(
+                    matches!(
+                        error.kind(),
+                        io::ErrorKind::UnexpectedEof | io::ErrorKind::BrokenPipe
+                    ),
+                    "{error}"
+                );
+            }
+            (_, Ok(_)) => panic!("{mode}: unexpected MCP success"),
+            (_, Err(error)) => panic!("{mode}: unexpected MCP error: {error}"),
+        }
+        let elapsed = start.elapsed();
+        if mode == "timeout" {
+            assert!((timeout..Duration::from_secs(3)).contains(&elapsed));
+        } else {
+            assert!(elapsed < timeout, "{mode} waited for the deadline");
+        }
+        assert_pid_reaped(pid);
     }
 }

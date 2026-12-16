@@ -100,12 +100,19 @@ fn codex_auth_noninteractive_login_refuses_before_loading_config() {
 
 #[test]
 fn codex_auth_doctor_bad_config_does_not_probe_or_write() {
-    let output = invoke(&["doctor", "--deep", "--endpoint", "owner"]);
+    let output = invoke(&[
+        "doctor",
+        "--deep",
+        "--endpoint",
+        "owner",
+        "--model-probe",
+        "test/model",
+    ]);
     assert_eq!(output.status.code(), Some(1));
-    assert_eq!(
-        output.stdout,
-        b"[fail] config: Unable to load trusted revu configuration\n"
-    );
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    assert!(stdout.contains("[fail] config: Unable to load trusted revu configuration\n"));
+    assert!(stdout.contains("[pass] native:openai-codex:"));
+    assert!(!stdout.contains("codex-deep:owner"));
     assert!(output.stderr.is_empty());
 }
 
@@ -149,13 +156,24 @@ fn invalid_decision_export_filters_do_not_touch_state() {
 
 #[test]
 fn doctor_dispatch_reports_invalid_config_without_booting_other_checks() {
-    let output = invoke(&["doctor", "--deep", "--endpoint", "one", "two"]);
+    let output = invoke(&[
+        "doctor",
+        "--deep",
+        "--endpoint",
+        "one",
+        "two",
+        "--model-probe",
+        "test/model",
+    ]);
     assert_eq!(output.status.code(), Some(1));
     assert!(output.stderr.is_empty());
     let stdout = String::from_utf8(output.stdout).unwrap();
-    assert!(stdout.starts_with("[fail] config: "));
+    let auth = stdout.find("[pass] native:openai-codex:").unwrap();
+    let config = stdout.find("[fail] config: ").unwrap();
+    assert!(auth < config);
     assert!(!stdout.contains("decisions-onnx"));
-    assert!(!stdout.contains("native:openai-codex"));
+    assert!(!stdout.contains("codex-deep:one"));
+    assert!(!stdout.contains("accounting"));
 }
 
 #[test]
@@ -201,50 +219,42 @@ fn decisions_bundle_doctor_uses_calibration_next_to_explicit_config() {
         )
         .unwrap();
     let output = child.wait_output().unwrap();
-    assert!(output.status.success());
+    assert_eq!(output.status.code(), Some(1));
     assert!(output.stderr.is_empty());
     let stdout = String::from_utf8(output.stdout).unwrap();
-    let expected = format!(
-        "[pass] config: loaded 0 repos\n[pass] decision-calibration: {}; valid=4; current=3; models=a:1,z:2\n[pass] decisions-onnx: backend=laya-http; ONNX not selected\n",
-        calibration.display(),
+    let calibration = format!(
+        "[pass] decision-calibration: {}; valid=4; current=3; models=a:1,z:2",
+        calibration.display()
     );
-    let (decisions, codex) = stdout.split_at(expected.len());
-    assert_eq!(decisions, expected);
-    let checks: Vec<_> = codex
-        .lines()
-        .map(|line| line.split_once(": ").unwrap().0)
+    let checks = [
+        "[warn] auth:openai-codex:",
+        "[pass] native:openai-codex:",
+        "[warn] subscription-access:",
+        "[pass] config: loaded 0 repos",
+        "[warn] codex-deep:",
+        &calibration,
+        "[pass] decisions-onnx: backend=laya-http; ONNX not selected",
+        "[fail] runner: no direct models configured",
+        "[pass] chunk-cache: pruned 0 expired results",
+    ];
+    let offsets: Vec<_> = checks
+        .iter()
+        .map(|check| {
+            stdout
+                .find(check)
+                .unwrap_or_else(|| panic!("missing {check}: {stdout}"))
+        })
         .collect();
-    assert_eq!(
-        checks,
-        [
-            "[warn] auth:openai-codex",
-            "[pass] native:openai-codex",
-            "[warn] subscription-access",
-            "[warn] codex-deep",
-        ]
-    );
+    assert!(offsets.windows(2).all(|window| window[0] < window[1]));
 }
 
 #[test]
 fn valid_commands_report_deferred_dispatch_without_side_effects() {
     for (name, args) in [
-        ("init", &["init", "--repo"][..]),
+        ("feedback", &["feedback"][..]),
+        ("poll", &["poll", "--once"]),
         ("webhook serve", &["webhook", "serve"]),
-        ("runs inspect", &["runs", "inspect", "example"]),
-        (
-            "learnings apply",
-            &[
-                "learnings",
-                "apply",
-                "proposal.json",
-                "--repo",
-                ".",
-                "--confirm",
-                "digest",
-            ],
-        ),
-        ("cache clear", &["cache", "clear"]),
-        ("prune", &["prune", "--dry-run"]),
+        ("tui", &["tui"]),
     ] {
         let output = invoke(args);
         assert_eq!(output.status.code(), Some(1), "{name}");

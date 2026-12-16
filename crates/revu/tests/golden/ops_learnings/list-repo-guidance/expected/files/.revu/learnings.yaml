@@ -1,0 +1,11 @@
+- id: L-0001
+  kind: rule
+  scope: file
+  pattern: src/a.rs
+  rule_id: primary
+  aliases: [legacy]
+  statement: Existing review guidance
+  source: {pr: 7, thread: review-thread, author: local}
+  hits: 0
+  last_hit: null
+  created: '2026-01-01T00:00:00.000Z'

@@ -70,14 +70,16 @@ impl StateDb {
         }
         // Clamp a valid cursor beyond SQLite's integer domain to the largest sequence.
         let mut query = self.conn.prepare(
-            "SELECT sequence, event_json FROM run_events \
-             WHERE run_id = ?1 AND sequence > ?2 ORDER BY sequence LIMIT ?3",
+            "SELECT sequence, CASE WHEN length(CAST(event_json AS BLOB)) <= ?4 THEN event_json END \
+             FROM run_events WHERE run_id = ?1 AND sequence > ?2 ORDER BY sequence LIMIT ?3",
         )?;
-        let rows = query.query_map(params![run_id, after as i64, limit as u32], |row| {
-            Ok((row.get::<_, u64>(0)?, row.get::<_, String>(1)?))
-        })?;
+        let rows = query.query_map(
+            params![run_id, after as i64, limit as u32, MAX_OUTPUT_EVENT_BYTES],
+            |row| Ok((row.get::<_, u64>(0)?, row.get::<_, Option<String>>(1)?)),
+        )?;
         rows.map(|row| {
             let (sequence, json) = row?;
+            let json = json.ok_or(ProtocolError::Oversized)?;
             Ok(StoredOutputEvent {
                 sequence,
                 event: OutputEvent::decode_json(&json)?,

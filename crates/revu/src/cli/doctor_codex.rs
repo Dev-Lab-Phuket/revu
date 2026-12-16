@@ -6,6 +6,7 @@ use super::{Outcome, doctor::Configured, flag, value};
 use clap::ArgMatches;
 
 use revu_core::config::Config;
+use revu_engine::runner::codex_credentials::CodexCredentialStore;
 use revu_engine::{
     runner::{
         codex_adapter::{Request, user_text},
@@ -30,6 +31,43 @@ const NATIVE_DETAIL: &str = "native Codex OAuth and transport available; instruc
 const MODEL_REFUSED: &str = "Subscription probe requires --deep, explicit --endpoint and REVU_LIVE_OPENAI_CODEX=1 outside CI; not dispatched";
 const DEEP_REFUSED: &str = "Subscription probe not dispatched: requires non-CI owner-local context, REVU_LIVE_OPENAI_CODEX=1 and explicit --endpoint selection";
 
+pub(super) fn auth_checks(home: Option<&Path>, repository: Option<&Path>) -> Outcome {
+    let now_ms = unix_ms();
+    let local = home.ok_or(CredentialError::Storage).and_then(|home| {
+        let roots = repository
+            .map(Path::to_owned)
+            .into_iter()
+            .collect::<Vec<_>>();
+        CodexCredentialStore::new(
+            &home.join(DEFAULT_AUTH_FILE),
+            home,
+            &roots,
+            CodexExecutionContext::OwnerLocal,
+        )
+        .and_then(|store| status(&store))
+    });
+    render([
+        local.map_or_else(
+            |_| {
+                check(
+                    "auth:openai-codex",
+                    "warn",
+                    CredentialError::Storage.to_string(),
+                )
+            },
+            |s| check("auth:openai-codex", state(s, now_ms), s.text(now_ms)),
+        ),
+        check(NATIVE_CHECK, "pass", NATIVE_DETAIL),
+        check(
+            "subscription-access",
+            "warn",
+            format!(
+                "unofficial subscription access; may change or stop working; {ROTATION_WARNING}"
+            ),
+        ),
+    ])
+}
+
 pub(super) fn run(args: &ArgMatches, loaded: &Configured) -> Outcome {
     let endpoints = args
         .get_many::<String>("endpoint")
@@ -45,11 +83,11 @@ pub(super) fn run(args: &ArgMatches, loaded: &Configured) -> Outcome {
         model: value(args, "model_probe"),
     };
     let Ok(home) = loaded.codex_home() else {
-        return render([check(
-            "auth:openai-codex",
-            "warn",
-            CredentialError::Storage.to_string(),
-        )]);
+        let trusted = TrustedRoutes::from_config(&loaded.config);
+        return render(selection.refusal(&trusted).into_iter().chain(
+            (selection.deep && selection.owner_opt_in && !selection.ci && !selection.endpoints.is_empty())
+                .then(|| check("codex-deep", "fail", "Subscription probe not dispatched: owner-local credential storage unavailable")),
+        ));
     };
     let config = &loaded.config;
     let repository = loaded
@@ -68,9 +106,8 @@ pub(super) fn run(args: &ArgMatches, loaded: &Configured) -> Outcome {
     };
     runtime.block_on(async {
         let cancel = CancellationToken::new();
-        let home_auth_file = home.join(DEFAULT_AUTH_FILE);
         let host = CodexHost::new(config, home, repository, CodexExecutionContext::OwnerLocal);
-        let mut checks = offline(config, &host, &home_auth_file, unix_ms(), &cancel).await;
+        let mut checks = offline(config, &host, unix_ms(), &cancel).await;
         let trusted = TrustedRoutes::from_config(config);
         if let Some(refusal) = selection.refusal(&trusted) {
             checks.push(refusal);
@@ -149,33 +186,10 @@ fn state(status: CodexStatus, now_ms: i64) -> &'static str {
 async fn offline(
     config: &Config,
     host: &CodexHost,
-    home_auth_file: &Path,
     now_ms: i64,
     cancel: &CancellationToken,
 ) -> Vec<Check> {
-    let local = host
-        .store(&json!({"auth_file": home_auth_file}))
-        .and_then(|store| status(&store));
-    let mut checks = vec![
-        local.map_or_else(
-            |_| {
-                check(
-                    "auth:openai-codex",
-                    "warn",
-                    CredentialError::Storage.to_string(),
-                )
-            },
-            |s| check("auth:openai-codex", state(s, now_ms), s.text(now_ms)),
-        ),
-        check(NATIVE_CHECK, "pass", NATIVE_DETAIL),
-        check(
-            "subscription-access",
-            "warn",
-            format!(
-                "unofficial subscription access; may change or stop working; {ROTATION_WARNING}"
-            ),
-        ),
-    ];
+    let mut checks = Vec::new();
     for (name, endpoint) in config["engine"]["direct"]["endpoints"]
         .as_object()
         .into_iter()
@@ -342,5 +356,33 @@ fn probe_error(error: RunError) -> &'static str {
         },
         RunError::SubscriptionAdmission(_) => "subscription unavailable",
         _ => "configuration/auth unavailable",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn admin_state_codex_probe_requires_all_owner_guards_before_dispatch() {
+        let config = revu_core::config::parse_config("", None, Path::new("/")).unwrap();
+        let trusted = TrustedRoutes::from_config(&config);
+        let endpoints = ["owner".to_owned()];
+        for (deep, opt_in, ci, selected, allowed) in [
+            (true, true, false, true, true),
+            (false, true, false, true, false),
+            (true, false, false, true, false),
+            (true, true, true, true, false),
+            (true, true, false, false, false),
+        ] {
+            let selection = ProbeSelection {
+                deep,
+                owner_opt_in: opt_in,
+                ci,
+                endpoints: if selected { &endpoints } else { &[] },
+                model: None,
+            };
+            assert_eq!(selection.refusal(&trusted).is_none(), allowed);
+        }
     }
 }

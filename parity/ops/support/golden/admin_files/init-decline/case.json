@@ -1,0 +1,4 @@
+{
+  "args": ["init", "--repo"],
+  "normalize": ["sandbox"]
+}

@@ -13,8 +13,12 @@ use tempfile::TempDir;
 pub fn assert_reaped(file: &Path) {
     let pid = fs::read_to_string(file)
         .unwrap_or_else(|error| panic!("missing child PID fixture {}: {error}", file.display()));
+    assert_pid_reaped(pid.trim().parse().expect("invalid child PID fixture"));
+}
+
+pub fn assert_pid_reaped(pid: u32) {
     let output = Command::new("/bin/kill")
-        .args(["-0", pid.trim()])
+        .args(["-0", &pid.to_string()])
         .output()
         .unwrap();
     assert!(!output.status.success(), "child {pid} still exists");

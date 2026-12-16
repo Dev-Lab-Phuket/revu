@@ -82,6 +82,10 @@ impl Process {
         })
     }
 
+    pub(super) fn id(&self) -> u32 {
+        self.child.id()
+    }
+
     fn tick(&self, cancel: Cancel<'_>) -> io::Result<Duration> {
         check(cancel)?;
         let wait = self.deadline.saturating_duration_since(Instant::now());
@@ -165,7 +169,19 @@ pub(super) fn capture_streams(
     cancel: Cancel<'_>,
     stderr: bool,
 ) -> io::Result<(ExitStatus, Vec<u8>, usize, bool)> {
+    capture_streams_observing_spawn(command, timeout, max, cancel, stderr, |_| {})
+}
+
+pub(super) fn capture_streams_observing_spawn(
+    command: &mut Command,
+    timeout: Duration,
+    max: usize,
+    cancel: Cancel<'_>,
+    stderr: bool,
+    spawned: impl FnOnce(u32),
+) -> io::Result<(ExitStatus, Vec<u8>, usize, bool)> {
     let mut child = Process::spawn(command, timeout, false, stderr, cancel)?;
+    spawned(child.id());
     let mut out = Vec::new();
     let mut err = 0usize;
     let mut open = 1 + u8::from(stderr);
