@@ -1,0 +1,38 @@
+[models]
+correctness = "fixture-model"
+correctness_tests = "fixture-model"
+guidelines = "fixture-model"
+security = "fixture-model"
+maintainability = "fixture-model"
+verifier = "fixture-model"
+classifier = "fixture-model"
+gate = "fixture-model"
+
+[context]
+provider = "git"
+qmd = false
+
+[memory]
+provider = "file"
+
+[hindsight]
+enabled = false
+
+[documentation]
+enabled = false
+
+[checks]
+secrets = false
+config_syntax = false
+osv_packages = []
+
+[engine]
+task_timeout_ms = 10000
+
+[engine.direct.endpoints.fixture]
+transport = "openai-compatible"
+base_url = "@ENDPOINT@"
+request_timeout_ms = 5000
+
+[engine.direct.models]
+fixture-model = "fixture"

@@ -1,0 +1,1 @@
+{"choices":[{"message":{"content":"<!-- lenses -->\ncontracts: checked, none\nlifecycle: checked, none\nerror flow: checked, none\nplaceholders/drift: checked, none\npersistence: checked, none\nconcurrency/ordering: checked, none\ninputs and boundaries: checked, none\n<!-- /lenses -->\n[]"},"finish_reason":"stop"}],"usage":{"prompt_tokens":1,"completion_tokens":1}}

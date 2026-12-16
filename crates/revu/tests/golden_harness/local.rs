@@ -1,0 +1,504 @@
+//! Local parity fixtures use the production binary and a per-case loopback fake.
+
+use anyhow::{Context, Result, ensure};
+use regex::Regex;
+use revu_core::test_support::{ChildLimits, TestContext};
+use serde::Deserialize;
+use std::{
+    collections::BTreeMap,
+    ffi::OsStr,
+    fs,
+    io::{BufReader, Read, Write},
+    net::{Ipv4Addr, TcpListener, TcpStream},
+    path::Path,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+        mpsc,
+    },
+    thread,
+    time::Duration,
+};
+
+const RESPONSE: &str = include_str!("../../../../parity/local/shared/model-response.json");
+pub(super) const CONFIG: &str = include_str!("../../../../parity/local/shared/base.toml");
+pub(super) const SETUP: &str = include_str!("../../../../parity/local/shared/fixture.sh");
+
+#[derive(Deserialize)]
+struct Case {
+    name: String,
+    args: Vec<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Expected {
+    stdout: String,
+    stderr: String,
+    status: i32,
+    reports: BTreeMap<String, String>,
+}
+
+pub fn run(name: &str) -> Result<()> {
+    let cases: Vec<Case> =
+        serde_json::from_str(include_str!("../../../../parity/local/shared/cases.json"))?;
+    let matches: Vec<_> = cases.iter().filter(|case| case.name == name).collect();
+    ensure!(
+        matches.len() == 1,
+        "expected exactly one definition for local case {name}"
+    );
+    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/golden/local_review")
+        .join(format!("{name}.json"));
+    let expected: Expected = serde_json::from_slice(
+        &fs::read(&path).with_context(|| format!("missing golden artifact {}", path.display()))?,
+    )?;
+    let context = TestContext::new()?;
+    let setup = context
+        .spawn_in(
+            "/bin/sh",
+            &[OsStr::new("-c"), OsStr::new(SETUP)],
+            ChildLimits::default(),
+            &context.repo,
+        )?
+        .output()?;
+    ensure!(
+        setup.status.success(),
+        "fixture setup: {}",
+        String::from_utf8_lossy(&setup.stderr)
+    );
+    let fake = Fake::start()?;
+    let config = context.root().join("fixture.toml");
+    fs::write(
+        &config,
+        CONFIG.replace("@ENDPOINT@", &format!("http://127.0.0.1:{}/v1", fake.port)),
+    )?;
+    let args = &matches[0].args;
+    let mut command = vec![
+        OsStr::new("-c"),
+        OsStr::new(r#"export XDG_CACHE_HOME="$HOME" LC_ALL=C TZ=UTC; exec "$@""#),
+        OsStr::new("local-golden"),
+        OsStr::new(env!("CARGO_BIN_EXE_revu")),
+        OsStr::new("--config"),
+        config.as_os_str(),
+    ];
+    command.extend(args.iter().map(OsStr::new));
+    let mut child = context.spawn_in(
+        "/bin/sh",
+        &command,
+        ChildLimits {
+            timeout: Duration::from_secs(30),
+            ..ChildLimits::default()
+        },
+        &context.repo,
+    )?;
+    let child_root = child.root().to_owned();
+    let actual = child.wait_output()?;
+    let calls = fake.finish()?;
+    let normalize = |text: &str| normalize(text, &context.repo, &[&child_root, context.root()]);
+    let stdout = normalize(std::str::from_utf8(&actual.stdout)?);
+    let stderr = normalize(std::str::from_utf8(&actual.stderr)?);
+    super::compare_status(expected.status, actual.status.code())
+        .with_context(|| format!("{name}: {stderr}"))?;
+    ensure!(calls > 0, "{name} never used its fake model endpoint");
+    super::compare("stdout", expected.stdout.as_bytes(), stdout.as_bytes())
+        .with_context(|| format!("{name} stdout:\n{stdout}"))?;
+    super::compare("stderr", expected.stderr.as_bytes(), stderr.as_bytes())
+        .with_context(|| format!("{name} stderr:\n{stderr}"))?;
+    let reports = super::optional_files(&context.repo.join(".revu/reports"))?;
+    let mut normalized = BTreeMap::new();
+    for (path, bytes) in reports {
+        let key = normalize(path.to_str().context("non-UTF-8 report path")?);
+        ensure!(
+            normalized
+                .insert(
+                    key.into(),
+                    normalize(std::str::from_utf8(&bytes)?).into_bytes()
+                )
+                .is_none(),
+            "report normalization collision"
+        );
+    }
+    let expected_reports = expected
+        .reports
+        .into_iter()
+        .map(|(name, data)| (name.into(), data.into_bytes()))
+        .collect();
+    super::compare_files(&expected_reports, &normalized)
+}
+
+pub fn run_state_cache() -> Result<()> {
+    use serde_json::{Value, json};
+
+    let context = TestContext::new()?;
+    ensure!(
+        context
+            .spawn_in(
+                "/bin/sh",
+                &[OsStr::new("-c"), OsStr::new(SETUP)],
+                ChildLimits::default(),
+                &context.repo
+            )?
+            .output()?
+            .status
+            .success()
+    );
+    let fake = Fake::start()?;
+    let config = context.root().join("fixture.toml");
+    fs::write(
+        &config,
+        CONFIG.replace("@ENDPOINT@", &format!("http://127.0.0.1:{}/v1", fake.port)),
+    )?;
+    let mut samples = Vec::new();
+    for extra in [None, None, Some("--fresh"), Some("--no-cache")] {
+        let command = [
+            OsStr::new("-c"),
+            OsStr::new(
+                r#"export REVU_STATE_PATH="$1" XDG_CACHE_HOME="$HOME" LC_ALL=C TZ=UTC; shift; exec "$@""#,
+            ),
+            OsStr::new("local-state-cache-golden"),
+            context.state.as_os_str(),
+            OsStr::new(env!("CARGO_BIN_EXE_revu")),
+            OsStr::new("--config"),
+            config.as_os_str(),
+        ];
+        let command: Vec<_> = command
+            .into_iter()
+            .chain(
+                ["branch", "main", "--profile", "quick", "--quiet", "--json"]
+                    .into_iter()
+                    .chain(extra)
+                    .map(OsStr::new),
+            )
+            .collect();
+        let before = fake.calls.load(Ordering::Relaxed);
+        let output = context
+            .spawn_in("/bin/sh", &command, ChildLimits::default(), &context.repo)?
+            .output()?;
+        let stderr = String::from_utf8(output.stderr)?;
+        ensure!(output.status.success(), "{stderr}");
+        let value: Value = serde_json::from_slice(&output.stdout)?;
+        let stats = &value["stats"];
+        samples.push(json!({ "status": output.status.code(), "stderr": stderr,
+            "calls": fake.calls.load(Ordering::Relaxed) - before,
+            "chunks_reused": stats["chunks_reused"], "tasks_reused": stats["tasks_reused"],
+            "tasks_total": stats["tasks_total"], "cache": stats["cache"] }));
+    }
+    fake.finish()?;
+    let expected: Value =
+        serde_json::from_str(include_str!("../golden/local_state_cache/state_cache.json"))?;
+    assert_eq!(json!(samples), expected);
+    Ok(())
+}
+
+#[cfg(unix)]
+pub fn assert_cancellation(args: &[&str], persistent: bool) -> Result<()> {
+    let context = TestContext::new()?;
+    ensure!(
+        context
+            .spawn_in(
+                "/bin/sh",
+                &[OsStr::new("-c"), OsStr::new(SETUP)],
+                ChildLimits::default(),
+                &context.repo
+            )?
+            .output()?
+            .status
+            .success()
+    );
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
+    listener.set_nonblocking(true)?;
+    let config = context.root().join("fixture.toml");
+    fs::write(
+        &config,
+        CONFIG.replace(
+            "@ENDPOINT@",
+            &format!("http://{}/v1", listener.local_addr()?),
+        ),
+    )?;
+    let command = [OsStr::new("--config"), config.as_os_str()]
+        .into_iter()
+        .chain(
+            args.iter()
+                .copied()
+                .chain(["--profile", "quick", "--output-format", "stream-json"])
+                .map(OsStr::new),
+        )
+        .collect::<Vec<_>>();
+    let mut child = context.spawn_in(
+        env!("CARGO_BIN_EXE_revu"),
+        &command,
+        ChildLimits {
+            timeout: Duration::from_secs(20),
+            ..ChildLimits::default()
+        },
+        &context.repo,
+    )?;
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    let mut model = loop {
+        ensure!(
+            std::time::Instant::now() < deadline,
+            "review did not dispatch before deadline"
+        );
+        match listener.accept() {
+            Ok((socket, _)) => break socket,
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                thread::sleep(Duration::from_millis(5))
+            }
+            Err(error) => return Err(error.into()),
+        }
+    };
+    model.set_nonblocking(false)?;
+    model.set_read_timeout(Some(Duration::from_secs(3)))?;
+    let mut prefix = [0; 5];
+    model.read_exact(&mut prefix)?;
+    assert_eq!(&prefix, b"POST ");
+    let pid = child.id().to_string();
+    let signal = context
+        .spawn(
+            "/bin/kill",
+            &[OsStr::new("-TERM"), OsStr::new(&pid)],
+            ChildLimits::default(),
+        )?
+        .output()?;
+    ensure!(signal.status.success(), "failed to signal owned test child");
+    // Leave the reply pending until the command exits: the token, not EOF, must stop the review.
+    let result = child.wait_output()?;
+    assert_eq!(
+        result.status.code(),
+        Some(130),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let events = std::str::from_utf8(&result.stdout)?
+        .lines()
+        .map(serde_json::from_str::<serde_json::Value>)
+        .collect::<Result<Vec<_>, _>>()?;
+    assert_eq!(events.first().unwrap()["type"], "run.started");
+    let terminal = events.last().unwrap();
+    assert_eq!(terminal["type"], "run.failed");
+    assert_eq!(terminal["status"], "aborted");
+    assert_eq!(
+        events
+            .iter()
+            .filter(|event| matches!(event["type"].as_str(), Some("run.completed" | "run.failed")))
+            .count(),
+        1
+    );
+    let path = child.root().join("state.db");
+    if persistent {
+        let state = revu_engine::state::StateDb::open(path)?;
+        let id = terminal["run_id"].as_str().unwrap();
+        assert_eq!(state.get_run(id)?.unwrap().status, "aborted");
+        for table in ["chunk_results", "scan_leases", "scan_findings"] {
+            let count: i64 = state.connection().query_row(
+                &format!("SELECT count(*) FROM {table}"),
+                [],
+                |row| row.get(0),
+            )?;
+            assert_eq!(count, 0, "{table}");
+        }
+    } else {
+        assert!(!path.exists());
+    }
+    assert!(!context.repo.join(".revu/reports").exists());
+    assert_eq!(
+        std::str::from_utf8(&context.git(&["worktree", "list", "--porcelain"])?.stdout)?
+            .matches("worktree ")
+            .count(),
+        1
+    );
+    Ok(())
+}
+
+fn normalize(text: &str, repo: &Path, roots: &[&Path]) -> String {
+    use std::sync::LazyLock;
+    static STAMP: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"\b[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}-[0-9]{2}-[0-9]{2}-[0-9]{3}Z(\.md\b)")
+            .unwrap()
+    });
+    static UUID: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(
+            r#"("(?:id|run_id|session_id)"\s*:\s*")[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}(")"#,
+        )
+        .unwrap()
+    });
+    static RUN_PREFIX: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"(Reviewed by [^\n]+ · run )[0-9a-f]{8}\b").unwrap());
+    static TIME: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(
+            r#"("ts"\s*:\s*")[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}\.[0-9]{3}Z(")"#,
+        )
+        .unwrap()
+    });
+    static DURATION: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r#"("(?:duration_ms|elapsed_ms)"\s*:\s*)[0-9]+"#).unwrap());
+    let mut text = text.replace(repo.to_str().unwrap(), "<repo>");
+    for root in roots {
+        text = text.replace(root.to_str().unwrap(), "<sandbox>");
+    }
+    let text = STAMP.replace_all(&text, "<timestamp>${1}");
+    let text = UUID.replace_all(&text, "${1}<uuid>${2}");
+    let text = RUN_PREFIX.replace_all(&text, "${1}<run-prefix>");
+    let text = TIME.replace_all(&text, "${1}<timestamp>${2}");
+    DURATION.replace_all(&text, "${1}<duration>").into_owned()
+}
+
+struct Fake {
+    port: u16,
+    stop: mpsc::Sender<()>,
+    calls: Arc<AtomicUsize>,
+    thread: Option<thread::JoinHandle<Result<usize>>>,
+}
+
+impl Fake {
+    fn start() -> Result<Self> {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
+        let port = listener.local_addr()?.port();
+        listener.set_nonblocking(true)?;
+        let (stop, stopped) = mpsc::channel();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let count = calls.clone();
+        let thread = thread::spawn(move || {
+            loop {
+                match listener.accept() {
+                    Ok((stream, _)) => {
+                        if respond(stream)? {
+                            count.fetch_add(1, Ordering::Relaxed);
+                        }
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {}
+                    Err(err) => return Err(err.into()),
+                }
+                match stopped.recv_timeout(Duration::from_millis(5)) {
+                    Ok(()) | Err(mpsc::RecvTimeoutError::Disconnected) => {
+                        return Ok(count.load(Ordering::Relaxed));
+                    }
+                    Err(mpsc::RecvTimeoutError::Timeout) => {}
+                }
+            }
+        });
+        Ok(Self {
+            port,
+            stop,
+            calls,
+            thread: Some(thread),
+        })
+    }
+
+    fn finish(mut self) -> Result<usize> {
+        self.shutdown()
+    }
+
+    fn shutdown(&mut self) -> Result<usize> {
+        let Some(thread) = self.thread.take() else {
+            return Ok(0);
+        };
+        let _ = self.stop.send(());
+        thread
+            .join()
+            .map_err(|_| anyhow::anyhow!("fake endpoint worker panicked"))?
+    }
+}
+
+impl Drop for Fake {
+    fn drop(&mut self) {
+        let _ = self.shutdown();
+    }
+}
+
+fn respond(stream: TcpStream) -> Result<bool> {
+    stream.set_nonblocking(false)?;
+    stream.set_read_timeout(Some(Duration::from_secs(3)))?;
+    stream.set_write_timeout(Some(Duration::from_secs(3)))?;
+    let mut reader = BufReader::new(stream);
+    let mut headers = Vec::new();
+    while !headers.ends_with(b"\r\n\r\n") {
+        ensure!(headers.len() < 16 * 1024, "fake request headers too large");
+        let mut byte = [0];
+        match reader.read(&mut byte) {
+            Ok(0) if headers.is_empty() => return Ok(false),
+            Err(error)
+                if headers.is_empty()
+                    && matches!(
+                        error.kind(),
+                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                    ) =>
+            {
+                return Ok(false);
+            }
+            Ok(0) => anyhow::bail!("truncated fake request headers"),
+            result => {
+                result?;
+            }
+        }
+        headers.push(byte[0]);
+    }
+    let headers = std::str::from_utf8(&headers)?;
+    ensure!(
+        headers.starts_with("POST /v1/chat/completions HTTP/1."),
+        "unexpected fake endpoint method/path"
+    );
+    let length: usize = headers
+        .lines()
+        .skip(1)
+        .find_map(|line| {
+            let (key, value) = line.split_once(':')?;
+            key.eq_ignore_ascii_case("content-length")
+                .then_some(value.trim())
+        })
+        .context("fake endpoint request has no content length")?
+        .parse()?;
+    ensure!(length <= 8 * 1024 * 1024, "fake request too large");
+    let received = std::io::copy(
+        &mut reader.by_ref().take(length as u64),
+        &mut std::io::sink(),
+    )?;
+    ensure!(received == length as u64, "truncated fake request");
+    write!(
+        reader.get_mut(),
+        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        RESPONSE.len(),
+        RESPONSE
+    )?;
+    Ok(true)
+}
+
+#[test]
+fn harness_local_fake_responds_on_separate_loopback_ports() {
+    let first = Fake::start().unwrap();
+    let second = Fake::start().unwrap();
+    assert_ne!(first.port, second.port);
+    for fake in [first, second] {
+        let mut socket = TcpStream::connect((Ipv4Addr::LOCALHOST, fake.port)).unwrap();
+        socket
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+        socket
+            .write_all(b"POST /v1/chat/completions HTTP/1.1\r\nContent-Length: 2\r\n\r\n{}")
+            .unwrap();
+        let mut response = String::new();
+        socket.read_to_string(&mut response).unwrap();
+        assert_eq!(response.split_once("\r\n\r\n").unwrap().1, RESPONSE);
+        assert_eq!(fake.finish().unwrap(), 1);
+    }
+}
+
+#[test]
+fn harness_local_normalizes_only_declared_fields_without_reordering_events() {
+    let repo = Path::new("/sandbox/repo");
+    let root = Path::new("/sandbox");
+    let input = concat!(
+        "{\"type\":\"run.started\",\"ts\":\"2025-01-02T03:04:05.123Z\",\"run_id\":\"12345678-1234-1234-1234-123456789abc\"}\n",
+        "{\"type\":\"run.completed\",\"duration_ms\":123,\"chunks\":4}\n",
+        "Report: /sandbox/repo/.revu/reports/2025-01-02T03-04-05-123Z.md (cwd=/sandbox)\n",
+    );
+    assert_eq!(
+        normalize(input, repo, &[root]),
+        concat!(
+            "{\"type\":\"run.started\",\"ts\":\"<timestamp>\",\"run_id\":\"<uuid>\"}\n",
+            "{\"type\":\"run.completed\",\"duration_ms\":<duration>,\"chunks\":4}\n",
+            "Report: <repo>/.revu/reports/<timestamp>.md (cwd=<sandbox>)\n",
+        )
+    );
+}

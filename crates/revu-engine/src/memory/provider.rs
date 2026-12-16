@@ -61,6 +61,26 @@ impl HindsightMemory {
     }
 }
 
+pub(crate) async fn recall_hindsight(
+    client: &HindsightClient,
+    state: Option<&StateDb>,
+    repo: &str,
+    queries: &[String],
+    limit: usize,
+) -> RecallResult {
+    if queries.is_empty() {
+        return unavailable_recall();
+    }
+    let mut result = client.recall(queries, limit).await;
+    if result.status != HindsightStatus::Unavailable {
+        result.hits = build_tui_hit_filter(state)(repo, result.hits);
+        if result.status == HindsightStatus::Partial && result.hits.is_empty() {
+            result.status = HindsightStatus::Unavailable;
+        }
+    }
+    result
+}
+
 impl MemoryProvider for HindsightMemory {
     fn name(&self) -> &'static str {
         "hindsight"
@@ -85,17 +105,7 @@ impl MemoryProvider for HindsightMemory {
             if !self.enabled {
                 return None;
             }
-            if queries.is_empty() {
-                return Some(unavailable_recall());
-            }
-            let mut result = self.client.recall(queries, limit).await;
-            if result.status != HindsightStatus::Unavailable {
-                result.hits = build_tui_hit_filter(state)(repo, result.hits);
-                if result.status == HindsightStatus::Partial && result.hits.is_empty() {
-                    result.status = HindsightStatus::Unavailable;
-                }
-            }
-            Some(result)
+            Some(recall_hindsight(&self.client, state, repo, queries, limit).await)
         })
     }
 

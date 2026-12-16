@@ -1,0 +1,17 @@
+{
+  "lease_contention": {
+    "status": 2,
+    "stdout": "",
+    "stderr": "scan already in progress\n"
+  },
+  "required_state": {
+    "status": 1,
+    "stdout": "",
+    "stderr": "REVU_STATE_PATH must be an absolute file path\n"
+  },
+  "issue_create_failure": {
+    "status": "ok",
+    "failed": 1,
+    "diagnostic": "create: permission denied"
+  }
+}

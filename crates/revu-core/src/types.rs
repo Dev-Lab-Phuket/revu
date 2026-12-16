@@ -596,9 +596,9 @@ pub struct StaticResult {
 pub struct StaticCheckStat {
     pub tool: String,
     pub status: StaticStatus,
+    pub findings_n: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub detail: Option<String>,
-    pub findings_n: u64,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -621,11 +621,11 @@ pub struct Finding {
     pub suggestion_base: Option<String>,
     #[serde(serialize_with = "wire_number")]
     pub confidence: f64,
+    pub verdict: Verdict,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fingerprint: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub custom_agent_name: Option<String>,
-    pub verdict: Verdict,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub seen_in: Option<SeenIn>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -776,11 +776,11 @@ pub struct CacheSummary {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub miss_components: Option<BTreeMap<String, u64>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub rejections: Option<BTreeMap<String, u64>>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub written: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rejected: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rejections: Option<BTreeMap<String, u64>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub failure: Option<CacheFailure>,
 }

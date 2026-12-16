@@ -1,0 +1,54 @@
+# Local reviews and persistent scans
+
+TypeScript oracle: `9edfdfb`. Rust integration base: `4f42419`. The protected TypeScript sources and tooling are unchanged. SQLite stays at schema v32.
+
+## Integration
+
+- `branch`, `staged`, `commit`, and `changes` use the renderer-free `cli::local_review`/`cli::local_runtime` path. `staged --all` routes to `changes`; `changes` retains the stored `branch` mode. The callback uses the supplied run ID, cancellation token and optional state. Prepared checkouts, input recording, cache planning/writeback, event replay and completion use the existing production contracts. The standalone TUI was not changed.
+- `scan` reviews committed `HEAD`. Plain scan opens no state and touches no review cache. Persisted scan passes the pinned review's selected files, exclusions and resolved settings to the scan callback; it does not reselect from the live checkout. A repository/head/owner-bound lease gates the atomic SQLite write plan. Prior findings are resolved only with bounded evidence; incomplete scans do not mark findings fixed or reconcile issues. Ownership uses committed CODEOWNERS, pinned blame and the configured fallback.
+- Managed issue writes require host opt-in. A repository override may disable issue writes or closing, not grant them. Edits require a recorded issue number and an exact finding marker. The adapter checks lease ownership before dispatch and fences issue-link writes; the local report is retained on handled persistence failure.
+- Review and scan use the same CLI driver for flushed NDJSON and signal handling. Tests cover threshold exit 1, partial and refusal exit 2, cancellation exit 130, one terminal event after a started run, no cache writes after observed cancellation, worktree cleanup, and persisted scan lease release. The wire validator and schema accept scan mode.
+- Direct attempts now carry measured prompt provenance, session ID, and whether a requested effort was ignored. Request dispatch and telemetry use the same effort decision. Local recall follows the independent Hindsight enable flag and reuses shared filtering of authoritative prior outcomes. The milestone adds the existing workspace `regex` dependency to binary dev-dependencies for golden normalization; it adds no runtime dependencies.
+- Removed the two unused `cli/local_runtime/` bootstrap files, the redundant success-only scan wrapper, and the duplicate binary runtime/signal/output dispatch. The previous provider stub fixture still tests deferred dispatch, now using `pr` instead of the implemented `branch`.
+- GitNexus did not resolve the Rust worktree symbols (impact unknown, not low). Direct worktree checks traced the binary adapters to `run_local`/`run_scan_input`, the shared completion/event code, and the scan persistence callback to the schema-v32 state methods. Those paths are exercised by the executable and engine integration tests.
+
+## Oracle and tests
+
+With dependencies installed (`bun install --frozen-lockfile` if absent), generate expectations from the untouched TypeScript CLI:
+
+```sh
+bun parity/local/capture.ts <new-output-directory>
+bun parity/local/local_review/preflight.ts <new-preflight-json>
+bun parity/local/local_scan/capture.ts <new-scan-diagnostics-json>
+```
+
+The capture scripts isolate subprocess HOME, XDG paths and SQLite state. Model-backed cases use ephemeral loopback endpoints; preflight and scan diagnostic cases assert no model dispatch. Normalization only covers owned temporary paths, timestamps/durations and generated IDs. Two independent review/cache captures matched byte-for-byte. `crates/revu/tests/golden.rs` registers local review, cache lifecycle, and scan diagnostics; the acceptance script verifies named cases from the inventories instead of accepting an empty filter. Engine and executable tests cover pinned source, cache invalidation/reuse, legacy learning identities, report/event replay, rollback, lease isolation, conservative rename, incomplete scans, and marked issue reconciliation. The earlier implementation run reported one TypeScript test failure and one unhandled error under load; this check is baseline load sensitivity, not a change to the reference.
+
+App/test line budget: 6,400/5,500 combined. Added lines (including edited lines and golden fixtures, excluding manifests and documentation): `revu-core` 4/0; `revu-engine` 5,305/2,848; `revu` 654/1,645; `revu-tui` 0/0. Parity scripts and fixture source are separate from those totals.
+
+## Scope of verification
+
+The passing gates cover the local milestone's named review, cache, and scan paths. They do not establish end-to-end parity for optional local gate/classifier decisions, model-backed documentation or walkthroughs, or duplicate-equivalence review. The integrated runtime does not yet invoke those optional stages; this is a Rust coverage gap, not a shared TypeScript limit.
+
+## Known limits (shared with TypeScript)
+
+- Cleanup covers handled failures and aborts. An uncatchable kill may leave checkout or lease residue; there is no startup sweeper.
+- A human can edit an issue after listing; a lease can be lost during a remote mutation already in flight. No remote compare-and-swap or rollback is added.
+- TypeScript parity is the only performance bar. No extra accessibility, localization, regulatory, or production-measurement work is in scope. Offline captures do not establish live inference, GitHub acceptance, or production performance.
+
+## Verification
+
+Final checks in the real `rust-local` worktree:
+
+| Command | Exit | Result |
+| --- | ---: | --- |
+| `cargo check --workspace --all-targets --locked` | 0 | All workspace targets type-checked. |
+| `cargo fmt --all -- --check` | 0 | No formatting differences. |
+| `cargo clippy --workspace --all-targets --locked -- -D warnings` | 0 | No Clippy errors; existing unused-manifest-dependency warnings remain. |
+| `cargo test --workspace --locked` | 0 | 534 passed, 12 existing ignored, 0 failed. |
+| `git diff --quiet 9edfdfb HEAD -- src test package.json bun.lock bunfig.toml tsconfig.json biome.json .github/workflows/lint.yml scripts agents prompts themes skills` | 0 | Protected HEAD paths unchanged; the same worktree comparison also passed, with no untracked protected files. |
+| `ci/accept.sh local_review -p revu --test golden` | 0 | 7 passed; all 7 inventoried cases confirmed. |
+| `ci/accept.sh local_state_cache` | 0 | 16 passed; all 6 inventoried cases confirmed. |
+| `ci/accept.sh local_scan` | 0 | 25 passed; all 10 inventoried cases confirmed. |
+
+`git diff --check` and `bash -n ci/accept.sh` passed. Reverse compatibility: `bun parity/local/local_scan/read-state.ts` opened a disposable Rust-written database and returned the same persisted finding fingerprint, path and open status. The database contained no lease or chunk-cache rows after the scan. No commit or remote write was made.

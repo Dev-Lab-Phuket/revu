@@ -867,7 +867,7 @@
           "required": ["id", "mode", "repo"],
           "properties": {
             "id": { "type": "string" },
-            "mode": { "enum": ["pr", "branch", "staged", "commit", "changes"] },
+            "mode": { "enum": ["pr", "branch", "staged", "commit", "changes", "scan"] },
             "repo": { "type": "string" },
             "pr": { "type": "integer" },
             "base_sha": { "type": "string" },
@@ -919,7 +919,7 @@
         },
         "ts": { "type": "string" },
         "run_id": { "type": "string" },
-        "mode": { "enum": ["pr", "branch", "staged", "commit", "changes"] },
+        "mode": { "enum": ["pr", "branch", "staged", "commit", "changes", "scan"] },
         "repo": { "type": "string" },
         "pr": { "type": "integer", "minimum": 1 },
         "profile": { "type": "string" },

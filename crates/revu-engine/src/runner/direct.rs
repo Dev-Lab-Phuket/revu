@@ -25,10 +25,10 @@ use super::{
 };
 use crate::tools::{
     dispatch::{DispatchBudget, SandboxTools, serialize_tool_output},
-    evidence::{EvidenceDetail, digest_input},
+    evidence::EvidenceDetail,
     policy::{TOOL_LAYER_VERSION, ToolContext, ToolHandler, ToolPolicy, Worktree},
 };
-use revu_core::runner::ToolStatus;
+use revu_core::runner::{RunInputDigest, ToolStatus};
 
 pub struct DirectRunner {
     trusted: Arc<TrustedRoutes>,
@@ -188,7 +188,13 @@ impl DirectRunner {
         if (agent.definition.writes || options.write_scope.is_some()) && !write_allowed {
             return Err(RunError::Authority);
         }
-        meta.application_prompt = Some(digest_input(options.prompt));
+        meta.application_prompt = Some(RunInputDigest {
+            bytes: options.prompt.len() as u64,
+            sha256: crate::input::pack::prompt_digest([options.prompt]),
+        });
+        meta.session_id = Some(uuid::Uuid::new_v4().to_string());
+        let (effort, ignored) = dispatch_effort(route, options.variant);
+        meta.variant_ignored = ignored.then_some(true);
         meta.endpoint = Some(route.alias().to_owned());
         meta.fallback_from = route.fallback_from().map(str::to_owned);
         meta.billing = Some(route.billing());
@@ -251,12 +257,6 @@ impl DirectRunner {
             }
             let attempt = meta.steps + 1;
             let result = if let (Some(task), Some(model)) = (&mut codex, route.codex()) {
-                let effort = model
-                    .effort(
-                        route.endpoint()["reasoning_effort"] == true,
-                        options.variant,
-                    )
-                    .0;
                 let tools = tool_definitions(agent, &offered, false)
                     .into_iter()
                     .map(|tool| {
@@ -315,7 +315,7 @@ impl DirectRunner {
                         )
                     })
             } else {
-                let mut body = request_body(route, agent, &offered, &messages, options);
+                let mut body = request_body(route, agent, &offered, &messages, options, effort);
                 finalization.apply(transport.expect("API route"), &mut body);
                 turns
                     .complete(&*self.transport, route, &body, deadline, attempt)
@@ -739,12 +739,28 @@ fn anthropic_input(prompt: &str) -> Vec<Value> {
     vec![json!({"type":"text","text":prompt})]
 }
 
+fn dispatch_effort<'a>(route: &Route, variant: Option<&'a str>) -> (Option<&'a str>, bool) {
+    let endpoint = route.endpoint();
+    if let Some(model) = route.codex() {
+        return model.effort(endpoint["reasoning_effort"] == true, variant);
+    }
+    let flag = if route.transport() == Some(ApiTransport::Anthropic) {
+        "thinking"
+    } else {
+        "reasoning_effort"
+    };
+    let effort = variant
+        .filter(|value| endpoint[flag] == true && matches!(*value, "low" | "medium" | "high"));
+    (effort, effort.is_none() && variant.is_some())
+}
+
 fn request_body(
     route: &Route,
     agent: &Agent,
     offered: &[&str],
     messages: &[Value],
     options: &RunOptions<'_>,
+    effort: Option<&str>,
 ) -> Value {
     let ep = route.endpoint();
     let anthropic = route.transport() == Some(ApiTransport::Anthropic);
@@ -754,9 +770,7 @@ fn request_body(
         if !tools.is_empty() {
             body["tools"] = json!(tools);
         }
-        if ep["thinking"] == true
-            && let Some(variant @ ("low" | "medium" | "high")) = options.variant
-        {
+        if let Some(variant) = effort {
             body["thinking"] =
                 json!({"type":"enabled","budget_tokens":ep["thinking_budgets"][variant]});
         }
@@ -771,9 +785,7 @@ fn request_body(
         {
             body["prompt_cache_key"] = json!(key);
         }
-        if ep["reasoning_effort"] == true
-            && let Some(variant @ ("low" | "medium" | "high")) = options.variant
-        {
+        if let Some(variant) = effort {
             body["reasoning_effort"] = json!(variant);
         }
         if ep["provider_routing"] == true

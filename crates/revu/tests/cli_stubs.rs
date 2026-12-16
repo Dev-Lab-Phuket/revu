@@ -230,7 +230,6 @@ fn valid_commands_report_deferred_dispatch_without_side_effects() {
     for (name, args) in [
         ("init", &["init", "--repo"][..]),
         ("pr", &["pr", "1", "--dry-run"]),
-        ("branch", &["branch"]),
         ("webhook serve", &["webhook", "serve"]),
         ("runs inspect", &["runs", "inspect", "example"]),
         (

@@ -1,3 +1,7 @@
+pub mod local;
+pub mod local_preflight;
+pub mod local_scan;
+
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use revu_core::test_support::{ChildLimits, TestContext};
 use serde::Deserialize;

@@ -1,0 +1,322 @@
+//! Pinned, renderer-independent local review orchestration.
+
+mod evidence;
+mod execute;
+mod outcome;
+mod wire;
+
+use std::{
+    io::Write,
+    path::{Path, PathBuf},
+};
+
+use revu_core::{
+    child_env::ChildEnv,
+    config::Config,
+    output::wire::OutputFormat,
+    types::{Finding, ModelStats, Severity},
+};
+
+use crate::{
+    cli::{
+        local_repo::{local_review_root, safe_repo_key},
+        local_runtime::{CallbackError, CallbackInput, run_review_callback, with_prepare_context},
+    },
+    input::{
+        git::{
+            Git, GitOptions,
+            local::{
+                PrepareContext, PrepareError, PreparedInput, prepare_all_changes_input,
+                prepare_branch_input, prepare_commit_input, prepare_staged_input,
+            },
+        },
+        scan::ScanInput,
+    },
+    state::db::transactions::{FinishRun, RunStatus},
+};
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Mode<'a> {
+    Branch(Option<&'a str>),
+    Staged,
+    Commit(&'a str),
+    Changes,
+    Scan,
+}
+
+impl Mode<'_> {
+    pub fn stored_mode(self) -> &'static str {
+        match self {
+            Self::Changes => "branch",
+            _ => self.as_str(),
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Branch(_) => "branch",
+            Self::Staged => "staged",
+            Self::Commit(_) => "commit",
+            Self::Changes => "changes",
+            Self::Scan => "scan",
+        }
+    }
+
+    pub fn prepare(
+        self,
+        context: PrepareContext<'_>,
+        repo: &Path,
+    ) -> Result<PreparedInput, PrepareError> {
+        match self {
+            Self::Branch(base) => prepare_branch_input(context, repo, base),
+            Self::Staged => prepare_staged_input(context, repo),
+            Self::Commit(revision) => prepare_commit_input(context, repo, revision),
+            Self::Changes => prepare_all_changes_input(context, repo),
+            Self::Scan => Err(PrepareError::Message("scan requires prepared input".into())),
+        }
+    }
+}
+
+pub fn new_run_id() -> String {
+    uuid::Uuid::new_v4().to_string()
+}
+
+pub struct Options<'a> {
+    pub mode: Mode<'a>,
+    pub repo: &'a Path,
+    pub git: &'a Git,
+    pub tmp: &'a Path,
+    pub env: &'a ChildEnv,
+    pub config: &'a Config,
+    pub config_home: &'a Path,
+    pub profile: Option<&'a str>,
+    pub prompt: Option<&'a str>,
+    pub model_overrides: &'a ModelStats,
+    pub format: OutputFormat,
+    pub fail_on: Option<Severity>,
+    pub force: bool,
+    pub fresh: bool,
+    pub no_cache: bool,
+    pub fix_prompt: bool,
+    pub quiet: bool,
+}
+
+#[derive(Debug)]
+pub struct ResultReport {
+    pub exit_code: u8,
+    pub report_path: Option<PathBuf>,
+    pub findings: Vec<Finding>,
+    pub status: RunStatus,
+    pub scan_scope: Option<crate::scan::ScanScope>,
+}
+
+/// Review the pinned scan input without ordinary verifier memo, recorded input or
+/// chunk caching. Route preparation failures through the ordinary terminal path.
+pub async fn run_scan_input(
+    options: &Options<'_>,
+    callback: CallbackInput<'_>,
+    input: Result<ScanInput, PrepareError>,
+    stdout: &mut dyn Write,
+    diagnostic: &dyn Fn(&str),
+    after_report: impl AsyncFnOnce(&ResultReport) -> Result<(), CallbackError>,
+) -> Result<ResultReport, CallbackError> {
+    run(
+        options,
+        callback,
+        Some(input),
+        stdout,
+        diagnostic,
+        after_report,
+    )
+    .await
+}
+
+pub async fn run_local(
+    options: &Options<'_>,
+    callback: CallbackInput<'_>,
+    stdout: &mut dyn Write,
+    diagnostic: &dyn Fn(&str),
+) -> Result<ResultReport, CallbackError> {
+    run(
+        options,
+        callback,
+        None,
+        stdout,
+        diagnostic,
+        async |_| Ok(()),
+    )
+    .await
+}
+
+async fn run(
+    options: &Options<'_>,
+    callback: CallbackInput<'_>,
+    scan: Option<Result<ScanInput, PrepareError>>,
+    stdout: &mut dyn Write,
+    diagnostic: &dyn Fn(&str),
+    after_report: impl AsyncFnOnce(&ResultReport) -> Result<(), CallbackError>,
+) -> Result<ResultReport, CallbackError> {
+    let cancelled = || callback.cancel.is_cancelled();
+    let git_options = GitOptions {
+        cancelled: Some(&cancelled),
+        ..GitOptions::default()
+    };
+    let root = if scan.is_some() {
+        options.repo.to_owned()
+    } else {
+        local_review_root(options.git, options.repo, git_options)
+            .unwrap_or_else(|_| options.repo.to_owned())
+    };
+    let repo = safe_repo_key(options.git, &root, git_options);
+    let human = |text: &str| {
+        if options.format == OutputFormat::Text {
+            diagnostic(text);
+        }
+    };
+    let (mut pinned, scan_data, scan_error) = match scan {
+        Some(Ok(scan)) => (
+            Some(scan.prepared),
+            Some((scan.files, scan.exclusions)),
+            None,
+        ),
+        Some(Err(error)) => (None, None, Some(error)),
+        None => (None, None, None),
+    };
+    let stdout = wire::SharedWriter(std::cell::RefCell::new(stdout));
+    let result = if let Ok(repo) = repo {
+        run_review_callback(
+            callback,
+            &repo,
+            options.mode.stored_mode(),
+            human,
+            async |run| {
+                let mut events = wire::Events::new(run, options.format, &stdout, diagnostic);
+                let result = async {
+                    if let Some(error) = scan_error {
+                        return if run.cancel.is_cancelled() {
+                            Err(CallbackError::Cancelled)
+                        } else {
+                            Err(prepare_error(options.mode, error))
+                        };
+                    }
+                    if pinned.is_none() {
+                        pinned = Some(
+                            with_prepare_context(
+                                options.git,
+                                options.tmp,
+                                GitOptions::default(),
+                                run.cancel,
+                                diagnostic,
+                                |context| options.mode.prepare(context, options.repo),
+                            )
+                            .map_err(|error| {
+                                if run.cancel.is_cancelled() {
+                                    CallbackError::Cancelled
+                                } else {
+                                    prepare_error(options.mode, error)
+                                }
+                            })?,
+                        );
+                    }
+                    let prepared = pinned.as_mut().expect("prepared checkout");
+                    prepared.input.repo = run.repo.to_owned();
+                    prepared.input.author_instructions =
+                        options.prompt.filter(|p| !p.is_empty()).map(str::to_owned);
+                    execute::review(
+                        options,
+                        run,
+                        prepared,
+                        execute::PreparedScope {
+                            root: &root,
+                            scan: scan_data.as_ref().map(|(files, exclusions)| {
+                                (files.as_slice(), exclusions.as_slice())
+                            }),
+                        },
+                        &mut events,
+                        diagnostic,
+                        after_report,
+                    )
+                    .await
+                }
+                .await;
+                if let Err(error) = &result {
+                    let aborted =
+                        matches!(error, CallbackError::Cancelled) || run.cancel.is_cancelled();
+                    if !events.run_finalized()
+                        && let Err(warn) = run.finish(
+                            FinishRun {
+                                status: if aborted {
+                                    RunStatus::Aborted
+                                } else {
+                                    RunStatus::Failed
+                                },
+                                metrics: events.failure_metrics(),
+                                ..FinishRun::default()
+                            },
+                            &[],
+                        )
+                    {
+                        human(&format!("Run finalization failed: {warn}"));
+                    }
+                    if let Err(warn) = events.failed(
+                        options.mode,
+                        run.repo,
+                        error,
+                        aborted.then_some("review cancelled"),
+                    ) {
+                        human(&format!("Failed to emit terminal event: {warn}"));
+                    }
+                    if aborted {
+                        return Err(CallbackError::Cancelled);
+                    }
+                }
+                result
+            },
+        )
+        .await
+    } else if cancelled() {
+        Err(CallbackError::Cancelled)
+    } else {
+        Err(review_error(repo.unwrap_err()))
+    };
+    if let Some(prepared) = pinned {
+        let cwd = prepared.cwd().to_owned();
+        if let Err(error) = prepared.cleanup(options.git) {
+            let message = match error {
+                crate::input::worktree::WorktreeError::Git(_) => {
+                    format!("worktree cleanup left registration: {}", cwd.display())
+                }
+                _ => error.to_string(),
+            };
+            human(&format!("Cleanup failed: {}", wire::bounded(&message)));
+        }
+    }
+    result
+}
+
+fn review_error(error: impl std::fmt::Display) -> CallbackError {
+    CallbackError::Review(error.to_string())
+}
+
+fn prepare_error(mode: Mode<'_>, error: PrepareError) -> CallbackError {
+    use crate::input::git::GitError;
+    match error {
+        PrepareError::Git(GitError::Revision { revision, source })
+        | PrepareError::Worktree(crate::input::worktree::WorktreeError::Git(
+            GitError::Revision { revision, source },
+        )) => match *source {
+            GitError::Exit { code, stderr, .. } => {
+                let command = if revision == "HEAD" && !matches!(mode, Mode::Commit(_)) {
+                    "rev-parse --verify HEAD".into()
+                } else if matches!(mode, Mode::Branch(Some(base)) if base == revision) {
+                    format!("rev-parse --verify --end-of-options {revision}")
+                } else {
+                    format!("rev-parse --verify --end-of-options {revision}^{{commit}}")
+                };
+                review_error(format!("git {command} failed (exit {code}): {}", stderr))
+            }
+            other => review_error(other),
+        },
+        _ => review_error(error),
+    }
+}

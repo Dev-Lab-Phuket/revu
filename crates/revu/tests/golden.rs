@@ -1,5 +1,48 @@
 mod golden_harness;
 
+macro_rules! local_review_case {
+    ($test:ident, $case:literal) => {
+        #[test]
+        fn $test() {
+            golden_harness::local::run($case).unwrap_or_else(|e| panic!("{e:#}"));
+        }
+    };
+}
+
+local_review_case!(local_review_branch_stream, "branch_stream");
+local_review_case!(local_review_staged_json, "staged_json");
+local_review_case!(local_review_commit_text, "commit_text");
+local_review_case!(local_review_changes_stream, "changes_stream");
+local_review_case!(local_review_staged_all_json, "staged_all_json");
+
+#[test]
+fn local_review_preflight_rejects_without_dispatch() {
+    golden_harness::local_preflight::run();
+}
+
+#[test]
+fn local_state_cache_cold_warm_fresh_and_disabled_match_typescript() {
+    golden_harness::local::run_state_cache().unwrap_or_else(|error| panic!("{error:#}"));
+}
+
+#[test]
+fn local_scan_required_state_and_lease_contention_match_typescript() {
+    golden_harness::local_scan::diagnostics().unwrap_or_else(|error| panic!("{error:#}"));
+}
+
+#[cfg(unix)]
+#[test]
+fn local_review_signal_cancellation_exits_130_and_writes_one_terminal_event() {
+    golden_harness::local::assert_cancellation(&["changes"], true).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn local_scan_signal_cancellation_exits_130_and_does_not_persist() {
+    golden_harness::local::assert_cancellation(&["scan"], false).unwrap();
+    golden_harness::local::assert_cancellation(&["scan", "--persist"], true).unwrap();
+}
+
 #[test]
 fn bench_offline() {
     use revu_core::test_support::{ChildLimits, TestContext};

@@ -64,6 +64,7 @@ pub enum OutputRunMode {
     Staged,
     Commit,
     Changes,
+    Scan,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

@@ -12,6 +12,7 @@ pub mod output;
 pub mod providers;
 pub mod rules;
 pub mod runner;
+pub mod scan;
 pub mod stages;
 pub mod state;
 pub mod tools;

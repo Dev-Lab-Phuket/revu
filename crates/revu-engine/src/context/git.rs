@@ -178,6 +178,13 @@ impl ContextProvider for GitContextProvider {
                     }
                 }
                 Ok((status, _, false)) if status.code() == Some(1) => RiskPriority::Low,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                    notes.push(bound_provider_text(
+                        format!("caller search unavailable for {symbol}: Executable not found in $PATH: {:?}", self.rg),
+                        200,
+                    ));
+                    RiskPriority::Low
+                }
                 _ => {
                     notes.push(bound_provider_text(
                         format!("caller search unavailable for {symbol}"),

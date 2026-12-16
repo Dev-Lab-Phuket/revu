@@ -406,19 +406,19 @@ impl ReviewAttempt {
                 measured && meta.usage_complete && outcome != AttemptOutcome::Cancelled,
             ),
             usage_detail_complete: meta.usage_details_complete,
-            session_id: None,
+            session_id: meta.session_id.clone().map(Some),
             application_prompt: meta.application_prompt.clone(),
             first_step_usage: meta.first_step_usage.clone(),
-            tool_evidence: (!meta.evidence.entries().is_empty())
+            tool_evidence: (meta.session_id.is_some() || !meta.evidence.entries().is_empty())
                 .then(|| meta.evidence.entries().to_vec()),
             tool_evidence_truncated: meta.evidence.truncated().then_some(true),
-            backend: None,
+            backend: meta.session_id.as_ref().map(|_| "direct".into()),
             endpoint: meta.endpoint.clone(),
             provider: meta.provider.clone(),
             billing: meta.billing,
             fallback_from: meta.fallback_from.clone(),
             cost_reported: meta.cost_reported,
-            variant_ignored: None,
+            variant_ignored: meta.variant_ignored,
             effective_effort: None,
             variant_downgraded: None,
         }
@@ -1525,7 +1525,12 @@ fn instance(
         cached_input_tokens: attempts
             .iter()
             .all(|row| row.usage.is_some())
-            .then_some(usage.cache_read),
+            .then_some(usage.cache_read)
+            .filter(|_| {
+                !metas().any(|meta| {
+                    meta.cache_read_complete.or(meta.usage_details_complete) == Some(false)
+                })
+            }),
         usage: attempts.iter().any(|a| a.usage.is_some()).then_some(usage),
         usage_complete: Some(attempts.iter().all(|a| a.usage_complete == Some(true))),
         usage_detail_complete: detail_complete,
@@ -1534,7 +1539,7 @@ fn instance(
         } else {
             metas().find_map(|meta| meta.cache_read_complete)
         },
-        session_id: None,
+        session_id: metas().find_map(|meta| meta.session_id.clone()),
         model: Some(task.config.model.into()),
         variant: task.config.effort,
         classification: Some(task.chunk.chunk.classification.into()),
@@ -1576,10 +1581,12 @@ fn instance(
             })
             .then_some(true),
         finalized_after_cap: (result.complete && last.limit == Some(RunLimit::Cap)).then_some(true),
-        variant_ignored: None,
+        variant_ignored: metas().find_map(|meta| meta.variant_ignored),
         effective_effort: None,
         variant_downgraded: None,
-        backend: None,
+        backend: metas()
+            .any(|meta| meta.session_id.is_some())
+            .then(|| "direct".into()),
         endpoint: metas().find_map(|meta| meta.endpoint.clone()),
         provider: metas().find_map(|meta| meta.provider.clone()),
         billing: last

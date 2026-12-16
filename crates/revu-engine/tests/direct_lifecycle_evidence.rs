@@ -209,9 +209,11 @@ api_key_env = "REVU_OFFLINE_KEY"
             .unwrap();
     let output = result.unwrap();
     assert_eq!(output.text, "answer");
+    let prompt = output.meta.application_prompt.as_ref().unwrap();
+    assert_eq!(prompt.bytes, 9);
     assert_eq!(
-        output.meta.application_prompt,
-        Some(digest_input("synthetic"))
+        prompt.sha256,
+        "c785f0b7b6bbf1ef888ccdc2f5f11ce75db98185705e2f4b22575bf624262944"
     );
     let entries = output.meta.evidence.entries();
     assert_eq!(entries.len(), 1);

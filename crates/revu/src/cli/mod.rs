@@ -5,9 +5,11 @@ mod bench;
 mod decisions;
 mod doctor;
 mod doctor_codex;
+mod local;
 mod maintenance;
 mod presentation;
 mod review;
+mod scan;
 mod setup;
 
 use std::{ffi::OsString, io::IsTerminal, process::ExitCode};
@@ -132,6 +134,7 @@ pub(super) fn evaluate(args: impl IntoIterator<Item = OsString>, tty: bool) -> O
         .or_else(|| auth::evaluate(&names, leaf, tty))
         .or_else(|| decisions::dispatch(&names, leaf))
         .or_else(|| bench::dispatch(&names, leaf))
+        .or_else(|| dispatch_local(&names, leaf))
         .or_else(|| (names == ["doctor"]).then(|| doctor::run(leaf)))
         .unwrap_or_else(|| {
             Outcome::error(format!(
@@ -143,6 +146,28 @@ pub(super) fn evaluate(args: impl IntoIterator<Item = OsString>, tty: bool) -> O
         outcome.stderr.insert_str(0, &warnings);
     }
     outcome
+}
+
+fn dispatch_local(names: &[&str], args: &ArgMatches) -> Option<Outcome> {
+    use revu_engine::cli::local_review::Mode;
+    Some(match names {
+        ["branch"] => local::dispatch(args, Mode::Branch(value(args, "reference"))),
+        ["staged"] => local::dispatch(
+            args,
+            if flag(args, "all") {
+                Mode::Changes
+            } else {
+                Mode::Staged
+            },
+        ),
+        ["commit"] => local::dispatch(
+            args,
+            Mode::Commit(value(args, "reference").expect("validated commit ref")),
+        ),
+        ["changes"] => local::dispatch(args, Mode::Changes),
+        ["scan"] => scan::dispatch(args),
+        _ => return None,
+    })
 }
 
 fn value<'a>(matches: &'a ArgMatches, id: &str) -> Option<&'a str> {

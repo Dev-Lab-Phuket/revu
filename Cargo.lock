@@ -2212,6 +2212,7 @@ dependencies = [
  "anyhow",
  "chrono",
  "clap",
+ "regex",
  "revu-core",
  "revu-engine",
  "revu-tui",

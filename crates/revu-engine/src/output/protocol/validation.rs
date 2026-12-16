@@ -316,7 +316,10 @@ fn plan(value: &Value) -> bool {
 }
 
 fn mode(value: &Value) -> bool {
-    one_of(value, &["pr", "branch", "staged", "commit", "changes"])
+    one_of(
+        value,
+        &["pr", "branch", "staged", "commit", "changes", "scan"],
+    )
 }
 
 fn object_with_keys(value: &Value, allowed: &[&str]) -> bool {

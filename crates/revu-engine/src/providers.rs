@@ -10,7 +10,10 @@ use crate::{
     memory::{
         MemoryProvider, RecallHit,
         file::FileMemory,
-        hindsight::{HindsightClient, HindsightError, HindsightOptions, render_review_bank},
+        hindsight::{
+            HindsightClient, HindsightError, HindsightOptions, HindsightStatus, RecallResult,
+            render_review_bank,
+        },
         provider::HindsightMemory,
     },
     state::db::{StateDb, providers::TuiProjection},
@@ -116,6 +119,43 @@ pub fn build_memory_provider(
         }
     }
     Box::new(local)
+}
+
+/// CLI recall is independently enabled from the learning/retention provider.
+pub async fn recall_local_review(
+    config: &Config,
+    state: Option<&StateDb>,
+    repo: &str,
+    queries: &[String],
+    bearer_token: Option<&str>,
+) -> Option<RecallResult> {
+    if config["hindsight"]["enabled"] != true {
+        return None;
+    }
+    match hindsight_client(config, repo, None, bearer_token) {
+        Ok((client, dev_unavailable)) => {
+            let mut result =
+                crate::memory::provider::recall_hindsight(&client, state, repo, queries, 5).await;
+            if dev_unavailable {
+                result
+                    .notes
+                    .push("dev recall unavailable: no authoritative bank id".into());
+                if result.status == HindsightStatus::Ok {
+                    result.status = if result.hits.is_empty() {
+                        HindsightStatus::Unavailable
+                    } else {
+                        HindsightStatus::Partial
+                    };
+                }
+            }
+            Some(result)
+        }
+        Err(_) => Some(RecallResult {
+            status: HindsightStatus::Unavailable,
+            hits: vec![],
+            notes: vec!["memory unavailable: Hindsight initialization failed".into()],
+        }),
+    }
 }
 
 fn hindsight_client(

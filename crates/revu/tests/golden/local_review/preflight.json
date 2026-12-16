@@ -1,0 +1,131 @@
+[
+  {
+    "name": "missing_commit",
+    "args": [
+      "commit"
+    ],
+    "stdout": "",
+    "stderr": "error: missing required argument 'ref'\n",
+    "status": 1
+  },
+  {
+    "name": "invalid_severity",
+    "args": [
+      "changes",
+      "--fail-on",
+      "bogus"
+    ],
+    "stdout": "",
+    "stderr": "invalid severity: bogus\n",
+    "status": 1
+  },
+  {
+    "name": "unknown_profile",
+    "args": [
+      "staged",
+      "--profile",
+      "bogus",
+      "--output-format",
+      "stream-json"
+    ],
+    "stdout": "{\"type\":\"run.started\",\"mode\":\"staged\",\"repo\":\"fixture/local-review\",\"profile\":\"unknown\",\"reason\":\"unavailable\",\"plan\":{\"chunks\":0,\"reviewers\":[],\"samples\":{\"correctness\":0,\"guidelines\":0,\"security\":0},\"review_runs\":0},\"ts\":\"<timestamp>\",\"run_id\":\"<uuid>\"}\n{\"type\":\"run.failed\",\"error\":\"unknown profile: bogus\",\"stats\":{\"tokens_est\":0,\"findings_n\":0,\"tokens_input\":0,\"tokens_cache_read\":0,\"tokens_cache_write\":0,\"tokens_output\":0,\"tokens_reasoning\":0,\"cost_usd\":0,\"cost_complete\":true,\"unpriced_models\":[],\"attempts\":0,\"steps\":0,\"chunks_reused\":0,\"cache\":{\"status\":\"off\",\"reason\":\"not started\",\"reused\":0,\"total\":0},\"tasks_reused\":0,\"tasks_total\":0,\"task_counts\":{\"planned\":0,\"completed\":0,\"successful\":0,\"failed\":0},\"static_checks\":[]},\"ts\":\"<timestamp>\",\"run_id\":\"<uuid>\"}\n",
+    "stderr": "unknown profile: bogus\n",
+    "status": 1
+  },
+  {
+    "name": "invalid_format",
+    "args": [
+      "branch",
+      "--output-format",
+      "bogus"
+    ],
+    "stdout": "",
+    "stderr": "invalid output format: bogus\n",
+    "status": 1
+  },
+  {
+    "name": "invalid_model",
+    "args": [
+      "staged",
+      "--model",
+      "invalid"
+    ],
+    "stdout": "",
+    "stderr": "invalid model override: invalid\n",
+    "status": 1
+  },
+  {
+    "name": "not_repo",
+    "args": [
+      "branch",
+      "--output-format",
+      "stream-json"
+    ],
+    "stdout": "{\"type\":\"run.started\",\"mode\":\"branch\",\"repo\":\"local/<path-hash>\",\"profile\":\"unknown\",\"reason\":\"unavailable\",\"plan\":{\"chunks\":0,\"reviewers\":[],\"samples\":{\"correctness\":0,\"guidelines\":0,\"security\":0},\"review_runs\":0},\"ts\":\"<timestamp>\",\"run_id\":\"<uuid>\"}\n{\"type\":\"run.failed\",\"error\":\"git rev-parse --show-toplevel failed (exit 128): fatal: not a git repository (or any of the parent directories): .git \",\"stats\":{\"tokens_est\":0,\"findings_n\":0,\"tokens_input\":0,\"tokens_cache_read\":0,\"tokens_cache_write\":0,\"tokens_output\":0,\"tokens_reasoning\":0,\"cost_usd\":0,\"cost_complete\":true,\"unpriced_models\":[],\"attempts\":0,\"steps\":0,\"chunks_reused\":0,\"cache\":{\"status\":\"off\",\"reason\":\"not started\",\"reused\":0,\"total\":0},\"tasks_reused\":0,\"tasks_total\":0,\"task_counts\":{\"planned\":0,\"completed\":0,\"successful\":0,\"failed\":0},\"static_checks\":[]},\"ts\":\"<timestamp>\",\"run_id\":\"<uuid>\"}\n",
+    "stderr": "git rev-parse --show-toplevel failed (exit 128): fatal: not a git repository (or any of the parent directories): .git\n\n",
+    "status": 1
+  },
+  {
+    "name": "unknown_base",
+    "args": [
+      "branch",
+      "no-such-base",
+      "--output-format",
+      "stream-json"
+    ],
+    "stdout": "{\"type\":\"run.started\",\"mode\":\"branch\",\"repo\":\"fixture/local-review\",\"profile\":\"unknown\",\"reason\":\"unavailable\",\"plan\":{\"chunks\":0,\"reviewers\":[],\"samples\":{\"correctness\":0,\"guidelines\":0,\"security\":0},\"review_runs\":0},\"ts\":\"<timestamp>\",\"run_id\":\"<uuid>\"}\n{\"type\":\"run.failed\",\"error\":\"git rev-parse --verify --end-of-options no-such-base failed (exit 128): fatal: Needed a single revision \",\"stats\":{\"tokens_est\":0,\"findings_n\":0,\"tokens_input\":0,\"tokens_cache_read\":0,\"tokens_cache_write\":0,\"tokens_output\":0,\"tokens_reasoning\":0,\"cost_usd\":0,\"cost_complete\":true,\"unpriced_models\":[],\"attempts\":0,\"steps\":0,\"chunks_reused\":0,\"cache\":{\"status\":\"off\",\"reason\":\"not started\",\"reused\":0,\"total\":0},\"tasks_reused\":0,\"tasks_total\":0,\"task_counts\":{\"planned\":0,\"completed\":0,\"successful\":0,\"failed\":0},\"static_checks\":[]},\"ts\":\"<timestamp>\",\"run_id\":\"<uuid>\"}\n",
+    "stderr": "git rev-parse --verify --end-of-options no-such-base failed (exit 128): fatal: Needed a single revision\n\n",
+    "status": 1
+  },
+  {
+    "name": "unknown_commit",
+    "args": [
+      "commit",
+      "no-such-commit",
+      "--output-format",
+      "stream-json"
+    ],
+    "stdout": "{\"type\":\"run.started\",\"mode\":\"commit\",\"repo\":\"fixture/local-review\",\"profile\":\"unknown\",\"reason\":\"unavailable\",\"plan\":{\"chunks\":0,\"reviewers\":[],\"samples\":{\"correctness\":0,\"guidelines\":0,\"security\":0},\"review_runs\":0},\"ts\":\"<timestamp>\",\"run_id\":\"<uuid>\"}\n{\"type\":\"run.failed\",\"error\":\"git rev-parse --verify --end-of-options no-such-commit^{commit} failed (exit 128): fatal: Needed a single revision \",\"stats\":{\"tokens_est\":0,\"findings_n\":0,\"tokens_input\":0,\"tokens_cache_read\":0,\"tokens_cache_write\":0,\"tokens_output\":0,\"tokens_reasoning\":0,\"cost_usd\":0,\"cost_complete\":true,\"unpriced_models\":[],\"attempts\":0,\"steps\":0,\"chunks_reused\":0,\"cache\":{\"status\":\"off\",\"reason\":\"not started\",\"reused\":0,\"total\":0},\"tasks_reused\":0,\"tasks_total\":0,\"task_counts\":{\"planned\":0,\"completed\":0,\"successful\":0,\"failed\":0},\"static_checks\":[]},\"ts\":\"<timestamp>\",\"run_id\":\"<uuid>\"}\n",
+    "stderr": "git rev-parse --verify --end-of-options no-such-commit^{commit} failed (exit 128): fatal: Needed a single revision\n\n",
+    "status": 1
+  },
+  {
+    "name": "unborn_scan",
+    "args": [
+      "scan",
+      "--output-format",
+      "stream-json"
+    ],
+    "stdout": "{\"type\":\"run.started\",\"mode\":\"scan\",\"repo\":\"local/<path-hash>\",\"profile\":\"unknown\",\"reason\":\"unavailable\",\"plan\":{\"chunks\":0,\"reviewers\":[],\"samples\":{\"correctness\":0,\"guidelines\":0,\"security\":0},\"review_runs\":0},\"ts\":\"<timestamp>\",\"run_id\":\"<uuid>\"}\n{\"type\":\"run.failed\",\"error\":\"git rev-parse --verify HEAD failed (exit 128): fatal: Needed a single revision \",\"stats\":{\"tokens_est\":0,\"findings_n\":0,\"tokens_input\":0,\"tokens_cache_read\":0,\"tokens_cache_write\":0,\"tokens_output\":0,\"tokens_reasoning\":0,\"cost_usd\":0,\"cost_complete\":true,\"unpriced_models\":[],\"attempts\":0,\"steps\":0,\"chunks_reused\":0,\"cache\":{\"status\":\"off\",\"reason\":\"not started\",\"reused\":0,\"total\":0},\"tasks_reused\":0,\"tasks_total\":0,\"task_counts\":{\"planned\":0,\"completed\":0,\"successful\":0,\"failed\":0},\"static_checks\":[]},\"ts\":\"<timestamp>\",\"run_id\":\"<uuid>\"}\n",
+    "stderr": "git rev-parse --verify HEAD failed (exit 128): fatal: Needed a single revision\n\n",
+    "status": 1
+  },
+  {
+    "name": "empty_index",
+    "args": [
+      "staged"
+    ],
+    "stdout": "{\"type\":\"run.started\",\"mode\":\"staged\",\"repo\":\"fixture/local-review\",\"profile\":\"unknown\",\"reason\":\"unavailable\",\"plan\":{\"chunks\":0,\"reviewers\":[],\"samples\":{\"correctness\":0,\"guidelines\":0,\"security\":0},\"review_runs\":0},\"ts\":\"<timestamp>\",\"run_id\":\"<uuid>\"}\n{\"type\":\"run.failed\",\"error\":\"no staged changes\",\"stats\":{\"tokens_est\":0,\"findings_n\":0,\"tokens_input\":0,\"tokens_cache_read\":0,\"tokens_cache_write\":0,\"tokens_output\":0,\"tokens_reasoning\":0,\"cost_usd\":0,\"cost_complete\":true,\"unpriced_models\":[],\"attempts\":0,\"steps\":0,\"chunks_reused\":0,\"cache\":{\"status\":\"off\",\"reason\":\"not started\",\"reused\":0,\"total\":0},\"tasks_reused\":0,\"tasks_total\":0,\"task_counts\":{\"planned\":0,\"completed\":0,\"successful\":0,\"failed\":0},\"static_checks\":[]},\"ts\":\"<timestamp>\",\"run_id\":\"<uuid>\"}\n",
+    "stderr": "no staged changes\n",
+    "status": 1
+  },
+  {
+    "name": "empty_changes",
+    "args": [
+      "changes"
+    ],
+    "stdout": "{\"type\":\"run.started\",\"mode\":\"changes\",\"repo\":\"fixture/local-review\",\"profile\":\"unknown\",\"reason\":\"unavailable\",\"plan\":{\"chunks\":0,\"reviewers\":[],\"samples\":{\"correctness\":0,\"guidelines\":0,\"security\":0},\"review_runs\":0},\"ts\":\"<timestamp>\",\"run_id\":\"<uuid>\"}\n{\"type\":\"run.failed\",\"error\":\"no tracked changes\",\"stats\":{\"tokens_est\":0,\"findings_n\":0,\"tokens_input\":0,\"tokens_cache_read\":0,\"tokens_cache_write\":0,\"tokens_output\":0,\"tokens_reasoning\":0,\"cost_usd\":0,\"cost_complete\":true,\"unpriced_models\":[],\"attempts\":0,\"steps\":0,\"chunks_reused\":0,\"cache\":{\"status\":\"off\",\"reason\":\"not started\",\"reused\":0,\"total\":0},\"tasks_reused\":0,\"tasks_total\":0,\"task_counts\":{\"planned\":0,\"completed\":0,\"successful\":0,\"failed\":0},\"static_checks\":[]},\"ts\":\"<timestamp>\",\"run_id\":\"<uuid>\"}\n",
+    "stderr": "no tracked changes\n",
+    "status": 1
+  },
+  {
+    "name": "empty_staged_all",
+    "args": [
+      "staged",
+      "--all"
+    ],
+    "stdout": "{\"type\":\"run.started\",\"mode\":\"changes\",\"repo\":\"fixture/local-review\",\"profile\":\"unknown\",\"reason\":\"unavailable\",\"plan\":{\"chunks\":0,\"reviewers\":[],\"samples\":{\"correctness\":0,\"guidelines\":0,\"security\":0},\"review_runs\":0},\"ts\":\"<timestamp>\",\"run_id\":\"<uuid>\"}\n{\"type\":\"run.failed\",\"error\":\"no tracked changes\",\"stats\":{\"tokens_est\":0,\"findings_n\":0,\"tokens_input\":0,\"tokens_cache_read\":0,\"tokens_cache_write\":0,\"tokens_output\":0,\"tokens_reasoning\":0,\"cost_usd\":0,\"cost_complete\":true,\"unpriced_models\":[],\"attempts\":0,\"steps\":0,\"chunks_reused\":0,\"cache\":{\"status\":\"off\",\"reason\":\"not started\",\"reused\":0,\"total\":0},\"tasks_reused\":0,\"tasks_total\":0,\"task_counts\":{\"planned\":0,\"completed\":0,\"successful\":0,\"failed\":0},\"static_checks\":[]},\"ts\":\"<timestamp>\",\"run_id\":\"<uuid>\"}\n",
+    "stderr": "no tracked changes\n",
+    "status": 1
+  }
+]
