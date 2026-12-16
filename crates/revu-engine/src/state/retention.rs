@@ -1,16 +1,15 @@
 //! Bounded artifact retention and operator-confirmed database compaction.
 
 use std::collections::BTreeSet;
-use std::sync::LazyLock;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use chrono::{DateTime, SecondsFormat, Utc};
-use regex::Regex;
 use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use super::StateDb;
+use crate::runner::http::redact_secrets;
 
 const DAY: f64 = 86_400_000.0;
 const ROW_BUDGET: i64 = 100;
@@ -168,7 +167,7 @@ impl StateDb {
             let mut stmt = tx.prepare("SELECT task_id, substr(text,1,16384), candidate_count, CASE WHEN length(CAST(text AS BLOB)) > 16384 THEN 1 ELSE truncated END FROM reviewer_outputs WHERE run_id = ? ORDER BY task_id LIMIT 1001")?;
             stmt.query_map([run_id], |r| {
                 let stored: String = r.get(1)?;
-                let mut text = redact_reviewer_output(&stored);
+                let mut text = redact_secrets(&stored);
                 let truncated = r.get::<_, bool>(3)? || text.len() > 16384;
                 text.truncate(text.floor_char_boundary(16384));
                 Ok(ReviewerOutput {
@@ -202,26 +201,6 @@ impl StateDb {
         tx.commit()?;
         Ok(row)
     }
-}
-
-// Match the reference transport redactor before applying the stored output's byte cap.
-fn redact_reviewer_output(text: &str) -> String {
-    static BEARER: LazyLock<Regex> = LazyLock::new(|| {
-        // ECMAScript whitespace includes BOM but not NEXT LINE.
-        let space = r"\t-\r \u{a0}\u{1680}\u{2000}-\u{200a}\u{2028}\u{2029}\u{202f}\u{205f}\u{3000}\u{feff}";
-        Regex::new(&format!(r"(?i-u:Bearer)[{space}]+[^{space}]+")).expect("valid bearer pattern")
-    });
-    static TOKEN: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(concat!(
-            r"(?-u:\b)(?:(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{36}",
-            r"|github_pat_[A-Za-z0-9]{22}_[A-Za-z0-9]{59}",
-            r"|(?:sk|rk)_live_[A-Za-z0-9]{24,256}|sk-[A-Za-z0-9_-]{16,}",
-            r"|eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+)(?-u:\b)",
-        ))
-        .expect("valid token pattern")
-    });
-    let text = BEARER.replace_all(text, "Bearer [REDACTED]");
-    TOKEN.replace_all(&text, "[REDACTED]").into_owned()
 }
 
 #[derive(Debug, PartialEq, Eq)]

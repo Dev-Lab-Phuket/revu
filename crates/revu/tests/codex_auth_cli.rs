@@ -52,15 +52,26 @@ fn codex_auth_doctor_is_offline_even_with_live_opt_in_in_ci() {
     let output = cli(
         &context,
         &context.home,
-        &["doctor", "--deep", "--endpoint", "one", "two"],
+        &[
+            "doctor",
+            "--deep",
+            "--endpoint",
+            "one",
+            "two",
+            "--model-probe",
+            "test/model",
+        ],
     );
-    assert_eq!(output.status.code(), Some(0));
+    assert_eq!(output.status.code(), Some(1));
     assert!(output.stderr.is_empty());
     let text = String::from_utf8(output.stdout).unwrap();
     assert!(text.contains("[pass] native:openai-codex:"));
     assert!(text.contains("[warn] codex-deep: Subscription probe not dispatched:"));
     assert!(!text.contains("codex-deep:one"));
     assert!(!text.contains("codex-deep:two"));
+    assert!(text.contains("[fail] runner: no direct models configured"));
+    assert!(!text.contains("[pass] model-probe:"));
+    assert!(!text.contains("accounting"));
     assert!(!context.state.exists());
     assert!(!context.home.join(".config").exists());
 }

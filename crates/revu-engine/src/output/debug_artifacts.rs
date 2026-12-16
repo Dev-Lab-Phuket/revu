@@ -4,10 +4,8 @@ use std::fs::{self, DirBuilder, OpenOptions};
 use std::io::{self, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Component, Path, PathBuf};
-use std::sync::LazyLock;
 
-use crate::input::chunk::sha256;
-use regex::Regex;
+use crate::{input::chunk::sha256, runner::http::redact_secrets};
 use revu_core::provenance::MAX_REVIEWER_ATTEMPTS;
 use serde::Serialize;
 
@@ -95,7 +93,7 @@ impl DebugArtifactSink {
         }
         let key = format!("{}-{}", sha256(input.task_id), input.attempt);
         let basename = format!("{key}.prompt.txt");
-        let redacted = redact(input.prompt);
+        let redacted = redact_secrets(input.prompt);
         let remaining = DEBUG_RUN_MAX_BYTES.saturating_sub(self.used + DEBUG_MANIFEST_MAX_BYTES);
         let mut end = redacted.len().min(DEBUG_PROMPT_MAX_BYTES).min(remaining);
         while !redacted.is_char_boundary(end) {
@@ -160,25 +158,6 @@ struct Manifest<'a> {
     artifact_digest: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     artifact_bytes: Option<usize>,
-}
-
-// Keep in sync with the transport redactor (also used by state retention).
-fn redact(text: &str) -> String {
-    static BEARER: LazyLock<Regex> = LazyLock::new(|| {
-        let space = r"\t-\r \u{a0}\u{1680}\u{2000}-\u{200a}\u{2028}\u{2029}\u{202f}\u{205f}\u{3000}\u{feff}";
-        Regex::new(&format!(r"(?i-u:Bearer)[{space}]+[^{space}]+")).expect("valid bearer pattern")
-    });
-    static TOKEN: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(concat!(
-            r"(?-u:\b)(?:(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{36}",
-            r"|github_pat_[A-Za-z0-9]{22}_[A-Za-z0-9]{59}",
-            r"|(?:sk|rk)_live_[A-Za-z0-9]{24,256}|sk-[A-Za-z0-9_-]{16,}",
-            r"|eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+)(?-u:\b)",
-        ))
-        .expect("valid token pattern")
-    });
-    let text = BEARER.replace_all(text, "Bearer [REDACTED]");
-    TOKEN.replace_all(&text, "[REDACTED]").into_owned()
 }
 
 fn unsafe_path() -> io::Error {

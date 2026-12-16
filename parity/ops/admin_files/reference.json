@@ -1,0 +1,65 @@
+{
+  "rules": {
+    "status": 0,
+    "stdout": "plain.ts: 0 rules\nskip/x.ts: excluded by .coderabbit.yaml reviews.path_filters\nsrc/a.ts: 1 rule\n  - coderabbit:src/a.ts#keep-apis-stable (<repo>/.coderabbit.yaml)\n./src/a.ts: 1 rule\n  - coderabbit:src/a.ts#keep-apis-stable (<repo>/.coderabbit.yaml)\n",
+    "stderr": "",
+    "files": {
+      "<repo>/.coderabbit.yaml": "reviews:\n  path_filters:\n    - '!skip/**'\n  path_instructions:\n    - path: src/a.ts\n      instructions: Keep APIs stable\n",
+      "<repo>/.revu.yaml": null,
+      "<repo>/.revu/rules-migrate-v1.json": null,
+      "<home>/revu/learnings/test~revu.yaml": null
+    }
+  },
+  "rules-shadowed": {
+    "status": 0,
+    "stdout": "plain.ts: 0 rules\nskip/x.ts: excluded by .revu.yaml reviews.path_filters\nsrc/a.ts: 1 rule\n  - yaml:src/a.ts#keep-apis-stable (<repo>/.revu.yaml)\n./src/a.ts: 1 rule\n  - yaml:src/a.ts#keep-apis-stable (<repo>/.revu.yaml)\n",
+    "stderr": ".revu.yaml: ignored .coderabbit.yaml\n",
+    "files": {
+      "<repo>/.coderabbit.yaml": "reviews:\n  path_filters:\n    - '!skip/**'\n  path_instructions:\n    - path: src/a.ts\n      instructions: Keep APIs stable\n",
+      "<repo>/.revu.yaml": "reviews:\n  path_filters:\n    - '!skip/**'\n  path_instructions:\n    - path: src/a.ts\n      instructions: Keep APIs stable\n",
+      "<repo>/.revu/rules-migrate-v1.json": null,
+      "<home>/revu/learnings/test~revu.yaml": null
+    }
+  },
+  "migrate-abort": {
+    "status": 0,
+    "stdout": "--- <repo>/.revu.yaml\n+++ <repo>/.revu.yaml\n+reviews:\n+  path_filters:\n+    - '!skip/**'\n+  path_instructions:\n+    - path: src/a.ts\n+      instructions: Keep APIs stable\n+$schema: https://raw.githubusercontent.com/Dev-Lab-Phuket/revu/main/docs/revu.schema.json\n+revu: {}\nrules migration aborted\n",
+    "stderr": "",
+    "files": {
+      "<repo>/.coderabbit.yaml": "reviews:\n  path_filters:\n    - '!skip/**'\n  path_instructions:\n    - path: src/a.ts\n      instructions: Keep APIs stable\n",
+      "<repo>/.revu.yaml": null,
+      "<repo>/.revu/rules-migrate-v1.json": null,
+      "<home>/revu/learnings/test~revu.yaml": null
+    }
+  },
+  "migrate-apply": {
+    "status": 0,
+    "stdout": "--- <repo>/.revu.yaml\n+++ <repo>/.revu.yaml\n+reviews:\n+  path_filters:\n+    - '!skip/**'\n+  path_instructions:\n+    - path: src/a.ts\n+      instructions: Keep APIs stable\n+$schema: https://raw.githubusercontent.com/Dev-Lab-Phuket/revu/main/docs/revu.schema.json\n+revu: {}\nrules migration complete: 1 configuration\n",
+    "stderr": "",
+    "files": {
+      "<repo>/.coderabbit.yaml": "reviews:\n  path_filters:\n    - '!skip/**'\n  path_instructions:\n    - path: src/a.ts\n      instructions: Keep APIs stable\n",
+      "<repo>/.revu.yaml": "reviews:\n  path_filters:\n    - '!skip/**'\n  path_instructions:\n    - path: src/a.ts\n      instructions: Keep APIs stable\n$schema: https://raw.githubusercontent.com/Dev-Lab-Phuket/revu/main/docs/revu.schema.json\nrevu: {}\n",
+      "<repo>/.revu/rules-migrate-v1.json": "{\"version\":1,\"repoRoot\":\"<repo>\",\"scope\":\".\",\"status\":\"complete\",\"readSet\":[{\"path\":\".coderabbit.yaml\",\"hash\":\"7671851725e5d417c2a9a5555b43d6652da5f3cf33fb9c419224b0fac5e59f52\"},{\"path\":\".coderabbit.yml\",\"hash\":null},{\"path\":\".revu.yaml\",\"hash\":null},{\"path\":\".revu.yml\",\"hash\":null},{\"path\":\"plain.ts\",\"hash\":\"e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855\"},{\"path\":\"skip/.coderabbit.yaml\",\"hash\":null},{\"path\":\"skip/.coderabbit.yml\",\"hash\":null},{\"path\":\"skip/.revu.yaml\",\"hash\":null},{\"path\":\"skip/.revu.yml\",\"hash\":null},{\"path\":\"skip/x.ts\",\"hash\":\"e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855\"},{\"path\":\"src/.coderabbit.yaml\",\"hash\":null},{\"path\":\"src/.coderabbit.yml\",\"hash\":null},{\"path\":\"src/.revu.yaml\",\"hash\":null},{\"path\":\"src/.revu.yml\",\"hash\":null},{\"path\":\"src/a.ts\",\"hash\":\"e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855\"}],\"inventoryHash\":\"9bb1e61ebb21816da74f362d7ee8dbd41c06f92bd7bf05d12d67e3f36117bb22\",\"learningStore\":{\"path\":\"<home>/revu/learnings/test~revu.yaml\",\"beforeHash\":null,\"afterHash\":null,\"afterText\":null},\"configs\":[{\"source\":\"<repo>/.coderabbit.yaml\",\"sourceHash\":\"7671851725e5d417c2a9a5555b43d6652da5f3cf33fb9c419224b0fac5e59f52\",\"destination\":\"<repo>/.revu.yaml\",\"beforeHash\":null,\"afterHash\":\"b2d237f09f809dad1544e868cbcda2d8af68c8be82d973f6bf2ac4d9de2827b8\",\"afterText\":\"reviews:\\n  path_filters:\\n    - '!skip/**'\\n  path_instructions:\\n    - path: src/a.ts\\n      instructions: Keep APIs stable\\n$schema: https://raw.githubusercontent.com/Dev-Lab-Phuket/revu/main/docs/revu.schema.json\\nrevu: {}\\n\",\"completed\":true}],\"diagnostics\":[]}\n",
+      "<home>/revu/learnings/test~revu.yaml": null
+    }
+  },
+  "migrate-learning": {
+    "status": 0,
+    "stdout": "--- <repo>/.revu.yaml\n+++ <repo>/.revu.yaml\n+reviews:\n+  path_filters:\n+    - '!skip/**'\n+  path_instructions:\n+    - path: src/a.ts\n+      instructions: Keep APIs stable\n+$schema: https://raw.githubusercontent.com/Dev-Lab-Phuket/revu/main/docs/revu.schema.json\n+revu: {}\n--- <home>/revu/learnings/test~revu.yaml\n+++ <home>/revu/learnings/test~revu.yaml\n - id: L-0001\n   kind: rule\n   scope: rule\n   pattern: src/a.ts\n+  rule_id: yaml:src/a.ts#keep-apis-stable\n-  rule_id: coderabbit:src/a.ts#keep-apis-stable\n   statement: Keep it\n   source: { pr: 1, thread: t, author: me }\n   hits: 0\n   last_hit: null\n   created: 2026-01-01\n+  aliases:\n+    - coderabbit:src/a.ts#keep-apis-stable\nrules migration complete: 1 configuration\n",
+    "stderr": "",
+    "files": {
+      "<repo>/.coderabbit.yaml": "reviews:\n  path_filters:\n    - '!skip/**'\n  path_instructions:\n    - path: src/a.ts\n      instructions: Keep APIs stable\n",
+      "<repo>/.revu.yaml": "reviews:\n  path_filters:\n    - '!skip/**'\n  path_instructions:\n    - path: src/a.ts\n      instructions: Keep APIs stable\n$schema: https://raw.githubusercontent.com/Dev-Lab-Phuket/revu/main/docs/revu.schema.json\nrevu: {}\n",
+      "<repo>/.revu/rules-migrate-v1.json": "{\"version\":1,\"repoRoot\":\"<repo>\",\"scope\":\".\",\"status\":\"complete\",\"readSet\":[{\"path\":\".coderabbit.yaml\",\"hash\":\"7671851725e5d417c2a9a5555b43d6652da5f3cf33fb9c419224b0fac5e59f52\"},{\"path\":\".coderabbit.yml\",\"hash\":null},{\"path\":\".revu.yaml\",\"hash\":null},{\"path\":\".revu.yml\",\"hash\":null},{\"path\":\"plain.ts\",\"hash\":\"e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855\"},{\"path\":\"skip/.coderabbit.yaml\",\"hash\":null},{\"path\":\"skip/.coderabbit.yml\",\"hash\":null},{\"path\":\"skip/.revu.yaml\",\"hash\":null},{\"path\":\"skip/.revu.yml\",\"hash\":null},{\"path\":\"skip/x.ts\",\"hash\":\"e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855\"},{\"path\":\"src/.coderabbit.yaml\",\"hash\":null},{\"path\":\"src/.coderabbit.yml\",\"hash\":null},{\"path\":\"src/.revu.yaml\",\"hash\":null},{\"path\":\"src/.revu.yml\",\"hash\":null},{\"path\":\"src/a.ts\",\"hash\":\"e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855\"}],\"inventoryHash\":\"9bb1e61ebb21816da74f362d7ee8dbd41c06f92bd7bf05d12d67e3f36117bb22\",\"learningStore\":{\"path\":\"<home>/revu/learnings/test~revu.yaml\",\"beforeHash\":\"8a9da816bd660dc243e7c12a4e2d7cd5c0a1bce64c7ccb7ed983bcc83f241c94\",\"afterHash\":\"f6a0434f51c7ae4f37ec05ba0a0fbb3693fcfa962377b60169ed0e4394fd7eed\",\"afterText\":\"- id: L-0001\\n  kind: rule\\n  scope: rule\\n  pattern: src/a.ts\\n  rule_id: yaml:src/a.ts#keep-apis-stable\\n  statement: Keep it\\n  source: { pr: 1, thread: t, author: me }\\n  hits: 0\\n  last_hit: null\\n  created: 2026-01-01\\n  aliases:\\n    - coderabbit:src/a.ts#keep-apis-stable\\n\"},\"configs\":[{\"source\":\"<repo>/.coderabbit.yaml\",\"sourceHash\":\"7671851725e5d417c2a9a5555b43d6652da5f3cf33fb9c419224b0fac5e59f52\",\"destination\":\"<repo>/.revu.yaml\",\"beforeHash\":null,\"afterHash\":\"b2d237f09f809dad1544e868cbcda2d8af68c8be82d973f6bf2ac4d9de2827b8\",\"afterText\":\"reviews:\\n  path_filters:\\n    - '!skip/**'\\n  path_instructions:\\n    - path: src/a.ts\\n      instructions: Keep APIs stable\\n$schema: https://raw.githubusercontent.com/Dev-Lab-Phuket/revu/main/docs/revu.schema.json\\nrevu: {}\\n\",\"completed\":true}],\"diagnostics\":[]}\n",
+      "<home>/revu/learnings/test~revu.yaml": "- id: L-0001\n  kind: rule\n  scope: rule\n  pattern: src/a.ts\n  rule_id: yaml:src/a.ts#keep-apis-stable\n  statement: Keep it\n  source: { pr: 1, thread: t, author: me }\n  hits: 0\n  last_hit: null\n  created: 2026-01-01\n  aliases:\n    - coderabbit:src/a.ts#keep-apis-stable\n"
+    }
+  },
+  "init-auth-warning": {
+    "status": 0,
+    "stdout": "created <home>/revu/config.toml\nwarn gh auth warning: synthetic auth failure\n",
+    "stderr": "",
+    "files": {
+      "<home>/revu/config.toml": "# Direct is the sole runner. Uncomment and configure an endpoint before reviewing.\n[engine]\n# default_backend = \"direct\"\n\n# [engine.direct.endpoints.api]\n# transport = \"openai-compatible\"\n# base_url = \"https://api.openai.com/v1\"\n# api_key_env = \"OPENAI_API_KEY\"\n# prompt_cache_key = true\n# reasoning_effort = true\n# [engine.direct.endpoints.api.model_map]\n# \"openai/gpt-5.5\" = \"gpt-5.5\"\n# \"openai/gpt-5.4-mini\" = \"gpt-5.4-mini\"\n# \"openai/gpt-5.6-luna\" = \"gpt-5.6-luna\"\n# [engine.direct.models]\n# \"openai/**\" = \"api\"\n\n# Optional 9Router gateway alternatives (exact IDs from GET /v1/models; no nine/* prefix).\n# [engine.direct.endpoints.ninerouter_api]\n# transport = \"openai-compatible\"\n# base_url = \"http://localhost:20128/v1\"\n# api_key_env = \"NINEROUTER_KEY\"\n# billing = \"metered\"\n# [engine.direct.endpoints.ninerouter_api.model_map]\n# \"gateway/api\" = \"openai/gpt-5\"\n# [engine.direct.endpoints.ninerouter_subscription]\n# transport = \"openai-compatible\"\n# base_url = \"http://localhost:20128/v1\"\n# api_key_env = \"NINEROUTER_KEY\"\n# billing = \"subscription\"\n# [engine.direct.endpoints.ninerouter_subscription.model_map]\n# \"gateway/subscription\" = \"mycodex\"\n# Add to the SINGLE [engine.direct.models] table above:\n# \"gateway/api\" = \"ninerouter_api\"\n# \"gateway/subscription\" = \"ninerouter_subscription\"\n# These are examples, not guaranteed inventory: select configured upstreams/combos.\n# Set [models] stages to these logical IDs; map EVERY enabled stage.\n# Subscription prices are notional, not $0 or an invoice; excluded from spend guards.\n# A combo containing paid fallback must be metered; revu cannot inspect upstream billing.\n\n[context]\nprovider = \"git\"\n\n[memory]\nprovider = \"file\"\n\n# Set CONTEXT7_API_KEY in your environment, never here.\n[documentation]\nenabled = false\npackages = []\n\n[checks]\nsecrets = true\nconfig_syntax = true\nosv_packages = []\n"
+    }
+  }
+}

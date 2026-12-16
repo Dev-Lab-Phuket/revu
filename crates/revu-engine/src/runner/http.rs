@@ -1,7 +1,8 @@
 //! Shared, bounded HTTP boundary for the API adapters.
 
-use std::time::Duration;
+use std::{sync::LazyLock, time::Duration};
 
+use regex::Regex;
 use reqwest::{Client, Response, header};
 use revu_core::{config::direct_url, control::js_whitespace};
 use serde_json::Value;
@@ -198,10 +199,15 @@ impl HttpClient {
                     });
                 }
                 let mut body = Vec::new();
-                read_chunks(response, MAX_TOKEN_BYTES, |chunk| {
-                    body.extend_from_slice(chunk);
-                    Ok(())
-                })
+                read_chunks(
+                    response,
+                    MAX_TOKEN_BYTES,
+                    "Codex response exceeds size limit",
+                    |chunk| {
+                        body.extend_from_slice(chunk);
+                        Ok(())
+                    },
+                )
                 .await?;
                 Ok(body)
             })
@@ -254,10 +260,59 @@ impl HttpClient {
                     status: response.status().as_u16(),
                     retry_after,
                 };
-                read_chunks(response, MAX_RESPONSE_BYTES, |bytes| chunk(&head, bytes)).await?;
+                read_chunks(
+                    response,
+                    MAX_RESPONSE_BYTES,
+                    "Codex response exceeds size limit",
+                    |bytes| chunk(&head, bytes),
+                )
+                .await?;
                 Ok(head)
             })
             .await
+    }
+
+    /// Advisory OpenAI-compatible model inventory, without inference or fallback.
+    pub async fn model_inventory(
+        &self,
+        base_url: &str,
+        key_env: Option<&str>,
+        env: &dyn Fn(&str) -> Option<String>,
+        timeout: Duration,
+    ) -> Result<Vec<u8>, TransportError> {
+        let mut url = validate_endpoint(base_url, env)?;
+        let key_env = key_env.filter(|name| !name.is_empty());
+        let key = key_env.and_then(env).filter(|key| !key.is_empty());
+        if (url.scheme() == "https" || key_env.is_some()) && key.is_none() {
+            return Err(TransportError::Authentication);
+        }
+        url.set_path(&format!("{}/models", url.path().trim_end_matches('/')));
+        let mut request = self.client.get(url).timeout(timeout);
+        if let Some(key) = key {
+            request = request.bearer_auth(key);
+        }
+        let response = request.send().await.map_err(network_error)?;
+        if response.status().is_redirection() {
+            return Err(TransportError::Redirect);
+        }
+        if !response.status().is_success() {
+            return Err(TransportError::Http {
+                status: response.status().as_u16(),
+                retry_after: None,
+            });
+        }
+        let mut body = Vec::new();
+        read_chunks(
+            response,
+            256 * 1024,
+            "model inventory exceeds size limit",
+            |chunk| {
+                body.extend_from_slice(chunk);
+                Ok(())
+            },
+        )
+        .await?;
+        Ok(body)
     }
 
     pub async fn post(
@@ -342,14 +397,13 @@ fn check_redirect(response: &Response) -> Result<(), TransportError> {
 async fn read_chunks(
     mut response: Response,
     mut remaining: usize,
+    size_error: &'static str,
     mut consume: impl FnMut(&[u8]) -> Result<(), TransportError>,
 ) -> Result<(), TransportError> {
     while let Some(chunk) = response.chunk().await.map_err(network_error)? {
         remaining = remaining
             .checked_sub(chunk.len())
-            .ok_or(TransportError::Protocol(
-                "Codex response exceeds size limit",
-            ))?;
+            .ok_or(TransportError::Protocol(size_error))?;
         consume(&chunk)?;
     }
     Ok(())
@@ -402,6 +456,26 @@ async fn read_response(
             retry_after,
         })
     }
+}
+
+/// Redact token-shaped secrets in persisted and operator-facing evidence.
+pub(crate) fn redact_secrets(text: &str) -> String {
+    static BEARER: LazyLock<Regex> = LazyLock::new(|| {
+        // ECMAScript whitespace includes BOM but not NEXT LINE.
+        let space = r"\t-\r \u{a0}\u{1680}\u{2000}-\u{200a}\u{2028}\u{2029}\u{202f}\u{205f}\u{3000}\u{feff}";
+        Regex::new(&format!(r"(?i-u:Bearer)[{space}]+[^{space}]+")).expect("valid bearer pattern")
+    });
+    static TOKEN: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(concat!(
+            r"(?-u:\b)(?:(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{36}",
+            r"|github_pat_[A-Za-z0-9]{22}_[A-Za-z0-9]{59}",
+            r"|(?:sk|rk)_live_[A-Za-z0-9]{24,256}|sk-[A-Za-z0-9_-]{16,}",
+            r"|eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+)(?-u:\b)",
+        ))
+        .expect("valid token pattern")
+    });
+    let text = BEARER.replace_all(text, "Bearer [REDACTED]");
+    TOKEN.replace_all(&text, "[REDACTED]").into_owned()
 }
 
 pub(crate) fn contains_credential(value: &str, key: &str) -> bool {

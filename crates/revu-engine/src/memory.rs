@@ -2,7 +2,10 @@
 
 pub mod file;
 pub mod hindsight;
+pub mod learning_conflicts;
 pub mod learning_context;
+pub mod learning_promotion;
+pub mod learning_proposal;
 pub mod learnings;
 pub mod provider;
 

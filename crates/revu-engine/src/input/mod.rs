@@ -15,3 +15,4 @@ pub mod reviewed_source;
 pub mod scan;
 pub mod selection;
 pub mod worktree;
+pub mod worktree_prune;

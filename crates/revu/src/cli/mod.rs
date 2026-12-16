@@ -1,13 +1,25 @@
 //! CLI parsing and deterministic validation. Deferred operations never open config or state.
 
 mod auth;
+mod cache_clear;
+mod database_maintenance;
 mod decisions;
 mod doctor;
 mod doctor_codex;
+mod init;
+mod learning_proposal;
+mod learnings;
 mod maintenance;
+mod missed_finding;
 mod presentation;
+mod prune;
 mod review;
+mod rules;
+mod rules_migrate;
+mod runs;
+mod runs_inspect;
 mod setup;
+mod skills;
 
 use std::{ffi::OsString, io::IsTerminal, process::ExitCode};
 
@@ -128,6 +140,9 @@ pub(super) fn evaluate(args: impl IntoIterator<Item = OsString>, tty: bool) -> O
     let mut outcome = review::validate(&names, leaf, tty, &mut warnings)
         .or_else(|| setup::validate(&names, leaf))
         .or_else(|| maintenance::validate(&names, leaf))
+        .or_else(|| init::dispatch(&names, leaf))
+        .or_else(|| skills::dispatch(&names, leaf))
+        .or_else(|| maintenance::dispatch(&names, leaf))
         .or_else(|| auth::evaluate(&names, leaf, tty))
         .or_else(|| decisions::dispatch(&names, leaf))
         .or_else(|| (names == ["doctor"]).then(|| doctor::run(leaf)))
