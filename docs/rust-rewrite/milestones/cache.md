@@ -51,6 +51,12 @@ The exporter runs a completed offline Rust review and writes the group through t
 | `bun parity/cache/reverse/verify.ts verify "$scratch/rust.db"` | 0 | TypeScript reused the Rust-written group without reviewer dispatch. |
 | `git diff --check` | 0 | No whitespace errors. |
 
+### Round 1: workspace test reruns
+
+The failing receipt reported exit 101 and named the `revu-engine` integration test binary `repo_git`, but did not identify the failing test or include its diagnostic. Two unchanged reruns of `cargo test --workspace --locked` both exited 0 (481 passed, 0 failed, 12 existing ignores). Five runs of `cargo test --locked -p revu-engine --test repo_git` each exited 0 (14 passed, 0 failed). The failure did not reproduce, so its cause is unknown. No code, tests, or acceptance commands were changed.
+
+Formatting, Clippy, the protected-path check, and the three `ci/accept.sh` checks in the table also passed in round 1. The reverse-parity receipts are from the cutting pass.
+
 ## Size against plan
 
 Added lines since `5e54589` (not additions minus deletions). Counts include the earlier foundation and the Rust reverse-fixture exporter.
