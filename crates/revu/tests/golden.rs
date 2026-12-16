@@ -1,4 +1,5 @@
 mod golden_harness;
+mod pull_golden;
 
 #[test]
 fn bench_offline() {

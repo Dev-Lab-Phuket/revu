@@ -22,6 +22,7 @@ struct Case {
 #[serde(rename_all = "snake_case")]
 enum Normalization {
     Sandbox,
+    EventTimestamp,
 }
 
 fn entries(dir: &Path) -> Result<Vec<fs::DirEntry>> {
@@ -113,7 +114,19 @@ pub fn run_group(group: &str) -> Result<()> {
     Ok(())
 }
 
+pub fn run_pull_case(name: &str) -> Result<()> {
+    let case = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../parity/pull/support/golden")
+        .join(name);
+    let spec = serde_json::from_slice(&fs::read(case.join("case.json"))?)?;
+    run_case_with_pull_fixture(&case, &spec, true)
+}
+
 fn run_case(dir: &Path, spec: &Case) -> Result<()> {
+    run_case_with_pull_fixture(dir, spec, false)
+}
+
+fn run_case_with_pull_fixture(dir: &Path, spec: &Case, pull: bool) -> Result<()> {
     let fixture = TestContext::new()?;
     let expected = dir.join("expected");
     let expected_stdout = fs::read(expected.join("stdout")).context("expected stdout")?;
@@ -130,7 +143,30 @@ fn run_case(dir: &Path, spec: &Case) -> Result<()> {
         fs::write(dest, data)?;
     }
     let args: Vec<_> = spec.args.iter().map(OsStr::new).collect();
-    let mut child = if let Some(name) = &spec.state_fixture {
+    // These cases permit no model calls. Hold the ephemeral socket for the
+    // whole child lifetime and fail on any connection; never serve a response.
+    let model = pull
+        .then(|| std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)))
+        .transpose()?;
+    let mut child = if let Some(model) = &model {
+        model.set_nonblocking(true)?;
+        let port = model.local_addr()?.port().to_string();
+        let support = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../parity/pull/support");
+        let script = support.join("replay.sh");
+        let mut child_args = vec![
+            script.as_os_str(),
+            support.as_os_str(),
+            OsStr::new(&port),
+            OsStr::new(env!("CARGO_BIN_EXE_revu")),
+        ];
+        child_args.extend(args);
+        fixture.spawn_in(
+            "/bin/sh",
+            &child_args,
+            ChildLimits::default(),
+            &fixture.repo,
+        )
+    } else if let Some(name) = &spec.state_fixture {
         let name = Path::new(name);
         ensure!(
             matches!(
@@ -166,7 +202,15 @@ fn run_case(dir: &Path, spec: &Case) -> Result<()> {
     }
     .context("Rust CLI launch")?;
     let child_root = child.root().to_owned();
-    let out = child.wait_output().context("Rust CLI execution")?;
+    let output = child.wait_output().context("Rust CLI execution");
+    if let Some(model) = model {
+        match model.accept() {
+            Ok(_) => bail!("unexpected model request in validation-only pull case"),
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => (),
+            Err(error) => return Err(error.into()),
+        }
+    }
+    let out = output?;
     let normalize = |data: Vec<u8>| {
         if !spec.normalize.contains(&Normalization::Sandbox) {
             return data;
@@ -176,14 +220,65 @@ fn run_case(dir: &Path, spec: &Case) -> Result<()> {
             child_root.as_os_str().as_encoded_bytes(),
         )
     };
-    compare("stdout", &expected_stdout, &normalize(out.stdout))?;
+    let mut stdout = normalize(out.stdout);
+    if spec.normalize.contains(&Normalization::EventTimestamp) {
+        let text = std::str::from_utf8(&stdout)?;
+        const KEY: &str = "\"ts\":\"";
+        let mut normalized = String::new();
+        for (index, part) in text.split(KEY).enumerate() {
+            if index == 0 {
+                normalized.push_str(part);
+                continue;
+            }
+            normalized.push_str(KEY);
+            match part.split_once('"') {
+                Some((stamp, suffix))
+                    if stamp.len() == 24 && chrono::DateTime::parse_from_rfc3339(stamp).is_ok() =>
+                {
+                    normalized.push_str("<timestamp>\"");
+                    normalized.push_str(suffix);
+                }
+                _ => normalized.push_str(part),
+            }
+        }
+        stdout = normalized.into_bytes();
+    }
+    compare("stdout", &expected_stdout, &stdout)?;
     compare("stderr", &expected_stderr, &normalize(out.stderr))?;
     compare_status(expected_status, out.status.code())?;
-    let actual_files = optional_files(&fixture.repo).context("actual written files")?;
+    let mut actual_files = optional_files(&fixture.repo).context("actual written files")?;
+    if pull {
+        actual_files.retain(|path, _| !path.starts_with(".git"));
+        let optional = |path: &Path| match fs::read(path) {
+            Ok(bytes) => Ok(bytes),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+            Err(error) => Err(error),
+        };
+        for name in ["reads", "writes", "unexpected"] {
+            let file = format!("gh-{name}");
+            compare(
+                &file,
+                &optional(&expected.join(&file))?,
+                &optional(&child_root.join(name))?,
+            )?;
+        }
+    }
     compare_files(&expected_files, &actual_files)?;
     let expected_home =
         optional_files(&expected.join("home-files")).context("expected home files")?;
     let mut actual_home = optional_files(&child_root).context("actual home files")?;
+    if pull {
+        for artifact in [
+            "bin/gh",
+            "bin/git",
+            "pull.toml",
+            "reads",
+            "writes",
+            "unexpected",
+        ] {
+            actual_home.remove(Path::new(artifact));
+        }
+    }
     if spec.state_fixture.is_some() {
         ensure!(
             actual_home.remove(Path::new("state.db")).is_some(),

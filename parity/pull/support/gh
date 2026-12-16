@@ -1,0 +1,45 @@
+#!/bin/sh
+set -eu
+[ -n "${PULL_FIXTURE:?}" ]
+case "$1:$2" in
+  pr:view)
+    case " $* " in
+      ' pr view 7 --repo owner/repo --json '*) printf '%s\n' 'pr view' >> "$PULL_FIXTURE/reads"
+        if [ -f "$PULL_FIXTURE/pr.json" ]; then
+          exec /bin/cat "$PULL_FIXTURE/pr.json"
+        fi
+        printf '%s' 'fixture: PR metadata denied' >&2
+        exit 1 ;;
+    esac ;;
+  api:graphql)
+    query=$(/bin/cat)
+    case " $* $query " in
+      *reviewThreads*mutation*|*mutation*reviewThreads*) ;;
+      *reviewThreads*) if [ -f "$PULL_FIXTURE/threads.json" ]; then
+        printf '%s\n' 'reviewThreads' >> "$PULL_FIXTURE/reads"
+        exec /bin/cat "$PULL_FIXTURE/threads.json"
+      fi ;;
+    esac ;;
+  api:user)
+    if [ "${PULL_ALLOW_POST:-0}" = 1 ] && [ -f "$PULL_FIXTURE/user.json" ]; then
+      printf '%s\n' 'api user' >> "$PULL_FIXTURE/reads"
+      exec /bin/cat "$PULL_FIXTURE/user.json"
+    fi ;;
+  api:repos/owner/repo/issues/7/comments|api:repos/owner/repo/issues/comments/101)
+    case " $* " in
+      *' --method POST '*|*' -X POST '*|*' --method PATCH '*|*' -X PATCH '*)
+        if [ "${PULL_ALLOW_POST:-0}" = 1 ] && [ -f "$PULL_FIXTURE/write.json" ]; then
+          printf '%s\n' "$*" >> "$PULL_FIXTURE/writes"
+          case " $* " in *' --input - '*) /bin/cat >> "$PULL_FIXTURE/writes" ;; esac
+          exec /bin/cat "$PULL_FIXTURE/write.json"
+        fi ;;
+      *' --method '*|*' -X '*) ;;
+      *) if [ "$2" = repos/owner/repo/issues/7/comments ] && [ -f "$PULL_FIXTURE/issue-comments.json" ]; then
+        printf '%s\n' 'issue comments' >> "$PULL_FIXTURE/reads"
+        exec /bin/cat "$PULL_FIXTURE/issue-comments.json"
+      fi ;;
+    esac ;;
+esac
+printf '%s\n' "$*" >> "$PULL_FIXTURE/unexpected"
+printf 'unexpected gh command: %s\n' "$*" >&2
+exit 125

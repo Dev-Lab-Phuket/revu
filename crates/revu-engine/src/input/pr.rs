@@ -46,6 +46,7 @@ pub struct HunkSpan {
 
 #[derive(Debug)]
 pub struct PreparedPrInput {
+    pub reference: PrRef,
     pub prepared: PreparedInput,
     pub scope: PrScope,
     pub scope_reason: String,
@@ -94,6 +95,12 @@ pub fn prepare_pr_input(
         .pr_info(reference)
         .map_err(PrepareError::Provider)?;
     assert_repo(&origin, &info.repo)?;
+    if info.number != reference.number {
+        return Err(PrepareError::Message(format!(
+            "PR metadata number mismatch: expected {}, got {}",
+            reference.number, info.number
+        )));
+    }
     check_cancelled(context.options.cancelled)?;
     let checkout = Worktree::create(&repo, context.tmp, WorktreeKind::Pr, &info.head_sha)?;
     let result = (|| {
@@ -203,6 +210,10 @@ pub fn prepare_pr_input(
             full_hunk_spans,
             full_added_lines,
         )) => Ok(PreparedPrInput {
+            reference: PrRef {
+                repo: origin,
+                number: info.number,
+            },
             prepared: PreparedInput {
                 input,
                 prepared_changes,

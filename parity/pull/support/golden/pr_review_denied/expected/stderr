@@ -1,0 +1,1 @@
+gh pr view 7 --repo owner/repo --json number,baseRefName,baseRefOid,headRefName,headRefOid,author,headRepository,headRepositoryOwner,isCrossRepository,isDraft,state failed: fixture: PR metadata denied
