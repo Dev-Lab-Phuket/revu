@@ -6,6 +6,7 @@ mod migrations;
 pub mod providers;
 mod schema;
 pub mod snapshot;
+pub mod stages;
 pub mod transactions;
 
 use std::ffi::OsStr;

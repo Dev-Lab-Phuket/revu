@@ -579,6 +579,19 @@ pub struct ReviewerInstanceStats {
     pub cost_reported: Option<f64>,
 }
 
+/// Static runner evidence before the pack and wire projections.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct StaticResult {
+    pub tool: String,
+    pub status: StaticStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+    pub findings: Vec<Finding>,
+    /// True only for coverage rows emitted by the built-in checks.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub builtin: bool,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct StaticCheckStat {
     pub tool: String,

@@ -2,6 +2,15 @@ use super::{StateError, add, missing, table_ddl, table_sql};
 use rusqlite::Connection;
 use serde_json::Value;
 
+pub(super) fn repair_gate_verdicts(c: &Connection) -> Result<(), StateError> {
+    if table_sql(c, "gate_verdicts")?.is_some() && missing(c, "gate_verdicts", "diff_hash")? {
+        c.execute_batch("ALTER TABLE gate_verdicts RENAME TO gate_verdicts_legacy")?;
+        c.execute_batch(table_ddl("gate_verdicts"))?;
+        c.execute_batch("INSERT INTO gate_verdicts SELECT repo,path,blob_id,model,prompt_hash,'',treatment,reason,decided_at FROM gate_verdicts_legacy; DROP TABLE gate_verdicts_legacy")?;
+    }
+    Ok(())
+}
+
 pub(super) fn legacy_tables(c: &Connection) -> Result<(), StateError> {
     let zero = "INTEGER NOT NULL DEFAULT 0";
     add(
@@ -109,11 +118,7 @@ pub(super) fn legacy_tables(c: &Connection) -> Result<(), StateError> {
             ("spend_blocked_committed", zero),
         ],
     )?;
-    if missing(c, "gate_verdicts", "diff_hash")? {
-        c.execute_batch("ALTER TABLE gate_verdicts RENAME TO gate_verdicts_legacy")?;
-        c.execute_batch(table_ddl("gate_verdicts"))?;
-        c.execute_batch("INSERT INTO gate_verdicts SELECT repo,path,blob_id,model,prompt_hash,'',treatment,reason,decided_at FROM gate_verdicts_legacy; DROP TABLE gate_verdicts_legacy")?;
-    }
+    repair_gate_verdicts(c)?;
     if !table_sql(c, "gate_decisions")?.is_some_and(|ddl| ddl.contains("'decision'")) {
         let indexes = c.prepare("SELECT sql FROM sqlite_schema WHERE type='index' AND tbl_name='gate_decisions' AND sql IS NOT NULL")?
             .query_map([], |r| r.get::<_, String>(0))?.collect::<Result<Vec<_>, _>>()?;

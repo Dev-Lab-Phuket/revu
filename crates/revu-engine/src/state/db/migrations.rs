@@ -39,6 +39,7 @@ fn migrate_locked(conn: &mut Connection) -> Result<(), StateError> {
         tx.execute_batch(schema::FRESH)?;
     } else if version == SCHEMA_VERSION {
         upgrade_attempted_sha(&tx)?;
+        repairs::repair_gate_verdicts(&tx)?;
         repairs::normalize_tui(&tx)?;
         repairs::normalize_commands(&tx)?;
     } else {

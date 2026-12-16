@@ -772,7 +772,7 @@ fn natural(value: i64) -> Result<i64, TransactionError> {
     }
 }
 
-fn provider_id<'a>(value: &'a str, name: &str) -> Result<&'a str, TransactionError> {
+pub(super) fn provider_id<'a>(value: &'a str, name: &str) -> Result<&'a str, TransactionError> {
     if value.is_empty() || value.encode_utf16().count() > 255 || has_ascii_control(value) {
         Err(invalid(format!("invalid {name}: {value}")))
     } else {
@@ -802,7 +802,7 @@ pub(super) fn now() -> String {
     DateTime::<Utc>::from(SystemTime::now()).to_rfc3339_opts(SecondsFormat::Millis, true)
 }
 
-fn stamp(value: Option<&str>) -> Result<String, TransactionError> {
+pub(super) fn stamp(value: Option<&str>) -> Result<String, TransactionError> {
     value.map_or_else(
         || Ok(now()),
         |v| {

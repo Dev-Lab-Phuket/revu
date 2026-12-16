@@ -129,10 +129,8 @@ pub fn strip_frontmatter(prompt: &str) -> &str {
     rest.strip_prefix('\n').unwrap_or(rest)
 }
 
-pub(super) fn framed_digest<'a>(
-    domain: &'a str,
-    bytes: impl IntoIterator<Item = &'a [u8]>,
-) -> String {
+/// Hash ordered byte components using the shared Revu v2 framing.
+pub fn framed_digest<'a>(domain: &'a str, bytes: impl IntoIterator<Item = &'a [u8]>) -> String {
     let mut hash = Sha256::new();
     hash.update(b"revu-digest-v2");
     for component in std::iter::once(domain.as_bytes()).chain(bytes) {
