@@ -7,7 +7,6 @@ use revu_core::{
 };
 use serde::{Deserialize, Serialize};
 use std::{
-    borrow::Cow,
     collections::{HashMap, HashSet},
     io::{self, Read, Write},
     path::Path,
@@ -15,17 +14,19 @@ use std::{
 
 use super::{
     MAX_MATCH_WORK, MAX_PREDICTIONS, MAX_SNAPSHOT_BYTES, Side, bounded, canonical, digest,
-    golden::read_golden, hex, nullable, positive, repo_parts, safe_path, score_golden, sha, utc,
+    golden::read_golden, nullable, positive, repo_parts, safe_path, score_golden, sha, utc,
 };
 use crate::{
     input::git::{Git, git_options},
+    memory::learnings::clip_utf16,
+    stages::filter::kind_name,
     state::{
         StateDb,
         db::benchmark::{BenchmarkError, BenchmarkMetrics},
     },
 };
 
-#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq, Hash)]
 #[serde(deny_unknown_fields)]
 pub struct Prediction {
     #[serde(deserialize_with = "nullable")]
@@ -40,54 +41,19 @@ pub struct Prediction {
     pub body: String,
 }
 
-// Keep capture evidence borrowed until the final, deduplicated payload fits.
-#[derive(Clone, Debug, Serialize, PartialEq, Eq, Hash)]
-struct PredictionRef<'a> {
-    fingerprint: Option<Cow<'a, str>>,
-    file: Option<&'a str>,
-    line: Option<u64>,
-    side: Option<Side>,
-    title: &'a str,
-    body: &'a str,
-}
-
-impl<'a> From<&'a Prediction> for PredictionRef<'a> {
-    fn from(p: &'a Prediction) -> Self {
-        Self {
-            fingerprint: p.fingerprint.as_deref().map(Cow::Borrowed),
-            file: p.file.as_deref(),
-            line: p.line,
-            side: p.side,
-            title: &p.title,
-            body: &p.body,
-        }
-    }
-}
-
-impl<'a> PredictionRef<'a> {
+impl Prediction {
     fn valid(&self) -> bool {
         self.fingerprint
             .as_ref()
             .is_none_or(|s| s.encode_utf16().count() <= 512)
-            && self.file.is_none_or(safe_path)
+            && self.file.as_deref().is_none_or(safe_path)
             && self.line.is_none_or(positive)
-            && bounded(self.title, 500)
-            && bounded(self.body, 16_384)
+            && bounded(&self.title, 500)
+            && bounded(&self.body, 16_384)
     }
 
-    fn coordinate(&self) -> (Option<&'a str>, Option<u64>, Option<Side>) {
-        (self.file, self.line, self.side)
-    }
-
-    fn into_owned(self) -> Prediction {
-        Prediction {
-            fingerprint: self.fingerprint.map(Cow::into_owned),
-            file: self.file.map(str::to_owned),
-            line: self.line,
-            side: self.side,
-            title: self.title.to_owned(),
-            body: self.body.to_owned(),
-        }
+    fn coordinate(&self) -> (Option<&str>, Option<u64>, Option<Side>) {
+        (self.file.as_deref(), self.line, self.side)
     }
 }
 
@@ -164,31 +130,17 @@ impl PredictionSnapshot {
             && self.completeness_reasons.len() <= 100
             && self.completeness_reasons.iter().all(|s| bounded(s, 500))
             && self.predictions.len() <= MAX_PREDICTIONS
-            && self
-                .predictions
-                .iter()
-                .all(|p| PredictionRef::from(p).valid())
+            && self.predictions.iter().all(Prediction::valid)
             && match (&self.golden_bytes, &self.golden_digest) {
                 (None, None) => true,
-                (Some(bytes), Some(hash)) => hex(hash, 64) && digest(bytes) == *hash,
+                (Some(bytes), Some(hash)) => digest(bytes) == *hash,
                 _ => false,
             }
     }
 }
 
-fn trim_utf16(text: &str, limit: usize) -> &str {
-    let mut left = limit;
-    for (index, c) in text.char_indices() {
-        let Some(next) = left.checked_sub(c.len_utf16()) else {
-            return &text[..index];
-        };
-        left = next;
-    }
-    text
-}
-
 fn add(reasons: &mut Vec<String>, reason: &str) {
-    let reason = trim_utf16(reason, 500);
+    let reason = clip_utf16(reason, 500);
     if reasons.iter().any(|s| s == reason) {
         return;
     }
@@ -219,70 +171,50 @@ pub(crate) fn snapshot_fits(value: &PredictionSnapshot) -> bool {
 }
 
 pub fn normalize_snapshot(mut value: PredictionSnapshot) -> PredictionSnapshot {
-    let predictions = std::mem::take(&mut value.predictions);
-    normalize(value, predictions.iter().map(PredictionRef::from), false)
-}
-
-fn normalize<'a>(
-    mut value: PredictionSnapshot,
-    predictions: impl ExactSizeIterator<Item = PredictionRef<'a>>,
-    captured: bool,
-) -> PredictionSnapshot {
     let mut reasons = Vec::new();
     for reason in &value.completeness_reasons {
         add(&mut reasons, reason);
     }
-    if predictions.len() > MAX_PREDICTIONS {
+    if value.predictions.len() > MAX_PREDICTIONS {
         add(&mut reasons, "prediction count exceeds limit");
     }
+    let mut predictions = std::mem::take(&mut value.predictions);
     let collator = icu_collator::Collator::try_new(Default::default(), Default::default())
         .expect("compiled root collation");
-    let capture_tiebreak = |a: &PredictionRef<'_>, b: &PredictionRef<'_>| {
-        if captured {
-            // Capture previously ordered by declaration-order JSON first.
-            collator.compare(
-                &serde_json::to_string(a).expect("prediction"),
-                &serde_json::to_string(b).expect("prediction"),
-            )
-        } else {
-            std::cmp::Ordering::Equal
-        }
-    };
     let mut by_fingerprint = HashMap::new();
-    let mut without_fingerprint = HashSet::new();
-    let mut entries: Vec<PredictionRef<'_>> = Vec::new();
-    for p in predictions.take(MAX_PREDICTIONS) {
+    let mut seen = HashSet::new();
+    let mut entries: Vec<usize> = Vec::new();
+    for (position, p) in predictions.iter().take(MAX_PREDICTIONS).enumerate() {
         if !p.valid() {
             add(&mut reasons, "invalid prediction evidence");
             continue;
         }
         if let Some(fp) = &p.fingerprint {
-            let coord = p.coordinate();
             let (index, prior) = by_fingerprint
-                .entry(fp.clone())
-                .or_insert((entries.len(), coord));
-            if *prior != coord {
+                .entry(fp)
+                .or_insert((entries.len(), p.coordinate()));
+            if *prior != p.coordinate() {
                 add(
                     &mut reasons,
                     "conflicting prediction fingerprint coordinates",
                 );
             }
-            if let Some(old) = entries.get_mut(*index) {
-                if p != *old
-                    && collator
-                        .compare(&canonical(&p), &canonical(old))
-                        .then_with(|| capture_tiebreak(&p, old))
-                        .is_lt()
-                {
-                    *old = p;
+            if let Some(old_position) = entries.get_mut(*index) {
+                let old = &predictions[*old_position];
+                if p != old && collator.compare(&canonical(p), &canonical(old)).is_lt() {
+                    *old_position = position;
                 }
                 continue;
             }
-        } else if !without_fingerprint.insert(p.clone()) {
+        } else if !seen.insert(p) {
             continue;
         }
-        entries.push(p);
+        entries.push(position);
     }
+    value.predictions = entries
+        .into_iter()
+        .map(|position| std::mem::take(&mut predictions[position]))
+        .collect();
     if let Some(bytes) = &value.golden_bytes
         && value.golden_digest.as_deref() != Some(digest(bytes).as_str())
     {
@@ -292,50 +224,33 @@ fn normalize<'a>(
     }
     value.completeness_reasons = reasons;
     value.complete &= value.completeness_reasons.is_empty();
-    // Compact JSON has the same byte length regardless of field order. All
-    // valid numeric fields are integers in the JavaScript safe range.
-    let fits = (|| {
-        let mut budget = ByteBudget(MAX_SNAPSHOT_BYTES);
-        serde_json::to_writer(&mut budget, &value).ok()?;
-        for (index, prediction) in entries.iter().enumerate() {
-            if index > 0 {
-                budget.write_all(b",").ok()?;
-            }
-            serde_json::to_writer(&mut budget, prediction).ok()?;
-        }
-        Some(())
-    })()
-    .is_some();
-    if fits {
-        let mut keyed: Vec<_> = entries.into_iter().map(|p| (canonical(&p), p)).collect();
-        keyed.sort_by(|(a_key, a), (b_key, b)| {
-            collator
-                .compare(a_key, b_key)
-                .then_with(|| capture_tiebreak(a, b))
-        });
-        value.predictions = keyed.into_iter().map(|(_, p)| p.into_owned()).collect();
+    // Compact JSON length is independent of prediction and object key ordering.
+    if snapshot_fits(&value) {
+        let mut keyed: Vec<_> = value
+            .predictions
+            .into_iter()
+            .map(|p| (canonical(&p), p))
+            .collect();
+        keyed.sort_by(|a, b| collator.compare(&a.0, &b.0));
+        value.predictions = keyed.into_iter().map(|(_, p)| p).collect();
         return value;
     }
-    for (index, reason) in [
+    value.predictions.clear();
+    add(
+        &mut value.completeness_reasons,
         "prediction payload exceeds byte limit",
-        "captured golden exceeds byte limit",
-        "snapshot metadata exceeds byte limit",
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        if index > 0 {
-            if snapshot_fits(&value) {
-                break;
-            }
-            value.golden_bytes = None;
-            value.golden_digest = None;
-        }
-        if index == 2 {
-            value.completeness_reasons.clear();
-        }
-        add(&mut value.completeness_reasons, reason);
-        value.complete = false;
+    );
+    value.complete = false;
+    if !snapshot_fits(&value) {
+        value.golden_bytes = None;
+        value.golden_digest = None;
+        add(
+            &mut value.completeness_reasons,
+            "captured golden exceeds byte limit",
+        );
+    }
+    if !snapshot_fits(&value) {
+        value.completeness_reasons = vec!["snapshot metadata exceeds byte limit".into()];
     }
     value
 }
@@ -392,31 +307,27 @@ pub fn capture_snapshot(
         .and_then(|pr| read_golden(input.target_root, input.repo, pr).ok());
     reasons.sort_by(|a, b| a.encode_utf16().cmp(b.encode_utf16()));
     reasons.dedup();
-    let mut snapshot = normalize(
-        PredictionSnapshot {
-            version: 1,
-            run_id: input.run_id.into(),
-            repo: input.repo.into(),
-            pr: input.pr,
-            head_sha,
-            tree_sha,
-            base_sha,
-            target_base_sha,
-            mode: input.mode,
-            scope: input.scope,
-            captured_at: input.captured_at.map(str::to_owned).unwrap_or_else(|| {
-                chrono::DateTime::<Utc>::from(std::time::SystemTime::now())
-                    .to_rfc3339_opts(SecondsFormat::Millis, true)
-            }),
-            complete: input.complete,
-            completeness_reasons: reasons,
-            predictions: Vec::new(),
-            golden_bytes: golden.as_ref().map(|g| g.bytes.clone()),
-            golden_digest: golden.as_ref().map(|g| g.digest.clone()),
-        },
-        predictions.into_iter(),
-        true,
-    );
+    let mut snapshot = normalize_snapshot(PredictionSnapshot {
+        version: 1,
+        run_id: input.run_id.into(),
+        repo: input.repo.into(),
+        pr: input.pr,
+        head_sha,
+        tree_sha,
+        base_sha,
+        target_base_sha,
+        mode: input.mode,
+        scope: input.scope,
+        captured_at: input.captured_at.map(str::to_owned).unwrap_or_else(|| {
+            chrono::DateTime::<Utc>::from(std::time::SystemTime::now())
+                .to_rfc3339_opts(SecondsFormat::Millis, true)
+        }),
+        complete: input.complete,
+        completeness_reasons: reasons,
+        predictions,
+        golden_bytes: golden.as_ref().map(|g| g.bytes.clone()),
+        golden_digest: golden.as_ref().map(|g| g.digest.clone()),
+    });
     let mut metrics = BenchmarkMetrics {
         bench_golden_digest: golden.as_ref().map(|g| g.digest.clone()),
         ..Default::default()
@@ -439,32 +350,6 @@ pub fn capture_snapshot(
     (snapshot, metrics)
 }
 
-/// Finish a reviewed run with the existing stage results before saving its evidence.
-pub fn finish_and_record_snapshot(
-    state: &mut StateDb,
-    git: &Git,
-    input: CaptureInput<'_>,
-    finish: crate::state::db::transactions::FinishRun<'_>,
-    stages: &[crate::cli::run_completion::Stage<'_>],
-) -> Result<String, BenchmarkError> {
-    let status =
-        crate::cli::run_completion::finish_review_run(state, input.run_id, finish, stages)?;
-    if status == crate::state::db::transactions::RunStatus::Partial {
-        let mut reasons = input.reasons.to_vec();
-        add(&mut reasons, "prediction snapshot incomplete");
-        return record_snapshot(
-            state,
-            git,
-            &CaptureInput {
-                complete: false,
-                reasons: &reasons,
-                ..input
-            },
-        );
-    }
-    record_snapshot(state, git, &input)
-}
-
 pub fn record_snapshot(
     state: &mut StateDb,
     git: &Git,
@@ -474,12 +359,12 @@ pub fn record_snapshot(
     state.record_benchmark_snapshot(&snapshot, Some(&metrics))
 }
 
-fn predictions<'a>(
+fn predictions(
     repo: &str,
     root: &Path,
-    findings: &'a [Finding],
+    findings: &[Finding],
     reasons: &mut Vec<String>,
-) -> Vec<PredictionRef<'a>> {
+) -> Vec<Prediction> {
     let base = root.canonicalize().ok();
     let mut files = HashMap::new();
     let mut seen = HashMap::new();
@@ -519,35 +404,39 @@ fn predictions<'a>(
         if source.is_none() {
             reasons.push(format!("prediction source unavailable: {file}"));
         }
-        let kind = serde_json::to_value(finding.kind).expect("finding kind");
         let fingerprint = source.and_then(|line_text| {
             finding_fingerprint(FingerprintInput {
                 repo,
                 file,
                 rule_id: finding.rule_id.as_deref(),
-                kind: kind.as_str().expect("finding kind string"),
+                kind: kind_name(finding),
                 line_text,
             })
             .ok()
         });
-        let prediction = PredictionRef {
-            fingerprint: fingerprint.map(Cow::Owned),
-            file: Some(file),
-            line: Some(finding.line),
-            side: Some(Side::Right),
-            title: &finding.title,
-            body: trim_utf16(&finding.body, 16_384),
-        };
-        if let Some(fp) = &prediction.fingerprint {
-            let coordinate = prediction.coordinate();
-            let stored = seen
-                .entry(fp.clone())
-                .or_insert((file, coordinate.1, coordinate.2));
-            if *stored != (file, coordinate.1, coordinate.2) {
-                reasons.push(format!("conflicting prediction fingerprint: {fp}"));
-            }
+        if let Some(fp) = &fingerprint
+            && *seen.entry(fp.clone()).or_insert((file, finding.line)) != (file, finding.line)
+        {
+            reasons.push(format!("conflicting prediction fingerprint: {fp}"));
         }
-        if !overflow && identities.insert(prediction.clone()) {
+        let body = clip_utf16(&finding.body, 16_384);
+        if !overflow
+            && identities.insert((
+                fingerprint.clone(),
+                file,
+                finding.line,
+                &finding.title,
+                body,
+            ))
+        {
+            let prediction = Prediction {
+                fingerprint,
+                file: Some(file.into()),
+                line: Some(finding.line),
+                side: Some(Side::Right),
+                title: finding.title.clone(),
+                body: body.into(),
+            };
             result.push(prediction);
             if result.len() > MAX_PREDICTIONS {
                 // A capture over the reference limit retains no prediction prefix.
@@ -562,5 +451,12 @@ fn predictions<'a>(
         reasons.push("prediction limit exceeded".into());
         return Vec::new();
     }
-    result
+    let collator = icu_collator::Collator::try_new(Default::default(), Default::default())
+        .expect("compiled root collation");
+    let mut keyed: Vec<_> = result
+        .into_iter()
+        .map(|p| (serde_json::to_string(&p).expect("prediction"), p))
+        .collect();
+    keyed.sort_by(|a, b| collator.compare(&a.0, &b.0));
+    keyed.into_iter().map(|(_, p)| p).collect()
 }

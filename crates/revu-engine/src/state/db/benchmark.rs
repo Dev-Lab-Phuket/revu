@@ -3,11 +3,13 @@
 use rusqlite::{OptionalExtension, TransactionBehavior, params};
 
 use super::StateDb;
-use crate::bench::{
-    MAX_SNAPSHOT_BYTES, canonical, digest,
-    golden::Golden,
-    hex,
-    snapshot::{PredictionSnapshot, Scope, SnapshotMode, normalize_snapshot, snapshot_fits},
+use crate::{
+    bench::{
+        MAX_SNAPSHOT_BYTES, canonical, digest,
+        golden::Golden,
+        snapshot::{PredictionSnapshot, Scope, SnapshotMode, normalize_snapshot, snapshot_fits},
+    },
+    input::chunk_cache::valid_digest,
 };
 
 #[derive(Debug, thiserror::Error)]
@@ -55,7 +57,7 @@ impl BenchmarkMetrics {
         if self
             .bench_golden_digest
             .as_deref()
-            .is_some_and(|s| !hex(s, 64))
+            .is_some_and(|s| !valid_digest(s))
         {
             return Err(BenchmarkError::InvalidMetric("bench_golden_digest"));
         }
@@ -91,11 +93,8 @@ fn encode(snapshot: &PredictionSnapshot) -> Result<String, BenchmarkError> {
 }
 
 impl StoredSnapshot {
-    fn parse(row: (Option<String>, Option<String>)) -> Result<Self, BenchmarkError> {
-        let (Some(bytes), Some(hash)) = row else {
-            return Err(BenchmarkError::Corrupt);
-        };
-        if bytes.len() > MAX_SNAPSHOT_BYTES || !hex(&hash, 64) || hash != digest(&bytes) {
+    fn parse((bytes, hash): (String, String)) -> Result<Self, BenchmarkError> {
+        if bytes.len() > MAX_SNAPSHOT_BYTES || hash != digest(&bytes) {
             return Err(BenchmarkError::Corrupt);
         }
         let snapshot: PredictionSnapshot =
@@ -110,12 +109,7 @@ impl StoredSnapshot {
     }
 }
 
-// Reject oversized SQLite values before allocating them, including rows from a
-// database written with CHECK constraints disabled.
-const PAYLOAD: &str = "CASE WHEN typeof(payload_json) = 'text' AND length(CAST(payload_json AS BLOB)) <= 16777216 THEN payload_json END, CASE WHEN typeof(digest) = 'text' AND length(CAST(digest AS BLOB)) = 64 THEN digest END";
-
-type Payload = (Option<String>, Option<String>);
-fn payload(row: &rusqlite::Row<'_>) -> rusqlite::Result<Payload> {
+fn payload(row: &rusqlite::Row<'_>) -> rusqlite::Result<(String, String)> {
     Ok((row.get(0)?, row.get(1)?))
 }
 
@@ -135,13 +129,13 @@ impl StateDb {
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let prior = tx
             .query_row(
-                &format!("SELECT {PAYLOAD} FROM benchmark_snapshots WHERE run_id = ?"),
+                "SELECT payload_json, digest FROM benchmark_snapshots WHERE run_id = ?",
                 [&snapshot.run_id],
                 payload,
             )
             .optional()?;
         if let Some((prior_bytes, prior_digest)) = prior {
-            if prior_bytes.as_deref() != Some(&bytes) || prior_digest.as_deref() != Some(&digest) {
+            if prior_bytes != bytes || prior_digest != digest {
                 return Err(BenchmarkError::Conflict);
             }
         } else {
@@ -176,40 +170,28 @@ impl StateDb {
         if !super::valid_provider_id(run_id) {
             return Err(BenchmarkError::InvalidRunId);
         }
-        let selected = self
-            .connection()
+        self.connection()
             .query_row(
-                &format!("SELECT {PAYLOAD} FROM benchmark_snapshots WHERE run_id = ?"),
+                "SELECT payload_json, digest FROM benchmark_snapshots WHERE run_id = ?",
                 [run_id],
                 payload,
             )
             .optional()
             .map_err(read_error)?
             .map(StoredSnapshot::parse)
-            .transpose()?;
-        if selected
-            .as_ref()
-            .is_some_and(|s| s.snapshot.run_id != run_id)
-        {
-            return Err(BenchmarkError::Corrupt);
-        }
-        Ok(selected)
+            .transpose()
     }
 
     pub fn find_benchmark_snapshot(
         &self,
         golden: &Golden,
     ) -> Result<Option<StoredSnapshot>, BenchmarkError> {
-        let row = self.connection().query_row(&format!("SELECT {PAYLOAD}, snapshots.run_id FROM benchmark_snapshots AS snapshots JOIN runs ON runs.id = snapshots.run_id WHERE snapshots.repo = ? AND snapshots.pr = ? AND snapshots.head_sha = ? AND snapshots.target_base_sha = ? AND snapshots.scope = 'full' AND snapshots.complete = 1 AND runs.status = 'completed' AND runs.mode = 'pr' ORDER BY snapshots.captured_at DESC, snapshots.run_id DESC LIMIT 1"),
-            params![golden.repo, golden.pr, golden.head_sha, golden.base_sha], |r| Ok((payload(r)?, r.get::<_, String>(2)?))).optional().map_err(read_error)?;
-        let Some((row, id)) = row else {
-            return Ok(None);
-        };
-        let stored = StoredSnapshot::parse(row)?;
-        if stored.snapshot.run_id != id {
-            return Err(BenchmarkError::Corrupt);
-        }
-        Ok(Some(stored))
+        self.connection().query_row("SELECT snapshots.payload_json, snapshots.digest FROM benchmark_snapshots AS snapshots JOIN runs ON runs.id = snapshots.run_id WHERE snapshots.repo = ? AND snapshots.pr = ? AND snapshots.head_sha = ? AND snapshots.target_base_sha = ? AND snapshots.scope = 'full' AND snapshots.complete = 1 AND runs.status = 'completed' AND runs.mode = 'pr' ORDER BY snapshots.captured_at DESC, snapshots.run_id DESC LIMIT 1",
+            params![golden.repo, golden.pr, golden.head_sha, golden.base_sha], payload)
+            .optional()
+            .map_err(read_error)?
+            .map(StoredSnapshot::parse)
+            .transpose()
     }
 }
 
@@ -231,21 +213,27 @@ pub fn select_snapshot(
     golden: &Golden,
     exact: Option<&str>,
 ) -> Result<Result<StoredSnapshot, &'static str>, BenchmarkError> {
-    let (status, selected) = if let Some(id) = exact.filter(|id| !id.is_empty()) {
-        match run_status(state, id)? {
+    let (completed, selected) = if let Some(id) = exact.filter(|id| !id.is_empty()) {
+        if !super::valid_provider_id(id) {
+            return Err(BenchmarkError::InvalidRunId);
+        }
+        match state.get_run(id)?.map(|run| run.status) {
             None => return Ok(Err("run snapshot not found")),
             Some(status) if status == "partial" => return Ok(Err("partial run")),
-            Some(status) => (Some(status), state.get_benchmark_snapshot(id)?),
+            Some(status) => (status == "completed", state.get_benchmark_snapshot(id)?),
         }
     } else {
         let Some(selected) = state.find_benchmark_snapshot(golden)? else {
             return Ok(Err("no compatible complete full PR snapshot"));
         };
-        (Some("completed".into()), Some(selected))
+        let completed = state
+            .get_run(&selected.snapshot.run_id)?
+            .is_some_and(|run| run.status == "completed");
+        (completed, Some(selected))
     };
     if let Some(selected) = selected {
         let snapshot = &selected.snapshot;
-        if status.as_deref() == Some("completed")
+        if completed
             && snapshot.complete
             && snapshot.mode == SnapshotMode::Pr
             && snapshot.scope == Scope::Full
@@ -258,11 +246,4 @@ pub fn select_snapshot(
         }
     }
     Ok(Err("run snapshot is incompatible"))
-}
-
-fn run_status(state: &StateDb, id: &str) -> Result<Option<String>, BenchmarkError> {
-    if !super::valid_provider_id(id) {
-        return Err(BenchmarkError::InvalidRunId);
-    }
-    Ok(state.get_run(id)?.map(|run| run.status))
 }

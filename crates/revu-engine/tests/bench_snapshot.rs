@@ -7,11 +7,11 @@ use revu_engine::{
         MAX_PREDICTIONS,
         golden::{read_golden, write_golden},
         snapshot::{
-            CaptureInput, Scope, SnapshotMode, capture_snapshot, finish_and_record_snapshot,
-            normalize_snapshot,
+            CaptureInput, Scope, SnapshotMode, capture_snapshot, normalize_snapshot,
+            record_snapshot,
         },
     },
-    cli::run_completion::Stage,
+    cli::run_completion::{Stage, finish_review_run},
     input::git::{Git, GitOptions},
     stages::verify::VerifyStageResult,
     state::{
@@ -179,12 +179,21 @@ fn bench_offline_snapshot_preserves_source_failures_and_missing_golden_is_not_in
         },
         ..Default::default()
     };
-    finish_and_record_snapshot(
+    finish_review_run(
         &mut db,
-        &git,
-        CaptureInput { ..i },
+        i.run_id,
         FinishRun::default(),
         &[Stage::Verify(&timed_out)],
+    )
+    .unwrap();
+    record_snapshot(
+        &mut db,
+        &git,
+        &CaptureInput {
+            complete: false,
+            reasons: &["prediction snapshot incomplete".into()],
+            ..i
+        },
     )
     .unwrap();
     let partial = db.get_benchmark_snapshot(i.run_id).unwrap().unwrap();
@@ -210,14 +219,14 @@ fn bench_offline_snapshot_preserves_source_failures_and_missing_golden_is_not_in
     assert_eq!(partial_run.metrics.completed, Some(1));
 
     i.run_id = "run";
-    let digest = finish_and_record_snapshot(
+    finish_review_run(
         &mut db,
-        &git,
-        i,
+        i.run_id,
         FinishRun::default(),
         &[Stage::Verify(&done)],
     )
     .unwrap();
+    let digest = record_snapshot(&mut db, &git, &i).unwrap();
     let stored = select_snapshot(&db, &current, Some("run"))
         .unwrap()
         .unwrap();

@@ -4,9 +4,9 @@ use bench_support::{entry, golden};
 use revu_engine::bench::{
     MAX_SNAPSHOT_BYTES,
     golden::{AlternateLocation, GoldenError, golden_path, read_golden, write_golden},
-    record::{Target, golden_from_threads, record_with},
+    record::golden_from_threads,
 };
-use revu_engine::vcs::{AllThreads, PrRef, ReviewThread, ThreadComment};
+use revu_engine::vcs::{AllThreads, ReviewThread, ThreadComment};
 use std::{fs, os::unix::fs::symlink, sync::Barrier};
 
 #[test]
@@ -144,19 +144,7 @@ fn bench_offline_golden_byte_limit_and_single_publication() {
 
 #[test]
 fn bench_offline_capture_requires_completion_and_revisions_and_accepts_empty_threads() {
-    let root = tempfile::tempdir().unwrap();
     let g = golden();
-    let target = Target {
-        root: root.path().into(),
-        reference: PrRef {
-            repo: g.repo.clone(),
-            number: g.pr,
-        },
-    };
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .unwrap();
     let captured = |complete, head, base| AllThreads {
         complete,
         reasons: vec![],
@@ -171,40 +159,14 @@ fn bench_offline_capture_requires_completion_and_revisions_and_accepts_empty_thr
         captured(true, None, Some(g.base_sha.clone())),
         captured(true, Some(g.head_sha.clone()), None),
     ] {
-        let result = rt.block_on(record_with(
-            &target,
-            async |_| Ok(evidence),
-            g.captured_at.clone(),
-        ));
+        let result = golden_from_threads(evidence, g.captured_at.clone());
         assert_eq!(result.unwrap_err().to_string(), "incomplete thread capture");
-        assert!(!root.path().join(".revu").exists());
     }
-    for reason in ["capture timed out", "capture unsupported", "capture failed"] {
-        let error = rt
-            .block_on(record_with(
-                &target,
-                async |_| Err(reason.into()),
-                g.captured_at.clone(),
-            ))
-            .unwrap_err();
-        assert_eq!(error.to_string(), reason);
-        assert!(!root.path().join(".revu").exists());
-    }
-    let (_, value) = rt
-        .block_on(record_with(
-            &target,
-            async |_| {
-                Ok(captured(
-                    true,
-                    Some(g.head_sha.clone()),
-                    Some(g.base_sha.clone()),
-                ))
-            },
-            g.captured_at.clone(),
-        ))
-        .unwrap();
-    assert_eq!(value, g);
-    assert_eq!(read_golden(root.path(), &g.repo, g.pr).unwrap().golden, g);
+    let ready = captured(true, Some(g.head_sha.clone()), Some(g.base_sha.clone()));
+    assert_eq!(
+        golden_from_threads(ready, g.captured_at.clone()).unwrap(),
+        g
+    );
 }
 
 #[test]

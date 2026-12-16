@@ -196,10 +196,10 @@ impl StateDb {
     ) -> Result<Option<String>, RetentionError> {
         let tx = self.connection().unchecked_transaction()?;
         assert_artifact_available(&tx, run_id, Artifact::RunInputs)?;
-        let row: Option<Option<String>> = tx
+        let row: Option<String> = tx
             .query_row(
-                "SELECT CASE WHEN typeof(payload_json) = 'text' AND length(CAST(payload_json AS BLOB)) <= ?4 THEN payload_json END FROM run_inputs WHERE run_id = ?1 AND repo = ?2 AND digest = ?3",
-                params![run_id, repo.to_lowercase(), digest, RUN_INPUT_STORE_MAX_BYTES],
+                "SELECT payload_json FROM run_inputs WHERE run_id = ? AND repo = ? AND digest = ?",
+                params![run_id, repo.to_lowercase(), digest],
                 |r| r.get(0),
             )
             .optional()
@@ -208,8 +208,13 @@ impl StateDb {
                 _ => error.into(),
             })?;
         tx.commit()?;
-        row.map(|payload| payload.ok_or(RetentionError::CorruptRunInput))
-            .transpose()
+        if row
+            .as_ref()
+            .is_some_and(|payload| payload.len() > RUN_INPUT_STORE_MAX_BYTES)
+        {
+            return Err(RetentionError::CorruptRunInput);
+        }
+        Ok(row)
     }
 }
 

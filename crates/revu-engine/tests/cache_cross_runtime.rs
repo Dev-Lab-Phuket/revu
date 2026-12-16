@@ -4,7 +4,6 @@ mod cache_support;
 use std::{collections::BTreeMap, time::Duration};
 
 use cache_support::*;
-use revu_core::types::Finding;
 use revu_engine::{
     cli::local_cache::{prepare_local_cache, run_cached_reviews},
     input::{
@@ -25,32 +24,44 @@ fn cache_cross_runtime_v2_bytes_and_freshness() {
     let key_input = ChunkCacheKeyInput::deserialize(&vectors["key_input"]).unwrap();
     let key = key_input.key().unwrap();
     assert_eq!(key, vectors["cases"]["valid"]);
-    for clock in [now(), now() + CACHE_TTL] {
-        let hit = state
-            .get_chunk_result("owner/repo", &key, clock)
-            .unwrap()
-            .unwrap();
-        assert_eq!(hit.run_id, "ts-cache-fixture");
-        assert_eq!(hit.usage.input, 12);
-        let rules = BTreeMap::new();
-        let original = chunks(&review_input(10), &rules);
-        let moved = chunks(&review_input(20), &rules);
-        let finding: Finding = serde_json::from_value(
-            vectors["hit"]["group"]["documentation"]["candidates"][0]["occurrences"][0]["finding"]
-                .clone(),
-        )
+    let hit = state
+        .get_chunk_result("owner/repo", &key, now())
+        .unwrap()
         .unwrap();
-        assert_eq!(
-            anchor_finding(&finding, &original[0]).unwrap(),
-            hit.group.candidates[0].anchor
-        );
-        let rebased = rebase_cached_group(&hit.group, &moved[0]).unwrap();
-        assert_eq!(rebased.candidates[0].finding.line, 21);
-        assert_eq!(
-            rebased.documentation.candidates[0].canonical_finding_id,
-            rebased.candidates[0].finding.id
-        );
-    }
+    assert_eq!(hit.run_id, vectors["hit"]["run_id"]);
+    assert_eq!(hit.created_at, vectors["hit"]["created_at"]);
+    assert_eq!(
+        serde_json::to_value(&hit.group).unwrap(),
+        vectors["hit"]["group"]
+    );
+    assert_eq!(
+        serde_json::to_value(&hit.usage).unwrap(),
+        vectors["hit"]["usage"]
+    );
+    assert_eq!(
+        serde_json::to_value(&hit.key_components).unwrap(),
+        vectors["key_components"]
+    );
+    assert!(
+        state
+            .get_chunk_result("owner/repo", &key, now() + CACHE_TTL)
+            .unwrap()
+            .is_some()
+    );
+    let rules = BTreeMap::new();
+    let original = chunks(&review_input(10), &rules);
+    let moved = chunks(&review_input(20), &rules);
+    let finding = &hit.group.documentation.candidates[0].occurrences[0].finding;
+    assert_eq!(
+        anchor_finding(finding, &original[0]).unwrap(),
+        hit.group.candidates[0].anchor
+    );
+    let rebased = rebase_cached_group(&hit.group, &moved[0]).unwrap();
+    assert_eq!(rebased.candidates[0].finding.line, 21);
+    assert_eq!(
+        rebased.documentation.candidates[0].canonical_finding_id,
+        rebased.candidates[0].finding.id
+    );
     assert!(
         state
             .get_chunk_result(

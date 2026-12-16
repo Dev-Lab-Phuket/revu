@@ -74,7 +74,7 @@ pub fn persist_local_cache(
         let mismatch = args
             .completion
             .rejections
-            .get(&group.group_id)
+            .get(&group.task.task_id)
             .map(String::as_str)
             .or_else(|| {
                 duplicates
@@ -86,24 +86,18 @@ pub fn persist_local_cache(
             rejected.push(reason.to_owned());
             continue;
         }
-        let (Some(configured), Some(execution)) =
-            (args.configured_signature, args.execution_signature)
-        else {
-            rejected.push(
-                if args.configured_signature.is_none() {
-                    "direct signature unavailable"
-                } else {
-                    "backend signature invalid"
-                }
-                .into(),
-            );
+        let Some(configured) = args.configured_signature else {
+            rejected.push("direct signature unavailable".into());
             continue;
         };
         let mut phase = CacheFailurePhase::Signature;
         let result = (|| {
             let model = group.task.config.model;
             let configured = cache_signature(configured, model, &group.verifier_model)?;
-            let actual = cache_signature(execution, model, &group.verifier_model)?;
+            let actual = match args.execution_signature {
+                Some(execution) => cache_signature(execution, model, &group.verifier_model)?,
+                None => configured.clone(),
+            };
             if args.cancel.is_cancelled() {
                 return Ok(None);
             }

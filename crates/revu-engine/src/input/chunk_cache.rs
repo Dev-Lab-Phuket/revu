@@ -4,19 +4,24 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::LazyLock;
 
 use regex::Regex;
-use revu_core::types::{DiffHunk, Finding, SeenIn, Severity, Verdict};
+use revu_core::{
+    output::js_number::MAX_SAFE_INTEGER,
+    types::{DiffHunk, Finding, SeenIn, Severity, Verdict},
+};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use super::chunk::{ReviewChunk, js_cmp};
 use super::docs_drift::DocumentationProjection;
+use super::{
+    chunk::{ReviewChunk, js_cmp},
+    git::is_git_object_id,
+};
 use crate::output::documentation::{
     documentation_candidate_digest, documentation_receipt_digest, inventory_group_id,
 };
 use crate::runner::registry::framed_digest;
 
 pub const VERSION: u32 = 2;
-const MAX_COORDINATE: u64 = (1 << 53) - 1;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -404,15 +409,18 @@ pub struct CachedGroup {
 
 impl CachedGroup {
     pub fn parse(json: &str) -> Option<Self> {
-        let mut group: Self = serde_json::from_str(json).ok()?;
-        if let Some(binding) = &mut group.documentation_binding
-            && !binding.normalize(&group.documentation.task_ids)
+        let group: Self = serde_json::from_str(json).ok()?;
+        group.validated()
+    }
+
+    pub(crate) fn validated(mut self) -> Option<Self> {
+        if let Some(binding) = &mut self.documentation_binding
+            && !binding.normalize(&self.documentation.task_ids)
         {
             return None;
         }
-        group
-            .corresponds(&group.documentation.task_ids)
-            .then_some(group)
+        self.corresponds(&self.documentation.task_ids)
+            .then_some(self)
     }
 
     pub fn corresponds(&self, task_ids: &[String]) -> bool {
@@ -433,24 +441,23 @@ impl CachedGroup {
         {
             return false;
         }
-        let candidates: HashMap<_, _> = self
+        let mut candidates: HashMap<_, _> = self
             .candidates
             .iter()
             .map(|c| (c.canonical_finding_id.as_str(), c))
             .collect();
-        let mut matched = HashSet::new();
         let mut groups = HashSet::new();
         let mut contributors = HashSet::new();
         candidates.len() == self.candidates.len()
             && docs.candidates.iter().all(|record| {
-                let Some(candidate) = candidates.get(record.canonical_finding_id.as_str()) else {
+                let Some(candidate) = candidates.remove(record.canonical_finding_id.as_str())
+                else {
                     return false;
                 };
                 let Some(finding) = candidate.finding.finding() else {
                     return false;
                 };
-                if !matched.insert(&record.canonical_finding_id)
-                    || !groups.insert(&record.group_id)
+                if !groups.insert(&record.group_id)
                     || !valid_string(&record.candidate_id)
                     || !valid_string(&record.group_id)
                     || record.kind != "repository_only"
@@ -465,9 +472,10 @@ impl CachedGroup {
                 let mut expected = HashSet::new();
                 for (&sample, id) in candidate.samples.iter().zip(&candidate.contributors) {
                     let pair = (task_ids[sample].as_str(), id.as_str());
-                    if !contributors.insert(pair) || !expected.insert(pair) {
+                    if !contributors.insert(pair) {
                         return false;
                     }
+                    expected.insert(pair);
                 }
                 record.occurrences.iter().all(|item| {
                     let rule = item
@@ -490,7 +498,7 @@ impl CachedGroup {
                                     })
                                 })
                         })
-                }) && expected.is_empty()
+                })
             })
     }
 }
@@ -505,11 +513,11 @@ fn valid_candidate(candidate: &CachedCandidate, finding: &Finding, count: usize)
         && candidate.samples.windows(2).all(|w| w[0] < w[1])
         && repo_path(&anchor.file).as_ref() == Some(&finding.file)
         && valid_digest(&anchor.hunk_hash)
-        && anchor.line_offset <= MAX_COORDINATE
+        && anchor.line_offset <= MAX_SAFE_INTEGER
         && anchor.hunk_start.is_none_or(positive)
         && anchor
             .end_line_offset
-            .is_none_or(|end| (anchor.line_offset..=MAX_COORDINATE).contains(&end))
+            .is_none_or(|end| (anchor.line_offset..=MAX_SAFE_INTEGER).contains(&end))
         && valid_string(&candidate.disposition.reason)
         && candidate.disposition.verdict == finding.verdict
         && finding.verifier_reason.as_deref() == Some(&candidate.disposition.reason)
@@ -648,7 +656,7 @@ fn valid_hunks(hunks: &[DiffHunk]) -> bool {
     hunks.iter().all(|h| {
         repo_path(&h.file).is_some()
             && if h.new_lines == 0 {
-                h.new_start <= MAX_COORDINATE
+                h.new_start <= MAX_SAFE_INTEGER
             } else {
                 hunk_end(h).is_some()
             }
@@ -657,7 +665,7 @@ fn valid_hunks(hunks: &[DiffHunk]) -> bool {
 
 fn hunk_end(hunk: &DiffHunk) -> Option<u64> {
     let end = hunk.new_start.checked_add(hunk.new_lines.checked_sub(1)?)?;
-    (hunk.new_start > 0 && end <= MAX_COORDINATE).then_some(end)
+    (hunk.new_start > 0 && end <= MAX_SAFE_INTEGER).then_some(end)
 }
 
 fn valid_finding(f: &Finding) -> bool {
@@ -706,14 +714,11 @@ fn valid_sample_count(count: usize) -> bool {
     (1..=10_000).contains(&count)
 }
 fn positive(value: u64) -> bool {
-    (1..=MAX_COORDINATE).contains(&value)
+    (1..=MAX_SAFE_INTEGER).contains(&value)
 }
 fn valid_string(value: &str) -> bool {
     !value.is_empty() && value.encode_utf16().count() <= 100_000
 }
 pub(crate) fn valid_digest(value: &str) -> bool {
-    value.len() == 64
-        && value
-            .bytes()
-            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    value.len() == 64 && is_git_object_id(value)
 }

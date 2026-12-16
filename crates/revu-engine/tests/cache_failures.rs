@@ -830,7 +830,7 @@ async fn cache_failures_stage_rejections_keep_independent_complete_group() {
             );
         } else {
             assert_eq!(
-                proposals.rejections[&plan.groups[0].group_id], reason,
+                proposals.rejections[&plan.groups[0].task.task_id], reason,
                 "{case}"
             );
             assert_eq!(proposals.proposals.len(), 1);

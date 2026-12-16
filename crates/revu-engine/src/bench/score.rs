@@ -5,7 +5,7 @@ use std::collections::HashSet;
 
 use super::{
     BenchVerdict, Side, canonical,
-    golden::{Golden, GoldenEntry, canonical_golden, parse_golden},
+    golden::{Golden, GoldenEntry, parse_golden},
     snapshot::{Prediction, PredictionSnapshot, normalize_snapshot},
 };
 
@@ -27,21 +27,9 @@ impl ScoreStatus {
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize)]
 pub struct Metrics {
-    #[serde(serialize_with = "ratio_wire")]
     pub recall: Option<f64>,
-    #[serde(serialize_with = "ratio_wire")]
     pub precision: Option<f64>,
-    #[serde(serialize_with = "ratio_wire")]
     pub coverage: Option<f64>,
-}
-
-fn ratio_wire<S: serde::Serializer>(v: &Option<f64>, serializer: S) -> Result<S::Ok, S::Error> {
-    match v {
-        Some(0.0) => serializer.serialize_u8(0),
-        Some(1.0) => serializer.serialize_u8(1),
-        Some(x) => serializer.serialize_f64(*x),
-        None => serializer.serialize_none(),
-    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
@@ -102,9 +90,7 @@ pub fn score_golden<'a>(
     }
     if let (Some(bytes), Some(_)) = (&snapshot.golden_bytes, &snapshot.golden_digest) {
         match parse_golden(bytes.as_bytes()) {
-            Ok(captured) if canonical_golden(&captured) != canonical_golden(golden) => {
-                reasons.push("snapshot golden differs".into())
-            }
+            Ok(captured) if captured != *golden => reasons.push("snapshot golden differs".into()),
             Err(_) => reasons.push("captured golden is invalid".into()),
             _ => (),
         }

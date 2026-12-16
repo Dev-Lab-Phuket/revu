@@ -175,17 +175,7 @@ pub(super) fn planned_group<'p, 'a>(
                 .collect(),
         )
         .ok_or_else(invalid_key)?;
-    let group_id = [
-        reviewer,
-        task.config.model,
-        variant.unwrap_or_default(),
-        &chunk.chunk.wire.id,
-        &task.sample_index.to_string(),
-        &task.task_index.to_string(),
-    ]
-    .join("\0");
     Ok(LocalCacheGroup {
-        group_id,
         key,
         task,
         engine_digest: engine,

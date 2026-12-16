@@ -10,33 +10,18 @@ pub use score::{
 };
 
 use chrono::DateTime;
+use revu_core::output::js_number::MAX_SAFE_INTEGER;
 use serde::{Deserialize, Deserializer, Serialize};
-use sha2::{Digest, Sha256};
 
+pub(crate) use crate::input::{chunk::sha256 as digest, git::is_git_object_id as sha};
 use crate::stages::decision_state::canonical_json;
 
 pub const MAX_PREDICTIONS: usize = 10_000;
 pub const MAX_SNAPSHOT_BYTES: usize = 16 * 1024 * 1024;
 pub const MAX_MATCH_WORK: usize = 100_000;
-const MAX_SAFE_INTEGER: u64 = (1 << 53) - 1;
 
 pub(crate) fn canonical(value: &impl Serialize) -> String {
     canonical_json(&serde_json::to_value(value).expect("benchmark wire value"))
-}
-
-pub(crate) fn digest(bytes: impl AsRef<[u8]>) -> String {
-    format!("{:x}", Sha256::digest(bytes.as_ref()))
-}
-
-pub(crate) fn hex(value: &str, len: usize) -> bool {
-    value.len() == len
-        && value
-            .bytes()
-            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-}
-
-pub(crate) fn sha(value: &str) -> bool {
-    hex(value, 40) || hex(value, 64)
 }
 
 pub(crate) fn utc(value: &str) -> bool {

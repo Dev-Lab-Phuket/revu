@@ -28,6 +28,7 @@ use crate::input::{
         ChunkCacheKeyComponents, DocumentationCacheBinding, RebasedGroup, rebase_cached_group,
         valid_digest,
     },
+    git::is_git_object_id,
     pack::InputPackContext,
 };
 use crate::runner::registry::framed_digest;
@@ -83,7 +84,6 @@ pub struct PrepareLocalCache<'a> {
 }
 
 pub struct LocalCacheGroup<'p, 'a> {
-    pub group_id: String,
     pub key: String,
     pub task: &'p PlannedReviewTask<'a>,
     pub engine_digest: String,
@@ -314,9 +314,7 @@ fn bind_hit(
         || row.group.documentation.policy_digest != digest
         || row.group.documentation.inventory_prompt_digest != digest
         || row.group.documentation_binding != group.documentation_binding
-        || !row
-            .group
-            .corresponds(std::slice::from_ref(&group.task.task_id))
+        || row.group.documentation.task_ids.as_slice() != std::slice::from_ref(&group.task.task_id)
     {
         return None;
     }
@@ -432,10 +430,7 @@ pub(crate) fn expected_source(task: &PlannedReviewTask<'_>, kind: FindingKind) -
 }
 
 pub(crate) fn valid_fingerprint(value: &str) -> bool {
-    value.len() == 40
-        && value
-            .bytes()
-            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    value.len() == 40 && is_git_object_id(value)
 }
 
 pub(crate) fn check_cancel(cancel: &CancellationToken) -> Result<(), CacheCancelled> {

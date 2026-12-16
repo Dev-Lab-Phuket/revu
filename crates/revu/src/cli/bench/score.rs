@@ -1,6 +1,6 @@
 use std::fmt::Write;
 
-use revu_core::output::js_number::fixed;
+use revu_core::output::js_number::{fixed, json_stringify};
 use revu_engine::{
     bench::{
         BenchResult, MAX_MATCH_WORK, ScoreStatus, golden::read_golden, record::Target, score_golden,
@@ -55,10 +55,7 @@ pub(super) fn unavailable(reason: &str, digest: Option<String>, json: bool) -> O
 fn emit(result: BenchResult<'_>, json: bool) -> Outcome {
     let ok = result.status == ScoreStatus::Ok;
     if json {
-        return Outcome::stdout(
-            format!("{}\n", serde_json::to_string(&result).expect("score JSON")),
-            u8::from(!ok),
-        );
+        return Outcome::stdout(format!("{}\n", json_stringify(&result)), u8::from(!ok));
     }
     if !ok {
         return Outcome::stdout(

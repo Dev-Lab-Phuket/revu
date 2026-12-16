@@ -4,12 +4,12 @@ Reference: TypeScript at `9edfdfb`; Rust baseline: stages cutting pass `5e54589`
 
 ## Integration
 
-- Unconditional file modules expose `input::chunk_cache`, `cli::local_cache` (identity, merge, persist, and review orchestration), `cli::local_cache_fresh`, `cli::run_completion`, `bench`, `state::db::{chunk_cache, benchmark}`, and the binary `cli::bench`. `benchmark.rs` is the sole benchmark DB adapter. The old `local_cache_common` stub had no file: its responsibilities live in the registered cache modules.
+- Cache key and wire contracts live in `input::chunk_cache`; planning, merge and independent writes live in `cli::local_cache` and `cli::local_cache_fresh`. `cli::run_completion` and `bench::snapshot` expose separate completion and recording steps for the local and PR callers. `state::db::{chunk_cache, benchmark}` uses the existing schema; the binary dispatches offline `bench record` and `bench score`.
 - The engine takes the host's `create_runner` / frozen `AdmittedRunner`, forks only for fresh tasks, and uses the existing review/verifier schedulers and admission controls. Planning and dispatch share the task pack and read budget. Configured and observed route signatures are checked before independent writes; execution evidence is shared across forks and a discrepant or failed execution cannot recover a cacheable signature in the same run.
 - Review observations retain actual raw findings for inventory and cache correspondence. Reuse retains original raw evidence, relinks documentation and attributions to the winning finding, and counts observations by source. A bad row or proposal cannot suppress unrelated dispatch or writes. Regressions cover altered raw evidence, wrong custom-agent labels, unsupported stored usage fields, fail-open lookup, cancellation, independent writes, and full-hit dispatch suppression.
 - Run completion writes explicit task and verifier-memo counts, optional cache accounting, a UTF-16-bounded reviewer summary, and full reviewer-instance inspection rows. Recorded input preserves reference bytes and digest, applies the database's 8,000,000-byte limit and the 255-UTF-16-unit ID limit, and uses the existing retention guard.
-- `bench record` uses the configured VCS provider and publishes the golden once; `bench score` reads the existing stored snapshot and scores offline. Snapshot and metrics writes are atomic with each other, reject conflicting snapshots, and retain an explicit reason on partial completion. The tests distinguish stale, partial, corrupt and unscorable results and exercise alternate locations and the matching work cap.
-- GitNexus did not resolve the touched Rust symbols from the primary checkout (unknown risk, no indexed processes). Worktree callers were checked directly: the binary evaluator dispatches bench after validation, cache orchestration calls the existing stage schedulers, and snapshot recording consumes the shared completion and state APIs.
+- `bench record` uses the configured VCS provider and publishes the golden once; `bench score` reads the existing stored snapshot and scores offline. Snapshot and metrics writes are atomic with each other and reject conflicting snapshots. Callers pass explicit partial-completion reasons to recording. Tests distinguish stale, partial, corrupt and unscorable results and exercise alternate locations and the matching work cap.
+- GitNexus found the changed files but did not resolve the Rust symbols (unknown symbol impact). Worktree callers were checked directly: the binary dispatches bench after validation, cache orchestration uses the existing review and verifier schedulers, and recording calls the state APIs. Focused tests exercise those paths.
 
 ## Known limits (shared with TypeScript)
 
@@ -19,9 +19,11 @@ Reference: TypeScript at `9edfdfb`; Rust baseline: stages cutting pass `5e54589`
 
 ## Scope and fixtures
 
-The original nine review comments were not available to reconcile individually; the wired code was audited against the reference and confirmed issues were covered by regression checks. The engine exports cache and recording paths for both review modes. Their full local/PR command dispatch belongs to the `local` and `pull` milestones, not this one. Bench dispatch is live in the Rust binary. Tests use offline runners or the synthetic VCS fixture and isolated state paths. No dependency or lockfile change was needed.
+The engine exports cache and recording steps for both review modes; their CLI dispatch belongs to the `local` and `pull` milestones. Bench tests use offline runners or the synthetic VCS fixture and isolated state paths. No dependency or lockfile change was needed.
 
-Regenerate the deterministic fixtures with `bun parity/cache/seed/capture.ts`, `bun parity/cache/reverse/verify.ts capture parity/cache/reverse/ts-cache.db`, and `bun parity/bench/capture.ts`. If dependencies are absent, first run `bun install --frozen-lockfile`; they were already present for integration. The seed DB includes intentionally corrupt rows, and the benchmark capture uses a fake `gh` and a fixed clock. The fixture contract tests alone do not establish cache reuse.
+The cutting pass removed the benchmark capture shim and combined completion/recording wrapper, the second prediction DTO, custom score-number serialization, a duplicate cache group ID, and SQL-side corruption workarounds beyond the reference. The reference byte limits, SHA and canonical-payload checks, no-follow paths, single publication, and cancellation checks remain. Redundant fixture assertions were folded into production cache reads.
+
+Regenerate the deterministic fixtures with `bun parity/cache/seed/capture.ts`, `bun parity/cache/reverse/verify.ts capture parity/cache/reverse/ts-cache.db`, and `bun parity/bench/capture.ts`. If dependencies are absent, first run `bun install --frozen-lockfile`. The seed DB includes intentionally corrupt rows, and the benchmark capture uses a fake `gh` and a fixed clock.
 
 For reverse parity, run from the milestone worktree:
 
@@ -32,20 +34,18 @@ cargo run --locked -p revu-engine --example cache_reverse_seed -- "$scratch/rust
 bun parity/cache/reverse/verify.ts verify "$scratch/rust.db"
 ```
 
-Unlike the seed-row-only reader in `parity/cache/seed/reverse.ts`, this check invokes the TypeScript planner on a copy of the Rust-written database. It asserts that the finding relocates from lines 10–11 to 20–21, the documentation record links to the relocated finding, raw provenance is unchanged, and no reviewer runs.
+The exporter runs a completed offline Rust review and writes the group through the production proposal builder and independent writer. The TypeScript verifier opens a read-only copy, reuses the group through its production planner, and checks that the finding relocates from lines 10–11 to 20–21, the documentation record points to the relocated finding, raw provenance is unchanged, and no reviewer runs.
 
 ## Check receipts
 
 | Command | Exit | Evidence |
 | --- | ---: | --- |
-| `cargo check --workspace --all-targets --locked` | 0 | All workspace targets compile. |
-| `cargo build --workspace --locked` | 0 | Workspace builds with the unchanged TypeScript reference; Cargo reports two existing unused TUI scaffold dependencies. |
-| `cargo fmt --all -- --check` | 0 | No format drift. |
+| `cargo fmt --all` and `cargo fmt --all -- --check` | 0 | No format drift. |
 | `cargo clippy --workspace --all-targets --locked -- -D warnings` | 0 | No Clippy diagnostics; Cargo reports two existing unused TUI scaffold dependencies. |
-| `cargo test --workspace --locked` | 0 | 483 passed, 0 failed, 12 existing ignores. |
-| `git diff --quiet 9edfdfb HEAD -- src test package.json bun.lock bunfig.toml tsconfig.json biome.json .github/workflows/lint.yml scripts agents prompts themes skills` | 0 | Reference unchanged at HEAD; the same comparison against the worktree also passed. |
-| `ci/accept.sh cache_cross_runtime` | 0 | 4 passed. |
-| `ci/accept.sh cache_failures` | 0 | 9 passed. |
+| `cargo test --workspace --locked` | 0 | 481 passed, 0 failed, 12 existing ignores. |
+| `git diff --quiet 9edfdfb HEAD -- src test package.json bun.lock bunfig.toml tsconfig.json biome.json .github/workflows/lint.yml scripts agents prompts themes skills` | 0 | Reference unchanged. |
+| `ci/accept.sh cache_cross_runtime` | 0 | 3 passed; exact identities, rebasing, and production reuse. |
+| `ci/accept.sh cache_failures` | 0 | 8 passed; invalid groups, independent writes, and cancellation. |
 | `ci/accept.sh bench_offline -p revu --test golden` | 0 | 1 passed; binary record and score match the reference fixture. |
 | `cargo run --locked -p revu-engine --example cache_reverse_seed -- "$scratch/rust.db"` | 0 | Rust wrote and checkpointed the fixture DB. |
 | `bun parity/cache/reverse/verify.ts verify "$scratch/rust.db"` | 0 | TypeScript reused the Rust-written group without reviewer dispatch. |
@@ -53,14 +53,15 @@ Unlike the seed-row-only reader in `parity/cache/seed/reverse.ts`, this check in
 
 ## Size against plan
 
-Net Rust lines since `5e54589`, including the earlier foundation and handwritten test/example code; generated fixtures and parity scripts are excluded.
+Added lines since `5e54589` (not additions minus deletions). Counts include the earlier foundation and the Rust reverse-fixture exporter.
 
-| Crate | Application | Tests and fixture exporter |
-| --- | ---: | ---: |
-| `revu-engine` | 5,148 | 3,214 |
-| `revu` | 207 | 279 |
-| `revu-core`, `revu-tui` | 0 | 0 |
-| Total | 5,355 | 3,493 |
-| Plan | 3,700 | 3,500 |
+| Crate or fixture location | Application | Handwritten tests and fixtures | Generated text lines |
+| --- | ---: | ---: | ---: |
+| `revu-engine` | 4,978 | 3,117 | 0 |
+| `revu` | 204 | 279 | 2,305 |
+| `revu-core`, `revu-tui` | 0 | 0 | 0 |
+| `parity/` | 0 | 0 | 279 |
+| Total | 5,182 | 3,396 | 2,584 |
+| Plan | 3,700 | 3,500 | — |
 
-Application lines exceed the estimate. The port includes the detailed v2 documentation correspondence and raw provenance checks, immutable SQLite inspection and benchmark validation, the reference-format YAML writer, and bounded snapshot normalization and matching; it does not add a second runner or change schemas.
+`parity/` also contains 498 handwritten lines of capture/verification tooling and three generated SQLite fixtures totaling 1,196,032 bytes. Those files are separate from the Rust code/test budget. Application code is 1,482 lines over the estimate after cutting: exact v2 key and group validation, raw documentation/provenance correspondence, schema-compatible persistence and inspection, plus reference-format YAML and bounded snapshot matching still need dedicated code. Tests are 104 lines under budget.

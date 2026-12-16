@@ -11,7 +11,7 @@ use revu_core::{
 use crate::{
     input::git::{Git, GitError, git_options},
     output::github::strip_agent_prompt,
-    vcs::{AllThreads, Gh, GhError, PrRef, ProviderError},
+    vcs::{AllThreads, Gh, GhError, PrRef},
 };
 
 #[derive(Debug, thiserror::Error)]
@@ -31,11 +31,7 @@ pub enum RecordFailure {
     #[error(transparent)]
     Golden(#[from] GoldenError),
     #[error(transparent)]
-    Capture(#[from] ProviderError),
-}
-
-fn capture_error(error: GhError) -> ProviderError {
-    Box::new(error)
+    Capture(#[from] GhError),
 }
 
 use super::{
@@ -168,36 +164,11 @@ fn has_revu_marker(line: &str) -> bool {
     })
 }
 
-/// Offline call sites can inject results at the same complete-thread boundary.
-pub async fn record_with(
-    target: &Target,
-    capture: impl AsyncFnOnce(&PrRef) -> Result<AllThreads, ProviderError>,
-    captured_at: String,
-) -> Result<(PathBuf, Golden), RecordFailure> {
-    golden_path(
-        &target.root,
-        &target.reference.repo,
-        target.reference.number,
-    )?;
-    let golden = golden_from_threads(capture(&target.reference).await?, captured_at)?;
-    if golden.repo != target.reference.repo || golden.pr != target.reference.number {
-        return Err(GoldenError::Malformed("golden identity mismatch").into());
-    }
+pub async fn record(target: &Target, provider: &Gh) -> Result<(PathBuf, Golden), RecordFailure> {
+    let threads = provider.list_all_threads(&target.reference, None).await?;
+    let captured_at = chrono::DateTime::<Utc>::from(std::time::SystemTime::now())
+        .to_rfc3339_opts(SecondsFormat::Millis, true);
+    let golden = golden_from_threads(threads, captured_at)?;
     let path = write_golden(&target.root, &golden)?;
     Ok((path, golden))
-}
-
-pub async fn record(target: &Target, provider: &Gh) -> Result<(PathBuf, Golden), RecordFailure> {
-    record_with(
-        target,
-        async |reference| {
-            provider
-                .list_all_threads(reference, None)
-                .await
-                .map_err(capture_error)
-        },
-        chrono::DateTime::<Utc>::from(std::time::SystemTime::now())
-            .to_rfc3339_opts(SecondsFormat::Millis, true),
-    )
-    .await
 }

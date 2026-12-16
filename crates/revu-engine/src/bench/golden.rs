@@ -15,8 +15,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use super::{
-    BenchVerdict, MAX_SNAPSHOT_BYTES, Side, bounded, canonical, digest, nullable, optional,
-    positive, repo_parts, safe_path, sha, utc,
+    BenchVerdict, MAX_SNAPSHOT_BYTES, Side, bounded, digest, nullable, optional, positive,
+    repo_parts, safe_path, sha, utc,
 };
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -239,9 +239,6 @@ pub struct GoldenRead {
 }
 
 pub fn read_golden(root: &Path, repo: &str, pr: u64) -> Result<GoldenRead, GoldenError> {
-    repo_parts(repo)
-        .filter(|_| positive(pr))
-        .ok_or(GoldenError::Path)?;
     let root = root.canonicalize().map_err(|e| {
         if e.kind() == io::ErrorKind::NotFound {
             GoldenError::Missing
@@ -292,23 +289,15 @@ pub fn write_golden(root: &Path, golden: &Golden) -> Result<PathBuf, GoldenError
     )?);
     let publish = (|| {
         file.write_all(text.as_bytes())?;
-        file.sync_all()?;
-        linkat(&dir, &temp, &dir, &leaf, AtFlags::empty()).map_err(|e| {
-            if e == Errno::EXIST {
-                GoldenError::Conflict
-            } else {
-                e.into()
-            }
-        })
+        match linkat(&dir, &temp, &dir, &leaf, AtFlags::empty()) {
+            Err(Errno::EXIST) => Err(GoldenError::Conflict),
+            result => result.map_err(GoldenError::from),
+        }
     })();
     let cleanup = unlinkat(&dir, &temp, AtFlags::empty());
     publish?;
     cleanup?;
     Ok(path)
-}
-
-pub(crate) fn canonical_golden(golden: &Golden) -> String {
-    canonical(golden)
 }
 
 // The TypeScript writer sorts keys and indents sequence maps two spaces.

@@ -26,7 +26,7 @@ use crate::stages::{
     },
 };
 use crate::state::db::{
-    chunk_cache::{ChunkResult, valid_timestamp},
+    chunk_cache::{ChunkResult, valid_timestamp, valid_usage},
     valid_provider_id,
 };
 
@@ -65,7 +65,7 @@ pub fn build_fresh_cache_groups(
         match result {
             Ok(proposal) => out.proposals.push(proposal),
             Err(reason) => {
-                out.rejections.insert(group.group_id.clone(), reason);
+                out.rejections.insert(group.task.task_id.clone(), reason);
             }
         }
     }
@@ -341,17 +341,7 @@ fn group_usage(group: &LocalCacheGroup<'_, '_>, review: &ReviewStageResult) -> O
         return None;
     }
     let usage = instance.usage.as_ref()?;
-    [
-        usage.input,
-        usage.cache_read,
-        usage.cache_write,
-        usage.output,
-        usage.reasoning,
-        usage.turns,
-    ]
-    .into_iter()
-    .all(|n| n < (1 << 53))
-    .then(|| RunUsage {
+    valid_usage(usage).then(|| RunUsage {
         first_turn_cache_read: None,
         ..usage.clone()
     })

@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 
 use chrono::{DateTime, Duration, SecondsFormat, Utc};
-use revu_core::{runner::RunUsage, types::CacheFailureCause};
+use revu_core::{runner::RunUsage, state::normalize_repo, types::CacheFailureCause};
 use rusqlite::{ErrorCode, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 
@@ -64,44 +64,32 @@ impl ChunkCacheError {
 #[serde(deny_unknown_fields)]
 struct UsageEnvelope {
     version: u32,
-    usage: StoredUsage,
+    usage: RunUsage,
 }
 
-// The persisted v1 envelope never includes Direct's first-turn telemetry.
-#[derive(Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-struct StoredUsage {
-    input: u64,
-    cache_read: u64,
-    cache_write: u64,
-    output: u64,
-    reasoning: u64,
-    turns: u64,
+impl UsageEnvelope {
+    fn parse(json: &str) -> Option<RunUsage> {
+        // The persisted envelope has no first-turn telemetry key, even when null.
+        let value: serde_json::Value = serde_json::from_str(json).ok()?;
+        if value.get("usage")?.get("first_turn_cache_read").is_some() {
+            return None;
+        }
+        let envelope: Self = serde_json::from_value(value).ok()?;
+        (envelope.version == 1 && valid_usage(&envelope.usage)).then_some(envelope.usage)
+    }
 }
 
-impl StoredUsage {
-    fn from_usage(usage: &RunUsage) -> Self {
-        Self {
-            input: usage.input,
-            cache_read: usage.cache_read,
-            cache_write: usage.cache_write,
-            output: usage.output,
-            reasoning: usage.reasoning,
-            turns: usage.turns,
-        }
-    }
-
-    fn into_usage(self) -> RunUsage {
-        RunUsage {
-            input: self.input,
-            cache_read: self.cache_read,
-            cache_write: self.cache_write,
-            output: self.output,
-            reasoning: self.reasoning,
-            turns: self.turns,
-            first_turn_cache_read: None,
-        }
-    }
+pub(crate) fn valid_usage(usage: &RunUsage) -> bool {
+    [
+        usage.input,
+        usage.cache_read,
+        usage.cache_write,
+        usage.output,
+        usage.reasoning,
+        usage.turns,
+    ]
+    .into_iter()
+    .all(|n| n < (1 << 53))
 }
 
 pub trait CacheState {
@@ -152,7 +140,7 @@ impl StateDb {
         if !valid_digest(key) {
             return Ok(None);
         }
-        let repo = normalize_repo(repo)?;
+        let repo = normalize_repo(repo).map_err(|_| ChunkCacheError::Invalid("repository"))?;
         let (lower, upper) = bounds(now)?;
         let row = self.connection().query_row(
             "SELECT run_id, created_at, findings_json, usage_json, key_components_json FROM chunk_results
@@ -172,17 +160,14 @@ impl StateDb {
             |(run_id, created_at, findings_json, usage_json, components)| {
                 valid_timestamp(&created_at).then_some(())?;
                 let group = CachedGroup::parse(&findings_json)?;
-                let usage: UsageEnvelope = serde_json::from_str(&usage_json).ok()?;
-                if usage.version != 1 {
-                    return None;
-                }
+                let usage = UsageEnvelope::parse(&usage_json)?;
                 Some(ChunkResult {
                     chunk_key: key.to_owned(),
                     repo,
                     run_id,
                     created_at,
                     group,
-                    usage: usage.usage.into_usage(),
+                    usage,
                     key_components: components.as_deref().and_then(parse_components),
                 })
             },
@@ -198,7 +183,11 @@ impl StateDb {
         let mut query = self.connection().prepare(
             "SELECT key_components_json FROM chunk_results WHERE repo = ? AND verified = 1
              AND key_components_json IS NOT NULL AND created_at BETWEEN ? AND ? ORDER BY created_at DESC")?;
-        let mut rows = query.query(params![normalize_repo(repo)?, lower, upper])?;
+        let mut rows = query.query(params![
+            normalize_repo(repo).map_err(|_| ChunkCacheError::Invalid("repository"))?,
+            lower,
+            upper
+        ])?;
         let mut baselines = BTreeMap::new();
         while let Some(row) = rows.next()? {
             if let Ok(json) = row.get::<_, String>(0)
@@ -214,25 +203,30 @@ impl StateDb {
         if !valid_digest(&input.chunk_key) {
             return Err(ChunkCacheError::Invalid("key"));
         }
-        let repo = normalize_repo(&input.repo)?;
+        let repo =
+            normalize_repo(&input.repo).map_err(|_| ChunkCacheError::Invalid("repository"))?;
         if !valid_provider_id(&input.run_id) {
             return Err(ChunkCacheError::Invalid("run id"));
         }
         if !valid_timestamp(&input.created_at) {
             return Err(ChunkCacheError::Invalid("timestamp"));
         }
-        let group = serde_json::to_string(&input.group)
-            .ok()
-            .and_then(|json| CachedGroup::parse(&json))
+        let group = input
+            .group
+            .clone()
+            .validated()
             .ok_or(ChunkCacheError::Invalid("group"))?;
+        if !valid_usage(&input.usage) {
+            return Err(ChunkCacheError::Invalid("usage"));
+        }
         let usage = UsageEnvelope {
             version: 1,
-            usage: StoredUsage::from_usage(&input.usage),
+            usage: RunUsage {
+                first_turn_cache_read: None,
+                ..input.usage.clone()
+            },
         };
-        let encode = |error: serde_json::Error| {
-            let _ = error;
-            ChunkCacheError::Invalid("payload")
-        };
+        let encode = |_| ChunkCacheError::Invalid("payload");
         self.connection().execute(
             "INSERT INTO chunk_results(chunk_key, repo, run_id, created_at, findings_json, usage_json, verified, key_components_json)
              VALUES (?, ?, ?, ?, ?, ?, 1, ?)
@@ -252,13 +246,6 @@ fn parse_components(json: &str) -> Option<ChunkCacheKeyComponents> {
         return None;
     }
     serde_json::from_str(json).ok()
-}
-
-fn normalize_repo(repo: &str) -> Result<String, ChunkCacheError> {
-    repo.split_once('/')
-        .filter(|(a, b)| !a.is_empty() && !b.is_empty() && !b.contains('/'))
-        .map(|_| repo.to_lowercase())
-        .ok_or(ChunkCacheError::Invalid("repository"))
 }
 
 pub(crate) fn valid_timestamp(timestamp: &str) -> bool {
