@@ -1,13 +1,26 @@
-#[path = "../src/cli/mod.rs"]
-mod cli;
+use std::ffi::OsStr;
 
-fn parse(args: &[&str]) -> cli::Outcome {
-    cli::evaluate(
-        std::iter::once("revu")
-            .chain(args.iter().copied())
-            .map(Into::into),
-        false,
-    )
+use revu_core::test_support::{ChildLimits, TestContext};
+
+#[derive(Debug)]
+struct Outcome {
+    stdout: String,
+    stderr: String,
+    code: i32,
+}
+
+fn parse(args: &[&str]) -> Outcome {
+    let context = TestContext::new().unwrap();
+    let args: Vec<_> = args.iter().map(OsStr::new).collect();
+    let mut child = context
+        .spawn(env!("CARGO_BIN_EXE_revu"), &args, ChildLimits::default())
+        .unwrap();
+    let output = child.wait_output().unwrap();
+    Outcome {
+        stdout: String::from_utf8(output.stdout).unwrap(),
+        stderr: String::from_utf8(output.stderr).unwrap(),
+        code: output.status.code().expect("CLI exited normally"),
+    }
 }
 
 #[test]
@@ -271,5 +284,3 @@ fn cli_surface_reference_help_and_version() {
         );
     }
 }
-
-const _: fn() -> std::process::ExitCode = cli::run;

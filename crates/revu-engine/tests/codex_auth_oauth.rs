@@ -9,12 +9,15 @@ use revu_engine::runner::{
     codex_auth::{LoginUi, login},
     codex_auth_lock::CodexAuthMutation,
     codex_credentials::{CodexCredentialStore, CodexExecutionContext},
-    codex_oauth::{CALLBACK_ADDRESS, CLIENT_ID, OAuthError, REDIRECT_URI, ROTATION_WARNING},
+    codex_oauth::{CLIENT_ID, OAuthError, REDIRECT_URI, ROTATION_WARNING},
     codex_refresh::{CodexAuthTask, RefreshError},
     http::HttpClient,
 };
 use sha2::{Digest, Sha256};
-use std::{cell::RefCell, collections::HashMap, future::pending, sync::Arc, time::Duration};
+use std::{
+    cell::RefCell, collections::HashMap, future::pending, net::SocketAddr, sync::Arc,
+    time::Duration,
+};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream},
@@ -60,17 +63,38 @@ struct Ui {
     mode: Mode,
     events: RefCell<Vec<&'static str>>,
     url: RefCell<Option<Url>>,
+    listener: RefCell<Option<TcpListener>>,
+    callback: SocketAddr,
 }
 impl Ui {
-    fn new(mode: Mode) -> Self {
+    fn new(mode: Mode, callback: SocketAddr, listener: Option<TcpListener>) -> Self {
         Self {
             mode,
             events: RefCell::default(),
             url: RefCell::default(),
+            listener: RefCell::new(listener),
+            callback,
         }
     }
 }
+
+async fn local_listener() -> TcpListener {
+    TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+        .await
+        .unwrap()
+}
 impl LoginUi for Ui {
+    async fn callback_listener(&self) -> Option<TcpListener> {
+        let listener = self.listener.borrow_mut().take();
+        if matches!(self.mode, Mode::Manual) {
+            let error = TcpListener::bind(self.callback).await.unwrap_err();
+            assert_eq!(error.kind(), std::io::ErrorKind::AddrInUse);
+            None
+        } else {
+            listener
+        }
+    }
+
     fn warning(&self, text: &str) {
         assert_eq!(text, ROTATION_WARNING);
         self.events.borrow_mut().push("warning");
@@ -102,7 +126,7 @@ impl LoginUi for Ui {
                     "200",
                 ),
             ] {
-                let mut socket = TcpStream::connect(CALLBACK_ADDRESS).await.unwrap();
+                let mut socket = TcpStream::connect(self.callback).await.unwrap();
                 socket
                     .write_all(format!("GET {path} HTTP/1.1\r\nHost: localhost\r\n\r\n").as_bytes())
                     .await
@@ -140,13 +164,15 @@ async fn codex_auth_callback_and_manual_entry_use_original_pkce_and_exact_form()
         Mode::WrongManualState,
         Mode::BrowserRefused,
     ] {
-        // Occupied port reproduces the reference's no-callback manual fallback.
-        let occupied = if matches!(mode, Mode::Manual) {
-            Some(TcpListener::bind(CALLBACK_ADDRESS).await.unwrap())
+        let listener = local_listener().await;
+        let address = listener.local_addr().unwrap();
+        // Use a genuinely occupied port without depending on the owner's OAuth port.
+        let (listener, occupied) = if matches!(mode, Mode::Manual) {
+            (None, Some(listener))
         } else {
-            None
+            (Some(listener), None)
         };
-        let ui = Ui::new(mode);
+        let ui = Ui::new(mode, address, listener);
         let cancel = CancellationToken::new();
         let login = login(&store, &client, &ui, deadline(), &cancel, now, None);
         if matches!(mode, Mode::Callback | Mode::Manual) {
@@ -211,25 +237,22 @@ async fn codex_auth_callback_and_manual_entry_use_original_pkce_and_exact_form()
             assert!(store.snapshot().unwrap().unwrap().same_generation(&before));
         }
         drop(occupied);
-        assert!(TcpStream::connect(CALLBACK_ADDRESS).await.is_err());
+        assert!(TcpStream::connect(address).await.is_err());
         assert!(
             timeout(Duration::from_millis(30), server.accept())
                 .await
                 .is_err()
         );
     }
-    let ui = Ui::new(Mode::AwaitCancellation);
+    let listener = local_listener().await;
+    let address = listener.local_addr().unwrap();
+    let ui = Ui::new(Mode::AwaitCancellation, address, Some(listener));
     let cancel = CancellationToken::new();
     let before = store.snapshot().unwrap().unwrap();
     let (result, ()) = tokio::join!(
         login(&store, &client, &ui, deadline(), &cancel, now, None),
         async {
-            let mut stream = loop {
-                if let Ok(stream) = TcpStream::connect(CALLBACK_ADDRESS).await {
-                    break stream;
-                }
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            };
+            let mut stream = TcpStream::connect(address).await.unwrap();
             stream
                 .write_all(b"GET /auth/callback HTTP/1.1\r\n")
                 .await
@@ -243,7 +266,7 @@ async fn codex_auth_callback_and_manual_entry_use_original_pkce_and_exact_form()
         }
     );
     assert!(result.is_err());
-    assert!(TcpStream::connect(CALLBACK_ADDRESS).await.is_err());
+    assert!(TcpStream::connect(address).await.is_err());
     assert!(store.snapshot().unwrap().unwrap().same_generation(&before));
     assert!(
         timeout(Duration::from_millis(30), server.accept())

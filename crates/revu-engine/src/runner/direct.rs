@@ -31,17 +31,17 @@ use crate::tools::{
 use revu_core::runner::ToolStatus;
 
 pub struct DirectRunner {
-    trusted: TrustedRoutes,
-    frozen: Option<BTreeMap<String, Route>>,
+    trusted: Arc<TrustedRoutes>,
+    frozen: Option<Arc<BTreeMap<String, Route>>>,
     execution: BTreeMap<(String, String), Option<String>>,
-    registry: Registry,
-    worktree: Worktree,
-    policy: ToolPolicy,
-    transport: Box<dyn Transport>,
-    tools: Box<dyn ToolHandler>,
+    registry: Arc<Registry>,
+    worktree: Arc<Worktree>,
+    policy: Arc<ToolPolicy>,
+    transport: Arc<dyn Transport>,
+    tools: Arc<dyn ToolHandler>,
     max_turns: usize,
-    codex: Option<(CodexHost, Arc<HttpClient>)>,
-    codex_notice: Option<Box<NoticeSink>>,
+    codex: Option<(Arc<CodexHost>, Arc<HttpClient>)>,
+    codex_notice: Option<Arc<NoticeSink>>,
 }
 
 type NoticeSink = dyn for<'a> Fn(CodexNotice<'a>) + Send + Sync;
@@ -86,14 +86,17 @@ impl DirectRunner {
         transport: Box<dyn Transport>,
     ) -> Self {
         Self {
-            trusted: TrustedRoutes::from_config(config),
+            trusted: Arc::new(TrustedRoutes::from_config(config)),
             frozen: None,
             execution: BTreeMap::new(),
-            registry: Registry::bundled(),
-            worktree,
-            policy,
-            tools: tools.unwrap_or_else(|| Box::new(SandboxTools::default())),
-            transport,
+            registry: Arc::new(Registry::bundled()),
+            worktree: Arc::new(worktree),
+            policy: Arc::new(policy),
+            tools: tools.map_or_else(
+                || Arc::new(SandboxTools::default()) as Arc<dyn ToolHandler>,
+                Arc::from,
+            ),
+            transport: Arc::from(transport),
             max_turns: config["engine"]["max_turns"]
                 .as_u64()
                 .map_or(45, |n| n as usize),
@@ -104,15 +107,20 @@ impl DirectRunner {
 
     /// Explicit host authority; never inferred from repository data.
     pub fn with_codex(mut self, host: CodexHost, http: Arc<HttpClient>) -> Self {
-        self.codex = Some((host, http));
+        self.codex = Some((Arc::new(host), http));
         self
+    }
+
+    /// Use the production HTTPS client with an explicitly authorized Codex host.
+    pub fn with_codex_host(self, host: CodexHost) -> Result<Self, TransportError> {
+        Ok(self.with_codex(host, Arc::new(HttpClient::new()?)))
     }
 
     pub fn with_codex_notices(
         mut self,
         report: impl Fn(CodexNotice<'_>) + Send + Sync + 'static,
     ) -> Self {
-        self.codex_notice = Some(Box::new(report));
+        self.codex_notice = Some(Arc::new(report));
         self
     }
 
@@ -134,6 +142,24 @@ impl DirectRunner {
     /// Attach the host's live admission policy without adding another execution loop.
     pub fn with_admission(self, guards: AdmissionGuards<'_>) -> AdmittedRunner<'_, Self> {
         AdmittedRunner::new(self, guards)
+    }
+
+    /// Fork a session after route admission. Sessions share the exact selected
+    /// routes and trusted tools but not their mutable execution signatures.
+    pub(crate) fn fork_frozen(&self) -> Result<Self, RouteError> {
+        Ok(Self {
+            trusted: self.trusted.clone(),
+            frozen: Some(self.frozen.clone().ok_or(RouteError::NotFrozen)?),
+            execution: BTreeMap::new(),
+            registry: self.registry.clone(),
+            worktree: self.worktree.clone(),
+            policy: self.policy.clone(),
+            transport: self.transport.clone(),
+            tools: self.tools.clone(),
+            max_turns: self.max_turns,
+            codex: self.codex.clone(),
+            codex_notice: self.codex_notice.clone(),
+        })
     }
 
     pub fn route(&self, model: &str) -> Option<&Route> {
@@ -547,7 +573,7 @@ impl Runner for DirectRunner {
                 });
             }
         }
-        self.frozen = Some(frozen);
+        self.frozen = Some(Arc::new(frozen));
         Ok(())
     }
 

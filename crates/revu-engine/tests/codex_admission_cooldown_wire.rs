@@ -201,7 +201,11 @@ async fn codex_admission_direct_exhaustion_falls_back_only_on_fresh_admission() 
         serve
     );
     let failure = result.unwrap_err();
-    assert!(matches!(failure.kind, RunError::Transport(_)));
+    assert!(matches!(
+        failure.kind,
+        RunError::CodexExhausted(Classification::Known)
+    ));
+    assert_eq!(failure.kind.fatal_code(), Some("exhausted"));
     assert_eq!(failure.meta.endpoint.as_deref(), Some("codex"));
     assert_eq!(failure.meta.fallback_from, None);
     assert_eq!(failure.meta.billing, Some(Billing::Subscription));

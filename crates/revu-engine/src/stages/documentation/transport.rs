@@ -50,8 +50,13 @@ struct Registry {
     pending: HashMap<String, Pending>,
 }
 
+/// Offline request injection without exposing the trusted caller or credentials.
+pub type DocumentationRequest =
+    dyn Fn(&str, &[(&str, &str)]) -> Result<Value, LookupStatus> + Send + Sync;
+
 struct Inner {
     options: Context7Options,
+    request_fixture: Option<Box<DocumentationRequest>>,
     client: Client,
     origin: Url,
     authorization: Option<HeaderValue>,
@@ -68,6 +73,18 @@ impl DocumentationProvider {
             Url::parse(CONTEXT7_ORIGIN).expect("fixed Context7 URL"),
             DOCUMENTATION_TIMEOUT,
         )
+    }
+
+    /// In-process provider fixture; requests still pass the production projection and budgets.
+    pub fn with_fixture(
+        options: Context7Options,
+        request: impl Fn(&str, &[(&str, &str)]) -> Result<Value, LookupStatus> + Send + Sync + 'static,
+    ) -> Result<Self, LookupStatus> {
+        let mut provider = Self::new(options)?;
+        Arc::get_mut(&mut provider.0)
+            .expect("unshared provider")
+            .request_fixture = Some(Box::new(request));
+        Ok(provider)
     }
 
     /// Hermetic HTTP fixture seam. Production always uses `new` and its fixed origin.
@@ -110,6 +127,7 @@ impl DocumentationProvider {
         let (cancelled, _) = watch::channel(false);
         Ok(Self(Arc::new(Inner {
             options,
+            request_fixture: None,
             client,
             origin,
             authorization,
@@ -127,17 +145,39 @@ impl DocumentationProvider {
         *self.0.cancelled.borrow()
     }
 
+    /// Targeted lookup for caller-supplied, trusted public API names only.
     pub async fn lookup(
         &self,
         claim_id: &str,
         package: Option<&PublicPackage>,
         api: &str,
     ) -> LookupResult {
-        let Some(package) =
-            package.filter(|_| claim_id.encode_utf16().count() <= 500 && valid_api(api))
-        else {
+        let Some(package) = package.filter(|_| valid_api(api)) else {
             return LookupResult::failure(LookupStatus::Unavailable, 0);
         };
+        self.lookup_query(claim_id, package, format!("API reference for {api}"))
+            .await
+    }
+
+    /// Inventory claims cannot prove that a model-supplied symbol is public.
+    pub(super) async fn lookup_package(
+        &self,
+        claim_id: &str,
+        package: &PublicPackage,
+    ) -> LookupResult {
+        self.lookup_query(claim_id, package, "Public API reference".into())
+            .await
+    }
+
+    async fn lookup_query(
+        &self,
+        claim_id: &str,
+        package: &PublicPackage,
+        query: String,
+    ) -> LookupResult {
+        if claim_id.encode_utf16().count() > DOCUMENTATION_OUTBOUND_MAX_CHARS {
+            return LookupResult::failure(LookupStatus::Unavailable, 0);
+        }
         if !self.0.options.enabled {
             return LookupResult::failure(LookupStatus::Disabled, 0);
         }
@@ -147,7 +187,6 @@ impl DocumentationProvider {
         if self.is_cancelled() {
             return LookupResult::failure(LookupStatus::Timeout, 0);
         }
-        let query = format!("API reference for {api}");
         if query.len() > DOCUMENTATION_OUTBOUND_MAX_CHARS {
             return LookupResult::failure(LookupStatus::Unavailable, 0);
         }
@@ -279,6 +318,13 @@ impl Inner {
             _ = cancelled.wait_for(|value| *value) => return Err(LookupStatus::Timeout),
             permit = self.slots.acquire() => permit.map_err(|_| LookupStatus::Timeout)?,
         };
+        if let Some(fixture) = &self.request_fixture {
+            if *cancelled.borrow() {
+                return Err(LookupStatus::Timeout);
+            }
+            *attempted += 1;
+            return fixture(path, query);
+        }
         let mut url = self
             .origin
             .join(path)

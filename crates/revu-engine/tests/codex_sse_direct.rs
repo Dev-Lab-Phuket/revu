@@ -1,5 +1,7 @@
-#[path = "support/codex_fixture.rs"]
-mod fixture;
+mod support {
+    pub mod codex_fixture;
+}
+use support::codex_fixture as fixture;
 
 use std::{
     sync::atomic::{AtomicUsize, Ordering},
@@ -12,13 +14,85 @@ use fixture::{
 };
 use revu_engine::{
     runner::{
+        admission::AdmissionGuards,
         contracts::{BoxFuture, RunError, RunLimit, Runner},
         http::TransportError,
     },
+    stages::walkthrough::run_walkthrough,
     tools::policy::{ToolContext, ToolHandler},
 };
 use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
+
+#[tokio::test]
+async fn codex_sse_direct_returns_typed_auth_without_misclassifying_protocol_errors() {
+    let fixture = CodexFixture::new().unwrap();
+    seed_runner_credentials(&fixture);
+    let world = http::Fixture::bind().await;
+    let mut runner = runner(&fixture, &world, 300_000, None);
+    runner.freeze_routes(&[MODEL]).unwrap();
+    let cancel = CancellationToken::new();
+    let serve = async {
+        let (mut socket, request) = accept(&world).await;
+        assert_eq!(request.path, "/backend-api/codex/responses");
+        http::reply(
+            &mut socket,
+            "401 Unauthorized",
+            "content-type: application/json\r\n",
+            br#"{"error":{"message":"arbitrary private provider text"}}"#,
+        )
+        .await
+        .unwrap();
+    };
+    let (failure, ()) = tokio::join!(runner.run(options(&cancel)), serve);
+    let failure = failure.unwrap_err();
+    assert!(matches!(failure.kind, RunError::CodexAuth));
+    assert_eq!(failure.kind.fatal_code(), Some("auth"));
+    assert_eq!(failure.meta.endpoint.as_deref(), Some("codex"));
+    assert!(!failure.meta.usage_complete);
+    assert_eq!(failure.meta.steps, 0);
+    const AUTH_MESSAGE: &str = "ChatGPT login expired; run `revu auth login openai-codex`";
+    assert_eq!(failure.to_string(), AUTH_MESSAGE);
+    assert_eq!(
+        RunError::from(TransportError::Protocol(AUTH_MESSAGE)).fatal_code(),
+        None
+    );
+}
+
+#[tokio::test]
+async fn stages_documentation_equivalence_walkthrough_propagates_auth_from_admitted_direct() {
+    let fixture = CodexFixture::new().unwrap();
+    let world = http::Fixture::bind().await;
+    let dispatched = AtomicUsize::new(0);
+    let on_dispatch = || {
+        dispatched.fetch_add(1, Ordering::Relaxed);
+    };
+    let mut runner = runner(&fixture, &world, 300_000, None).with_admission(AdmissionGuards {
+        on_dispatch: Some(&on_dispatch),
+        ..AdmissionGuards::default()
+    });
+    runner.freeze_routes(&[MODEL]).unwrap();
+    let input = serde_json::from_value(json!({
+        "repo":"fixture/revu", "cwd":fixture.context.repo, "mode":"branch",
+        "base_sha":"a".repeat(40), "head_sha":"b".repeat(40),
+        "changed_files":["file.txt"], "hunks":[]
+    }))
+    .unwrap();
+    let failure = run_walkthrough(
+        &input,
+        &mut runner,
+        MODEL,
+        "pinned comparison",
+        Duration::from_secs(3),
+        &CancellationToken::new(),
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(failure.kind, RunError::CodexAuth));
+    assert_eq!(failure.meta.endpoint.as_deref(), Some("codex"));
+    assert_eq!(failure.meta.steps, 0);
+    assert_eq!(dispatched.load(Ordering::Relaxed), 1);
+}
 
 #[tokio::test]
 async fn codex_sse_direct_native_history_and_affinity() {

@@ -4,3 +4,347 @@ pub mod builtin;
 pub mod osv;
 pub mod parsers;
 pub mod process;
+
+use std::{
+    future::{Future, poll_fn},
+    path::Path,
+    pin::Pin,
+    task::Poll,
+};
+
+use revu_core::{
+    control::utf16_prefix,
+    types::{Finding, ReviewInput, ReviewMode, StaticCheckStat, StaticResult, StaticStatus},
+};
+use serde::{Deserialize, Serialize};
+use tokio_util::sync::CancellationToken;
+
+use crate::vcs::{
+    ArtifactStatus, CheckAnnotations, CheckStatus, Gh, ProviderError, adapter::repo_name,
+};
+
+use self::{
+    osv::OsvTransport,
+    process::{ProcessSettings, parse_downloaded_artifact, run_configured_process},
+};
+
+pub const CHECK_RUN_NOT_FOUND_DETAIL: &str = "no matching check run";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum StaticRunnerKind {
+    Ci,
+    Host,
+    Mise,
+    Docker,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum CiSource {
+    Artifact,
+    Annotations,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct StaticToolConfig {
+    pub name: String,
+    pub runner: StaticRunnerKind,
+    pub cmd: Option<String>,
+    pub image: Option<String>,
+    pub source: Option<CiSource>,
+    pub artifact: Option<String>,
+    pub format: Option<String>,
+    pub check: Option<String>,
+}
+
+pub type ActionsFuture<'a, T> = Pin<Box<dyn Future<Output = Result<T, ProviderError>> + 'a>>;
+
+/// Minimal read-only view of the VCS Actions operations.
+pub trait ActionsProvider {
+    fn check_run_annotations<'a>(
+        &'a self,
+        repo: &'a str,
+        head: &'a str,
+        check: &'a str,
+    ) -> ActionsFuture<'a, CheckAnnotations>;
+    /// Only providers that enforce archive and extraction limits may implement this.
+    fn download_artifact<'a>(
+        &'a self,
+        _repo: &'a str,
+        _head: &'a str,
+        _name: &'a str,
+        _destination: &'a Path,
+    ) -> ActionsFuture<'a, ArtifactStatus> {
+        Box::pin(async {
+            Err(std::io::Error::other("bounded artifact download unavailable").into())
+        })
+    }
+}
+
+impl ActionsProvider for Gh {
+    fn check_run_annotations<'a>(
+        &'a self,
+        repo: &'a str,
+        head: &'a str,
+        check: &'a str,
+    ) -> ActionsFuture<'a, CheckAnnotations> {
+        Box::pin(async move { Ok(Gh::check_run_annotations(self, repo, head, check).await?) })
+    }
+    fn download_artifact<'a>(
+        &'a self,
+        repo: &'a str,
+        head: &'a str,
+        name: &'a str,
+        destination: &'a Path,
+    ) -> ActionsFuture<'a, ArtifactStatus> {
+        Box::pin(
+            async move { Ok(Gh::download_artifact(self, repo, head, name, destination).await?) },
+        )
+    }
+}
+
+#[derive(Default)]
+pub struct StaticStageOptions<'a> {
+    pub builtin_input: Option<&'a ReviewInput>,
+    pub config_syntax: Option<bool>,
+    pub secrets: Option<bool>,
+    pub osv_packages: &'a [String],
+    pub osv_transport: Option<&'a dyn OsvTransport>,
+    pub vcs: Option<&'a dyn ActionsProvider>,
+    pub repo_slug: Option<&'a str>,
+    pub process: Option<&'a ProcessSettings>,
+    pub temp_root: Option<&'a Path>,
+    pub cancel: Option<&'a CancellationToken>,
+}
+
+#[derive(Debug, thiserror::Error)]
+#[error("static stage aborted")]
+pub struct StaticAborted;
+
+pub async fn run_static_stage(
+    configs: &[StaticToolConfig],
+    input: &ReviewInput,
+    options: StaticStageOptions<'_>,
+) -> Result<Vec<StaticResult>, StaticAborted> {
+    let default_cancel = CancellationToken::new();
+    let cancel = options.cancel.unwrap_or(&default_cancel);
+    if cancel.is_cancelled() {
+        return Err(StaticAborted);
+    }
+    let raw = options.builtin_input.unwrap_or(input);
+    let mut results = Vec::new();
+    if !raw.changed_files.is_empty() || !raw.hunks.is_empty() {
+        results.extend(builtin::run_builtin_static_checks(
+            raw,
+            options.config_syntax.unwrap_or(true),
+            options.secrets.unwrap_or(true),
+        ));
+        if cancel.is_cancelled() {
+            return Err(StaticAborted);
+        }
+        results.push(
+            osv::run_osv_lockfile_check(raw, options.osv_packages, options.osv_transport, cancel)
+                .await,
+        );
+        if cancel.is_cancelled() {
+            return Err(StaticAborted);
+        }
+        if typescript_applicable(raw) {
+            for tool in ["tsc", "biome"] {
+                if !configs.iter().any(|config| config.name == tool) {
+                    results.push(builtin_result(
+                        tool,
+                        StaticStatus::Skipped,
+                        Some(&format!("configure a trusted static tool named {tool}")),
+                        vec![],
+                    ));
+                }
+            }
+        }
+    }
+    let default_process = ProcessSettings::default();
+    let process = options.process.unwrap_or(&default_process);
+    // Start siblings independently, keeping rows in configuration order.
+    let options = &options;
+    let mut jobs: Vec<_> = configs
+        .iter()
+        .map(|tool| {
+            Some(Box::pin(async move {
+                match tool.runner {
+                    StaticRunnerKind::Ci => run_ci(tool, input, options).await,
+                    _ => run_configured_process(tool, input, process, cancel).await,
+                }
+            }))
+        })
+        .collect();
+    let mut configured = vec![None; jobs.len()];
+    poll_fn(|cx| {
+        for (job, result) in jobs.iter_mut().zip(&mut configured) {
+            if let Some(future) = job
+                && let Poll::Ready(row) = future.as_mut().poll(cx)
+            {
+                *result = Some(row);
+                *job = None;
+            }
+        }
+        if jobs.iter().all(Option::is_none) {
+            Poll::Ready(())
+        } else {
+            Poll::Pending
+        }
+    })
+    .await;
+    results.extend(configured.into_iter().flatten());
+    Ok(results)
+}
+
+async fn run_ci(
+    tool: &StaticToolConfig,
+    input: &ReviewInput,
+    options: &StaticStageOptions<'_>,
+) -> StaticResult {
+    let skipped = |detail: &str| result(&tool.name, StaticStatus::Skipped, Some(detail), vec![]);
+    let failed = |detail: &str| result(&tool.name, StaticStatus::Failed, Some(detail), vec![]);
+    if input.mode != ReviewMode::Pr {
+        return skipped("ci static is only available in pr mode");
+    }
+    let repo = options.repo_slug.unwrap_or(&input.repo);
+    if repo_name(repo).is_err() {
+        return failed("invalid ci repo slug");
+    }
+    let Some(source) = tool.source else {
+        return skipped("missing ci source");
+    };
+    if source == CiSource::Annotations && tool.check.as_deref().is_none_or(str::is_empty) {
+        return skipped("missing check name");
+    }
+    let Some(vcs) = options.vcs else {
+        return failed("ci provider unavailable");
+    };
+    match source {
+        CiSource::Artifact => {
+            let fallback = format!("revu-static-{}", tool.name);
+            let name = tool.artifact.as_deref().unwrap_or(&fallback);
+            match parse_downloaded_artifact(tool, input, vcs, repo, name, options.temp_root).await {
+                Ok(result) => result,
+                Err(error) => failed(&error.to_string()),
+            }
+        }
+        CiSource::Annotations => {
+            let check = tool.check.as_deref().expect("checked above");
+            match vcs
+                .check_run_annotations(repo, &input.head_sha, check)
+                .await
+            {
+                Err(error) => failed(&error.to_string()),
+                Ok(data) => match data.status {
+                    CheckStatus::Missing => skipped(CHECK_RUN_NOT_FOUND_DETAIL),
+                    CheckStatus::Pending => result(&tool.name, StaticStatus::Pending, None, vec![]),
+                    status => match parsers::parse_check_run_annotations(
+                        &tool.name,
+                        &data.annotations,
+                        &input.cwd,
+                    ) {
+                        Ok(findings) if status == CheckStatus::Failed => result(
+                            &tool.name,
+                            StaticStatus::Failed,
+                            Some("check run failed or incomplete"),
+                            findings,
+                        ),
+                        Ok(findings) => result(&tool.name, StaticStatus::Ok, None, findings),
+                        Err(error) => failed(&error.to_string()),
+                    },
+                },
+            }
+        }
+    }
+}
+
+fn typescript_applicable(input: &ReviewInput) -> bool {
+    input.changed_files.iter().any(|path| {
+        path.rsplit_once('.').is_some_and(|(_, suffix)| {
+            matches!(
+                suffix.to_ascii_lowercase().as_str(),
+                "ts" | "tsx" | "mts" | "cts"
+            )
+        })
+    }) || Path::new(&input.cwd).canonicalize().ok().is_some_and(|p| {
+        let config = p.join("tsconfig.json");
+        config.symlink_metadata().is_ok_and(|m| m.is_file())
+            && config.canonicalize().is_ok_and(|p| p == config)
+    })
+}
+
+pub fn has_failed_builtin(results: &[StaticResult]) -> bool {
+    results
+        .iter()
+        .any(|row| row.builtin && row.status == StaticStatus::Failed)
+}
+
+pub fn project_static_checks(results: &[StaticResult]) -> Vec<StaticCheckStat> {
+    let mut rows: Vec<_> = results
+        .iter()
+        .take(100)
+        .map(|row| StaticCheckStat {
+            tool: utf16_prefix(&row.tool, 100),
+            status: row.status,
+            findings_n: row.findings.len() as u64,
+            detail: row
+                .detail
+                .as_ref()
+                .filter(|d| row.builtin && !d.is_empty())
+                .map(|d| utf16_prefix(d, 500)),
+        })
+        .collect();
+    if results.len() > 100 {
+        rows[99] = StaticCheckStat {
+            tool: "static-checks".into(),
+            status: StaticStatus::Failed,
+            detail: Some(format!("{} rows omitted", results.len() - 99)),
+            findings_n: 0,
+        };
+    }
+    while serde_json::to_vec(&rows).is_ok_and(|json| json.len() > 64 * 1024) {
+        let Some(row) = rows.iter_mut().find(|r| r.detail.is_some()) else {
+            break;
+        };
+        row.detail = None;
+    }
+    rows
+}
+
+fn result(
+    tool: &str,
+    status: StaticStatus,
+    detail: Option<&str>,
+    findings: Vec<Finding>,
+) -> StaticResult {
+    StaticResult {
+        tool: tool.into(),
+        status,
+        detail: detail.map(bound),
+        findings,
+        builtin: false,
+    }
+}
+
+fn builtin_result(
+    tool: &str,
+    status: StaticStatus,
+    detail: Option<&str>,
+    findings: Vec<Finding>,
+) -> StaticResult {
+    StaticResult {
+        builtin: true,
+        ..result(tool, status, detail, findings)
+    }
+}
+
+fn bound(text: &str) -> String {
+    if text.encode_utf16().count() > 1000 {
+        format!("{}…", utf16_prefix(text, 1000))
+    } else {
+        text.into()
+    }
+}

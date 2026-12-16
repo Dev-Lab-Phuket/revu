@@ -1,1 +1,450 @@
-//! Stage milestone module.
+//! Canonical finding identity, bounded pair construction, and evidence-bound grouping.
+
+mod execution;
+pub use execution::*;
+
+use std::{
+    cmp::Ordering,
+    collections::{BTreeSet, HashMap, HashSet},
+    path::Path,
+};
+
+use revu_core::{
+    control::js_whitespace,
+    output::js_number::JsonFormatter,
+    types::{Finding, FindingSource, Severity, Verdict},
+};
+use serde::Serialize;
+use serde_json::{Value, json};
+
+use super::equivalence_source::{
+    EQUIVALENCE_LIMITS as LIMITS, SourceWindow, equivalence_window, read_equivalence_source,
+};
+use crate::{input::chunk::sha256, tools::policy::ToolPolicy};
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct Contributor {
+    pub identity: String,
+    pub custom_agent_name: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum EligibilityReceipt {
+    Verified,
+    ValidatedRetainedMemo,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EquivalenceEligibility {
+    pub receipt: EligibilityReceipt,
+    pub contributors: Vec<Contributor>,
+    pub contributors_complete: bool,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum PairVerdict {
+    Same,
+    Different,
+    Unsure,
+}
+use serde::Deserialize;
+
+#[derive(Clone, Debug)]
+pub struct EquivalencePair {
+    pub id: String,
+    pub tuple: String,
+    pub left_key: String,
+    pub right_key: String,
+    pub left: Finding,
+    pub right: Finding,
+    pub source: SourceWindow,
+    pub payload: String,
+}
+
+#[derive(Debug, Default)]
+pub struct PreparedEquivalence {
+    pub pairs: Vec<EquivalencePair>,
+    pub omitted: usize,
+    pub eligibility: HashMap<String, EquivalenceEligibility>,
+}
+
+pub(crate) fn js_json(value: &impl Serialize) -> String {
+    let mut bytes = Vec::new();
+    value
+        .serialize(&mut serde_json::Serializer::with_formatter(
+            &mut bytes,
+            JsonFormatter,
+        ))
+        .expect("serializable equivalence projection");
+    String::from_utf8(bytes).expect("JSON is UTF-8")
+}
+
+fn end(finding: &Finding) -> u64 {
+    finding.end_line.unwrap_or(finding.line)
+}
+
+pub fn finding_projection(f: &Finding) -> Value {
+    json!([
+        f.file,
+        f.line,
+        end(f),
+        f.fingerprint,
+        f.kind,
+        f.rule_id,
+        f.source,
+        f.custom_agent_name
+            .as_deref()
+            .map(|name| name.trim_matches(js_whitespace))
+            .filter(|name| !name.is_empty()),
+        f.title,
+        f.body,
+        f.suggestion,
+        f.severity,
+        f.confidence,
+        f.verdict,
+        f.verifier_reason
+    ])
+}
+
+pub fn canonical_finding_key(finding: &Finding) -> String {
+    js_json(&finding_projection(finding))
+}
+
+fn compare_position(a: &Finding, b: &Finding) -> Ordering {
+    a.file
+        .cmp(&b.file)
+        .then(a.line.cmp(&b.line))
+        .then(end(a).cmp(&end(b)))
+}
+
+pub fn compare_canonical(a: &Finding, b: &Finding) -> Ordering {
+    compare_position(a, b).then_with(|| canonical_finding_key(a).cmp(&canonical_finding_key(b)))
+}
+
+/// Bind verified dispositions to their exact canonical finding, not just its ID.
+pub fn fresh_equivalence_eligibility(
+    verified: &super::verify::VerifyStageResult,
+    provenance: &HashMap<String, Vec<Contributor>>,
+    complete: &HashSet<String>,
+) -> HashMap<String, EquivalenceEligibility> {
+    use super::verify::{VerifyKind, VerifySource};
+    verified
+        .findings
+        .iter()
+        .filter_map(|finding| {
+            let disposition = verified.dispositions.get(&finding.id)?;
+            if !disposition.successful
+                || disposition.kind != VerifyKind::Real
+                || disposition.verdict != Some(Verdict::Real)
+                || finding.verdict != Verdict::Real
+                || disposition.reason != finding.verifier_reason
+                || disposition.line.is_some_and(|line| line != finding.line)
+            {
+                return None;
+            }
+            let receipt = match disposition.source {
+                VerifySource::Runner => EligibilityReceipt::Verified,
+                VerifySource::Memo => EligibilityReceipt::ValidatedRetainedMemo,
+                _ => return None,
+            };
+            Some((
+                canonical_finding_key(finding),
+                EquivalenceEligibility {
+                    receipt,
+                    contributors: provenance.get(&finding.id).cloned().unwrap_or_default(),
+                    contributors_complete: complete.contains(&finding.id),
+                },
+            ))
+        })
+        .collect()
+}
+
+fn eligible(
+    finding: &Finding,
+    key: &str,
+    evidence: &HashMap<String, EquivalenceEligibility>,
+) -> bool {
+    !matches!(finding.source, FindingSource::Static | FindingSource::Risk)
+        && finding.verdict == Verdict::Real
+        && evidence.contains_key(key)
+}
+
+pub fn prepare_equivalence_pairs(
+    root: &Path,
+    findings: &[Finding],
+    eligibility: &HashMap<String, EquivalenceEligibility>,
+    policy: &ToolPolicy,
+) -> PreparedEquivalence {
+    let mut indexed: Vec<_> = findings
+        .iter()
+        .filter_map(|finding| {
+            let key = canonical_finding_key(finding);
+            eligible(finding, &key, eligibility).then_some((finding, key))
+        })
+        .collect();
+    indexed.sort_by(|(a, ak), (b, bk)| compare_position(a, b).then(ak.cmp(bk)));
+    let mut buckets = HashMap::<_, Vec<usize>>::new();
+    for (index, (finding, _)) in indexed.iter().enumerate() {
+        buckets
+            .entry((&finding.file, finding.kind, &finding.rule_id))
+            .or_default()
+            .push(index);
+    }
+    let mut windows = vec![(&[][..], 0, 0); indexed.len()];
+    for bucket in buckets.values() {
+        let mut next = bucket.len();
+        for (i, &index) in bucket.iter().enumerate().rev() {
+            if bucket
+                .get(i + 1)
+                .is_none_or(|other| indexed[index].1 != indexed[*other].1)
+            {
+                next = i + 1;
+            }
+            windows[index] = (bucket, next, 0);
+        }
+        let mut last = 0;
+        for (i, &index) in bucket.iter().enumerate() {
+            last = last.max(i + 1);
+            while last < bucket.len() && indexed[bucket[last]].0.line - indexed[index].0.line <= 12
+            {
+                last += 1;
+            }
+            windows[index].2 = last;
+        }
+    }
+    let mut result = PreparedEquivalence {
+        eligibility: eligibility.clone(),
+        ..Default::default()
+    };
+    let mut selected = 0;
+    let mut snapshots = HashMap::new();
+    for (index, (left, left_key)) in indexed.iter().enumerate() {
+        let (bucket, first, last) = windows[index];
+        let count = last.saturating_sub(first);
+        let take = count.min(LIMITS.pairs - selected);
+        selected += take;
+        result.omitted += count - take;
+        for &other in &bucket[first..first + take] {
+            let (right, right_key) = &indexed[other];
+            let snapshot = snapshots
+                .entry(left.file.as_str())
+                .or_insert_with(|| read_equivalence_source(root, &left.file, policy));
+            let source = snapshot
+                .as_ref()
+                .and_then(|s| equivalence_window(s, left, right));
+            if let Some(source) = source
+                && let Some(pair) = make_pair(left, right, left_key, right_key, source)
+            {
+                result.pairs.push(pair);
+            } else {
+                result.omitted += 1;
+            }
+        }
+    }
+    result
+}
+
+fn make_pair(
+    left: &Finding,
+    right: &Finding,
+    left_key: &str,
+    right_key: &str,
+    source: SourceWindow,
+) -> Option<EquivalencePair> {
+    if left_key.len() > LIMITS.finding_bytes || right_key.len() > LIMITS.finding_bytes {
+        return None;
+    }
+    let tuple = js_json(&(
+        "finding-equivalence-v1",
+        left_key,
+        right_key,
+        &source,
+        LIMITS,
+    ));
+    let id = sha256(&tuple);
+    let payload = js_json(
+        &json!({ "pair_id": id, "findings": [finding_projection(left), finding_projection(right)], "source": source }),
+    );
+    (payload.len() <= LIMITS.pair_bytes).then(|| EquivalencePair {
+        id,
+        tuple,
+        left_key: left_key.into(),
+        right_key: right_key.into(),
+        left: left.clone(),
+        right: right.clone(),
+        source,
+        payload,
+    })
+}
+
+impl EquivalencePair {
+    pub(crate) fn valid(&self) -> bool {
+        self.payload.len() <= LIMITS.pair_bytes
+            && self.left_key.len() <= LIMITS.finding_bytes
+            && self.right_key.len() <= LIMITS.finding_bytes
+            && self.left_key != self.right_key
+            && self.left.file == self.right.file
+            && self.left.kind == self.right.kind
+            && self.left.rule_id == self.right.rule_id
+            && self.left.line.abs_diff(self.right.line) <= 12
+            && self.left_key == canonical_finding_key(&self.left)
+            && self.right_key == canonical_finding_key(&self.right)
+            && self.source.start > 0
+            && self.source.end >= self.source.start
+            && self.source.end - self.source.start < LIMITS.window_lines
+            && self.source.numbered.len() <= LIMITS.window_bytes
+            && self.source.digest.len() == 64
+            && self
+                .source
+                .digest
+                .bytes()
+                .all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'))
+            && self.source.numbered.split('\n').count() == self.source.end - self.source.start + 1
+            && self
+                .source
+                .numbered
+                .split('\n')
+                .enumerate()
+                .all(|(i, line)| {
+                    line.split_once(": ")
+                        .is_some_and(|(number, _)| number == (self.source.start + i).to_string())
+                })
+            && [&self.left, &self.right].iter().all(|f| {
+                f.line >= self.source.start as u64
+                    && end(f) >= f.line
+                    && end(f) <= self.source.end as u64
+            })
+            && make_pair(
+                &self.left,
+                &self.right,
+                &self.left_key,
+                &self.right_key,
+                self.source.clone(),
+            )
+            .is_some_and(|expected| {
+                self.id == expected.id
+                    && self.tuple == expected.tuple
+                    && self.payload == expected.payload
+            })
+    }
+}
+
+#[derive(Debug)]
+pub struct EquivalentGroup {
+    pub finding: Finding,
+    pub fingerprints: BTreeSet<String>,
+    pub contributors: Vec<Contributor>,
+    pub contributors_complete: bool,
+}
+
+pub fn group_equivalent_findings(
+    findings: &[Finding],
+    prepared: &PreparedEquivalence,
+    judgments: &HashMap<String, PairVerdict>,
+    inline_eligible: impl Fn(&Finding) -> bool,
+) -> Vec<EquivalentGroup> {
+    let mut indexed: Vec<_> = findings
+        .iter()
+        .map(|f| (f, canonical_finding_key(f)))
+        .collect();
+    indexed.sort_by(|(a, ak), (b, bk)| compare_position(a, b).then(ak.cmp(bk)));
+    let current: HashMap<_, _> = indexed.iter().map(|(f, k)| (k.as_str(), *f)).collect();
+    let mut edges = HashMap::<&str, HashSet<&str>>::new();
+    for pair in &prepared.pairs {
+        let (a, b) = (pair.left_key.as_str(), pair.right_key.as_str());
+        if judgments.get(&pair.id) == Some(&PairVerdict::Same)
+            && pair.valid()
+            && current
+                .get(a)
+                .is_some_and(|f| eligible(f, a, &prepared.eligibility))
+            && current
+                .get(b)
+                .is_some_and(|f| eligible(f, b, &prepared.eligibility))
+        {
+            edges.entry(a).or_default().insert(b);
+            edges.entry(b).or_default().insert(a);
+        }
+    }
+    let mut groups: Vec<Vec<(&Finding, &str)>> = Vec::new();
+    let mut membership = HashMap::new();
+    for (finding, key) in &indexed {
+        let key = key.as_str();
+        let candidate = edges.get(key).and_then(|neighbors| {
+            let reachable: BTreeSet<usize> = neighbors
+                .iter()
+                .filter_map(|k| membership.get(k).copied())
+                .collect();
+            reachable
+                .into_iter()
+                .find(|&i| groups[i].iter().all(|(_, k)| neighbors.contains(k)))
+        });
+        if let Some(i) = candidate {
+            groups[i].push((finding, key));
+            membership.insert(key, i);
+        } else {
+            membership.insert(key, groups.len());
+            groups.push(vec![(finding, key)]);
+        }
+    }
+    let rank = |s| match s {
+        Severity::Critical => 0,
+        Severity::High => 1,
+        Severity::Medium => 2,
+        Severity::Low => 3,
+    };
+    groups
+        .into_iter()
+        .map(|members| {
+            let (winner, _) = members
+                .iter()
+                .min_by(|(a, ak), (b, bk)| {
+                    inline_eligible(b)
+                        .cmp(&inline_eligible(a))
+                        .then(rank(a.severity).cmp(&rank(b.severity)))
+                        .then_with(|| b.confidence.total_cmp(&a.confidence))
+                        .then_with(|| compare_position(a, b))
+                        .then(ak.cmp(bk))
+                })
+                .expect("nonempty group");
+            let mut finding = (*winner).clone();
+            let mut seen = HashSet::new();
+            let mut contributors = Vec::new();
+            let mut complete = true;
+            for &(_, key) in &members {
+                if let Some(known) = prepared.eligibility.get(key) {
+                    complete &= known.contributors_complete && !known.contributors.is_empty();
+                    for contributor in &known.contributors {
+                        complete &= !contributor.identity.trim_matches(js_whitespace).is_empty();
+                        if seen.insert(contributor.clone()) {
+                            contributors.push(contributor.clone());
+                        }
+                    }
+                } else {
+                    complete = false;
+                }
+            }
+            if members.len() > 1 {
+                let name = |c: &Contributor| {
+                    c.custom_agent_name
+                        .as_ref()
+                        .map(|n| n.trim_matches(js_whitespace).to_owned())
+                };
+                finding.custom_agent_name = contributors.first().and_then(name).filter(|brand| {
+                    complete
+                        && !brand.is_empty()
+                        && contributors.iter().all(|c| name(c).as_ref() == Some(brand))
+                });
+            }
+            EquivalentGroup {
+                finding,
+                fingerprints: members
+                    .iter()
+                    .filter_map(|(f, _)| f.fingerprint.clone())
+                    .collect(),
+                contributors,
+                contributors_complete: complete,
+            }
+        })
+        .collect()
+}

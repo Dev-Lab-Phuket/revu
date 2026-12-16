@@ -1,0 +1,4 @@
+{
+  "query": {"queries":[{"package":{"ecosystem":"npm","name":"chosen"},"version":"1.2.3"}]},
+  "finding": {"source":"static","kind":"security","severity":"medium","file":"package-lock.json","line":6,"rule_id":"static:osv:7de6f9c9a4ade0bfef955a341d768c3e8d6002e5feadcc49ccf1985a21b8ed11","title":"Known vulnerability in locked dependency","body":"OSV reports a vulnerability for npm package chosen at version 1.2.3.","confidence":1,"verdict":"n/a"}
+}

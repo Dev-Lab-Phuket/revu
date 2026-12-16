@@ -1,6 +1,9 @@
 //! Live per-dispatch guards and once-only execution admission.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::OnceLock,
+};
 
 use chrono::{DateTime, Utc};
 use revu_core::{
@@ -93,7 +96,7 @@ fn parse_components(json: &str) -> Option<CostComponents> {
     serde_json::from_value(value).ok()
 }
 
-#[derive(Default)]
+#[derive(Clone, Copy, Default)]
 pub struct AdmissionGuards<'a> {
     pub ownership: Option<&'a (dyn Fn() -> Result<(), AdmissionError> + Sync)>,
     pub budget: Option<DailyBudget<'a>>,
@@ -101,15 +104,19 @@ pub struct AdmissionGuards<'a> {
     pub on_dispatch: Option<&'a (dyn Fn() + Sync)>,
 }
 
+#[derive(Clone, Copy)]
 pub struct DailyBudget<'a> {
     pub read: &'a (dyn Fn() -> Result<CostTotal, AdmissionError> + Sync),
     pub limit: f64,
 }
 
+pub(crate) type OnceAdmission = OnceLock<Result<(), AdmissionError>>;
+
 pub struct AdmittedRunner<'a, R> {
     base: R,
     guards: AdmissionGuards<'a>,
-    once: Option<Result<(), AdmissionError>>,
+    once: OnceAdmission,
+    shared_once: Option<&'a OnceAdmission>,
     models: Option<BTreeSet<String>>,
     signatures: BTreeMap<(String, String), Option<String>>,
 }
@@ -119,30 +126,41 @@ impl<'g, R> AdmittedRunner<'g, R> {
         Self {
             base,
             guards,
-            once: None,
+            once: OnceAdmission::new(),
+            shared_once: None,
             models: None,
             signatures: BTreeMap::new(),
         }
+    }
+
+    pub(crate) fn with_shared_once(
+        base: R,
+        guards: &'g AdmissionGuards<'g>,
+        once: &'g OnceAdmission,
+    ) -> Self {
+        let mut runner = Self::new(base, *guards);
+        runner.shared_once = Some(once);
+        runner
     }
 
     pub fn base(&self) -> &R {
         &self.base
     }
 
-    fn admit(&mut self, billing: Billing) -> Result<(), AdmissionError> {
+    fn admit(&self, billing: Billing) -> Result<(), AdmissionError> {
         if let Some(guard) = self.guards.ownership {
             guard().map_err(|_| AdmissionError::Ownership)?;
         }
         if let Some(budget) = &self.guards.budget {
             admit_daily_budget((budget.read)()?, budget.limit, billing)?;
         }
-        // Runner::run has exclusive ownership; callers sharing a runner serialize
-        // through it, and even a failed admission is memoized before dispatch awaits.
-        *self.once.get_or_insert_with(|| {
+        // Memoize success or refusal before dispatch, including across parallel review sessions.
+        let check = || {
             self.guards
                 .once
                 .map_or(Ok(()), |admit| admit().map_err(|_| AdmissionError::Once))
-        })
+        };
+        *self.shared_once.unwrap_or(&self.once).get_or_init(check)
     }
 }
 

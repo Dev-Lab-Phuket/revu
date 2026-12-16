@@ -195,9 +195,11 @@ case "$*" in
   'api repos/example/project/check-runs/8/annotations --paginate --slurp') printf '%s' '[[{"path":"c"}]]';;
   'api repos/example/project/check-runs/10/annotations --paginate --slurp') printf '%s' '[[]]';;
   'api repos/example/project/actions/runs?head_sha='*'&per_page=100 --paginate --slurp') /bin/cat workflow;;
-  'run download 50 '*) printf 'no valid artifacts found' >&2; exit 1;;
-  'run download 51 '*) printf 'downloaded' > "$9/artifact";;
-  'run download 52 '*) printf 'transient failure' >&2; exit 1;;
+  'api repos/example/project/actions/runs/50/artifacts --method GET -f name=report -f per_page=100 --paginate --slurp') printf '%s' '[{"total_count":0,"artifacts":[]}]';;
+  'api repos/example/project/actions/runs/51/artifacts --method GET -f name=report -f per_page=100 --paginate --slurp') printf '%s' '[{"total_count":1,"artifacts":[{"id":61,"name":"report","expired":false}]}]';;
+  'api repos/example/project/actions/runs/52/artifacts --method GET -f name=report -f per_page=100 --paginate --slurp') printf '%s' '[{"total_count":1,"artifacts":[{"id":62,"name":"report","expired":false}]}]';;
+  'api repos/example/project/actions/artifacts/61/zip') /bin/cat archive.zip;;
+  'api repos/example/project/actions/artifacts/62/zip') printf 'transient failure' >&2; exit 1;;
   *) exit 90;;
 esac"#,
     );
@@ -253,6 +255,7 @@ esac"#,
             paths
         );
     }
+    fake.artifact_zip();
     for (ids, total, expected) in [
         (vec![vec![]], 0, ArtifactStatus::Pending),
         (vec![vec![50]], 2, ArtifactStatus::Missing),
@@ -280,15 +283,18 @@ esac"#,
             .unwrap(),
             expected
         );
-        assert_eq!(
-            fake.path("artifact").exists(),
-            expected == ArtifactStatus::Ok
-        );
+        let report = fake.path("00.report");
+        assert_eq!(report.exists(), expected == ArtifactStatus::Ok);
+        if expected == ArtifactStatus::Ok {
+            assert_eq!(fs::read(report).unwrap(), b"downloaded");
+        }
     }
     let calls = fake.calls();
     assert!(!calls.contains("check-runs/9/"));
-    assert!(!calls.contains("download 999"));
-    assert!(calls.contains("download 51 -R example/project -n report -D"));
+    assert!(!calls.contains("actions/runs/999/"));
+    assert!(calls.contains("actions/runs/51/artifacts --method GET -f name=report"));
+    assert!(calls.contains("actions/artifacts/61/zip"));
+    assert!(!calls.contains("run download"));
 }
 
 fn fixture_git() -> (TestContext, Git) {

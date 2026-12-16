@@ -1,0 +1,13 @@
+{
+  "cwd": "/fixture/worktree",
+  "formats": [
+    {"format":"eslint-json","input":[{"filePath":"/fixture/worktree/src/example.ts","messages":[{"line":2,"endLine":3,"ruleId":"example","message":"ESLint","severity":2}]}],"findings":[{"id":"eslint-json:0:src/example.ts:2:example","source":"static","kind":"lint","severity":"high","file":"src/example.ts","line":2,"end_line":3,"rule_id":"static:eslint-json:example","title":"ESLint","body":"ESLint","confidence":1,"verdict":"n/a"}]},
+    {"format":"biome-json","input":{"diagnostics":[{"location":{"path":"src/example.ts","span":{"startLine":2,"endLine":3}},"category":"example","description":"Biome","severity":"warning"}]},"findings":[{"id":"biome-json:0:src/example.ts:2:example","source":"static","kind":"lint","severity":"medium","file":"src/example.ts","line":2,"end_line":3,"rule_id":"static:biome-json:example","title":"Biome","body":"Biome","confidence":1,"verdict":"n/a"}]},
+    {"format":"rubocop-json","input":{"files":[{"path":"src/example.rb","offenses":[{"location":{"line":2,"last_line":3},"cop_name":"example","message":"RuboCop","severity":"fatal"}]}]},"findings":[{"id":"rubocop-json:0:src/example.rb:2:example","source":"static","kind":"lint","severity":"high","file":"src/example.rb","line":2,"end_line":3,"rule_id":"static:rubocop-json:example","title":"RuboCop","body":"RuboCop","confidence":1,"verdict":"n/a"}]},
+    {"format":"sarif","input":{"runs":[{"results":[{"ruleId":"example","level":"note","message":{"text":"SARIF"},"locations":[{"physicalLocation":{"artifactLocation":{"uri":"file:///fixture/worktree/src/example%20file.ts"},"region":{"startLine":2,"endLine":3}}}]}]}]},"findings":[{"id":"sarif:0:src/example file.ts:2:example","source":"static","kind":"lint","severity":"low","file":"src/example file.ts","line":2,"end_line":3,"rule_id":"static:sarif:example","title":"SARIF","body":"SARIF","confidence":1,"verdict":"n/a"}]}
+  ],
+  "annotations": [{"path":"src/example.ts","start_line":4,"end_line":5,"annotation_level":"failure","message":"CI diagnostic"},{"path":"../escape","start_line":1}],
+  "annotationFindings": [{"id":"check:0:src/example.ts:4:failure","source":"static","kind":"lint","severity":"high","file":"src/example.ts","line":4,"end_line":5,"rule_id":"static:check:failure","title":"CI diagnostic","body":"CI diagnostic","confidence":1,"verdict":"n/a"}],
+  "coverageAtCap":{"length":100,"first":{"tool":"tool-0","status":"skipped","findings_n":0,"detail":"detail-0"},"last":{"tool":"tool-99","status":"skipped","findings_n":0}},
+  "coverageAboveCap":{"length":100,"first":{"tool":"tool-0","status":"skipped","findings_n":0,"detail":"detail-0"},"last":{"tool":"static-checks","status":"failed","detail":"4 rows omitted","findings_n":0}}
+}

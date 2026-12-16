@@ -1,8 +1,13 @@
 //! Resolve model-supplied paths only within the host's canonical worktree.
 
-use std::path::{Path, PathBuf};
+use std::{
+    fs::File,
+    io,
+    path::{Component, Path, PathBuf},
+};
 
 use revu_core::{control::has_ascii_control, path::is_repo_relative_path};
+use rustix::fs::{CWD, Mode, OFlags, openat};
 
 use super::policy::ToolPolicy;
 
@@ -72,4 +77,26 @@ pub(super) fn resolve(
         path: path.to_owned(),
         real_path,
     })
+}
+
+/// Open a validated absolute path without following a symlink in any component.
+/// Nonblocking protects callers until they have verified the opened file type.
+pub(crate) fn open_absolute_nofollow(path: &Path) -> io::Result<File> {
+    let invalid = || io::Error::new(io::ErrorKind::InvalidInput, "invalid absolute source path");
+    if !path.is_absolute() {
+        return Err(invalid());
+    }
+    let parent = path.parent().ok_or_else(invalid)?;
+    let name = path.file_name().ok_or_else(invalid)?;
+    let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
+    let dirs = flags | OFlags::DIRECTORY;
+    let mut directory = openat(CWD, "/", dirs, Mode::empty())?;
+    for part in parent.components() {
+        match part {
+            Component::RootDir | Component::CurDir => (),
+            Component::Normal(name) => directory = openat(&directory, name, dirs, Mode::empty())?,
+            _ => return Err(invalid()),
+        }
+    }
+    Ok(File::from(openat(&directory, name, flags, Mode::empty())?))
 }

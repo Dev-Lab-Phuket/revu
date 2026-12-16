@@ -1,9 +1,20 @@
 //! Public dependency qualification and bounded external evidence retrieval.
 
+mod inventory;
 mod packages;
+mod qualification;
 mod transport;
 
-use std::{collections::HashSet, path::Path, sync::LazyLock};
+pub use super::accounting::StageAccounting;
+pub use inventory::*;
+pub use qualification::*;
+
+use std::{
+    collections::{HashMap, HashSet},
+    path::Path,
+    sync::LazyLock,
+};
+use tokio_util::sync::CancellationToken;
 
 use regex::Regex;
 use serde::Serialize;
@@ -121,10 +132,30 @@ pub async fn retrieve_documentation(
     approved: &HashSet<String>,
 ) {
     let packages = collect_public_packages(root, approved);
+    retrieve_scoped(inventory, provider, &packages, None).await;
+}
+
+type LookupScope<'a> = (&'a HashMap<&'a str, &'a [String]>, &'a CancellationToken);
+
+async fn retrieve_scoped(
+    inventory: &mut DocumentationInventoryResult,
+    provider: Option<&DocumentationProvider>,
+    packages: &PackageInventory,
+    scope: Option<LookupScope<'_>>,
+) {
+    let mut lookup_counts = HashMap::<&str, usize>::new();
     for candidate in &mut inventory.candidates {
+        let tasks =
+            scope.and_then(|(tasks, _)| tasks.get(candidate.candidate_id.as_str()).copied());
+        let attributed = scope.is_none() || tasks.is_some_and(|tasks| !tasks.is_empty());
         let mut seen = HashSet::new();
-        let validated = candidate.kind == DocumentationCandidateKind::External
+        let validated = attributed
+            && candidate.kind == DocumentationCandidateKind::External
             && candidate.complete
+            && candidate.occurrences.iter().all(|o| {
+                o.raw_id.as_ref() == Some(&o.finding.id)
+                    && inventory_group_id(&o.finding) == candidate.group_id
+            })
             && (1..=3).contains(&candidate.claims.len())
             && candidate.canonical_finding_id == candidate.finding.id
             && candidate.group_id == inventory_group_id(&candidate.finding)
@@ -160,19 +191,62 @@ pub async fn retrieve_documentation(
             });
         for claim in &mut candidate.claims {
             claim.package = validated.then(|| json!({}));
-            let (outcome, reason, version) = if let Some(provider) = provider {
+            let (outcome, reason, version) = if scope
+                .is_some_and(|(_, cancel)| cancel.is_cancelled())
+            {
+                ("aborted", "lookup aborted", None)
+            } else if let Some(provider) = provider {
                 if provider.is_cancelled() {
                     ("aborted", "lookup aborted", None)
                 } else if let Some(package) = validated
                     .then(|| packages.resolve(&claim.span.library, Some(&claim.span.version)))
                     .flatten()
                 {
-                    let lookup = provider
-                        .lookup(&claim.claim_id, Some(package), &claim.span.api)
-                        .await;
+                    let tasks = tasks.unwrap_or_default();
+                    if tasks.iter().any(|task| {
+                        lookup_counts
+                            .get(task.as_str())
+                            .copied()
+                            .unwrap_or_default()
+                            >= 3
+                    }) {
+                        let reason = "documentation lookup cap reached";
+                        if !inventory
+                            .suppression_reasons
+                            .iter()
+                            .any(|item| item == reason)
+                        {
+                            inventory.suppression_reasons.push(reason.into());
+                        }
+                        claim.retrieval =
+                            Some(json!({"outcome": "capped", "reason": "task lookup cap reached"}));
+                        claim.resolved_version = None;
+                        continue;
+                    }
+                    for task in tasks {
+                        *lookup_counts.entry(task).or_default() += 1;
+                    }
+                    let lookup = provider.lookup_package(&claim.claim_id, package);
+                    tokio::pin!(lookup);
+                    let lookup = if let Some((_, cancel)) = scope {
+                        tokio::select! {
+                            biased;
+                            _ = cancel.cancelled() => {
+                                provider.cancel();
+                                lookup.await
+                            }
+                            result = &mut lookup => result,
+                        }
+                    } else {
+                        lookup.await
+                    };
                     inventory.http.attempted += lookup.requests.attempted;
                     inventory.http.deduped += lookup.requests.deduped;
-                    if let Some(bundle) = lookup.evidence {
+                    if scope.is_some_and(|(_, cancel)| cancel.is_cancelled())
+                        || provider.is_cancelled()
+                    {
+                        ("aborted", "lookup aborted", None)
+                    } else if let Some(bundle) = lookup.evidence {
                         inventory.http.omitted += bundle.omitted;
                         inventory.http.unusable += bundle.unusable;
                         for evidence in bundle.evidence {

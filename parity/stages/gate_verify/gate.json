@@ -1,0 +1,19 @@
+{
+  "signature": "gate-fixture-v1",
+  "repo": "fixture/revu",
+  "model": "fixture/model",
+  "verdict": {
+    "repo": "fixture/revu",
+    "path": "src/café.ts",
+    "blob_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "model": "fixture/model",
+    "prompt_hash": "f9b51cfbc858f1d7565630914887431da5ea9fa99637915360739d8ad396c807",
+    "diff_hash": "1b3ce938710ff560ca3c41a06ad19177ae6c891e0e8425829f4096a65384b5eb",
+    "treatment": "light",
+    "reason": "local change",
+    "source": "model"
+  },
+  "taskId": "gate:e14850f5e8b2cbb9c1ad33638ad3a9d285966537aa2fe32d3d1ad1ab94ec977c",
+  "payload": [{"path":"src/café.ts","classification":"source","added":1,"removed":1,"changed_line_count":2,"total_changed_lines":2,"truncated":false,"hunk_headers":["@@ -1 +1 @@"],"changed_lines":["before","after é"],"risk":[],"rule_ids":["no-plain"]}],
+  "usage": {"input":2,"cache_read":0,"cache_write":0,"output":3,"reasoning":0,"turns":1}
+}

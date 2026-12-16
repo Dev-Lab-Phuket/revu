@@ -195,11 +195,6 @@ impl CodexTask {
             let RunError::Transport(ref transport_error) = error else {
                 return Err(error);
             };
-            if failure == Some(ProviderFailure::Auth)
-                || matches!(failure, Some(ProviderFailure::Exhausted { .. }))
-            {
-                return Err(error);
-            }
             if cancel.is_cancelled() {
                 return Err(RunError::Aborted);
             }
@@ -261,7 +256,7 @@ fn auth_or_interrupt(deadline: Instant, cancel: &CancellationToken) -> RunError 
 }
 
 fn auth_failure() -> RunError {
-    TransportError::Protocol("ChatGPT login expired; run `revu auth login openai-codex`").into()
+    RunError::CodexAuth
 }
 
 fn run_error(error: AttemptError) -> RunError {
@@ -270,12 +265,10 @@ fn run_error(error: AttemptError) -> RunError {
         | AttemptError::Response(ResponseError::Stream(StreamError::Aborted)) => RunError::Aborted,
         AttemptError::Http(error) => error.into(),
         AttemptError::Response(ResponseError::Provider(ProviderFailure::Auth)) => auth_failure(),
-        AttemptError::Response(ResponseError::Provider(ProviderFailure::Exhausted { .. })) => {
-            TransportError::Protocol(
-                "Codex subscription exhausted or uncertain; no fallback after admission",
-            )
-            .into()
-        }
+        AttemptError::Response(ResponseError::Provider(ProviderFailure::Exhausted {
+            classification,
+            ..
+        })) => RunError::CodexExhausted(classification),
         AttemptError::Response(ResponseError::Provider(ProviderFailure::RateLimited(_))) => {
             TransportError::Protocol("Codex request rate_limit").into()
         }

@@ -88,6 +88,11 @@ pub trait LoginUi {
     fn warning(&self, text: &str);
     fn authorize(&self, url: &str) -> impl Future<Output = Result<(), OAuthError>>;
     fn read_hidden(&self) -> impl Future<Output = Result<String, OAuthError>>;
+
+    #[cfg(feature = "test-support")]
+    fn callback_listener(&self) -> impl Future<Output = Option<TcpListener>> {
+        async { TcpListener::bind(CALLBACK_ADDRESS).await.ok() }
+    }
 }
 
 pub async fn login(
@@ -162,7 +167,10 @@ fn check(deadline: Instant, cancel: &CancellationToken) -> Result<(), OAuthError
 async fn owner_code(ui: &impl LoginUi, auth: &Authorization) -> Result<String, OAuthError> {
     // The unchanged reference still hands off to the browser with an occupied port;
     // the single manual prompt can then win. Browser launch failure is a refusal.
+    #[cfg(not(feature = "test-support"))]
     let listener = TcpListener::bind(CALLBACK_ADDRESS).await.ok();
+    #[cfg(feature = "test-support")]
+    let listener = ui.callback_listener().await;
     let handoff = ui.authorize(auth.url.as_str());
     let code = async {
         tokio::select! {

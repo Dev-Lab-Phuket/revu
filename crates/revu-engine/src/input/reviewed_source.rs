@@ -9,6 +9,49 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::time::{Duration, Instant};
 
+/// Result of a bounded, no-follow checkout source read.
+#[derive(Debug, PartialEq, Eq)]
+pub enum CheckoutSource {
+    Text(String),
+    Missing,
+    Unavailable,
+}
+
+/// Open each path component relative to a pinned descriptor. Neither a leaf
+/// symlink nor a symlink replacing an ancestor can redirect the read.
+pub fn read_checkout_source(root: &Path, path: &str, max_bytes: usize) -> CheckoutSource {
+    use crate::tools::path::open_absolute_nofollow;
+    use std::io::{ErrorKind, Read};
+
+    if !safe_source_path(path) {
+        return CheckoutSource::Unavailable;
+    }
+    let Ok(root) = root.canonicalize() else {
+        return CheckoutSource::Unavailable;
+    };
+    let file = match open_absolute_nofollow(&root.join(path)) {
+        Ok(file) => file,
+        Err(error) if error.kind() == ErrorKind::NotFound => return CheckoutSource::Missing,
+        Err(_) => return CheckoutSource::Unavailable,
+    };
+    let Ok(stat) = file.metadata() else {
+        return CheckoutSource::Unavailable;
+    };
+    if !stat.is_file() || stat.len() > max_bytes as u64 {
+        return CheckoutSource::Unavailable;
+    }
+    let mut bytes = Vec::new();
+    if file
+        .take((max_bytes as u64).saturating_add(1))
+        .read_to_end(&mut bytes)
+        .is_err()
+        || bytes.len() > max_bytes
+    {
+        return CheckoutSource::Unavailable;
+    }
+    CheckoutSource::Text(String::from_utf8_lossy(&bytes).into_owned())
+}
+
 pub const REVIEWED_SOURCE_BYTES: usize = 2 * 1024 * 1024;
 pub const TREE_LIST_BYTES: usize = 3 * 1024 * 1024;
 const TREE_BLOB_LIMIT: usize = 10_000;

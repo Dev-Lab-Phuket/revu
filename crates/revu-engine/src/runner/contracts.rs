@@ -111,8 +111,59 @@ pub enum RunError {
     EmptyFinalizer,
     #[error(transparent)]
     Transport(#[from] TransportError),
+    #[error("ChatGPT login expired; run `revu auth login openai-codex`")]
+    CodexAuth,
+    #[error("Codex subscription exhausted or uncertain; no fallback after admission")]
+    CodexExhausted(super::codex_admission::Classification),
     #[error(transparent)]
     SubscriptionAdmission(#[from] super::codex_admission::AdmissionError),
+}
+
+impl RunError {
+    /// Safe host-owned diagnostic code. Protocol messages never determine terminality.
+    pub fn fatal_code(&self) -> Option<&'static str> {
+        use super::codex_admission::{AdmissionError as SubscriptionError, Classification};
+
+        match self {
+            Self::CodexAuth
+            | Self::Transport(
+                TransportError::Authentication
+                | TransportError::Http {
+                    status: 401 | 403, ..
+                },
+            ) => Some("auth"),
+            Self::CodexExhausted(classification)
+            | Self::SubscriptionAdmission(SubscriptionError::Deferred(
+                super::codex_admission::Cooldown { classification, .. },
+            )) => Some(match classification {
+                Classification::Known => "exhausted",
+                Classification::Uncertain => "quota_uncertain",
+            }),
+            Self::Authority
+            | Self::Policy(_)
+            | Self::Transport(TransportError::Endpoint | TransportError::Proxy)
+            | Self::SubscriptionAdmission(
+                SubscriptionError::Storage
+                | SubscriptionError::Capacity
+                | SubscriptionError::ActiveCapacity
+                | SubscriptionError::Timestamp,
+            ) => Some("policy"),
+            _ => None,
+        }
+    }
+
+    pub fn is_aborted(&self) -> bool {
+        matches!(
+            self,
+            Self::Aborted
+                | Self::Transport(TransportError::Aborted)
+                | Self::SubscriptionAdmission(super::codex_admission::AdmissionError::Aborted)
+        )
+    }
+
+    pub(crate) fn is_terminal(&self) -> bool {
+        self.is_aborted() || self.fatal_code().is_some()
+    }
 }
 
 pub trait Runner {
