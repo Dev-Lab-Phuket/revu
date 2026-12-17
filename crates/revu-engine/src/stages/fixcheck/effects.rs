@@ -22,6 +22,8 @@ use super::{
     still_marker, trusted_ack, trusted_marker,
 };
 
+use crate::feedback::command_host::CommandGuards;
+
 const LEASE_TTL: chrono::Duration = chrono::Duration::minutes(10);
 type Error = Box<dyn std::error::Error>;
 
@@ -32,10 +34,30 @@ pub async fn apply_effects(
     owner: &str,
     result: &mut FixCheckResult,
 ) -> Result<(), Error> {
+    apply_guarded_effects(
+        input,
+        state,
+        state_path,
+        owner,
+        result,
+        CommandGuards::default(),
+    )
+    .await
+}
+
+pub(crate) async fn apply_guarded_effects(
+    input: &FixCheckInput<'_>,
+    state: &StateDb,
+    state_path: &Path,
+    owner: &str,
+    result: &mut FixCheckResult,
+    guards: CommandGuards<'_>,
+) -> Result<(), Error> {
     if result.stopped.is_some() || !result.decisions.iter().any(actionable) {
         return Ok(());
     }
     super::check_cancel(input)?;
+    guards.begin_publication(input.head, owner)?;
     let lease = PullLease {
         repo: &input.reference.repo,
         pr: i64::try_from(input.reference.number)?,
@@ -79,6 +101,7 @@ pub async fn apply_effects(
         let mut decisions = result.decisions.iter_mut().filter(|d| actionable(d));
         while let Some(decision) = decisions.next() {
             super::check_cancel(input)?;
+            guards.check()?;
             if !state.renew_pull_lease(lease, None)? {
                 defer_lease_loss(decision, decisions);
                 break;
@@ -105,8 +128,8 @@ pub async fn apply_effects(
                 continue;
             }
             let applied = match decision.status {
-                Status::Fixed => fixed(input, state, &fence, lease, decision, thread, pending, ack, &mut result.diagnostics).await,
-                Status::StillPresent => present(input, state, &fence, lease, decision, thread, current).await,
+                Status::Fixed => fixed(input, state, &fence, lease, decision, thread, pending, ack, &mut result.diagnostics, guards).await,
+                Status::StillPresent => present(input, state, &fence, lease, decision, thread, current, guards).await,
                 Status::Moved | Status::Unchanged => reanchor(input, state, lease, decision),
                 Status::Skipped => state.set_fixcheck_pending(lease, fingerprint, pending, None).map_err(Into::into),
                 Status::Unsure => Ok(true),
@@ -189,6 +212,7 @@ async fn fixed(
     pending: Option<PendingEffect<'_>>,
     acknowledged: bool,
     diagnostics: &mut Vec<String>,
+    guards: CommandGuards<'_>,
 ) -> Result<bool, Error> {
     let fingerprint = &decision.fingerprint;
     let reply = PendingEffect::FixedReply(input.head);
@@ -205,7 +229,18 @@ async fn fixed(
                 "<!-- revu:ack -->\nFixed in {}: {}\nResolve manually if automatic resolution is unavailable or rejected.",
                 input.head, reason
             );
-            write_effect(input, fence, lease, fingerprint, reply, thread, Some(&body)).await?;
+            write_effect(
+                input,
+                fence,
+                lease,
+                fingerprint,
+                reply,
+                thread,
+                Some(&body),
+                guards,
+            )
+            .await?;
+            guards.check()?;
         }
         if !state.set_fixcheck_pending(lease, fingerprint, Some(reply), Some(resolve))? {
             return Ok(false);
@@ -215,7 +250,18 @@ async fn fixed(
         let manual = if thread.viewer_can_resolve == Some(false) {
             true
         } else {
-            match write_effect(input, fence, lease, fingerprint, resolve, thread, None).await {
+            match write_effect(
+                input,
+                fence,
+                lease,
+                fingerprint,
+                resolve,
+                thread,
+                None,
+                guards,
+            )
+            .await
+            {
                 Ok(()) => false,
                 Err(error) if resolve_denied(&error) => true,
                 Err(error) => return Err(error.into()),
@@ -225,9 +271,11 @@ async fn fixed(
             diagnostics.push(format!("acked, resolve manually: {}", thread.id));
         }
     }
+    guards.check()?;
     Ok(state.complete_fixcheck_effect(lease, fingerprint, resolve)?)
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn present(
     input: &FixCheckInput<'_>,
     state: &StateDb,
@@ -236,6 +284,7 @@ async fn present(
     decision: &Decision,
     thread: &ReviewThread,
     pending: Option<PendingEffect<'_>>,
+    guards: CommandGuards<'_>,
 ) -> Result<bool, Error> {
     let fingerprint = &decision.fingerprint;
     let marker = still_marker(fingerprint);
@@ -269,11 +318,14 @@ async fn present(
         effect,
         thread,
         Some(&body),
+        guards,
     )
     .await?;
+    guards.check()?;
     Ok(state.complete_fixcheck_effect(lease, fingerprint, effect)?)
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn write_effect(
     input: &FixCheckInput<'_>,
     fence: &Mutex<StateDb>,
@@ -282,6 +334,7 @@ async fn write_effect(
     effect: PendingEffect<'_>,
     thread: &ReviewThread,
     body: Option<&str>,
+    guards: CommandGuards<'_>,
 ) -> Result<(), GhError> {
     // The adapter intentionally redacts callback errors. Preserve only the
     // two typed deferral signals locally, and never reinterpret a dispatched error.
@@ -300,7 +353,7 @@ async fn write_effect(
                 .map_err(|_| GhError::Failed("fix-check effect ownership unavailable"))?
                 .owns_fixcheck_effect(lease, fingerprint, effect)
                 .map_err(|_| GhError::Failed("fix-check effect ownership unavailable"))?;
-            if !owned {
+            if !owned || guards.check().is_err() {
                 lost.store(true, Ordering::Relaxed);
                 return Err(GhError::Failed("fix-check effect lease lost"));
             }

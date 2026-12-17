@@ -1,0 +1,11 @@
+{
+  "args": [
+    "poll",
+    "--once"
+  ],
+  "status": 0,
+  "stdout": "",
+  "stderr": "",
+  "events": [],
+  "artifacts": {}
+}

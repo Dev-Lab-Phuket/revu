@@ -11,6 +11,7 @@ mod migrations;
 pub mod providers;
 pub mod scan;
 mod schema;
+pub mod service;
 pub mod snapshot;
 pub mod stages;
 pub mod transactions;

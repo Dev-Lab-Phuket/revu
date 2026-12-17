@@ -1,0 +1,14 @@
+{
+  "args": [
+    "feedback",
+    "7"
+  ],
+  "status": 0,
+  "stdout": "Feedback ok: processed 1, learned 0, acked 1, resolved 1\n",
+  "stderr": "",
+  "events": [],
+  "artifacts": {
+    "reply-request.json": "{\"query\":\"mutation($threadId:ID!,$body:String!,$clientMutationId:String!){addPullRequestReviewThreadReply(input:{pullRequestReviewThreadId:$threadId,body:$body,clientMutationId:$clientMutationId}){clientMutationId}}\",\"variables\":{\"threadId\":\"thread\",\"body\":\"<!-- revu:ack -->\\nNoted. Recorded accepted.\\nResolve manually if automatic resolution is unavailable or rejected.\",\"clientMutationId\":\"revu-reply-90d56b026744fb53\"}}\n",
+    "resolved": ""
+  }
+}

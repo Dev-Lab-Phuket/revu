@@ -6,6 +6,7 @@ pub mod feedback;
 pub mod objects;
 pub mod publication;
 pub mod pull;
+pub mod service;
 pub mod threads;
 pub mod transport;
 

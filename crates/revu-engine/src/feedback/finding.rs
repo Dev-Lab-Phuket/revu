@@ -25,6 +25,21 @@ pub struct FeedbackState {
     pub rule_id: Option<String>,
 }
 
+impl TryFrom<crate::state::db::transactions::FindingRecord> for FeedbackState {
+    type Error = crate::vcs::ProviderError;
+
+    fn try_from(row: crate::state::db::transactions::FindingRecord) -> Result<Self, Self::Error> {
+        Ok(Self {
+            fingerprint: row.fingerprint,
+            comment_id: row.comment_id,
+            severity: serde_json::from_value(row.severity.into())?,
+            file: row.file,
+            line: u64::try_from(row.line)?,
+            rule_id: row.rule_id,
+        })
+    }
+}
+
 pub fn finding_from_thread(thread: &ReviewThread, state: &FeedbackState) -> Finding {
     let stripped = strip_agent_prompt(thread.comments.first().map_or("", |c| &c.body));
     let stripped = MARKER.replace(&stripped, "");

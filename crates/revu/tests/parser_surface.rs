@@ -206,20 +206,24 @@ fn cli_surface_ask_question_refusal() {
 
 #[test]
 fn cli_surface_unported_dispatch() {
-    for args in [
-        &["tui", "--attach", "--attach-timeout", "2"][..],
-        &["webhook", "serve"],
-    ] {
-        let result = parse(args);
-        assert!(result.stdout.is_empty(), "{args:?}: {result:?}");
-        assert_eq!(result.code, 1, "{args:?}: {result:?}");
-        assert!(
-            result
-                .stderr
-                .ends_with(": not yet implemented in the Rust port\n"),
-            "{args:?}: {result:?}"
-        );
-    }
+    let result = parse(&["tui", "--attach", "--attach-timeout", "2"]);
+    assert!(result.stdout.is_empty());
+    assert_eq!(result.code, 1);
+    assert_eq!(
+        result.stderr,
+        "revu tui: not yet implemented in the Rust port\n"
+    );
+}
+
+#[test]
+fn cli_surface_webhook_dispatches_after_validation() {
+    let result = parse(&["webhook", "serve", "--ack-only", "--execute"]);
+    assert!(result.stdout.is_empty());
+    assert_eq!(result.code, 2);
+    assert_eq!(
+        result.stderr,
+        "--ack-only and --execute are mutually exclusive\n"
+    );
 }
 
 #[test]

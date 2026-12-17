@@ -12,6 +12,7 @@ use revu_core::{
 };
 
 use crate::{
+    feedback::command_host::CommandGuards,
     input::git::{Git, GitOptions},
     output::{
         github::build_github_review_plan,
@@ -37,6 +38,7 @@ use super::{PrOptions, PreparedPrInput, Result, scope_name};
 
 pub(super) struct Publication<'a> {
     pub options: &'a PrOptions<'a>,
+    pub guards: CommandGuards<'a>,
     pub git: &'a Git,
     pub skipped_reason: Option<&'a str>,
     pub pinned: &'a PreparedPrInput,
@@ -86,6 +88,7 @@ async fn publish_leased(
 ) -> Result<usize> {
     let Publication {
         options,
+        guards,
         git,
         skipped_reason,
         pinned,
@@ -183,6 +186,11 @@ async fn publish_leased(
                         GhError::Failed("PR publication continuity changed or review lease lost")
                     })
                 })
+                .and_then(|()| {
+                    guards
+                        .begin_publication(&reviewed.head_sha, run_id)
+                        .map_err(|_| GhError::Failed("PR command dispatch ownership lost"))
+                })
         };
         Box::pin(async move { result })
     };
@@ -229,6 +237,7 @@ async fn publish_leased(
         })
         .collect::<Vec<_>>();
     check_continuity(state, lease, prior)?;
+    guards.check()?;
     state.record_successful_post(SuccessfulPost {
         repo: &reference.repo,
         pr: i64::try_from(reference.number)?,

@@ -1,0 +1,13 @@
+{
+  "args": [
+    "webhook",
+    "status",
+    "--output-format",
+    "xml"
+  ],
+  "status": 1,
+  "stdout": "",
+  "stderr": "webhook status --output-format must be text or json\n",
+  "events": [],
+  "artifacts": {}
+}

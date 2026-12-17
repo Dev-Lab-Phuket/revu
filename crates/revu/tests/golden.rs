@@ -1,5 +1,6 @@
 mod golden_harness;
 mod pull_golden;
+mod service_golden;
 
 macro_rules! local_review_case {
     ($test:ident, $case:literal) => {

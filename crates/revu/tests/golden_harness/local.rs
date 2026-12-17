@@ -21,8 +21,8 @@ use std::{
 };
 
 const RESPONSE: &str = include_str!("../../../../parity/local/shared/model-response.json");
-pub(super) const CONFIG: &str = include_str!("../../../../parity/local/shared/base.toml");
-pub(super) const SETUP: &str = include_str!("../../../../parity/local/shared/fixture.sh");
+pub(crate) const CONFIG: &str = include_str!("../../../../parity/local/shared/base.toml");
+pub(crate) const SETUP: &str = include_str!("../../../../parity/local/shared/fixture.sh");
 
 #[derive(Deserialize)]
 struct Case {
@@ -344,15 +344,15 @@ fn normalize(text: &str, repo: &Path, roots: &[&Path]) -> String {
     DURATION.replace_all(&text, "${1}<duration>").into_owned()
 }
 
-struct Fake {
-    port: u16,
+pub(crate) struct Fake {
+    pub(crate) port: u16,
     stop: mpsc::Sender<()>,
     calls: Arc<AtomicUsize>,
     thread: Option<thread::JoinHandle<Result<usize>>>,
 }
 
 impl Fake {
-    fn start() -> Result<Self> {
+    pub(crate) fn start() -> Result<Self> {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
         let port = listener.local_addr()?.port();
         listener.set_nonblocking(true)?;
@@ -386,7 +386,7 @@ impl Fake {
         })
     }
 
-    fn finish(mut self) -> Result<usize> {
+    pub(crate) fn finish(mut self) -> Result<usize> {
         self.shutdown()
     }
 

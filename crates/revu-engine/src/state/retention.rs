@@ -159,6 +159,27 @@ impl StateSnapshot {
 }
 
 impl StateDb {
+    /// Delivery history expires independently of command receipts. Preserve
+    /// unresolved eyes evidence even if its delivery is otherwise terminal.
+    pub fn prune_webhook_deliveries(&self, at: &str) -> Result<usize, RetentionError> {
+        let cutoff = DateTime::parse_from_rfc3339(at)
+            .ok()
+            .and_then(|time| time.checked_sub_signed(chrono::Duration::days(30)))
+            .ok_or(RetentionError::InvalidClock)?
+            .with_timezone(&Utc)
+            .to_rfc3339_opts(SecondsFormat::Millis, true);
+        Ok(self.connection().execute(
+            "DELETE FROM webhook_deliveries WHERE status IN ('observed','done','untrusted','cancelled','superseded','expired')
+             AND updated_at < ?1 AND NOT EXISTS (
+                SELECT 1 FROM pr_command_reactions r WHERE r.repo=webhook_deliveries.repo AND r.pr=webhook_deliveries.pr
+                AND r.comment_id=webhook_deliveries.comment_id AND r.content='eyes' AND r.removed_at IS NULL)
+             AND NOT EXISTS (
+                SELECT 1 FROM command_eyes_attempts a WHERE a.repo=webhook_deliveries.repo AND a.pr=webhook_deliveries.pr
+                AND a.comment_id=webhook_deliveries.comment_id AND a.settled_at IS NULL)",
+            [&cutoff],
+        )?)
+    }
+
     pub fn prune_artifacts(
         &mut self,
         options: PruneOptions,

@@ -1,0 +1,13 @@
+{
+  "args": [
+    "poll",
+    "--uninstall"
+  ],
+  "status": 0,
+  "stdout": "uninstalled launchd poller\n",
+  "stderr": "",
+  "events": [],
+  "artifacts": {
+    "launchctl.calls": "bootout gui/501 <sandbox>/Library/LaunchAgents/com.revu.poll.plist\n"
+  }
+}

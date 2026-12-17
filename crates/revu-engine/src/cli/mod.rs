@@ -7,9 +7,11 @@ pub mod local_repo;
 pub mod local_review;
 pub mod local_runtime;
 pub mod plan_cap;
+pub mod poll;
 pub mod pr;
 mod review_history;
 pub mod run_completion;
+pub mod static_resync;
 
 fn strings(value: &serde_json::Value) -> Vec<String> {
     value

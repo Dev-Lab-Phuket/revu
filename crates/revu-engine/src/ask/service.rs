@@ -28,6 +28,7 @@ use tokio_util::sync::CancellationToken;
 use super::citations;
 use crate::{
     diff::parse::{changed_paths, parse_unified_diff},
+    feedback::command_host::{CommandGuards, runner_guards},
     input::{
         git::{
             Git, GitError, GitOptions,
@@ -156,6 +157,14 @@ pub async fn ask_with_runner(
     options: AskOptions<'_>,
     runner: Option<&mut dyn Runner>,
 ) -> AskOutcome {
+    ask_guarded(options, runner, CommandGuards::default()).await
+}
+
+pub(crate) async fn ask_guarded(
+    options: AskOptions<'_>,
+    runner: Option<&mut dyn Runner>,
+    guards: CommandGuards<'_>,
+) -> AskOutcome {
     if let Some(outcome) = validate_question(options.number, options.question) {
         return outcome;
     }
@@ -188,7 +197,7 @@ pub async fn ask_with_runner(
     let mut outcome = AskOutcome::empty(options.number, AskStatus::Completed, None, true);
     outcome.result.model = Some(model.clone());
     match run
-        .execute(&options, context, model, runner, &mut outcome)
+        .execute(&options, context, model, runner, &mut outcome, guards)
         .await
     {
         Ok(()) => (),
@@ -378,7 +387,9 @@ impl AskRun {
         model: &str,
         mut runner: Option<&mut dyn Runner>,
         outcome: &mut AskOutcome,
+        guards: CommandGuards<'_>,
     ) -> Result<(), Failure> {
+        guards.check().map_err(Failure::from_error)?;
         let origin = context
             .git
             .text(
@@ -402,10 +413,11 @@ impl AskRun {
         )
         .and_then(StateDb::open)
         .map_err(Failure::from_error)?;
-        let id = outcome.run_id.insert(uuid::Uuid::new_v4().to_string());
+        let id = uuid::Uuid::new_v4().to_string();
+        outcome.run_id = Some(id.clone());
         let number = i64::try_from(options.number).map_err(Failure::from_error)?;
         state
-            .start_ask_run(id, &repo, number, model)
+            .start_ask_run(&id, &repo, number, model)
             .map_err(Failure::from_error)?;
         let state = self.state.insert(state);
 
@@ -559,8 +571,22 @@ impl AskRun {
                 outcome,
             )?;
             check_cancel(options.cancel)?;
+            let owns = || guards.check();
+            let dispatch = || guards.begin(Some(&comparison.head_sha));
+            let spend = || {
+                guards
+                    .spend
+                    .ok_or(crate::runner::admission::AdmissionError::Budget)?(Some(
+                    &id,
+                ))
+            };
+            let mut admitted =
+                direct.with_admission(runner_guards(&owns, &dispatch, guards.budget(&spend)));
+            admitted
+                .freeze_routes(&[model])
+                .map_err(Failure::from_error)?;
             self.ran = true;
-            direct.run(task).await
+            admitted.run(task).await
         };
         let response = response.map_err(|error| {
             let failure = runner_error(&error, options.cancel);

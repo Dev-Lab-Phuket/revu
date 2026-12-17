@@ -142,6 +142,7 @@ enum WebhookCommand {
     Status {
         #[arg(
             long,
+            alias = "format",
             value_name = "format",
             default_value = "text",
             allow_hyphen_values = true,

@@ -1,0 +1,14 @@
+{
+  "args": [
+    "poll",
+    "--once",
+    "--install",
+    "--model",
+    "no-equals"
+  ],
+  "status": 1,
+  "stdout": "",
+  "stderr": "invalid model override: no-equals\n",
+  "events": [],
+  "artifacts": {}
+}

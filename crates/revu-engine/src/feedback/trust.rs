@@ -37,14 +37,7 @@ pub struct PermissionInput<'a> {
     pub on_failure: Option<&'a mut dyn FnMut(String)>,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum RevuCommand {
-    Review,
-    Ultrareview,
-    Ignore,
-    Fix,
-    Question,
-}
+pub use super::commands::RevuCommand;
 
 pub struct CommandActor<'a> {
     pub command: RevuCommand,

@@ -23,6 +23,7 @@ case $filter in
   providers_vcs|providers_context|providers_memory_docs) inventory=providers ;;
   local_review|local_state_cache|local_scan) inventory=local/shared ;;
   pr_review|pr_fixcheck|ask_offline) inventory=pull ;;
+  service_feedback|service_fix|poll_offline|service_webhook) inventory=service/shared ;;
 esac
 if [[ -n $inventory ]]; then
   # Render full passing test names even when a caller supplies --quiet.
@@ -34,7 +35,10 @@ if ! awk '/^test result: / { ran += $4 + $6 } END { exit !(ran > 0) }' "$output"
   exit 1
 fi
 [[ -n $inventory ]] || exit 0
-inventory="$(dirname -- "$0")/../parity/$inventory/tests.tsv"
+case "$inventory" in
+  service/shared) inventory="$(dirname -- "$0")/../parity/$inventory/$filter.tsv" ;;
+  *) inventory="$(dirname -- "$0")/../parity/$inventory/tests.tsv" ;;
+esac
 awk -v gate="$filter" '
   FILENAME == ARGV[1] { if ($1 == gate) expected[$2] = 1; next }
   $1 == "test" && $3 == "..." && $4 == "ok" { passed[$2] = 1 }

@@ -1,0 +1,11 @@
+{
+  "args": [
+    "webhook",
+    "serve"
+  ],
+  "status": 2,
+  "stdout": "",
+  "stderr": "webhook listen must bind loopback only (127.0.0.0/8, ::1 or localhost)\n",
+  "events": [],
+  "artifacts": {}
+}

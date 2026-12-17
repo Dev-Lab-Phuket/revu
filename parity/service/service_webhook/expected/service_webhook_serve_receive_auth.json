@@ -1,0 +1,11 @@
+{
+  "args": [
+    "webhook",
+    "serve"
+  ],
+  "status": 2,
+  "stdout": "",
+  "stderr": "webhook receive-only intake requires a configured GitHub App identity\n",
+  "events": [],
+  "artifacts": {}
+}

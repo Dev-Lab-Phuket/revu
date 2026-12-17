@@ -249,20 +249,12 @@ fn decisions_bundle_doctor_uses_calibration_next_to_explicit_config() {
 }
 
 #[test]
-fn valid_commands_report_deferred_dispatch_without_side_effects() {
-    for (name, args) in [
-        ("feedback", &["feedback"][..]),
-        ("poll", &["poll", "--once"]),
-        ("webhook serve", &["webhook", "serve"]),
-        ("tui", &["tui"]),
-    ] {
-        let output = invoke(args);
-        assert_eq!(output.status.code(), Some(1), "{name}");
-        assert!(output.stdout.is_empty(), "{name}");
-        assert_eq!(
-            output.stderr,
-            format!("revu {name}: not yet implemented in the Rust port\n").as_bytes(),
-            "{args:?}"
-        );
-    }
+fn tui_reports_deferred_dispatch_without_side_effects() {
+    let output = invoke(&["tui"]);
+    assert_eq!(output.status.code(), Some(1));
+    assert!(output.stdout.is_empty());
+    assert_eq!(
+        output.stderr,
+        b"revu tui: not yet implemented in the Rust port\n"
+    );
 }

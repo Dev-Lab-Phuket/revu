@@ -1,0 +1,19 @@
+{
+  "repository": "owner/repo",
+  "pull": 42,
+  "comment": "123",
+  "head": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+  "base": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+  "branch": "revu/fix/pr-42-aaaaaaaaaaaa-a665a459",
+  "custom_branch": "verified/patch/pr-42-aaaaaaaaaaaa-a665a459",
+  "commit_message": "revu: apply 1 reviewed fix to PR #42",
+  "no_findings": "No open revu findings.",
+  "receipt_marker": "<!-- revu:command-reply:123 -->",
+  "timeout_ms": 900000,
+  "verify_timeout_ms": 600000,
+  "max_files": 20,
+  "max_diff_bytes": 65536,
+  "max_cost_usd": 2,
+  "max_turns": 40,
+  "verifier_cap": 1000000
+}

@@ -1,0 +1,13 @@
+{
+  "args": [
+    "poll",
+    "--once"
+  ],
+  "status": 0,
+  "stdout": "",
+  "stderr": "[revu poll] repo <sandbox> list: remote origin not found\n",
+  "events": [],
+  "artifacts": {
+    "gh.calls": "api user --jq .login\n"
+  }
+}

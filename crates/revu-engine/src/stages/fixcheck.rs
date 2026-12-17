@@ -2,6 +2,7 @@
 
 mod effects;
 pub use effects::apply_effects;
+pub(crate) use effects::apply_guarded_effects;
 
 use std::{
     collections::{BTreeMap, BTreeSet},

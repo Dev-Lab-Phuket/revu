@@ -4,16 +4,20 @@ mod ask;
 mod auth;
 mod bench;
 mod cache_clear;
+mod command_host;
 mod database_maintenance;
 mod decisions;
 mod doctor;
 mod doctor_codex;
+mod feedback;
 mod init;
+mod launchd;
 mod learning_proposal;
 mod learnings;
 mod local;
 mod maintenance;
 mod missed_finding;
+mod poll;
 mod pr;
 mod presentation;
 mod prune;
@@ -25,6 +29,10 @@ mod runs_inspect;
 mod scan;
 mod setup;
 mod skills;
+mod static_resync;
+mod webhook;
+mod webhook_options;
+mod webhook_retry;
 
 use std::{ffi::OsString, io::IsTerminal, process::ExitCode};
 
@@ -155,6 +163,7 @@ pub(super) fn evaluate(args: impl IntoIterator<Item = OsString>, tty: bool) -> O
         .or_else(|| (names == ["pr"]).then(|| pr::run(leaf)))
         .or_else(|| (names == ["ask"]).then(|| ask::run(leaf)))
         .or_else(|| (names == ["doctor"]).then(|| doctor::run(leaf)))
+        .or_else(|| command_host::dispatch(&names, leaf))
         .unwrap_or_else(|| {
             Outcome::error(format!(
                 "revu {}: not yet implemented in the Rust port",

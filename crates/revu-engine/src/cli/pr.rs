@@ -40,6 +40,10 @@ use crate::{
         review_history::median_task_cost,
         strings,
     },
+    feedback::{
+        command_host::{CommandGuards, runner_guards},
+        review_commands::ReviewIntent,
+    },
     input::{
         chunk::{ChunkLimits, ChunkOptions, chunk_review_input},
         git::{
@@ -70,10 +74,7 @@ use crate::{
     },
     providers::build_github_vcs_provider,
     rules::coderabbit::{MatchRulesOptions, match_rules_with_diagnostics},
-    runner::{
-        admission::AdmissionGuards, contracts::Runner, decision::DecisionCancellation,
-        direct::create_runner,
-    },
+    runner::{contracts::Runner, decision::DecisionCancellation, direct::create_runner},
     stages::{
         accounting::StageAccounting,
         equivalence::EquivalenceRunOptions,
@@ -135,9 +136,20 @@ pub struct PrOutput {
     pub stdout: String,
     pub stderr: String,
     pub code: u8,
+    pub posted: bool,
+    pub run_id: String,
 }
 
 pub async fn run_pr_with_events(options: PrOptions<'_>, stream: impl Write) -> Result<PrOutput> {
+    run_pr_guarded(options, stream, None, CommandGuards::default()).await
+}
+
+pub async fn run_pr_guarded(
+    options: PrOptions<'_>,
+    stream: impl Write,
+    intent: Option<ReviewIntent>,
+    guards: CommandGuards<'_>,
+) -> Result<PrOutput> {
     let number = i64::try_from(options.number)
         .ok()
         .filter(|pr| *pr > 0)
@@ -226,7 +238,7 @@ pub async fn run_pr_with_events(options: PrOptions<'_>, stream: impl Write) -> R
             app_state,
         )?;
         let prior = state.get_pr_state(&reference.repo, number)?;
-        let profile = profile_for(&options, repository.as_ref(), None)?;
+        let profile = profile_for(&options, repository.as_ref(), None, intent)?;
         let review_ignore = strings(&options.config["review"]["ignore"]);
         let repo_ignore = strings(&repository.as_ref().unwrap_or(&Value::Null)["ignore"]);
         let full_hunks = strings(&repository.as_ref().unwrap_or(&Value::Null)["full_hunks"]);
@@ -282,6 +294,8 @@ pub async fn run_pr_with_events(options: PrOptions<'_>, stream: impl Write) -> R
             &mut measured,
             &mut stdout,
             &warn,
+            intent,
+            guards,
         )
         .await;
         if let Err(error) = input.prepared.cleanup(&git) {
@@ -361,6 +375,8 @@ pub async fn run_pr_with_events(options: PrOptions<'_>, stream: impl Write) -> R
         stdout: String::from_utf8(stdout)?,
         stderr: output.into_inner(),
         code,
+        posted: measured.posted,
+        run_id: id,
     })
 }
 
@@ -380,12 +396,20 @@ async fn review_pinned(
     measured: &mut Accounting,
     stdout: &mut Vec<u8>,
     warn: &dyn Fn(&str),
+    intent: Option<ReviewIntent>,
+    guards: CommandGuards<'_>,
 ) -> Result<u8> {
+    guards.check()?;
     let repo = &pinned.reference.repo;
     let input = &selected.input;
     let raw = &pinned.prepared.input;
     let no_op = pinned.scope == PrScope::Incremental && input.hunks.is_empty();
-    let profile = profile_for(options, repository, (!no_op).then_some((raw, input)))?;
+    let profile = profile_for(
+        options,
+        repository,
+        (!no_op).then_some((raw, input)),
+        intent,
+    )?;
     if no_op {
         let plan = empty_plan();
         start(events, started, pinned, &profile, &plan)?;
@@ -524,10 +548,15 @@ async fn review_pinned(
                     Some(profile.correctness_model),
                     options.overrides,
                 )?,
-                effort: serde_json::from_value(
-                    review_cfg["reviewer_effort"][enum_text(reviewer)].clone(),
-                )
-                .ok(),
+                effort: intent
+                    .and_then(|intent| intent.reviewer_effort)
+                    .and_then(|effort| serde_json::from_value(json!(effort)).ok())
+                    .or_else(|| {
+                        serde_json::from_value(
+                            review_cfg["reviewer_effort"][enum_text(reviewer)].clone(),
+                        )
+                        .ok()
+                    }),
                 required: reviewer == Reviewer::Correctness,
                 timeout: None,
                 max_turns: profile
@@ -674,7 +703,14 @@ async fn review_pinned(
             std::sync::Arc::new(crate::runner::http::HttpClient::new()?),
         );
     }
-    let mut runner = direct.with_admission(AdmissionGuards::default());
+    let owns = || guards.check();
+    let dispatch = || guards.begin(Some(&input.head_sha));
+    let spend = || {
+        guards
+            .spend
+            .ok_or(crate::runner::admission::AdmissionError::Budget)?(Some(id))
+    };
+    let mut runner = direct.with_admission(runner_guards(&owns, &dispatch, guards.budget(&spend)));
     runner.freeze_routes(&routes)?;
     let cache = prepare_cache_for_runner(
         &planned,
@@ -880,8 +916,15 @@ async fn review_pinned(
                 return Err(error.into());
             }
             if should_post
-                && let Err(error) =
-                    fixcheck::apply_effects(&context, state, options.state_path, id, &mut fix).await
+                && let Err(error) = fixcheck::apply_guarded_effects(
+                    &context,
+                    state,
+                    options.state_path,
+                    id,
+                    &mut fix,
+                    guards,
+                )
+                .await
             {
                 if options.cancel.is_cancelled() {
                     return Err(error);
@@ -1538,6 +1581,7 @@ async fn review_pinned(
     };
     events.emit(&json!({"type":"stage.started","stage":"post"}))?;
     let posted_count = if should_post {
+        guards.check()?;
         let scope = ScopeOptions {
             kind: scope_name(pinned.scope).into(),
             reason: Some(pinned.scope_reason.clone()),
@@ -1621,6 +1665,7 @@ async fn review_pinned(
         publication::publish(
             publication::Publication {
                 options,
+                guards,
                 pinned,
                 provider,
                 prior,
@@ -1679,6 +1724,7 @@ async fn review_pinned(
         state.finish_run(id, finish)?;
         0
     };
+    measured.posted = should_post;
     if !should_post && options.format == OutputFormat::Text {
         if let Some(reason) = skipped {
             stdout.extend_from_slice(format!("Skipped review: {reason}\n\n").as_bytes());
@@ -1787,6 +1833,7 @@ fn profile_for(
     options: &PrOptions<'_>,
     repository: Option<&Value>,
     inputs: Option<(&ReviewInput, &ReviewInput)>,
+    intent: Option<ReviewIntent>,
 ) -> Result<EffectiveProfile> {
     let explicit: Vec<_> = options.config["review_explicit_overrides"]
         .as_array()
@@ -1794,9 +1841,10 @@ fn profile_for(
         .flatten()
         .filter_map(Value::as_str)
         .collect();
-    Ok(resolve_profile(ResolveProfileInput {
+    let mut profile = resolve_profile(ResolveProfileInput {
         repo: repository,
         cli_profile: options.profile,
+        automatic: intent.is_some_and(|intent| intent.automatic),
         ladder: true,
         explicit_review_overrides: inputs.map(|_| explicit.as_slice()),
         input: inputs.map(|(raw, _)| ReviewScope {
@@ -1805,7 +1853,11 @@ fn profile_for(
         }),
         security_files: inputs.map_or(&[], |(_, selected)| selected.changed_files.as_slice()),
         ..ResolveProfileInput::new(options.config)
-    })?)
+    })?;
+    if let Some(samples) = intent.and_then(|intent| intent.correctness_samples) {
+        profile.samples.correctness = u64::from(samples);
+    }
+    Ok(profile)
 }
 
 fn start(
@@ -1975,6 +2027,7 @@ fn dry_run_text(findings: &[Finding], inline: usize, overflow: usize, verify: bo
 
 #[derive(Default)]
 struct Accounting {
+    posted: bool,
     usage: RunUsage,
     counts: TaskCounts,
     known_cost: f64,
