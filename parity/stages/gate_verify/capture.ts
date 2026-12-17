@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import { pathToFileURL } from "node:url";
+import { fixtureJson } from "../fixture-json.ts";
 
 const reference = process.argv[2];
 if (!reference) throw new Error("Expected a pinned reference checkout path");
@@ -20,4 +21,4 @@ const result = await runGate({ mode: "on", profile: "standard", repo, model, cwd
     return { text: JSON.stringify([{ path, treatment: "light", reason: "local change" }]), usage: { input: 2, output: 3, cache_read: 0, cache_write: 0, reasoning: 0, turns: 1 } };
 } } });
 const { decided_at: _, ...verdict } = result.verdicts[0];
-console.log(JSON.stringify({ signature, repo, model, verdict, taskId, payload: JSON.parse(rendered.slice(rendered.lastIndexOf("\n\n") + 2)), usage: result.usage }, null, 2));
+console.log(fixtureJson({ signature, repo, model, verdict, taskId, payload: JSON.parse(rendered.slice(rendered.lastIndexOf("\n\n") + 2)), usage: result.usage }, ["/payload", "/usage"]));

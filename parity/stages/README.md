@@ -15,7 +15,7 @@ cmp "$scratch/first.json" "$scratch/second.json"
 cmp "$scratch/first.json" parity/stages/support/foundation.json
 ```
 
-When intentionally updating a capture, run the same entry point with the fixture path as output. `foundation` captures prompt byte digests, rendered pack bytes and boundary, gate diff/prompt and verifier task hashes, static evidence/projection and a parsed walkthrough. For lane cases, add `support/<case>.ts` exporting `capture({ reference, load })`, where `load` imports a pinned module relative to `src/`; pass `<case>` as the final argument. Check in capture outputs and associated lane tests. Do not normalize exact bytes or hashes.
+When intentionally updating a capture, run the same entry point with the fixture path as output. `foundation` captures prompt byte digests, rendered pack bytes and boundary, gate diff/prompt and verifier task hashes, static evidence/projection and a parsed walkthrough. Pass `pack-review` or `verify-filter` as the final argument for those lanes. Other lane cases use `support/<case>.ts` exporting `capture({ reference, load })`, where `load` imports a pinned module relative to `src/`. Check in capture outputs and associated lane tests. Do not normalize exact bytes or hashes.
 
 If the built-in shell is denied, use lean-ctx `ctx_shell`. For a long check, create a scratch script under `$TMPDIR` that runs the command from the real worktree, redirects stdout/stderr into a log and writes the exit status to a separate file; launch it in the background and use `sleep 100` between status-file checks. The scratch script must not edit project files; invoke capture into a scratch output when using that procedure.
 

@@ -42,7 +42,11 @@ try {
     state.close();
   }
   const sql = new Database(path);
-  try { sql.exec("PRAGMA journal_mode = DELETE"); } finally { sql.close(); }
+  try {
+    sql.exec("PRAGMA journal_mode = DELETE");
+    // StateDb uses the current time for PR freshness even with fixed run timestamps.
+    sql.run("UPDATE prs SET updated_at = ?", [stamp]);
+  } finally { sql.close(); }
   await writeFile(join(import.meta.dir, "seed.db"), await readFile(path));
 } finally {
   await rm(root, { recursive: true, force: true });

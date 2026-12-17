@@ -2,6 +2,7 @@ import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
+import { fixtureJson } from "../fixture-json.ts";
 
 const reference = process.argv[2];
 if (!reference) throw new Error("Expected a pinned reference checkout path");
@@ -15,5 +16,5 @@ try {
     const result = await filterFindings({ repoKey:"fixture/revu",cwd,findings:[finding("unsure",1,"unsure","low"),finding("outside",2,"real","medium")],posted:new Set(),inDiff:(f:{line:number}) => f.line===1,nitpicks:true });
     const pick = (rows: Array<{id:string;fingerprint:string;verdict:string}>) => rows.map(({id,fingerprint,verdict}) => ({id,fingerprint,verdict}));
     const batches = [["finding-b","finding-a"],["a","b","c","d","e"],["f"]];
-    console.log(JSON.stringify({nitpicks:pick(result.nitpicks),outside:pick(result.outsideDiff),batches:batches.map((ids)=>({ids,taskId:verifyTaskId("fixture/model",ids)}))},null,2));
+    console.log(fixtureJson({nitpicks:pick(result.nitpicks),outside:pick(result.outsideDiff),batches:batches.map((ids)=>({ids,taskId:verifyTaskId("fixture/model",ids)}))}, ["/nitpicks", "/outside", "/batches/*"]));
 } finally { await rm(cwd,{recursive:true,force:true}); }

@@ -2,6 +2,7 @@ import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
+import { fixtureJson } from "../fixture-json.ts";
 
 const reference = process.argv[2];
 if (!reference) throw new Error("Expected a pinned reference checkout path");
@@ -27,7 +28,7 @@ try {
     }});
     if (result.status !== "ok" || result.findings.length !== 1) throw new Error("Bad fixture outcome");
     const {id: _, ...finding} = result.findings[0];
-    console.log(JSON.stringify({query,finding},null,2));
+    console.log(fixtureJson({query,finding}, ["/query", "/finding"]));
 } finally {
     await rm(cwd,{recursive:true,force:true});
 }

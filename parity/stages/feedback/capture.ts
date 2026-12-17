@@ -1,4 +1,5 @@
 import { pathToFileURL } from "node:url";
+import { fixtureJson } from "../fixture-json.ts";
 
 const reference = process.argv[2];
 if (!reference) throw new Error("Expected a pinned reference checkout path");
@@ -13,4 +14,4 @@ const threads = [
     { fingerprint: fps[1], resolved: false, comments: [] },
     { resolved: false, comments: [{body: "unmatched"}] },
 ];
-console.log(JSON.stringify({ body, expected: selectOpenThreadFindings(open, threads) }, null, 2));
+console.log(fixtureJson({ body, expected: selectOpenThreadFindings(open, threads) }, ["/expected/*"]));

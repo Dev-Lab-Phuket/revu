@@ -53,7 +53,8 @@ for (const spec of cases) {
     const writes = await optional("writes");
     assert.equal(writes, spec.name === "post" ? "review\nsticky\n" : "", spec.name);
     const normalize = (s: string) => s.replaceAll(box, "<sandbox>").replace(/\b[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\b/g, "<run-id>")
-      .replace(/"ts":"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z"/g, '"ts":"<timestamp>"');
+      .replace(/"ts":"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z"/g, '"ts":"<timestamp>"')
+      .replace(/"duration_ms":\d+(?=[,}])/g, '"duration_ms":0');
     captures.push({ ...spec, stdout: normalize(stdout), stderr: normalize(stderr), reads: await optional("reads"), writes,
       review: normalize(await optional("review-request")), sticky: normalize(await optional("sticky-request")), models: requests.map((request) => request.model) });
   } finally {

@@ -2,6 +2,7 @@ import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
+import { fixtureJson } from "../fixture-json.ts";
 
 const reference = process.argv[2];
 if (!reference) throw new Error("Expected a pinned reference checkout path");
@@ -15,5 +16,7 @@ try {
     const hunks = [{file:"src/example.ts",text:`@@ -1 +1,2 @@\n const old = '${token}';\n+const added = '${token}';`,new_start:1,new_lines:2,added_lines:[2]}];
     const results = await runBuiltinStaticChecks({cwd,changed_files:Object.keys(config),hunks});
     for (const row of results) for (const finding of row.findings) delete finding.id;
-    console.log(JSON.stringify({config,results},null,2));
+    const findings = results[0].findings.map(row => `      ${JSON.stringify(row)}`).join(",\n");
+    const syntax = JSON.stringify(results[0]).replace(/"findings":\[.*\]}$/, `"findings":[\n${findings}\n    ]}`);
+    console.log(fixtureJson({config,results}, ["/config", "/results/*"]).replace(JSON.stringify(results[0]), () => syntax));
 } finally { await rm(cwd,{recursive:true,force:true}); }

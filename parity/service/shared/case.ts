@@ -66,6 +66,8 @@ export async function captureCase(workspace: string, out: string, spec: ServiceC
     if (JSON.stringify(events) !== JSON.stringify(spec.events ?? [])) throw new Error(`${out}: event sequence changed`);
     const normalize = (text: string) => spec.normalize?.includes("sandbox") ? text.replaceAll(root, "<sandbox>") : text;
     const artifacts: Record<string, string> = {};
+    const xml = (value: string) => value.replaceAll("&", "&amp;").replaceAll("<", "&lt;")
+      .replaceAll(">", "&gt;").replaceAll('"', "&quot;").replaceAll("'", "&apos;");
     for (const tool of ["gh", "launchctl"]) {
       const log = `${tool}.calls`;
       if (await Bun.file(join(root, log)).exists() && !spec.artifacts?.includes(log)) {
@@ -78,7 +80,16 @@ export async function captureCase(workspace: string, out: string, spec: ServiceC
       }
       const actual = await realpath(join(root, artifact));
       if (!actual.startsWith(`${root}/`)) throw new Error(`Artifact escaped fixture: ${artifact}`);
-      artifacts[artifact] = normalize(await readFile(actual, "utf8"));
+      const contents = await readFile(actual, "utf8");
+      if (artifact === "Library/LaunchAgents/com.revu.poll.plist") {
+        const runtime = `<string>${xml(await realpath(process.execPath))}</string>` +
+          `<string>${xml(await realpath(join(workspace, "src/cli/index.ts")))}</string>`;
+        const args = `  <key>ProgramArguments</key>\n  <array>\n    ${runtime}\n`;
+        if (!contents.includes(args)) throw new Error("LaunchAgent has unexpected runtime arguments");
+        artifacts[artifact] = normalize(contents.replace(runtime, "<string><bun></string><string><entry></string>"));
+      } else {
+        artifacts[artifact] = normalize(artifact === "launchctl.calls" ? contents.replaceAll(`gui/${process.getuid?.() ?? 0}`, "gui/<uid>") : contents);
+      }
     }
     await writeFile(out, JSON.stringify({ args: spec.args, status: output.status,
       stdout: normalize(output.stdout), stderr: normalize(output.stderr), events, artifacts }, null, 2) + "\n");

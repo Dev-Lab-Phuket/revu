@@ -18,7 +18,8 @@ if (caseName === "reverse-state") {
   const { verifyRustState } = await import("./state/reverse.ts");
   await verifyRustState(load, output);
 } else {
-  const { capture } = await import(`./support/${caseName}.ts`);
+  const lane = caseName === "pack-review" ? "pack_review" : caseName === "verify-filter" ? "verify_filter" : undefined;
+  const { capture } = await import(lane ? `./${lane}/capture.ts` : `./support/${caseName}.ts`);
   const fixture = await capture({ reference, load });
   await Bun.write(output, JSON.stringify({ revision, ...fixture }, null, 2) + "\n");
 }

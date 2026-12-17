@@ -8,6 +8,6 @@
   "stderr": "",
   "events": [],
   "artifacts": {
-    "launchctl.calls": "bootout gui/501 <sandbox>/Library/LaunchAgents/com.revu.poll.plist\n"
+    "launchctl.calls": "bootout gui/<uid> <sandbox>/Library/LaunchAgents/com.revu.poll.plist\n"
   }
 }
