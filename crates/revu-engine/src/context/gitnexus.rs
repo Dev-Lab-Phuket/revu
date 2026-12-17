@@ -31,7 +31,7 @@ use std::{
 use tokio_util::sync::CancellationToken;
 
 const TOOL_TIMEOUT: Duration = Duration::from_secs(45);
-const TOOL_OUTPUT: usize = 128 * 1024;
+pub(super) const TOOL_OUTPUT: usize = 128 * 1024;
 const TOOL_RESULT: usize = 16 * 1024;
 const RISK_TIMEOUT: Duration = Duration::from_secs(60);
 const RISK_OUTPUT: usize = 1024 * 1024;

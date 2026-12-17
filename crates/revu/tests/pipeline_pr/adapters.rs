@@ -421,7 +421,10 @@ async fn pipeline_pr_pinned_context_uses_incremental_hunks_without_tool_grant() 
         graph = observed;
     }
     let calls = fs::read_to_string(graph.parent().unwrap().join("home/calls")).unwrap();
-    assert_eq!(calls, "initialize\nlist_repos\ncontext\nimpact\n");
+    assert_eq!(
+        calls,
+        "initialize\nlist_repos\ncontext\ninitialize\nlist_repos\nimpact\n"
+    );
     assert!(!marker.exists());
     let risk = pinned
         .context_risk(&selected, Some(&snapshot), &opts)

@@ -33,7 +33,8 @@ use crate::{
     cli::{
         local_cache::{
             CachedReviewError, PersistLocalCache, PrepareLocalCache, build_cache_for_runner,
-            persist_cache_for_runner, prepare_cache_for_runner,
+            persist_cache_for_runner, prepare_cache_for_runner, run_cached_reviews,
+            verify_cached_reviews,
         },
         local_cache_fresh::BuildFreshCacheGroups,
         local_repo::local_review_root,
@@ -1099,10 +1100,9 @@ async fn review_pinned(
         logical_review: planned.tasks.len(),
         fix_check: 0,
         verify: profile.verify,
-        scan: false,
         walkthrough: walkthrough_enabled,
         findings: 0,
-        contributors: None,
+        inventory_runs: None,
     };
     let guard_input = CostGuardInput {
         estimated_cost,
@@ -1301,24 +1301,23 @@ async fn review_pinned(
         timeout: task_timeout,
         cancel: options.cancel,
     };
-    let review = post_review
-        .review(
-            &cache,
-            &runner,
-            &ReviewRunOptions {
-                input,
-                rules: &rules.rules,
-                profile: &profile,
-                pack,
-                run_id: Some(id),
-                cancel: options.cancel,
-                timeout: task_timeout,
-                max_parallel: None,
-                reused: None,
-                build_pack: options.debug_artifacts.then_some(&render),
-            },
-        )
-        .await;
+    let review = run_cached_reviews(
+        &cache,
+        &runner,
+        &ReviewRunOptions {
+            input,
+            rules: &rules.rules,
+            profile: &profile,
+            pack,
+            run_id: Some(id),
+            cancel: options.cancel,
+            timeout: task_timeout,
+            max_parallel: None,
+            reused: None,
+            build_pack: options.debug_artifacts.then_some(&render),
+        },
+    )
+    .await;
     let review = match review {
         Ok(review) => review,
         Err(CachedReviewError::Stopped(error)) => {
@@ -1383,10 +1382,12 @@ async fn review_pinned(
     let contributors = crate::cli::local_cache::documentation_contributors(&review);
     let require_fresh_docs =
         docs::fresh_eligible(false, profile.verify, initial_plan.fresh) && !contributors.is_empty();
+    let inventory_runs =
+        docs::inventory_runs(false, profile.verify, initial_plan.fresh, &contributors);
     let after_review = ReviewPlan {
         fix_check: fix.planned,
         findings: review.findings.len(),
-        contributors: Some(&contributors),
+        inventory_runs: Some(inventory_runs),
         ..initial_plan
     };
     let guard_input = CostGuardInput {
@@ -1430,64 +1431,57 @@ async fn review_pinned(
     }
     let mut review_costs = gate_stages.clone();
     review_costs.push(fix_accounting.cost_input("fix-check", verifier));
-    let inventory_run =
-        if docs::inventory_runs(false, profile.verify, initial_plan.fresh, &contributors) > 0 {
-            let mut session = runner.fork()?;
-            let (inventory, failures) = post_review
-                .inventory(
-                    &mut session,
-                    &doc_settings.inventory_options(
-                        &contributors,
-                        pinned.prepared.cwd(),
-                        &post_review,
-                    ),
-                )
-                .await;
-            let attempted = match &inventory {
-                Ok(run) => run,
-                Err(error) => &error.partial,
-            };
-            for event in docs::task_events(attempted, &failures, verifier, &prices) {
-                events.emit(&event)?;
-            }
-            measured.stage(&attempted.accounting, &attempted.inventory.task_counts);
-            let stages = [
-                review_costs.as_slice(),
-                &[attempted.accounting.cost_input("documentation", verifier)],
-            ]
-            .concat();
-            measured.cost = Some(aggregate_run_costs(
-                &review.reviewer_instances,
-                &models,
-                &prices,
-                &stages,
-            ));
-            if options.cancel.is_cancelled() {
-                return Err(ABORTED.into());
-            }
-            let inventory = inventory?;
-            if let Some(guard) = measured.observed(guard_input, true) {
-                measured.counts.planned =
-                    measured.counts.planned.max(after_review.logical() as u64);
-                return finish_refusal(
-                    options,
-                    stdout,
-                    id,
-                    pinned,
-                    &profile,
-                    plan,
-                    measured,
-                    events,
-                    state,
-                    guard,
-                    guard_input,
-                    warn,
-                );
-            }
-            Some(inventory)
-        } else {
-            None
+    let inventory_run = if inventory_runs > 0 {
+        let mut session = runner.fork()?;
+        let (inventory, failures) = docs::inventory(
+            &mut session,
+            &doc_settings.inventory_options(&contributors, pinned.prepared.cwd(), &post_review),
+        )
+        .await;
+        let attempted = match &inventory {
+            Ok(run) => run,
+            Err(error) => &error.partial,
         };
+        for event in docs::task_events(attempted, &failures, verifier, &prices) {
+            events.emit(&event)?;
+        }
+        measured.stage(&attempted.accounting, &attempted.inventory.task_counts);
+        let stages = [
+            review_costs.as_slice(),
+            &[attempted.accounting.cost_input("documentation", verifier)],
+        ]
+        .concat();
+        measured.cost = Some(aggregate_run_costs(
+            &review.reviewer_instances,
+            &models,
+            &prices,
+            &stages,
+        ));
+        if options.cancel.is_cancelled() {
+            return Err(ABORTED.into());
+        }
+        let inventory = inventory?;
+        if let Some(guard) = measured.observed(guard_input, true) {
+            measured.counts.planned = measured.counts.planned.max(after_review.logical() as u64);
+            return finish_refusal(
+                options,
+                stdout,
+                id,
+                pinned,
+                &profile,
+                plan,
+                measured,
+                events,
+                state,
+                guard,
+                guard_input,
+                warn,
+            );
+        }
+        Some(inventory)
+    } else {
+        None
+    };
     if let Some(inventory) = &inventory_run {
         review_costs.push(inventory.accounting.cost_input("documentation", verifier));
     }
@@ -1497,29 +1491,29 @@ async fn review_pinned(
     if skipped.is_none() && profile.verify {
         events.emit(&json!({"type":"stage.started","stage":"verify"}))?;
     }
-    let verified = post_review
-        .verify(
-            &review,
-            &runner,
-            &VerifyOptions {
-                model: verifier,
-                enabled: profile.verify,
-                timeout: task_timeout,
-                max_parallel: None,
-                cancel: options.cancel,
-                learnings: &[],
-                tool_hints: None,
-                documentation: inventory_run.as_ref().map(|run| &run.inventory),
-                memo: signature.as_deref().map(|model| VerifyMemoContext {
-                    store: state,
-                    repo,
-                    model,
-                }),
-                decision,
-                open_posted_fingerprints: Some(&open_posted),
-            },
-        )
-        .await;
+    let verified = verify_cached_reviews(
+        input,
+        &review,
+        &runner,
+        &VerifyOptions {
+            model: verifier,
+            enabled: profile.verify,
+            timeout: task_timeout,
+            max_parallel: None,
+            cancel: options.cancel,
+            learnings: &[],
+            tool_hints: None,
+            documentation: inventory_run.as_ref().map(|run| &run.inventory),
+            memo: signature.as_deref().map(|model| VerifyMemoContext {
+                store: state,
+                repo,
+                model,
+            }),
+            decision,
+            open_posted_fingerprints: Some(&open_posted),
+        },
+    )
+    .await;
     let mut verified = match verified {
         Ok(verified) => verified,
         Err(CachedReviewError::Verification(error)) => {
@@ -1820,9 +1814,7 @@ async fn review_pinned(
                 {
                     warn(note);
                 }
-                walkthrough
-                    .rows
-                    .map(|rows| walkthrough_output::report_rows(&rows))
+                walkthrough.rows
             }
             Err(error) => {
                 let mut accounting = StageAccounting::default();

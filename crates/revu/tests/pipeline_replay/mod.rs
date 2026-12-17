@@ -988,9 +988,8 @@ pub(super) fn local_post_review(case: &str) -> Result<()> {
                 .context("missing report")??
                 .path();
             let report = fs::read_to_string(path)?;
-            assert!(report.contains(r"\[Message\]"));
-            assert!(report.contains(r"\!\[image\]"));
-            assert!(!report.contains("https://example.invalid"));
+            // The TypeScript table renderer escapes HTML and pipes, not Markdown.
+            assert!(report.contains("| sample.ts | [Message](https://example.invalid) | ![image](https://example.invalid/image.png) |"));
         }
         _ => unreachable!(),
     }

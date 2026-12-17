@@ -6,41 +6,36 @@ use revu_core::{
     plan_guard::{PostReviewPlan, post_review_run_count},
 };
 
-use crate::stages::{documentation::InventoryContributor, verify::VERIFY_BATCH_SIZE};
-
-use super::documentation::inventory_runs;
+use revu_core::plan_guard::VERIFY_BATCH_SIZE;
 
 #[derive(Clone, Copy, Default)]
-pub(crate) struct ReviewPlan<'a> {
+pub(crate) struct ReviewPlan {
     pub gate: usize,
     pub fresh: usize,
     pub logical_review: usize,
     pub fix_check: usize,
     pub verify: bool,
-    pub scan: bool,
     pub walkthrough: bool,
     pub findings: usize,
-    /// None is the pre-review floor; Some(empty) is the reconstructed plan with no inventory.
-    pub contributors: Option<&'a [InventoryContributor]>,
+    /// None reserves the pre-review floor; Some(0) means no inventory is needed.
+    pub inventory_runs: Option<usize>,
 }
 
-impl ReviewPlan<'_> {
-    pub(crate) fn post_review(&self) -> usize {
-        if !self.verify || self.fresh == 0 || self.contributors.is_none() {
-            return post_review_run_count(PostReviewPlan {
+impl ReviewPlan {
+    fn post_review(&self) -> usize {
+        if let Some(inventory) = self
+            .inventory_runs
+            .filter(|_| self.verify && self.fresh > 0)
+        {
+            inventory + self.findings.div_ceil(VERIFY_BATCH_SIZE) + usize::from(self.walkthrough)
+        } else {
+            post_review_run_count(PostReviewPlan {
                 verify: self.verify,
                 fresh_review_runs: self.fresh,
                 walkthrough: self.walkthrough,
                 ..Default::default()
-            });
+            })
         }
-        let inventory = inventory_runs(
-            self.scan,
-            self.verify,
-            self.fresh,
-            self.contributors.unwrap_or_default(),
-        );
-        inventory + self.findings.div_ceil(VERIFY_BATCH_SIZE) + usize::from(self.walkthrough)
     }
 
     pub(crate) fn chargeable(&self) -> usize {
@@ -99,7 +94,7 @@ mod tests {
         let plan = ReviewPlan {
             fresh: 1,
             verify: true,
-            contributors: Some(&[]),
+            inventory_runs: Some(0),
             findings: 1,
             ..Default::default()
         };
@@ -132,10 +127,9 @@ mod tests {
             logical_review: 4,
             fix_check: 1,
             verify: true,
-            scan: false,
             walkthrough: true,
             findings: 0,
-            contributors: None,
+            inventory_runs: None,
         };
         assert_eq!(plan.chargeable(), 7);
         assert_eq!(plan.logical(), 9);
@@ -144,7 +138,7 @@ mod tests {
             ..Default::default()
         };
         assert!(plan.guard(limits).is_some());
-        plan.contributors = Some(&[]);
+        plan.inventory_runs = Some(0);
         assert_eq!(plan.chargeable(), 5);
         assert!(plan.guard(limits).is_none());
     }

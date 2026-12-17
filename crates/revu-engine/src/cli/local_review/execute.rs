@@ -20,7 +20,7 @@ use crate::{
     cli::{
         local_cache::{
             CachedReviewError, PersistLocalCache, PrepareLocalCache, build_cache_for_runner,
-            persist_cache_for_runner,
+            persist_cache_for_runner, run_cached_reviews, verify_cached_reviews,
         },
         local_cache_fresh::BuildFreshCacheGroups,
         local_learnings::Projection,
@@ -752,9 +752,8 @@ pub(super) async fn review(
         fix_check: 0,
         verify: profile.verify,
         walkthrough,
-        scan: scan.is_some(),
         findings: 0,
-        contributors: None,
+        inventory_runs: None,
     };
     let mut chargeable = initial_plan.chargeable();
     let mut stats = outcome::stats(
@@ -853,7 +852,7 @@ pub(super) async fn review(
         progress("review", "start");
         events.stage("review", "started", None)?;
         run.check_cancelled()?;
-        let result = match post_review.review(&cache, &runner, &run_options).await {
+        let result = match run_cached_reviews(&cache, &runner, &run_options).await {
             Ok(result) => result,
             Err(CachedReviewError::Stopped(stopped)) => {
                 let result = stopped.partial.as_ref();
@@ -889,10 +888,12 @@ pub(super) async fn review(
         let contributors = crate::cli::local_cache::documentation_contributors(&result);
         require_fresh_docs =
             docs::fresh_eligible(scan.is_some(), profile.verify, fresh) && !contributors.is_empty();
+        let inventory_runs =
+            docs::inventory_runs(scan.is_some(), profile.verify, fresh, &contributors);
         let after_review = ReviewPlan {
             logical_review: result.task_counts.planned as usize,
             findings: result.findings.len(),
-            contributors: Some(&contributors),
+            inventory_runs: Some(inventory_runs),
             ..initial_plan
         };
         chargeable = after_review.chargeable();
@@ -941,14 +942,13 @@ pub(super) async fn review(
                 (opts.format, &human),
             );
         }
-        if docs::inventory_runs(scan.is_some(), profile.verify, fresh, &contributors) > 0 {
+        if inventory_runs > 0 {
             let mut session = runner.fork().map_err(review_error)?;
-            let (inventory, failures) = post_review
-                .inventory(
-                    &mut session,
-                    &doc_settings.inventory_options(&contributors, prepared.cwd(), &post_review),
-                )
-                .await;
+            let (inventory, failures) = docs::inventory(
+                &mut session,
+                &doc_settings.inventory_options(&contributors, prepared.cwd(), &post_review),
+            )
+            .await;
             let attempted = match &inventory {
                 Ok(run) => run,
                 Err(error) => &error.partial,
@@ -1013,25 +1013,25 @@ pub(super) async fn review(
                 repo: run.repo,
                 model,
             });
-        let verification = post_review
-            .verify(
-                &result,
-                &runner,
-                &VerifyOptions {
-                    model: verifier_model,
-                    enabled: profile.verify,
-                    timeout,
-                    max_parallel: None,
-                    cancel: run.cancel,
-                    learnings: &learnings,
-                    tool_hints: Some(hints),
-                    documentation: inventory_run.as_ref().map(|run| &run.inventory),
-                    memo,
-                    decision,
-                    open_posted_fingerprints: None,
-                },
-            )
-            .await;
+        let verification = verify_cached_reviews(
+            input,
+            &result,
+            &runner,
+            &VerifyOptions {
+                model: verifier_model,
+                enabled: profile.verify,
+                timeout,
+                max_parallel: None,
+                cancel: run.cancel,
+                learnings: &learnings,
+                tool_hints: Some(hints),
+                documentation: inventory_run.as_ref().map(|run| &run.inventory),
+                memo,
+                decision,
+                open_posted_fingerprints: None,
+            },
+        )
+        .await;
         drop(state);
         verified = match verification {
             Ok(verified) => verified,
@@ -1487,19 +1487,17 @@ pub(super) async fn review(
         run_id: run.id.into(),
         app: None,
     };
-    let walkthrough_rows = walkthrough_output::report_rows(
-        walkthrough_result
-            .as_ref()
-            .and_then(|r| r.rows.as_deref())
-            .unwrap_or_default(),
-    );
+    let walkthrough_rows = walkthrough_result
+        .as_ref()
+        .and_then(|r| r.rows.as_deref())
+        .unwrap_or_default();
     let report_options = ReportOptions {
         footer: Some(&footer),
         nitpicks: &filtered.nitpicks,
         cache_runs: Some(&cache_runs),
         documentation: Some(&documentation),
         static_checks: &static_checks,
-        walkthrough: &walkthrough_rows,
+        walkthrough: walkthrough_rows,
         profile: ProfileOptions {
             profile: Some(&profile),
             chunks: Some(plan.chunks),

@@ -100,7 +100,7 @@ pub(crate) async fn route_admitted_samples<'a>(
     baseline: &PlannedReviews<'a>,
     reused: &BTreeSet<String>,
     cancel: &tokio_util::sync::CancellationToken,
-    plan: super::planned_cost::ReviewPlan<'_>,
+    plan: super::planned_cost::ReviewPlan,
     limits: revu_core::cost_guard::CostGuardInput,
 ) -> std::io::Result<RoutedSamples<'a>> {
     tokio::select! {

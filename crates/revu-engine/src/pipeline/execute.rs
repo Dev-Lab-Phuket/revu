@@ -9,15 +9,8 @@ use revu_core::types::ReviewInput;
 use tokio_util::sync::CancellationToken;
 
 use crate::{
-    cli::local_cache::{
-        CachedReviewError, LocalCachePlan, MergedFindings, merge_findings, run_cached_reviews,
-        verify_cached_reviews,
-    },
-    runner::{
-        admission::AdmittedRunner,
-        contracts::{RunFailure, Runner},
-        direct::DirectRunner,
-    },
+    cli::local_cache::{LocalCachePlan, MergedFindings, merge_findings},
+    runner::contracts::{RunFailure, Runner},
     stages::{
         equivalence::EquivalenceRunOptions,
         filter::FilterInput,
@@ -25,8 +18,8 @@ use crate::{
             DuplicateCheck, DuplicateCheckError, EquivalenceEligibility, EquivalenceExecution,
             coordinate_finding_equivalence,
         },
-        review::{ReviewRunOptions, ReviewStageResult},
-        verify::{VerifyOptions, VerifyStageResult},
+        review::ReviewStageResult,
+        verify::VerifyStageResult,
         walkthrough::{WalkthroughResult, run_comparison_walkthrough},
     },
     tools::policy::ToolPolicy,
@@ -40,38 +33,6 @@ pub(crate) struct ReviewPipeline<'a> {
 }
 
 impl ReviewPipeline<'_> {
-    pub(crate) async fn inventory(
-        &self,
-        runner: &mut dyn Runner,
-        options: &crate::stages::documentation::InventoryOptions<'_>,
-    ) -> (
-        Result<
-            crate::stages::documentation::InventoryRun,
-            crate::stages::documentation::InventoryFailure,
-        >,
-        Vec<Option<crate::stages::documentation::InventoryBatchFailure>>,
-    ) {
-        super::documentation::inventory(runner, options).await
-    }
-
-    pub(crate) async fn review(
-        &self,
-        cache: &LocalCachePlan<'_, '_>,
-        runner: &AdmittedRunner<'_, DirectRunner>,
-        options: &ReviewRunOptions<'_>,
-    ) -> Result<ReviewStageResult, CachedReviewError> {
-        run_cached_reviews(cache, runner, options).await
-    }
-
-    pub(crate) async fn verify(
-        &self,
-        review: &ReviewStageResult,
-        runner: &AdmittedRunner<'_, DirectRunner>,
-        options: &VerifyOptions<'_>,
-    ) -> Result<VerifyStageResult, CachedReviewError> {
-        verify_cached_reviews(self.input, review, runner, options).await
-    }
-
     pub(crate) fn retain_verified_findings(verified: &mut VerifyStageResult) -> usize {
         let failed: HashSet<_> = verified
             .failures

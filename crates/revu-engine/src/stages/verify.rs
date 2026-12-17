@@ -141,7 +141,7 @@ fn prefilter_hunk_lines<'a>(hunks: &'a [DiffHunk], finding: &Finding) -> Option<
     (!lines.is_empty()).then_some(lines)
 }
 
-pub const VERIFY_BATCH_SIZE: usize = 5;
+pub use revu_core::plan_guard::VERIFY_BATCH_SIZE;
 pub const VERIFY_PARALLELISM: usize = 4;
 
 pub fn verify_task_id(model: &str, ids: &[&str]) -> String {

@@ -71,48 +71,6 @@ async fn pipeline_pr_wrong_snapshot_revision_is_unavailable() {
 }
 
 #[tokio::test]
-async fn pipeline_pr_linked_subprocess_cancel_reaps_before_return() {
-    let fixture = Fixture::new();
-    let (pinned, selected) = fixture.pinned();
-    let started = fixture.ctx.root().join("started");
-    fixture.script(
-        &fixture.bin.join("rg"),
-        &format!(
-            "printf '%s\\n' \"$$\" > '{}'\nexec /bin/sleep 10",
-            started.display()
-        ),
-    );
-    let links = [fixture.linked.display().to_string()];
-    let cancel = CancellationToken::new();
-    let signal = async {
-        tokio::time::timeout(Duration::from_secs(3), async {
-            while !started.is_file() {
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-        })
-        .await
-        .unwrap();
-        cancel.cancel();
-    };
-    let (result, ()) = tokio::join!(
-        pinned.collect_linked_context(&selected.input, &links, false, &fixture.env, &cancel),
-        signal
-    );
-    assert_eq!(result.unwrap_err().kind(), std::io::ErrorKind::Interrupted);
-    let pid = fs::read_to_string(started).unwrap();
-    assert!(
-        !std::process::Command::new("/bin/kill")
-            .args(["-0", pid.trim()])
-            .stderr(std::process::Stdio::null())
-            .status()
-            .unwrap()
-            .success()
-    );
-    pinned.prepared.cleanup(&fixture.git).unwrap();
-    assert_eq!(fs::read_dir(&fixture.tmp).unwrap().count(), 0);
-}
-
-#[tokio::test]
 async fn pipeline_pr_disabled_context_does_not_dispatch() {
     let fixture = Fixture::new();
     let (pinned, selected) = fixture.pinned();

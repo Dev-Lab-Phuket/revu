@@ -16,8 +16,8 @@ use crate::{
     stages::{
         documentation::{
             Context7Options, DocumentationProvider, InventoryBatchFailure, InventoryContributor,
-            InventoryRun, LookupStatus, apply_verifier_documentation,
-            documentation_inventory_task_count, qualify_documentation,
+            InventoryRun, apply_verifier_documentation, documentation_inventory_task_count,
+            qualify_documentation,
         },
         verify::VerifyStageResult,
     },
@@ -65,14 +65,6 @@ pub(crate) fn inventory_runs(
     }
 }
 
-fn provider(enabled: bool, api_key: Option<String>) -> Result<DocumentationProvider, LookupStatus> {
-    DocumentationProvider::new(Context7Options {
-        enabled,
-        api_key,
-        ..Default::default()
-    })
-}
-
 pub(crate) struct Settings {
     pub enabled: bool,
     pub provider: Option<DocumentationProvider>,
@@ -85,7 +77,12 @@ impl Settings {
         let enabled = settings["enabled"].as_bool().unwrap_or_default();
         Self {
             enabled,
-            provider: provider(enabled, api_key).ok(),
+            provider: DocumentationProvider::new(Context7Options {
+                enabled,
+                api_key,
+                ..Default::default()
+            })
+            .ok(),
             approved_packages: settings["packages"]
                 .as_array()
                 .into_iter()

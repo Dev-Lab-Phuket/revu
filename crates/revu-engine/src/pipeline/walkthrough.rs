@@ -3,36 +3,7 @@
 use revu_core::types::TaskCounts;
 use serde_json::{Value, json};
 
-use crate::stages::walkthrough::{WalkthroughResult, WalkthroughRow};
-
-// The report renderer handles HTML, pipes and controls. Escape Markdown
-// delimiters and break bare autolinks before handing model text to it.
-pub(crate) fn report_rows(rows: &[WalkthroughRow]) -> Vec<WalkthroughRow> {
-    fn plain(value: &str) -> String {
-        let mut text = String::new();
-        let autolink = value.contains("://")
-            || value.to_ascii_lowercase().contains("www.")
-            || value.contains('@');
-        for ch in value.chars() {
-            if "\\`*_[]~!".contains(ch) {
-                text.push('\\');
-            }
-            text.push(ch);
-            // Some renderers detect bare URLs after interpreting backslash escapes.
-            if autolink && matches!(ch, ':' | '.' | '@') {
-                text.push('\u{200b}');
-            }
-        }
-        text
-    }
-    rows.iter()
-        .map(|row| WalkthroughRow {
-            path: plain(&row.path),
-            change: plain(&row.change),
-            reason: plain(&row.reason),
-        })
-        .collect()
-}
+use crate::stages::walkthrough::WalkthroughResult;
 
 pub(crate) fn started() -> Value {
     json!({"type":"stage.started","stage":"walkthrough"})

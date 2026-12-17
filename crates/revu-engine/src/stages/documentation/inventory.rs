@@ -33,7 +33,7 @@ use crate::{
     },
 };
 
-pub const DOCUMENTATION_BATCH_SIZE: usize = 5;
+pub use revu_core::plan_guard::DOCUMENTATION_BATCH_SIZE;
 const MAX_CLAIMS: usize = 3;
 
 #[derive(Clone, Debug)]
@@ -62,19 +62,6 @@ pub struct InventoryOptions<'a> {
     pub cancel: &'a CancellationToken,
 }
 
-/// The result of one documentation inventory batch.
-///
-/// ```
-/// use revu_engine::stages::documentation::InventoryBatch;
-/// let batch = InventoryBatch {
-///     task_id: "documentation:example".into(),
-///     candidate_ids: vec![],
-///     failed: false,
-///     accounting: Default::default(),
-/// };
-/// let InventoryBatch { task_id, candidate_ids: _, failed: _, accounting: _ } = batch;
-/// assert_eq!(task_id, "documentation:example");
-/// ```
 #[derive(Debug)]
 pub struct InventoryBatch {
     pub task_id: String,

@@ -402,23 +402,6 @@ impl GateResult {
     }
 }
 
-/// The result of one gate batch attempt.
-///
-/// ```
-/// use revu_engine::stages::gate::GateAttempt;
-///
-/// let attempt = GateAttempt {
-///     task_id: "gate:example".into(),
-///     usage: Default::default(),
-///     usage_complete: true,
-///     cost_reported: None,
-///     attempt_cost: Default::default(),
-///     failure: None,
-/// };
-/// let GateAttempt { task_id, usage: _, usage_complete: _, cost_reported: _,
-///     attempt_cost: _, failure: _ } = attempt;
-/// assert_eq!(task_id, "gate:example");
-/// ```
 #[derive(Debug)]
 pub struct GateAttempt {
     pub task_id: String,
