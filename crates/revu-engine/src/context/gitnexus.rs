@@ -1,6 +1,5 @@
 use super::{
     Availability, ContextProvider, GitContextProvider, LEAN_CTX_HINTS, bound_provider_text,
-    git::EXPORT,
     mcp::{McpError, unwrap_result},
     process::check,
     snapshot::{BoundSession, SnapshotBinding, outside_graph},
@@ -29,6 +28,7 @@ use std::{
     },
     time::Duration,
 };
+use tokio_util::sync::CancellationToken;
 
 const TOOL_TIMEOUT: Duration = Duration::from_secs(45);
 const TOOL_OUTPUT: usize = 128 * 1024;
@@ -149,6 +149,7 @@ pub struct GitNexusContextProvider {
     unavailable: Option<&'static str>,
     escalate_fan_in: i64,
     cancelled: Arc<AtomicBool>,
+    run_cancel: Option<CancellationToken>,
 }
 
 impl GitNexusContextProvider {
@@ -165,7 +166,21 @@ impl GitNexusContextProvider {
             unavailable,
             escalate_fan_in,
             cancelled,
+            run_cancel: None,
         }
+    }
+
+    pub(crate) fn with_cancellation(mut self, cancel: CancellationToken) -> Self {
+        self.run_cancel = Some(cancel);
+        self
+    }
+
+    fn is_cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::Acquire)
+            || self
+                .run_cancel
+                .as_ref()
+                .is_some_and(CancellationToken::is_cancelled)
     }
     pub(crate) fn bridge(&self) -> SnapshotToolBridge {
         SnapshotToolBridge {
@@ -179,7 +194,7 @@ impl GitNexusContextProvider {
         input: &ReviewInput,
         extra_cancel: super::process::Cancel<'_>,
     ) -> Result<Analysis, ProviderError> {
-        let cancel = || self.cancelled.load(Ordering::Acquire) || extra_cancel.is_some_and(|f| f());
+        let cancel = || self.is_cancelled() || extra_cancel.is_some_and(|f| f());
         check(Some(&cancel))?;
         if input.changed_files.iter().all(|path| outside_graph(path)) {
             return Ok(Analysis {
@@ -213,23 +228,6 @@ impl GitNexusContextProvider {
             .copied()
             .filter(|file| !binding.ingested(file))
             .collect::<Vec<_>>();
-        let unaccounted = input
-            .hunks
-            .iter()
-            .filter(|h| selected.contains(h.file.as_str()))
-            .any(|h| {
-                h.text.lines().any(|line| {
-                    let Some(sign @ ('+' | '-')) = line.chars().next() else {
-                        return false;
-                    };
-                    let body = line[1..].trim_start();
-                    let export = body.strip_prefix("export").is_some_and(|tail| {
-                        tail.is_empty()
-                            || !tail.starts_with(|c: char| c.is_ascii_alphanumeric() || c == '_')
-                    });
-                    export && (sign == '-' || !EXPORT.is_match(line))
-                })
-            });
         binding.with_session(RISK_TIMEOUT, RISK_OUTPUT, Some(&cancel), |session| {
             let result = unwrap_result(session.call("detect_changes", json!({}))?, None)?;
             let mut discovery = discover(&result, &selected)?;
@@ -239,12 +237,6 @@ impl GitNexusContextProvider {
                     "GitNexus ingestion incomplete/unknown: {}",
                     listed(missing.into_iter())
                 ));
-            }
-            if unaccounted {
-                discovery.exact = false;
-                discovery
-                    .notes
-                    .push("GitNexus coverage: unmapped changed hunk rows".into());
             }
             enrich(session, discovery, self.escalate_fan_in)
         })
@@ -261,7 +253,7 @@ impl ContextProvider for GitNexusContextProvider {
     fn risk_report(&self, input: &ReviewInput) -> Result<RiskReport, ProviderError> {
         match self.analyze(input, None) {
             Ok(analysis) => Ok(analysis.report),
-            Err(error) if self.cancelled.load(Ordering::Acquire) => Err(error),
+            Err(error) if self.is_cancelled() => Err(error),
             Err(error) => Ok(unavailable(
                 "GitNexus unavailable",
                 bound_provider_text(error.to_string(), 200),

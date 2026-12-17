@@ -618,6 +618,7 @@ pub fn aggregate_instance_costs(
     total
 }
 
+#[derive(Clone, Copy)]
 pub struct StageCostInput<'a> {
     pub name: &'a str,
     pub model: &'a str,

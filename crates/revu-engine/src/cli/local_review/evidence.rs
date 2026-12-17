@@ -4,7 +4,7 @@ use revu_core::{cost::Prices, types::Billing};
 
 use crate::{
     cli::{
-        local_cache::LocalCachePlan,
+        local_cache::{LocalCachePlan, PrepareLocalCache, prepare_cache_for_runner},
         local_runtime::{CallbackError, LocalRun},
         review_history::median_task_cost,
     },
@@ -13,6 +13,28 @@ use crate::{
 };
 
 use super::review_error;
+
+pub(super) fn prepare_cache<'p, 'a>(
+    run: &LocalRun<'_>,
+    planned: &'p PlannedReviews<'a>,
+    args: &PrepareLocalCache<'_>,
+    runner: &dyn Runner,
+    warn: &dyn Fn(&str),
+) -> Result<LocalCachePlan<'p, 'a>, CallbackError> {
+    let state = run.state();
+    prepare_cache_for_runner(
+        planned,
+        &PrepareLocalCache {
+            state: state
+                .as_deref()
+                .map(|db| db as &dyn crate::state::db::chunk_cache::CacheState),
+            ..*args
+        },
+        runner,
+        warn,
+    )
+    .map_err(|_| CallbackError::Cancelled)
+}
 
 pub(super) fn rejected_fingerprints(
     run: &LocalRun<'_>,

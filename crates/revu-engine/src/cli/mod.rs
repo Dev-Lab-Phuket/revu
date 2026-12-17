@@ -8,7 +8,7 @@ pub mod local_review;
 pub mod local_runtime;
 pub mod plan_cap;
 pub mod pr;
-mod review_history;
+pub(crate) mod review_history;
 pub mod run_completion;
 
 fn strings(value: &serde_json::Value) -> Vec<String> {

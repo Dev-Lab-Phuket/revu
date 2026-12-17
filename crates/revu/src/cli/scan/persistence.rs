@@ -65,12 +65,8 @@ impl Handler<'_> {
         };
         let mut diagnostics = Vec::new();
         let mut failed = 0;
-        if scope.publish_issues {
-            let (identity, provider) = if report.complete {
-                self.issue_provider(&mut diagnostics)
-            } else {
-                (None, None)
-            };
+        if scope.publish_issues && report.complete {
+            let (identity, provider) = self.issue_provider(&mut diagnostics);
             let result = tokio::select! {
                 biased;
                 _ = self.cancel.cancelled() => return Err(CallbackError::Cancelled),

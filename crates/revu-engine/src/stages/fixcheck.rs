@@ -113,6 +113,19 @@ impl PreparedFixCheck {
     pub fn planned(&self) -> usize {
         self.candidates.len().div_ceil(BATCH_SIZE)
     }
+
+    pub(crate) fn locations(&self) -> Vec<super::delta::FixLocation<'_>> {
+        self.candidates
+            .iter()
+            .filter_map(|candidate| {
+                Some(super::delta::FixLocation {
+                    new_path: candidate.decision.file.as_deref()?,
+                    next_start: candidate.start,
+                    next_end: candidate.end,
+                })
+            })
+            .collect()
+    }
 }
 
 struct Candidate {

@@ -226,7 +226,7 @@ async fn retrieve_scoped(
                     for task in tasks {
                         *lookup_counts.entry(task).or_default() += 1;
                     }
-                    let lookup = provider.lookup_package(&claim.claim_id, package);
+                    let lookup = provider.lookup(&claim.claim_id, Some(package), &claim.span.api);
                     tokio::pin!(lookup);
                     let lookup = if let Some((_, cancel)) = scope {
                         tokio::select! {

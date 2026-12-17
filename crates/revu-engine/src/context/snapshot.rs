@@ -26,9 +26,11 @@ use std::{
     path::{Path, PathBuf},
     process::Command,
     sync::{
-        Mutex, MutexGuard, TryLockError,
+        Arc, Mutex, MutexGuard, TryLockError,
         atomic::{AtomicBool, Ordering},
+        mpsc,
     },
+    thread::{self, JoinHandle},
     time::{Duration, Instant},
 };
 
@@ -186,7 +188,35 @@ pub struct SnapshotBinding {
     ingestion: Option<BTreeSet<String>>,
     oversized: BTreeSet<String>,
     live: AtomicBool,
-    owned: Mutex<Option<tempfile::TempDir>>,
+    owned: Mutex<Option<OwnedSnapshot>>,
+}
+
+struct OwnedSnapshot {
+    dir: tempfile::TempDir,
+    reviewer: Option<ReviewerSession>,
+}
+
+#[derive(PartialEq, Eq)]
+struct FileStamp {
+    dev: u64,
+    ino: u64,
+    size: u64,
+    mode: u32,
+    modified: (i64, i64),
+    changed: (i64, i64),
+}
+
+impl From<fs::Metadata> for FileStamp {
+    fn from(meta: fs::Metadata) -> Self {
+        Self {
+            dev: meta.dev(),
+            ino: meta.ino(),
+            size: meta.len(),
+            mode: meta.mode(),
+            modified: (meta.mtime(), meta.mtime_nsec()),
+            changed: (meta.ctime(), meta.ctime_nsec()),
+        }
+    }
 }
 
 const CONFIG: &str = "[core]\nrepositoryformatversion = 0\nfilemode = true\nbare = false\nlogallrefupdates = false\n";
@@ -389,7 +419,10 @@ fn prepare(
         metadata: Value::Null,
         ingestion: None,
         live: AtomicBool::new(true),
-        owned: Mutex::new(Some(owned)),
+        owned: Mutex::new(Some(OwnedSnapshot {
+            dir: owned,
+            reviewer: None,
+        })),
     };
     binding.verify_source(&git, &mut budget)?;
     let mut command = binding.command("analyze");
@@ -407,7 +440,10 @@ fn prepare(
         options.cancelled,
         true,
     )
-    .map_err(|_| "snapshot analyzer unavailable")?;
+    .map_err(|error| match error.kind() {
+        io::ErrorKind::TimedOut => "snapshot analyzer timed out",
+        _ => "snapshot analyzer unavailable",
+    })?;
     if truncated {
         return Err("snapshot output exceeded limit");
     }
@@ -433,13 +469,16 @@ impl SnapshotBinding {
         let deadline = Instant::now() + Duration::from_secs(10);
         let cancelled = || !self.is_usable();
         let cancel = Some(&cancelled as &dyn Fn() -> bool);
-        let _guard = self.session_lock(deadline, cancel).ok()?;
+        let mut owned = self.session_lock(deadline, cancel).ok()?;
         let mut budget = Budget {
             deadline,
             output: SNAPSHOT_MAX_OUTPUT_BYTES,
             cancelled: cancel,
         };
-        self.validate(&Git::new(&self.env), &mut budget).ok()?;
+        if self.validate(&Git::new(&self.env), &mut budget).is_err() {
+            owned.as_mut()?.reviewer = None;
+            return None;
+        }
         self.is_usable().then(|| self.identity.digest())
     }
     pub fn is_usable(&self) -> bool {
@@ -453,7 +492,7 @@ impl SnapshotBinding {
                 .as_ref()
                 .is_some_and(|files| files.contains(path))
     }
-    pub(super) fn matches(&self, input: &ReviewInput) -> bool {
+    pub(crate) fn matches(&self, input: &ReviewInput) -> bool {
         self.is_usable()
             && input.head_sha == self.identity.head_sha
             && input.base_sha == self.base
@@ -466,13 +505,15 @@ impl SnapshotBinding {
             .owned
             .lock()
             .map_err(|_| io::Error::other("snapshot ownership unavailable"))?;
-        match owned.take() {
-            Some(dir) if dir_stamp(&self.root) == Some(self.stamp) => dir.close(),
-            Some(dir) => {
-                let _ = dir.keep();
-                Err(io::Error::other("snapshot ownership uncertain"))
-            }
-            None => Ok(()),
+        let Some(OwnedSnapshot { dir, reviewer }) = owned.take() else {
+            return Ok(());
+        };
+        drop(reviewer);
+        if dir_stamp(&self.root) == Some(self.stamp) {
+            dir.close()
+        } else {
+            let _ = dir.keep();
+            Err(io::Error::other("snapshot ownership uncertain"))
         }
     }
 
@@ -487,6 +528,55 @@ impl SnapshotBinding {
         command
     }
 
+    pub(crate) fn call_reviewer(
+        &self,
+        method: &str,
+        arguments: Value,
+        timeout: Duration,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<Value, ProviderError> {
+        let deadline = Instant::now() + timeout;
+        let cancelled = || !self.is_usable() || cancelled();
+        let cancel = Some(&cancelled as &dyn Fn() -> bool);
+        let args = self.route_arguments(method, arguments)?;
+        let mut owned = self.session_lock(deadline, cancel)?;
+        let slot = &mut owned.as_mut().expect("owned snapshot").reviewer;
+        if slot.as_ref().is_some_and(ReviewerSession::closed) {
+            *slot = None;
+        }
+        let mut budget = Budget {
+            deadline,
+            output: SNAPSHOT_MAX_OUTPUT_BYTES,
+            cancelled: cancel,
+        };
+        let git = Git::new(&self.env);
+        if slot.is_none() {
+            // Establish content identity once. Later calls detect mutations by
+            // checking inode/ctime as well as size, mtime and path containment.
+            let stamps = self.validate_stamped(&git, &mut budget)?;
+            *slot = Some(ReviewerSession::new(self, stamps)?);
+        }
+        let session = slot.as_mut().expect("reviewer session");
+        let result = (|| {
+            self.validate_reviewer(&git, &mut budget, &session.stamps)?;
+            let value = session.call(method, args, deadline, &cancelled);
+            if value
+                .as_ref()
+                .is_err_and(|err| err.is::<ReviewerInventoryMismatch>())
+            {
+                self.live.store(false, Ordering::Release);
+            }
+            let valid = self.validate_reviewer(&git, &mut budget, &session.stamps);
+            let value = value?;
+            valid?;
+            Ok(value)
+        })();
+        if result.is_err() {
+            *slot = None;
+        }
+        result
+    }
+
     pub(super) fn with_session<T>(
         &self,
         timeout: Duration,
@@ -497,7 +587,10 @@ impl SnapshotBinding {
         let cancelled = || !self.is_usable() || cancel.is_some_and(|f| f());
         let cancel = Some(&cancelled as &dyn Fn() -> bool);
         let deadline = Instant::now() + timeout;
-        let _guard = self.session_lock(deadline, cancel)?;
+        let mut owned = self.session_lock(deadline, cancel)?;
+        // Risk analysis owns a separate session and may issue private DB writes.
+        // Stop any idle reviewer connection before opening another process.
+        owned.as_mut().expect("owned snapshot").reviewer = None;
         let git = Git::new(&self.env);
         let mut budget = Budget {
             deadline,
@@ -535,7 +628,7 @@ impl SnapshotBinding {
         &self,
         deadline: Instant,
         cancelled: Cancel<'_>,
-    ) -> io::Result<MutexGuard<'_, Option<tempfile::TempDir>>> {
+    ) -> io::Result<MutexGuard<'_, Option<OwnedSnapshot>>> {
         loop {
             check(cancelled)?;
             if Instant::now() >= deadline {
@@ -553,11 +646,55 @@ impl SnapshotBinding {
     }
 
     fn validate(&self, git: &Git, budget: &mut Budget<'_>) -> Result<(), ProviderError> {
+        self.validate_stamped(git, budget).map(drop)
+    }
+
+    fn validate_stamped(
+        &self,
+        git: &Git,
+        budget: &mut Budget<'_>,
+    ) -> Result<ReviewerStamps, ProviderError> {
+        self.validate_provenance(budget, |budget| self.verify_source(git, budget))
+    }
+
+    fn validate_reviewer(
+        &self,
+        git: &Git,
+        budget: &mut Budget<'_>,
+        expected: &ReviewerStamps,
+    ) -> Result<(), ProviderError> {
+        self.validate_provenance(budget, |budget| {
+            let dirs = self.verify_graph_paths()?;
+            if budget
+                .git(git, &self.source, &["rev-parse", "HEAD"], None)?
+                .trim()
+                != self.identity.head_sha
+                || dirs != expected.dirs
+                || self.graph_stamps()? != expected.git
+            {
+                return Err("snapshot source or index changed");
+            }
+            for (leaf, stamp) in self.leaves.iter().zip(&expected.leaves) {
+                budget.check()?;
+                if safe_leaf(&self.graph, &leaf.path)?.map(FileStamp::from) != *stamp {
+                    return Err("snapshot tracked source changed");
+                }
+            }
+            Ok(())
+        })
+    }
+
+    fn validate_provenance<T>(
+        &self,
+        budget: &mut Budget<'_>,
+        verify: impl FnOnce(&mut Budget<'_>) -> Result<T, &'static str>,
+    ) -> Result<T, ProviderError> {
         check(budget.cancelled)?;
-        let result = self
-            .verify_source(git, budget)
-            .and_then(|()| self.read_metadata())
-            .is_ok_and(|metadata| metadata == self.metadata);
+        let result = verify(budget).and_then(|stamps| {
+            (self.read_metadata()? == self.metadata)
+                .then_some(stamps)
+                .ok_or("snapshot metadata changed")
+        });
         check(budget.cancelled)?;
         if Instant::now() >= budget.deadline {
             return Err(io::Error::new(
@@ -566,31 +703,72 @@ impl SnapshotBinding {
             )
             .into());
         }
-        if !result {
+        result.map_err(|_| {
             self.live.store(false, Ordering::Release);
-            return Err("snapshot graph provenance invalid".into());
-        }
-        Ok(())
+            "snapshot graph provenance invalid".into()
+        })
     }
 
-    fn verify_source(&self, git: &Git, budget: &mut Budget<'_>) -> Result<(), &'static str> {
-        if dir_stamp(&self.root) != Some(self.stamp)
-            || [
-                &self.graph,
-                &self.graph.join(".git"),
-                &self.graph.join(".git/objects"),
-                &self.graph.join(".git/objects/info"),
-            ]
-            .into_iter()
-            .any(|path| dir_stamp(path).is_none())
-        {
+    fn route_arguments(&self, name: &str, mut args: Value) -> Result<Value, ProviderError> {
+        const FORBIDDEN: &[&str] = &[
+            "repo", "worktree", "cwd", "revision", "base", "base_ref", "head", "head_ref",
+            "compare", "scope", "path", "branch",
+        ];
+        if !self.is_usable() || !matches!(name, "detect_changes" | "impact" | "context") {
+            return Err("snapshot graph tool unavailable".into());
+        }
+        let map = args.as_object_mut().ok_or("invalid graph arguments")?;
+        if map.keys().any(|key| FORBIDDEN.contains(&key.as_str())) {
+            return Err("snapshot routing override rejected".into());
+        }
+        map.insert("repo".into(), json!(self.graph));
+        if name == "detect_changes" {
+            map.insert("scope".into(), json!("compare"));
+            map.insert("base_ref".into(), json!(self.base));
+        }
+        Ok(args)
+    }
+
+    fn verify_graph_paths(&self) -> Result<[(u64, u64); 4], &'static str> {
+        if dir_stamp(&self.root) != Some(self.stamp) {
             return Err("snapshot ownership uncertain");
         }
+        let dirs = self.graph_dirs()?;
         if !missing(&self.graph.join(".git/objects/info/alternates"))
             || read_suggestion_source(&self.graph, ".git/config", None).as_deref() != Some(CONFIG)
         {
             return Err("snapshot Git configuration changed");
         }
+        Ok(dirs)
+    }
+
+    fn graph_dirs(&self) -> Result<[(u64, u64); 4], &'static str> {
+        let mut stamps = [(0, 0); 4];
+        for (stamp, path) in
+            stamps
+                .iter_mut()
+                .zip(["", ".git", ".git/objects", ".git/objects/info"])
+        {
+            *stamp = dir_stamp(&self.graph.join(path)).ok_or("snapshot ownership uncertain")?;
+        }
+        Ok(stamps)
+    }
+
+    fn graph_stamps(&self) -> Result<[FileStamp; 2], &'static str> {
+        let stamp = |path| {
+            safe_leaf(&self.graph, path)?
+                .map(FileStamp::from)
+                .ok_or("snapshot Git file missing")
+        };
+        Ok([stamp(".git/HEAD")?, stamp(".git/index")?])
+    }
+
+    fn verify_source(
+        &self,
+        git: &Git,
+        budget: &mut Budget<'_>,
+    ) -> Result<ReviewerStamps, &'static str> {
+        let dirs = self.verify_graph_paths()?;
         for (cwd, args, expected) in [
             (
                 &self.source,
@@ -623,26 +801,44 @@ impl SnapshotBinding {
                 return Err("snapshot source or index changed");
             }
         }
+        let git = self.graph_stamps()?;
+        let mut leaves = Vec::with_capacity(self.leaves.len());
         for leaf in &self.leaves {
             budget.check()?;
+            let meta = safe_leaf(&self.graph, &leaf.path)?;
             if leaf.materialized {
-                // Source may be binary; check bytes and reject every linked ancestor.
-                let path =
-                    safe_leaf(&self.graph, &leaf.path)?.ok_or("snapshot tracked path changed")?;
-                let file = fs::File::open(path).map_err(|_| "snapshot tracked path changed")?;
-                let mut bytes = Vec::with_capacity(leaf.size);
-                use std::io::Read;
-                file.take((leaf.size + 1) as u64)
-                    .read_to_end(&mut bytes)
+                // Bind the reusable stamp to the exact bytes this descriptor read.
+                let stamp = FileStamp::from(meta.ok_or("snapshot tracked path changed")?);
+                let file = fs::File::open(self.graph.join(&leaf.path))
                     .map_err(|_| "snapshot tracked path changed")?;
-                if bytes.len() != leaf.size || !matches_git_blob_id(&bytes, &leaf.oid) {
+                let opened_stamp = || {
+                    file.metadata()
+                        .map(FileStamp::from)
+                        .map_err(|_| "snapshot tracked path changed")
+                };
+                if stamp != opened_stamp()? {
                     return Err("snapshot tracked content changed");
                 }
-            } else if safe_leaf(&self.graph, &leaf.path)?.is_some() {
+                let mut bytes = Vec::with_capacity(leaf.size);
+                use std::io::Read;
+                (&file)
+                    .take((leaf.size + 1) as u64)
+                    .read_to_end(&mut bytes)
+                    .map_err(|_| "snapshot tracked path changed")?;
+                if bytes.len() != leaf.size
+                    || !matches_git_blob_id(&bytes, &leaf.oid)
+                    || stamp != opened_stamp()?
+                {
+                    return Err("snapshot tracked content changed");
+                }
+                leaves.push(Some(stamp));
+            } else if meta.is_some() {
                 return Err("snapshot linked path materialized");
+            } else {
+                leaves.push(None);
             }
         }
-        Ok(())
+        Ok(ReviewerStamps { dirs, git, leaves })
     }
 
     fn read_metadata(&self) -> Result<Value, &'static str> {
@@ -677,24 +873,158 @@ impl BoundSession<'_> {
     pub fn remaining(&self) -> Duration {
         self.mcp.remaining()
     }
-    pub fn call(&mut self, name: &str, mut args: Value) -> Result<Value, ProviderError> {
-        const FORBIDDEN: &[&str] = &[
-            "repo", "worktree", "cwd", "revision", "base", "base_ref", "head", "head_ref",
-            "compare", "scope", "path", "branch",
-        ];
-        if !self.binding.is_usable() || !matches!(name, "detect_changes" | "impact" | "context") {
-            return Err("snapshot graph tool unavailable".into());
+    pub fn call(&mut self, name: &str, args: Value) -> Result<Value, ProviderError> {
+        Ok(self
+            .mcp
+            .call(name, self.binding.route_arguments(name, args)?)?)
+    }
+}
+
+struct ReviewerStamps {
+    dirs: [(u64, u64); 4],
+    git: [FileStamp; 2],
+    leaves: Vec<Option<FileStamp>>,
+}
+
+// One lazy, bounded MCP process per private snapshot, never a shared service.
+// The worker owns the borrowed MCP cancellation callback and reaps on exit.
+const REVIEWER_SESSION_TTL: Duration = Duration::from_secs(300);
+const REVIEWER_SESSION_OUTPUT: usize = 128 * 1024;
+
+#[derive(Debug, thiserror::Error)]
+#[error("snapshot MCP inventory path/SHA mismatch")]
+struct ReviewerInventoryMismatch;
+
+struct ReviewerSession {
+    requests: Option<mpsc::Sender<ReviewerRequest>>,
+    shutdown: Arc<AtomicBool>,
+    worker: Option<JoinHandle<()>>,
+    stamps: ReviewerStamps,
+    expires: Instant,
+}
+
+struct ReviewerRequest {
+    method: String,
+    arguments: Value,
+    deadline: Instant,
+    reply: mpsc::Sender<Result<Value, ProviderError>>,
+}
+
+impl ReviewerSession {
+    fn new(binding: &SnapshotBinding, stamps: ReviewerStamps) -> io::Result<Self> {
+        // The binding lock permits one in-flight request; no callers queue here.
+        let (requests, incoming) = mpsc::channel();
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let stopping = Arc::clone(&shutdown);
+        let expires = Instant::now() + REVIEWER_SESSION_TTL;
+        let worker = thread::Builder::new().spawn({
+            let command = binding.command("mcp");
+            let graph = binding.graph.clone();
+            let head = binding.identity.head_sha.clone();
+            move || Self::serve(command, graph, head, incoming, &stopping, expires)
+        })?;
+        Ok(Self {
+            requests: Some(requests),
+            shutdown,
+            worker: Some(worker),
+            stamps,
+            expires,
+        })
+    }
+
+    fn serve(
+        mut command: Command,
+        graph: PathBuf,
+        head: String,
+        incoming: mpsc::Receiver<ReviewerRequest>,
+        stopping: &AtomicBool,
+        expires: Instant,
+    ) {
+        let deadline = std::cell::Cell::new(expires);
+        let cancelled = || stopping.load(Ordering::Acquire) || Instant::now() >= deadline.get();
+        let mut mcp = None;
+        while let Ok(request) =
+            incoming.recv_timeout(expires.saturating_duration_since(Instant::now()))
+        {
+            deadline.set(request.deadline.min(expires));
+            let result = (|| -> Result<Value, ProviderError> {
+                if mcp.is_none() {
+                    let mut session = McpSession::start(
+                        &mut command,
+                        expires.saturating_duration_since(Instant::now()),
+                        REVIEWER_SESSION_OUTPUT,
+                        Some(&cancelled),
+                    )?;
+                    let inventory = session.call("list_repos", json!({}))?;
+                    if !inventory_matches(inventory, &graph, &head) {
+                        return Err(ReviewerInventoryMismatch.into());
+                    }
+                    mcp = Some(session);
+                }
+                Ok(mcp
+                    .as_mut()
+                    .expect("initialized session")
+                    .call(&request.method, request.arguments)?)
+            })();
+            let failed = result.is_err();
+            if request.reply.send(result).is_err() || failed || cancelled() {
+                break;
+            }
         }
-        let map = args.as_object_mut().ok_or("invalid graph arguments")?;
-        if map.keys().any(|key| FORBIDDEN.contains(&key.as_str())) {
-            return Err("snapshot routing override rejected".into());
+    }
+
+    fn closed(&self) -> bool {
+        Instant::now() >= self.expires
+            || self
+                .worker
+                .as_ref()
+                .is_some_and(|worker| worker.is_finished())
+    }
+
+    fn call(
+        &self,
+        method: &str,
+        arguments: Value,
+        deadline: Instant,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<Value, ProviderError> {
+        let (reply, incoming) = mpsc::channel();
+        self.requests
+            .as_ref()
+            .expect("open session")
+            .send(ReviewerRequest {
+                method: method.to_owned(),
+                arguments,
+                deadline,
+                reply,
+            })?;
+        loop {
+            check(Some(cancelled))?;
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "snapshot reviewer request timed out",
+                )
+                .into());
+            }
+            match incoming.recv_timeout(remaining.min(Duration::from_millis(10))) {
+                Ok(result) => return result,
+                Err(mpsc::RecvTimeoutError::Timeout) => (),
+                Err(error) => return Err(error.into()),
+            }
         }
-        map.insert("repo".into(), json!(self.binding.graph));
-        if name == "detect_changes" {
-            map.insert("scope".into(), json!("compare"));
-            map.insert("base_ref".into(), json!(self.binding.base));
+    }
+}
+
+impl Drop for ReviewerSession {
+    fn drop(&mut self) {
+        self.shutdown.store(true, Ordering::Release);
+        // Disconnect the idle worker before waiting for its MCP process to reap.
+        drop(self.requests.take());
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
         }
-        Ok(self.mcp.call(name, args)?)
     }
 }
 
@@ -783,7 +1113,7 @@ fn ingestion(value: &Value) -> Option<BTreeSet<String>> {
         .collect()
 }
 
-pub(super) fn outside_graph(path: &str) -> bool {
+pub(crate) fn outside_graph(path: &str) -> bool {
     path.rsplit('/').next() == Some(".gitignore")
         || path.rsplit_once('.').is_some_and(|(_, ext)| {
             matches!(
@@ -1018,14 +1348,14 @@ fn dir_stamp(path: &Path) -> Option<(u64, u64)> {
 fn missing(path: &Path) -> bool {
     matches!(fs::symlink_metadata(path), Err(e) if e.kind() == io::ErrorKind::NotFound)
 }
-fn safe_leaf(root: &Path, relative: &str) -> Result<Option<PathBuf>, &'static str> {
+fn safe_leaf(root: &Path, relative: &str) -> Result<Option<fs::Metadata>, &'static str> {
     let mut path = root.to_path_buf();
     let mut parts = relative.split('/').peekable();
     while let Some(part) = parts.next() {
         path.push(part);
         match fs::symlink_metadata(&path) {
             Ok(meta) if parts.peek().is_some() && meta.is_dir() => {}
-            Ok(meta) if parts.peek().is_none() && meta.is_file() => return Ok(Some(path)),
+            Ok(meta) if parts.peek().is_none() && meta.is_file() => return Ok(Some(meta)),
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
             _ => return Err("snapshot tracked path changed"),
         }

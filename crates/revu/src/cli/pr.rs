@@ -68,6 +68,7 @@ fn execute(args: &ArgMatches) -> Result<Outcome, Box<dyn std::error::Error>> {
         });
         let result = run_pr_with_events(PrOptions {
             config: &settings.config,
+            config_dir: &settings.config_dir,
             root: &root,
             state_path: &state,
             tmp: &env::temp_dir(),
@@ -94,6 +95,10 @@ fn execute(args: &ArgMatches) -> Result<Outcome, Box<dyn std::error::Error>> {
     Ok(Outcome {
         stdout: result.stdout,
         stderr: result.stderr,
-        code: result.code,
+        code: if result.code == 130 && !std::io::IsTerminal::is_terminal(&std::io::stdout()) {
+            1
+        } else {
+            result.code
+        },
     })
 }

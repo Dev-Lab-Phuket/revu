@@ -1,10 +1,7 @@
 use std::{collections::BTreeMap, time::Duration};
 
 use revu_core::{
-    cost::{
-        Prices, StageAttemptCost, StageCostInput, UsageCostTotals, aggregate_run_costs,
-        stage_attempt_cost,
-    },
+    cost::UsageCostTotals,
     cost_guard::CostGuardDecision,
     types::{
         CacheAccounting, EffectiveProfile, ModelStats, ReviewInput, StaticCheckStat, TaskCounts,
@@ -22,7 +19,6 @@ use crate::{
         cost_cache::render_cache_diagnostic, documentation::DocumentationOutput,
         protocol::OutputPlan,
     },
-    runner::contracts::RunMeta,
     stages::{
         review::{PlannedReviews, ReviewStageResult},
         verify::VerifyStageResult,
@@ -33,51 +29,6 @@ use crate::{
 use revu_core::output::wire::OutputFormat;
 
 use super::{Mode, ResultReport, wire::Events};
-
-pub(super) fn account(
-    review: &ReviewStageResult,
-    verify: &VerifyStageResult,
-    models: &ModelStats,
-    prices: &Prices,
-    verifier: &str,
-) -> UsageCostTotals {
-    let attempts: Vec<_> = verify
-        .attempts
-        .iter()
-        .map(|attempt| attempt_cost(&attempt.meta, !attempt.accepted))
-        .collect();
-    aggregate_run_costs(
-        &review.reviewer_instances,
-        models,
-        prices,
-        &[StageCostInput {
-            name: "verify",
-            model: verifier,
-            usage: &verify.usage,
-            attempts: attempts.len(),
-            usage_complete: Some(verify.usage_complete),
-            cost_reported: verify.cost_reported,
-            attempt_costs: Some(&attempts),
-        }],
-    )
-}
-
-fn attempt_cost(meta: &RunMeta, failed: bool) -> StageAttemptCost {
-    stage_attempt_cost(
-        StageAttemptCost {
-            usage: meta.usage.clone(),
-            usage_complete: Some(meta.usage_complete),
-            usage_detail_complete: meta.usage_details_complete,
-            billing: meta.billing,
-            backend: None,
-            provider: meta.provider.clone(),
-            endpoint: meta.endpoint.clone(),
-            fallback_from: meta.fallback_from.clone(),
-            cost_reported: meta.cost_reported,
-        },
-        failed,
-    )
-}
 
 pub(super) fn stats(
     accounting: &UsageCostTotals,

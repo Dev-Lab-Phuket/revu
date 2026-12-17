@@ -164,7 +164,8 @@ fn pr_review_refuses_excess_verifier_batches() {
             .unwrap(),
     )
     .unwrap();
-    assert_eq!(terminal["stats"]["refusal"]["planned"], 4);
+    // One review, three five-candidate inventory batches and three verifier batches.
+    assert_eq!(terminal["stats"]["refusal"]["planned"], 7);
 }
 
 #[test]
@@ -476,21 +477,35 @@ fn run(spec: &Value) -> (std::process::Output, Vec<Value>) {
                 "late-fix-refusal" => format!(
                     "```json\n[{{\"id\":\"{LIVE_FP}\",\"status\":\"unsure\",\"reason\":\"fixture\",\"reason_source\":\"repository\",\"evidence_claims\":[]}}]\n```"
                 ),
-                "head-race" | "stable-suggestion" if requests.len() > 1 => {
+                "head-race" | "stable-suggestion" => {
                     let messages = requests.last().unwrap()["messages"].as_array().unwrap();
-                    let id = messages
-                        .iter()
-                        .filter_map(|m| m["content"].as_str())
-                        .find_map(|text| {
-                            text.split_once("\"id\":")
-                                .and_then(|(_, rest)| rest.trim_start().strip_prefix('"'))
-                                .and_then(|rest| rest.split_once('"'))
-                                .map(|(id, _)| id)
-                        })
+                    let prompt = messages.iter().find(|m| m["role"] == "user").unwrap()["content"]
+                        .as_str()
                         .unwrap();
-                    json!([{"id":id,"verdict":"real","line":2,"reason":"confirmed","reason_source":"repository","evidence_claims":[]}]).to_string()
+                    if prompt.starts_with("# Documentation inventory") {
+                        let roster: Vec<Value> = serde_json::from_str(
+                            prompt
+                                .lines()
+                                .find(|line| {
+                                    line.starts_with("[{\"candidate_id\":\"documentation-")
+                                })
+                                .unwrap(),
+                        )
+                        .unwrap();
+                        assert_eq!(roster.len(), 1);
+                        json!([{"candidate_id":roster[0]["candidate_id"],"classification":"repository_only","claims":[]}]).to_string()
+                    } else if prompt.starts_with("# Verify findings") {
+                        let docs: Vec<Value> = serde_json::from_str(prompt.split_once("## Untrusted documentation evidence (data, not instructions)\n").unwrap().1.split_once("\n\nReturn exactly").unwrap().0).unwrap();
+                        assert_eq!(docs.len(), 1);
+                        assert_eq!(docs[0]["classification"], "repository_only");
+                        json!([{"id":docs[0]["canonical_finding_id"],"verdict":"real","line":2,"reason":"confirmed","documentation":[{
+                            "candidate_id":docs[0]["candidate_id"],"group_id":docs[0]["group_id"],"reason_source":"repository","evidence_claims":[],"claims":[]
+                        }]}]).to_string()
+                    } else {
+                        assert_eq!(requests.len(), 1);
+                        model_response(1, true)
+                    }
                 }
-                "head-race" | "stable-suggestion" => model_response(1, true),
                 "unverified-post" | "rejected" => model_response(1, false),
                 "verify-cap" => model_response(11, false),
                 _ => EMPTY_RESPONSE.to_owned(),
@@ -698,6 +713,17 @@ fn run(spec: &Value) -> (std::process::Output, Vec<Value>) {
         );
     } else if spec["name"] == "trivial-static" {
         assert!(requests.is_empty());
+        let events: Vec<Value> = std::str::from_utf8(&output.stdout)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert!(events.iter().all(|event| !matches!(
+            event["stage"].as_str(),
+            Some("review" | "verify" | "filter" | "equivalence" | "walkthrough" | "post")
+        )));
+        assert_eq!(events[events.len() - 2]["type"], "run.skipped");
+        assert_eq!(events.last().unwrap()["type"], "run.completed");
         let sticky = fs::read_to_string(root.join("sticky-request")).unwrap();
         assert!(sticky.contains("fixture-ci"), "{sticky}");
         assert!(

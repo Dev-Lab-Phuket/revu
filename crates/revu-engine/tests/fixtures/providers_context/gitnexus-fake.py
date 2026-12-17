@@ -76,4 +76,6 @@ with (home / 'calls').open('a') as log:
             result = {'content': [{'type': 'text', 'text': text}]}
         else:
             result = {}
+        if 'revu-fixture-mcp-text' in source and name in ('list_repos', 'detect_changes', 'impact') and 'content' not in result:
+            result = {'content': [{'type': 'text', 'text': json.dumps(result)}]}
         print(json.dumps(dict(jsonrpc='2.0', id=request['id'], result=result)), flush=True)

@@ -57,6 +57,9 @@ pub(super) async fn publish(
     state: &mut StateDb,
     warn: &dyn Fn(&str),
 ) -> Result<usize> {
+    if input.options.cancel.is_cancelled() {
+        return Err(GhError::Cancelled.into());
+    }
     let reference = &input.pinned.reference;
     let lease = PullLease {
         repo: &reference.repo,
@@ -108,6 +111,7 @@ async fn publish_leased(
         _ = options.cancel.cancelled() => return Err(GhError::Cancelled.into()),
         current = provider.pull_request(reference) => current?,
     };
+    // Refresh only suggestion eligibility; posting and continuity keep the original pin.
     let added: BTreeMap<_, BTreeSet<_>> = pinned
         .full_added_lines
         .iter()
@@ -130,15 +134,22 @@ async fn publish_leased(
         diagnostics.push(diagnostic);
     }
     let plan = build_github_review_plan(summary.inline, overflow, &suggestions.suggestions)?;
-    let event = choose_event(
-        options,
-        request_changes_workflow(git, pinned),
-        provider,
-        &current.author,
-        event_findings,
-        warn,
-    )
-    .await;
+    let event = if skipped_reason.is_some() {
+        "COMMENT"
+    } else {
+        tokio::select! {
+            biased;
+            _ = options.cancel.cancelled() => return Err(GhError::Cancelled.into()),
+            event = choose_event(
+                options,
+                request_changes_workflow(git, pinned),
+                provider,
+                &current.author,
+                event_findings,
+                warn,
+            ) => event,
+        }
+    };
     let cfg = &options.config["output"];
     let footer = FooterOptions {
         enabled: cfg["footer"].as_bool().unwrap_or(true),
@@ -186,6 +197,9 @@ async fn publish_leased(
         };
         Box::pin(async move { result })
     };
+    if options.cancel.is_cancelled() {
+        return Err(GhError::Cancelled.into());
+    }
     let result = provider
         .post_review(
             reference,
@@ -229,6 +243,9 @@ async fn publish_leased(
         })
         .collect::<Vec<_>>();
     check_continuity(state, lease, prior)?;
+    if options.cancel.is_cancelled() {
+        return Err(GhError::Cancelled.into());
+    }
     state.record_successful_post(SuccessfulPost {
         repo: &reference.repo,
         pr: i64::try_from(reference.number)?,

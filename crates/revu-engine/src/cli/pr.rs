@@ -12,8 +12,9 @@ use std::{
 
 use chrono::{SecondsFormat, Utc};
 use revu_core::{
+    child_env::ChildEnv,
     config::{Config, resolve_repo_runtime_config},
-    cost::{Prices, UsageCostTotals, aggregate_run_costs, real_spend_cost},
+    cost::{Prices, UsageCostTotals, aggregate_run_costs},
     cost_guard::{CostGuardInput, select_cost_guard},
     model_overrides::{model_for_reviewer, resolve_effective_models},
     output::wire::OutputFormat,
@@ -32,14 +33,14 @@ use crate::{
     cli::{
         local_cache::{
             CachedReviewError, PersistLocalCache, PrepareLocalCache, build_cache_for_runner,
-            merge_findings, persist_cache_for_runner, prepare_cache_for_runner, run_cached_reviews,
-            verify_cached_reviews,
+            persist_cache_for_runner, prepare_cache_for_runner,
         },
         local_cache_fresh::BuildFreshCacheGroups,
         local_repo::local_review_root,
         review_history::median_task_cost,
         strings,
     },
+    context::snapshot::SnapshotPreparation,
     input::{
         chunk::{ChunkLimits, ChunkOptions, chunk_review_input},
         git::{
@@ -47,8 +48,11 @@ use crate::{
             local::{PrepareContext, required},
         },
         pack::InputPackContext,
-        pr::{PrRequest, PrScope, PreparePrOptions, PreparedPrInput, prepare_pr_input},
-        selection::{SelectionOptions, TrivialReason, detect_trivial_change, select_review_input},
+        pr::{
+            PrRequest, PrScope, PrSnapshotOptions, PreparePrOptions, PreparedPrInput,
+            prepare_pr_input,
+        },
+        selection::{SelectionOptions, detect_trivial_change, select_review_input},
     },
     output::{
         approval::{
@@ -68,6 +72,16 @@ use crate::{
             StageFailure, StaticContext, enum_text,
         },
     },
+    pipeline::{
+        contracts::{Decisions, apply_second_samples, route_admitted_samples},
+        decisions::{self, GateChunkTreatments},
+        documentation as docs, equivalence,
+        execute::ReviewPipeline,
+        observed_cost::{self, GateCost},
+        planned_cost::{ReviewPlan, estimated_followups},
+        scope::trivial_skip,
+        walkthrough as walkthrough_output,
+    },
     providers::build_github_vcs_provider,
     rules::coderabbit::{MatchRulesOptions, match_rules_with_diagnostics},
     runner::{
@@ -76,23 +90,15 @@ use crate::{
     },
     stages::{
         accounting::StageAccounting,
-        equivalence::EquivalenceRunOptions,
         filter::{FilterInput, location_key},
-        finding_equivalence::{
-            Contributor, EquivalenceExecution, coordinate_finding_equivalence,
-            fresh_equivalence_eligibility,
-        },
+        finding_equivalence::EquivalenceExecution,
         fixcheck::{self, FixCheckInput, Status as FixStatus},
-        review::{
-            ReviewConfig, ReviewPlanInput, ReviewRouting, ReviewRunOptions, plan_review_tasks,
-        },
-        risk::run_risk_stage,
+        review::{ReviewConfig, ReviewPlanInput, ReviewRunOptions},
         r#static::{
             StaticStageOptions, StaticToolConfig, has_failed_builtin, project_static_checks,
             run_static_stage,
         },
         verify::{VerifyMemoContext, VerifyOptions},
-        walkthrough::run_comparison_walkthrough,
     },
     state::{
         StateDb,
@@ -110,6 +116,7 @@ type Events<'a> = JsonEventSink<'a, Box<dyn Write + 'a>, fn() -> String, Box<dyn
 
 pub struct PrOptions<'a> {
     pub config: &'a Config,
+    pub config_dir: &'a Path,
     pub root: &'a Path,
     pub state_path: &'a Path,
     pub tmp: &'a Path,
@@ -226,7 +233,7 @@ pub async fn run_pr_with_events(options: PrOptions<'_>, stream: impl Write) -> R
             app_state,
         )?;
         let prior = state.get_pr_state(&reference.repo, number)?;
-        let profile = profile_for(&options, repository.as_ref(), None)?;
+        let profile = profile_for(&options, repository.as_ref(), None, None)?;
         let review_ignore = strings(&options.config["review"]["ignore"]);
         let repo_ignore = strings(&repository.as_ref().unwrap_or(&Value::Null)["ignore"]);
         let full_hunks = strings(&repository.as_ref().unwrap_or(&Value::Null)["full_hunks"]);
@@ -271,8 +278,10 @@ pub async fn run_pr_with_events(options: PrOptions<'_>, stream: impl Write) -> R
             &options,
             &id,
             &git,
+            &env,
             &provider,
             &mut state,
+            &events_state,
             &input,
             selected,
             repository.as_ref(),
@@ -353,7 +362,7 @@ pub async fn run_pr_with_events(options: PrOptions<'_>, stream: impl Write) -> R
                 warn(&format!("Failed to finish run: {error}"));
             }
             warn(if aborted { ABORTED } else { &message });
-            1
+            if aborted { 130 } else { 1 }
         }
     };
     drop(events);
@@ -369,8 +378,10 @@ async fn review_pinned(
     options: &PrOptions<'_>,
     id: &str,
     git: &Git,
+    env: &ChildEnv,
     provider: &Gh,
     state: &mut StateDb,
+    event_state: &StateDb,
     pinned: &PreparedPrInput,
     selected: crate::input::selection::SelectionResult,
     repository: Option<&Value>,
@@ -384,8 +395,11 @@ async fn review_pinned(
     let repo = &pinned.reference.repo;
     let input = &selected.input;
     let raw = &pinned.prepared.input;
+    if options.cancel.is_cancelled() {
+        return Err(ABORTED.into());
+    }
     let no_op = pinned.scope == PrScope::Incremental && input.hunks.is_empty();
-    let profile = profile_for(options, repository, (!no_op).then_some((raw, input)))?;
+    let profile = profile_for(options, repository, (!no_op).then_some((raw, input)), None)?;
     if no_op {
         let plan = empty_plan();
         start(events, started, pinned, &profile, &plan)?;
@@ -426,6 +440,7 @@ async fn review_pinned(
             0,
             true,
             false,
+            None,
         )?;
         events.emit(&json!({"type":"run.skipped","reason":reason}))?;
         events.emit(&json!({"type":"run.completed","stats":stats,"exit_code":0,"reviewed_files":0,"nothing_reviewed":true}))?;
@@ -435,13 +450,7 @@ async fn review_pinned(
         return Err(ABORTED.into());
     }
     let trivial = detect_trivial_change(git, raw, None);
-    let skipped = trivial
-        .reason
-        .filter(|_| !options.force)
-        .map(|reason| match reason {
-            TrivialReason::WhitespaceOnly => "whitespace-only",
-            TrivialReason::DependencyVersionOnly => "dependency-version-only",
-        });
+    let skipped = trivial_skip(trivial.reason, options.force);
     let review_cfg = &options.config["review"];
     let repo_cfg = repository.unwrap_or(&Value::Null);
     let rules = match_rules_with_diagnostics(
@@ -454,123 +463,70 @@ async fn review_pinned(
             agents_md_rules: review_cfg["agents_md_rules"].as_bool(),
         },
     )?;
-    let risk = trivial.reason.is_none().then(|| {
-        run_risk_stage(
-            input,
-            &crate::context::GitContextProvider::default(),
-            Some(&selected.classifications),
-        )
-    });
-    let queries = crate::stages::recall::build_recall_queries(
-        input,
-        rules
-            .rules
-            .values()
-            .flatten()
-            .map(|rule| rule.rule_id.as_str()),
-    );
-    let recall = tokio::select! {
-        biased;
-        _ = options.cancel.cancelled() => return Err(ABORTED.into()),
-        result = crate::providers::recall_review(options.config, Some(state), repo, &queries, None) => result,
-    };
-    let classifications: BTreeMap<_, _> = selected
-        .classifications
-        .iter()
-        .map(|(file, kind)| {
-            (
-                file.clone(),
-                serde_json::to_value(kind)
-                    .unwrap()
-                    .as_str()
-                    .unwrap()
-                    .to_owned(),
-            )
-        })
-        .collect();
-    let mut chunks = chunk_review_input(
-        input,
-        &rules.rules,
-        ChunkLimits {
-            max_files: profile.chunk_max_files as usize,
-            max_diff_lines: profile.chunk_max_lines as usize,
-        },
-        ChunkOptions {
-            target_base_sha: Some(&pinned.target_base_sha),
-            ..Default::default()
-        },
-    );
-    if skipped.is_some() {
-        chunks.clear();
-    }
-    let models = resolve_effective_models(options.config, options.overrides)?;
-    let prices: Prices =
-        serde_json::from_value(options.config["prices"].clone()).unwrap_or_default();
-    let reviewers: Vec<_> = profile
-        .reviewers
-        .iter()
-        .filter_map(|&reviewer| {
-            let stage = match reviewer {
-                Reviewer::Correctness => ModelStage::Correctness,
-                Reviewer::Guidelines => ModelStage::Guidelines,
-                Reviewer::Security => ModelStage::Security,
-                Reviewer::Maintainability => ModelStage::Maintainability,
-            };
-            Some(ReviewConfig {
-                reviewer,
-                model: model_for_reviewer(
-                    stage,
-                    &models,
-                    Some(profile.correctness_model),
-                    options.overrides,
-                )?,
-                effort: serde_json::from_value(
-                    review_cfg["reviewer_effort"][enum_text(reviewer)].clone(),
-                )
-                .ok(),
-                required: reviewer == Reviewer::Correctness,
-                timeout: None,
-                max_turns: profile
-                    .max_turns
-                    .as_ref()
-                    .and_then(|turns| turns.get(&reviewer))
-                    .map(|&n| n as usize),
+    let max_runs = review_cfg["max_planned_runs"].as_u64().unwrap_or(40) as usize;
+    let max_cost = review_cfg["max_cost_usd"].as_f64();
+    let snapshot_options = PrSnapshotOptions {
+        config: options.config,
+        env,
+        tmp: options.tmp,
+        cancel: options.cancel,
+        trivial: trivial.reason.is_some(),
+        force: options.force,
+        // A cache hit can make even a large plan admissible. Only skip
+        // preparation on a bound that does not depend on graph or cache.
+        admission_refused: trivial.reason.is_none()
+            && !options.force
+            && (options.fresh || options.no_cache)
+            && review_cfg["gate"] == "off"
+            && options.config["decisions"]["gate"]["mode"] == "off"
+            && (options.profile.is_some() || !matches!(profile.name.as_str(), "quick" | "triage"))
+            && profile.reviewers.contains(&Reviewer::Correctness)
+            && profile.samples.correctness > 0
+            && input.hunks.iter().any(|h| {
+                selected.classifications.get(&h.file)
+                    == Some(&crate::input::selection::FileClassification::Source)
             })
-        })
-        .collect();
-    let routing = ReviewRouting {
-        rules: rules.rules.clone(),
-        ..Default::default()
+            && max_runs < 1 + usize::from(profile.verify),
     };
-    let cancellation = DecisionCancellation::default();
-    let planned = plan_review_tasks(&ReviewPlanInput {
-        chunks: &chunks,
-        reviewers: &reviewers,
-        profile: &profile,
-        routing: &routing,
-        review_tests: profile
-            .review_tests
-            .unwrap_or(revu_core::types::ReviewTestsPolicy::Cheap),
-        correctness_tests_model: &models[&ModelStage::CorrectnessTests],
-        security_lens: review_cfg["security_mode"] == "lens",
-        learnings: &[],
-        documentation: None,
-        docs_contract: None,
-        custom_agents: &[],
-        custom_reviewer: None,
-        decisions: None,
-        cancellation: &cancellation,
-    })
-    .await;
-    let verifier = &models[&ModelStage::Verifier];
-    let runnable: Vec<_> = planned
-        .tasks
-        .iter()
-        .filter(|task| task.skip_reason.is_none())
-        .collect();
-    // Static evidence participates in the cache key and the reviewer pack.
-    // A PR checkout is untrusted, even for same-repository branches and dry runs.
-    // Local runners can execute project scripts/config indirectly via a trusted binary.
+    let snapshot = pinned
+        .prepare_context_snapshot(input, &snapshot_options)
+        .await?;
+    let risk = pinned
+        .context_risk(&selected, snapshot.as_ref(), &snapshot_options)
+        .await?;
+    let graph_context_identity = match &snapshot {
+        Some(SnapshotPreparation::Ready(binding)) if binding.is_usable() => {
+            Some(binding.identity().digest())
+        }
+        Some(SnapshotPreparation::Unavailable(reason)) => {
+            warn(&format!("GitNexus snapshot unavailable: {reason}"));
+            None
+        }
+        _ => None,
+    };
+    let linked = pinned
+        .collect_linked_context(
+            input,
+            &strings(&repo_cfg["linked"]),
+            snapshot_options.trivial || snapshot_options.admission_refused,
+            env,
+            options.cancel,
+        )
+        .await?;
+    if options.format == OutputFormat::Text
+        && let Some(linked) = &linked
+    {
+        for note in &linked.diagnostics {
+            warn(&format!("Linked: {note}"));
+        }
+    }
+    let profile = profile_for(
+        options,
+        repository,
+        Some((raw, input)),
+        risk.as_ref().map(|r| &r.report),
+    )?;
+    // A pinned PR checkout cannot authorize local static commands.
     let static_tools = serde_json::from_value::<Vec<StaticToolConfig>>(repo_cfg["static"].clone())
         .unwrap_or_default();
     let (static_tools, local_tools): (Vec<_>, Vec<_>) = static_tools
@@ -611,40 +567,239 @@ async fn review_pinned(
     measured.static_checks.clone_from(&static_checks);
     let static_pending = static_results.iter().any(|result| {
         result.status == revu_core::types::StaticStatus::Pending
-            && static_tools.iter().any(|tool| {
-                tool.runner == crate::stages::r#static::StaticRunnerKind::Ci
-                    && tool.name == result.tool
-            })
+            && static_tools.iter().any(|tool| tool.name == result.tool)
     });
-    let pack = InputPackContext {
-        classifications: Some(&classifications),
-        full_hunks: Some(&selected.full_hunks),
-        author_instructions: options.prompt,
-        static_results: Some(&static_results),
-        risk: risk.as_ref().map(|risk| &risk.report),
-        recall: recall.as_ref(),
-        ..Default::default()
+    let queries = crate::stages::recall::build_recall_queries(
+        input,
+        rules
+            .rules
+            .values()
+            .flatten()
+            .map(|rule| rule.rule_id.as_str()),
+    );
+    let recall = if skipped.is_none() && !snapshot_options.admission_refused {
+        tokio::select! {
+            biased;
+            _ = options.cancel.cancelled() => return Err(ABORTED.into()),
+            result = crate::providers::recall_review(options.config, Some(state), repo, &queries, None) => result,
+        }
+    } else {
+        None
     };
+    let classifications: BTreeMap<_, _> = selected
+        .classifications
+        .iter()
+        .map(|(file, kind)| {
+            (
+                file.clone(),
+                serde_json::to_value(kind)
+                    .unwrap()
+                    .as_str()
+                    .unwrap()
+                    .to_owned(),
+            )
+        })
+        .collect();
+    let models = resolve_effective_models(options.config, options.overrides)?;
+    let prices: Prices =
+        serde_json::from_value(options.config["prices"].clone()).unwrap_or_default();
+    let reviewers: Vec<_> = profile
+        .reviewers
+        .iter()
+        .filter_map(|&reviewer| {
+            let stage = match reviewer {
+                Reviewer::Correctness => ModelStage::Correctness,
+                Reviewer::Guidelines => ModelStage::Guidelines,
+                Reviewer::Security => ModelStage::Security,
+                Reviewer::Maintainability => ModelStage::Maintainability,
+            };
+            Some(ReviewConfig {
+                reviewer,
+                model: model_for_reviewer(
+                    stage,
+                    &models,
+                    Some(profile.correctness_model),
+                    options.overrides,
+                )?,
+                effort: serde_json::from_value(
+                    review_cfg["reviewer_effort"][enum_text(reviewer)].clone(),
+                )
+                .ok(),
+                required: reviewer == Reviewer::Correctness,
+                timeout: None,
+                max_turns: profile
+                    .max_turns
+                    .as_ref()
+                    .and_then(|turns| turns.get(&reviewer))
+                    .map(|&n| n as usize),
+            })
+        })
+        .collect();
+    let scoped_paths = pinned
+        .scoped_files
+        .as_ref()
+        .map(|paths| paths.iter().cloned().collect());
+    let routing = decisions::routing(decisions::RoutingInput {
+        comparison: input,
+        classifications: &selected.classifications,
+        scoped_paths: scoped_paths.as_ref(),
+        profile: &profile,
+        scan: false,
+        risk_only: review_cfg["second_sample"] == "risk",
+        risk: risk.as_ref().map(|r| &r.report),
+        security_patterns: &strings(&repo_cfg["security_paths"]),
+        rules: rules.rules.clone(),
+    });
+    let home = std::env::var_os("HOME");
+    let decisions = skipped
+        .is_none()
+        .then(|| {
+            Decisions::new(
+                &options.config["decisions"],
+                home.as_deref().map(Path::new),
+                options.config_dir,
+                options.root,
+                std::sync::Arc::new(|message| eprintln!("Decision: {message}")),
+            )
+        })
+        .flatten();
+    let planning_decision = decisions
+        .as_ref()
+        .map(|d| d.coordinator(Some(event_state), repo, id));
+    let cancellation = DecisionCancellation::default();
     let walkthrough_enabled =
         skipped.is_none() && review_cfg["walkthrough"].as_bool().unwrap_or(false);
     let task_timeout = options.config["engine"]["task_timeout_ms"]
         .as_u64()
         .map_or(TIMEOUT, Duration::from_millis);
-    let mut plan = OutputPlan {
-        chunks: chunks.len() as u64,
-        reviewers: profile.reviewers.clone(),
-        samples: profile.samples.clone(),
-        review_runs: runnable.len() as u64,
+    let verifier = &models[&ModelStage::Verifier];
+    let gate_model = models
+        .get(&ModelStage::Gate)
+        .unwrap_or(&models[&ModelStage::Classifier]);
+    let gate_mode = decisions::gate_mode(review_cfg["gate"].as_str());
+    let host_binding = crate::tools::policy::GitNexusBinding::from_trusted_repo(options.root);
+    let pinned_tools = snapshot
+        .as_ref()
+        .zip(host_binding.as_ref())
+        .and_then(|(snapshot, host)| pinned.snapshot_reviewer_tools(snapshot, host));
+    let policy = ToolPolicy::from_review_sources(
+        options.config,
+        &strings(&repo_cfg["ignore"]),
+        host_binding.filter(|_| pinned_tools.is_some()),
+    );
+    let mut routes = Vec::new();
+    let number = options.number as i64;
+    let open = if profile.verify && prior.is_some_and(|p| p.last_reviewed_sha.is_some()) {
+        state.list_open_findings(repo, number)?
+    } else {
+        Vec::new()
     };
-    if skipped.is_some() {
-        plan = empty_plan();
+    let expected_bot = if open.is_empty() {
+        None
+    } else {
+        tokio::select! {
+            biased;
+            _ = options.cancel.cancelled() => return Err(ABORTED.into()),
+            identity = provider.current_user() => identity.ok(),
+        }
+    };
+    let fix_context = prior
+        .and_then(|p| p.last_reviewed_sha.as_deref())
+        .filter(|_| !open.is_empty())
+        .map(|old| FixCheckInput {
+            provider,
+            reference: &pinned.reference,
+            git,
+            checkout: pinned.prepared.cwd(),
+            old,
+            head: &input.head_sha,
+            head_blobs: pinned.prepared.head_blobs.as_ref(),
+            fresh: options.fresh,
+            expected_bot: expected_bot.as_deref(),
+            cancel: options.cancel,
+        });
+    let open_finding_paths = open.iter().map(|finding| finding.file.clone()).collect();
+    let planned_fix = match &fix_context {
+        Some(context) => Some(fixcheck::prepare(context, open).await?),
+        None => None,
+    };
+    let delta =
+        (pinned.scope == PrScope::Incremental && review_cfg["delta_classes"] == true).then(|| {
+            crate::stages::delta::classify_scoped_delta_hunks(
+                &input.hunks,
+                pinned.delta_hunks.as_deref().unwrap_or(&input.hunks),
+                &planned_fix
+                    .as_ref()
+                    .map_or_else(Vec::new, |fix| fix.locations()),
+                pinned
+                    .delta_unverifiable_files
+                    .as_ref()
+                    .unwrap_or(&BTreeSet::new()),
+            )
+        });
+    let make_chunks = |treatment: &GateChunkTreatments| {
+        if skipped.is_some() {
+            return vec![];
+        }
+        chunk_review_input(
+            input,
+            &rules.rules,
+            ChunkLimits {
+                max_files: profile.chunk_max_files as usize,
+                max_diff_lines: profile.chunk_max_lines as usize,
+            },
+            treatment.apply(ChunkOptions {
+                target_base_sha: Some(&pinned.target_base_sha),
+                ..Default::default()
+            }),
+        )
+    };
+    let baseline_chunks = make_chunks(&GateChunkTreatments::default());
+    let baseline_docs = docs::chunks(
+        profile.reviewers.contains(&Reviewer::Guidelines),
+        git,
+        &pinned.prepared,
+        &baseline_chunks,
+        options.cancel,
+    )?;
+    let baseline_input = ReviewPlanInput {
+        chunks: &baseline_chunks,
+        reviewers: &reviewers,
+        profile: &profile,
+        routing: &routing,
+        review_tests: profile
+            .review_tests
+            .unwrap_or(revu_core::types::ReviewTestsPolicy::Cheap),
+        correctness_tests_model: &models[&ModelStage::CorrectnessTests],
+        security_lens: review_cfg["security_mode"] == "lens",
+        learnings: &[],
+        documentation: baseline_docs.as_ref(),
+        docs_contract: None,
+        custom_agents: &[],
+        custom_reviewer: None,
+        decisions: planning_decision.as_ref(),
+        cancellation: &cancellation,
+    };
+    let baseline = decisions::baseline(&baseline_input).await;
+    if skipped.is_none() {
+        routes.extend(
+            baseline
+                .tasks
+                .iter()
+                .filter(|t| t.skip_reason.is_none())
+                .map(|t| t.config.model),
+        );
+        routes.extend(
+            ((gate_mode != Default::default()
+                || delta.is_some()
+                || options.config["decisions"]["gate"]["mode"] != "off")
+                && profile.reviewers.contains(&Reviewer::Correctness))
+            .then_some(models[&ModelStage::CorrectnessTests].as_str()),
+        );
+        routes.extend((profile.verify || walkthrough_enabled).then_some(verifier.as_str()));
+        routes.extend((gate_mode != Default::default()).then_some(gate_model.as_str()));
     }
-
-    let policy =
-        ToolPolicy::from_review_sources(options.config, &strings(&repo_cfg["ignore"]), None);
-    let mut routes: Vec<_> = runnable.iter().map(|task| task.config.model).collect();
-    let history_eligible = profile.verify && prior.is_some_and(|p| p.last_reviewed_sha.is_some());
-    if (profile.verify && !runnable.is_empty()) || history_eligible || walkthrough_enabled {
+    if planned_fix.as_ref().is_some_and(|fix| fix.planned() > 0) {
         routes.push(verifier);
     }
     routes.sort_unstable();
@@ -653,7 +808,7 @@ async fn review_pinned(
         options.config,
         Worktree::bind(pinned.prepared.cwd())?,
         policy,
-        None,
+        pinned_tools,
         Box::new(|key| std::env::var(key).ok()),
     )?;
     let trusted = crate::runner::routing::TrustedRoutes::from_config(options.config);
@@ -676,43 +831,198 @@ async fn review_pinned(
     }
     let mut runner = direct.with_admission(AdmissionGuards::default());
     runner.freeze_routes(&routes)?;
-    let cache = prepare_cache_for_runner(
-        &planned,
-        &PrepareLocalCache {
-            input,
+    let gate_signature = runner.signature(gate_model, "gate");
+    let mut gate_files =
+        decisions::gate_files_input(input, &pinned.prepared, &selected.classifications, &routing);
+    gate_files.open_finding_paths = open_finding_paths;
+    let decisions::GateExecution {
+        gate,
+        stop: gate_stop,
+        tokens: gate_tokens,
+        refusal: gate_refusal,
+    } = if skipped.is_none() && !snapshot_options.admission_refused {
+        let gate_options = crate::stages::gate::GateOptions {
+            mode: gate_mode,
+            profile: &profile.name,
+            force: options.force,
             repo,
-            reviewers: &reviewers,
-            rules: &rules.rules,
-            context: pack,
-            profile: &profile,
-            verifier_model: verifier,
-            verifier_effort: None,
-            graph_context_identity: None,
-            state: Some(state),
-            no_cache: options.no_cache,
-            fresh: options.fresh,
-            signature_for: None,
-            now: chrono::DateTime::<Utc>::from(std::time::SystemTime::now()),
-            cancel: options.cancel,
+            model: gate_model,
+            signature: gate_signature.as_deref(),
+            available: gate_signature.is_some(),
+            decision: planning_decision.as_ref(),
+            store: Some(event_state),
+            cancellation: &cancellation,
+        };
+        let planned = if options.fresh || options.no_cache {
+            let fresh = baseline
+                .tasks
+                .iter()
+                .filter(|t| t.skip_reason.is_none())
+                .count();
+            ReviewPlan {
+                fresh,
+                fix_check: planned_fix
+                    .as_ref()
+                    .map_or(0, fixcheck::PreparedFixCheck::planned),
+                verify: profile.verify,
+                walkthrough: walkthrough_enabled,
+                ..Default::default()
+            }
+            .chargeable()
+        } else {
+            planned_fix
+                .as_ref()
+                .map_or(0, fixcheck::PreparedFixCheck::planned)
+        };
+        decisions::run_gate(
+            &gate_files,
+            &gate_options,
+            &mut runner,
+            task_timeout,
+            options.cancel,
+            CostGuardInput {
+                force: options.force,
+                planned,
+                max_planned_runs: max_runs,
+                max_cost,
+                ..Default::default()
+            },
+        )
+        .await?
+    } else {
+        Default::default()
+    };
+    if !options.cancel.is_cancelled() && !gate.verdicts.is_empty() {
+        state.replace_gate_run_decisions(id, &gate.verdicts)?;
+    }
+    let gate_cost = GateCost::new(&gate);
+    let gate_stages: Vec<_> = (gate.planned > 0)
+        .then(|| gate_cost.input(gate_model))
+        .into_iter()
+        .collect();
+    let treatment = GateChunkTreatments::new(input, &gate, gate_mode, delta.as_ref());
+    let changed_roster = !treatment.is_empty();
+    let treated_chunks = changed_roster.then(|| make_chunks(&treatment));
+    let chunks = treated_chunks.as_ref().unwrap_or(&baseline_chunks);
+    let treated_docs = if changed_roster {
+        docs::chunks(
+            profile.reviewers.contains(&Reviewer::Guidelines),
+            git,
+            &pinned.prepared,
+            chunks,
+            options.cancel,
+        )?
+    } else {
+        None
+    };
+    let plan_input = ReviewPlanInput {
+        chunks,
+        documentation: if changed_roster {
+            treated_docs.as_ref()
+        } else {
+            baseline_docs.as_ref()
         },
-        &runner,
-        warn,
-    )?;
+        ..baseline_input
+    };
+    let mut planned = if changed_roster {
+        decisions::baseline(&plan_input).await
+    } else {
+        baseline
+    };
+    let runnable: Vec<_> = planned
+        .tasks
+        .iter()
+        .filter(|task| task.skip_reason.is_none())
+        .collect();
+    let pack = InputPackContext {
+        classifications: Some(&classifications),
+        full_hunks: Some(&selected.full_hunks),
+        author_instructions: options.prompt,
+        static_results: Some(&static_results),
+        risk: risk.as_ref().map(|risk| &risk.report),
+        recall: recall.as_ref(),
+        linked: linked.as_ref(),
+        ..Default::default()
+    };
+    let mut plan = OutputPlan {
+        chunks: chunks.len() as u64,
+        reviewers: profile.reviewers.clone(),
+        samples: profile.samples.clone(),
+        review_runs: runnable.len() as u64,
+    };
+    if skipped.is_some() {
+        plan = empty_plan();
+    }
+
+    let cache_args = PrepareLocalCache {
+        input,
+        repo,
+        reviewers: &reviewers,
+        rules: &rules.rules,
+        context: pack,
+        profile: &profile,
+        verifier_model: verifier,
+        verifier_effort: None,
+        graph_context_identity: graph_context_identity.as_deref(),
+        state: Some(state),
+        no_cache: options.no_cache,
+        fresh: options.fresh,
+        signature_for: None,
+        now: chrono::DateTime::<Utc>::from(std::time::SystemTime::now()),
+        cancel: options.cancel,
+    };
+    let cache = prepare_cache_for_runner(&planned, &cache_args, &runner, warn)?;
+    let routed = route_admitted_samples(
+        &plan_input,
+        &planned,
+        &cache.reused_tasks,
+        options.cancel,
+        ReviewPlan {
+            gate: gate.planned,
+            verify: profile.verify,
+            walkthrough: walkthrough_enabled,
+            ..Default::default()
+        },
+        CostGuardInput {
+            force: options.force,
+            max_planned_runs: max_runs,
+            ..Default::default()
+        },
+    )
+    .await?;
+    let cache = if routed.is_empty() {
+        cache
+    } else {
+        drop(cache);
+        apply_second_samples(&mut planned, routed);
+        prepare_cache_for_runner(&planned, &cache_args, &runner, warn)?
+    };
+    let runnable: Vec<_> = planned
+        .tasks
+        .iter()
+        .filter(|task| task.skip_reason.is_none())
+        .collect();
     plan.review_runs = runnable.len().saturating_sub(cache.reused_tasks.len()) as u64;
     start(events, started, pinned, &profile, &plan)?;
     measured.cache(&cache.accounting);
-    let documentation = documentation_output(
-        options.config["documentation"]["enabled"]
-            .as_bool()
-            .unwrap_or(false),
-        &[],
-    );
-    events.emit(&json!({"type":"documentation.updated","documentation":documentation}))?;
+    let doc_settings = docs::Settings::new(options.config, std::env::var("CONTEXT7_API_KEY").ok());
+    let documentation = documentation_output(doc_settings.enabled, &[]);
+    events.emit(&docs::updated(&documentation))?;
     for stage in ["static", "risk", "recall"] {
         events.emit(&json!({"type":"stage.completed","stage":stage}))?;
     }
+    for event in decisions::task_events(&gate, &gate_tokens, gate_model, &prices) {
+        events.emit(&event)?;
+    }
+    measured.gate(&gate);
+    if options.cancel.is_cancelled() {
+        return Err(ABORTED.into());
+    }
+    if let Some(cause) = gate_stop {
+        return Err(cause.into());
+    }
     if options.format == OutputFormat::Text {
-        let cap = crate::cli::plan_cap::plan_cap_text(input, &chunks, &profile, &classifications);
+        let cap = crate::cli::plan_cap::plan_cap_text(input, chunks, &profile, &classifications);
         let mut task_counts = Vec::<(Reviewer, usize)>::new();
         for task in &runnable {
             if let Some((_, count)) = task_counts
@@ -755,8 +1065,6 @@ async fn review_pinned(
             if profile.verify { " + verify" } else { "" }
         ));
     }
-    let max_runs = review_cfg["max_planned_runs"].as_u64().unwrap_or(40) as usize;
-    let max_cost = review_cfg["max_cost_usd"].as_f64();
     let estimated_cost = max_cost.and_then(|_| {
         let mut estimates = BTreeMap::new();
         for task in runnable
@@ -785,23 +1093,30 @@ async fn review_pinned(
                 )
             })
     });
+    let initial_plan = ReviewPlan {
+        gate: gate.planned,
+        fresh: plan.review_runs as usize,
+        logical_review: planned.tasks.len(),
+        fix_check: 0,
+        verify: profile.verify,
+        scan: false,
+        walkthrough: walkthrough_enabled,
+        findings: 0,
+        contributors: None,
+    };
     let guard_input = CostGuardInput {
         estimated_cost,
         force: options.force,
-        planned: revu_core::plan_guard::planned_run_count(
-            0,
-            revu_core::plan_guard::PostReviewPlan {
-                verify: profile.verify,
-                fresh_review_runs: plan.review_runs as usize,
-                walkthrough: walkthrough_enabled,
-                ..Default::default()
-            },
-        ),
+        planned: initial_plan.chargeable(),
         max_planned_runs: max_runs,
         max_cost,
         ..Default::default()
     };
-    if let Some(guard) = select_cost_guard(guard_input) {
+    measured.cost = Some(aggregate_run_costs(&[], &models, &prices, &gate_stages));
+    if let Some(guard) = gate_refusal
+        .or_else(|| initial_plan.guard(guard_input))
+        .or_else(|| measured.observed(guard_input, false))
+    {
         return finish_refusal(
             options,
             stdout,
@@ -822,98 +1137,81 @@ async fn review_pinned(
     let mut fix = fixcheck::FixCheckResult::default();
     let mut fix_accounting = StageAccounting::default();
     let mut failed_fix_effect = false;
-    let number = options.number as i64;
-    let open = if let Some(old) = prior
-        .and_then(|p| p.last_reviewed_sha.as_deref())
-        .filter(|_| profile.verify)
-    {
-        let open = state.list_open_findings(repo, number)?;
-        if !open.is_empty() {
-            let expected_bot = provider.current_user().await.ok();
-            let context = FixCheckInput {
-                provider,
-                reference: &pinned.reference,
-                git,
-                checkout: pinned.prepared.cwd(),
-                old,
-                head: &input.head_sha,
-                head_blobs: pinned.prepared.head_blobs.as_ref(),
-                fresh: options.fresh,
-                expected_bot: expected_bot.as_deref(),
-                cancel: options.cancel,
-            };
-            let prepared = fixcheck::prepare(&context, open).await?;
-            let guard_with_fix = CostGuardInput {
-                planned: guard_input.planned + prepared.planned(),
-                ..guard_input
-            };
-            if let Some(guard) = select_cost_guard(guard_with_fix) {
-                return finish_refusal(
-                    options,
-                    stdout,
-                    id,
-                    pinned,
-                    &profile,
-                    plan,
-                    measured,
-                    events,
-                    state,
-                    guard,
-                    guard_with_fix,
-                    warn,
-                );
-            }
-            let mut fix_runner = runner.fork()?;
-            events.emit(&json!({"type":"stage.started","stage":"fix-check"}))?;
-            fix = fixcheck::execute(&context, prepared, &mut fix_runner, verifier).await;
-            measured.fix(&fix);
-            for attempt in &fix.attempts {
-                fix_accounting.record(attempt, false);
-            }
-            measured.cost = Some(aggregate_run_costs(
-                &[],
-                &models,
-                &prices,
-                &[fix_accounting.cost_input("fix-check", verifier)],
-            ));
-            if let Some(error) = fix.stopped.take() {
-                return Err(error.into());
-            }
-            if should_post
-                && let Err(error) =
-                    fixcheck::apply_effects(&context, state, options.state_path, id, &mut fix).await
-            {
-                if options.cancel.is_cancelled() {
-                    return Err(error);
-                }
-                failed_fix_effect = true;
-                if options.format == OutputFormat::Text {
-                    warn(&format!("Fix-check failed: {error}"));
-                }
-            }
-            if options.format == OutputFormat::Text {
-                for diagnostic in &fix.diagnostics {
-                    warn(diagnostic);
-                }
-            }
-            if let Some(guard) = measured.guard(guard_with_fix) {
-                return finish_refusal(
-                    options,
-                    stdout,
-                    id,
-                    pinned,
-                    &profile,
-                    plan,
-                    measured,
-                    events,
-                    state,
-                    guard,
-                    guard_with_fix,
-                    warn,
-                );
-            }
-            events.emit(&json!({"type":"stage.completed","stage":"fix-check","counts":{"checked":fix.completed}}))?;
+    let open = if let Some((context, prepared)) = fix_context.as_ref().zip(planned_fix) {
+        let guard_with_fix = CostGuardInput {
+            planned: guard_input.planned + prepared.planned(),
+            ..guard_input
+        };
+        if let Some(guard) = select_cost_guard(guard_with_fix) {
+            return finish_refusal(
+                options,
+                stdout,
+                id,
+                pinned,
+                &profile,
+                plan,
+                measured,
+                events,
+                state,
+                guard,
+                guard_with_fix,
+                warn,
+            );
         }
+        let mut fix_runner = runner.fork()?;
+        events.emit(&json!({"type":"stage.started","stage":"fix-check"}))?;
+        fix = fixcheck::execute(context, prepared, &mut fix_runner, verifier).await;
+        measured.fix(&fix);
+        for attempt in &fix.attempts {
+            fix_accounting.record(attempt, false);
+        }
+        measured.cost = Some(aggregate_run_costs(
+            &[],
+            &models,
+            &prices,
+            &[
+                gate_stages.as_slice(),
+                &[fix_accounting.cost_input("fix-check", verifier)],
+            ]
+            .concat(),
+        ));
+        if let Some(error) = fix.stopped.take() {
+            return Err(error.into());
+        }
+        if should_post
+            && let Err(error) =
+                fixcheck::apply_effects(context, state, options.state_path, id, &mut fix).await
+        {
+            if options.cancel.is_cancelled() {
+                return Err(error);
+            }
+            failed_fix_effect = true;
+            if options.format == OutputFormat::Text {
+                warn(&format!("Fix-check failed: {error}"));
+            }
+        }
+        if options.format == OutputFormat::Text {
+            for diagnostic in &fix.diagnostics {
+                warn(diagnostic);
+            }
+        }
+        if let Some(guard) = measured.observed(guard_with_fix, false) {
+            return finish_refusal(
+                options,
+                stdout,
+                id,
+                pinned,
+                &profile,
+                plan,
+                measured,
+                events,
+                state,
+                guard,
+                guard_with_fix,
+                warn,
+            );
+        }
+        events.emit(&json!({"type":"stage.completed","stage":"fix-check","counts":{"checked":fix.completed}}))?;
         state.list_open_findings(repo, number)?
     } else {
         Vec::new()
@@ -983,7 +1281,9 @@ async fn review_pinned(
         }
         Ok(prompt)
     };
-    events.emit(&json!({"type":"stage.started","stage":"review"}))?;
+    if skipped.is_none() {
+        events.emit(&json!({"type":"stage.started","stage":"review"}))?;
+    }
     let mut completed = 0;
     for task in runnable
         .iter()
@@ -995,23 +1295,30 @@ async fn review_pinned(
             "task_id":task.task_id,"duration_ms":0,"findings_n":0,"tokens_est":0,"remaining_est_ms":0,
             "completed":completed,"total":runnable.len(),"usage":RunUsage::default(),"cost_usd":0,"cached_input_tokens":0,"reused":true}))?;
     }
-    let review = run_cached_reviews(
-        &cache,
-        &runner,
-        &ReviewRunOptions {
-            input,
-            rules: &rules.rules,
-            profile: &profile,
-            pack,
-            run_id: Some(id),
-            cancel: options.cancel,
-            timeout: task_timeout,
-            max_parallel: None,
-            reused: None,
-            build_pack: options.debug_artifacts.then_some(&render),
-        },
-    )
-    .await;
+    let post_review = ReviewPipeline {
+        input,
+        model: verifier,
+        timeout: task_timeout,
+        cancel: options.cancel,
+    };
+    let review = post_review
+        .review(
+            &cache,
+            &runner,
+            &ReviewRunOptions {
+                input,
+                rules: &rules.rules,
+                profile: &profile,
+                pack,
+                run_id: Some(id),
+                cancel: options.cancel,
+                timeout: task_timeout,
+                max_parallel: None,
+                reused: None,
+                build_pack: options.debug_artifacts.then_some(&render),
+            },
+        )
+        .await;
     let review = match review {
         Ok(review) => review,
         Err(CachedReviewError::Stopped(error)) => {
@@ -1059,26 +1366,53 @@ async fn review_pinned(
         &review.reviewer_instances,
         &models,
         &prices,
-        &[fix_accounting.cost_input("fix-check", verifier)],
+        &[
+            gate_stages.as_slice(),
+            &[fix_accounting.cost_input("fix-check", verifier)],
+        ]
+        .concat(),
     ));
-    events.emit(&json!({"type":"stage.completed","stage":"review","counts":{"findings":review.findings.len()}}))?;
+    if skipped.is_none() {
+        events.emit(&json!({"type":"stage.completed","stage":"review","counts":{"findings":review.findings.len()}}))?;
+    }
+    if options.cancel.is_cancelled() {
+        return Err(ABORTED.into());
+    }
     // Reserve an upper bound before dispatch. Memo hits and invalid locations may
     // reduce the actual verifier plan, but cannot add batches.
-    let mut guard_input = CostGuardInput {
-        planned: plan.review_runs as usize
-            + fix.planned
-            + usize::from(walkthrough_enabled)
-            + if profile.verify {
-                review
-                    .findings
-                    .len()
-                    .div_ceil(crate::stages::verify::VERIFY_BATCH_SIZE)
-            } else {
-                0
-            },
+    let contributors = crate::cli::local_cache::documentation_contributors(&review);
+    let require_fresh_docs =
+        docs::fresh_eligible(false, profile.verify, initial_plan.fresh) && !contributors.is_empty();
+    let after_review = ReviewPlan {
+        fix_check: fix.planned,
+        findings: review.findings.len(),
+        contributors: Some(&contributors),
+        ..initial_plan
+    };
+    let guard_input = CostGuardInput {
+        planned: after_review.chargeable(),
+        estimated_cost: None,
         ..guard_input
     };
-    if let Some(guard) = measured.guard(guard_input) {
+    if let Some(guard) = after_review.admit_post_review(
+        guard_input,
+        &measured
+            .cost
+            .as_ref()
+            .expect("review accounting assigned")
+            .totals,
+        |count| {
+            estimated_followups(
+                count,
+                runner.billing_for_model(verifier) != Some(revu_core::types::Billing::Subscription),
+                verifier,
+                &prices,
+                Some(state),
+                repo,
+            )
+        },
+    ) {
+        measured.counts.planned = measured.counts.planned.max(after_review.logical() as u64);
         return finish_refusal(
             options,
             stdout,
@@ -1094,62 +1428,139 @@ async fn review_pinned(
             warn,
         );
     }
+    let mut review_costs = gate_stages.clone();
+    review_costs.push(fix_accounting.cost_input("fix-check", verifier));
+    let inventory_run =
+        if docs::inventory_runs(false, profile.verify, initial_plan.fresh, &contributors) > 0 {
+            let mut session = runner.fork()?;
+            let (inventory, failures) = post_review
+                .inventory(
+                    &mut session,
+                    &doc_settings.inventory_options(
+                        &contributors,
+                        pinned.prepared.cwd(),
+                        &post_review,
+                    ),
+                )
+                .await;
+            let attempted = match &inventory {
+                Ok(run) => run,
+                Err(error) => &error.partial,
+            };
+            for event in docs::task_events(attempted, &failures, verifier, &prices) {
+                events.emit(&event)?;
+            }
+            measured.stage(&attempted.accounting, &attempted.inventory.task_counts);
+            let stages = [
+                review_costs.as_slice(),
+                &[attempted.accounting.cost_input("documentation", verifier)],
+            ]
+            .concat();
+            measured.cost = Some(aggregate_run_costs(
+                &review.reviewer_instances,
+                &models,
+                &prices,
+                &stages,
+            ));
+            if options.cancel.is_cancelled() {
+                return Err(ABORTED.into());
+            }
+            let inventory = inventory?;
+            if let Some(guard) = measured.observed(guard_input, true) {
+                measured.counts.planned =
+                    measured.counts.planned.max(after_review.logical() as u64);
+                return finish_refusal(
+                    options,
+                    stdout,
+                    id,
+                    pinned,
+                    &profile,
+                    plan,
+                    measured,
+                    events,
+                    state,
+                    guard,
+                    guard_input,
+                    warn,
+                );
+            }
+            Some(inventory)
+        } else {
+            None
+        };
+    if let Some(inventory) = &inventory_run {
+        review_costs.push(inventory.accounting.cost_input("documentation", verifier));
+    }
     let posted = state.posted_fingerprints(repo, options.number as i64)?;
     let signature = runner.signature(verifier, "verifier");
-    events.emit(&json!({"type":"stage.started","stage":"verify"}))?;
-    let verified = verify_cached_reviews(
-        input,
-        &review,
-        &runner,
-        &VerifyOptions {
-            model: verifier,
-            enabled: profile.verify,
-            timeout: task_timeout,
-            max_parallel: None,
-            cancel: options.cancel,
-            learnings: &[],
-            tool_hints: None,
-            documentation: None,
-            memo: signature.as_deref().map(|model| VerifyMemoContext {
-                store: state,
-                repo,
-                model,
-            }),
-            decision: None,
-            open_posted_fingerprints: Some(&open_posted),
-        },
-    )
-    .await;
-    let verified = match verified {
+    let decision = Decisions::verify_prefilter(planning_decision.as_ref());
+    if skipped.is_none() && profile.verify {
+        events.emit(&json!({"type":"stage.started","stage":"verify"}))?;
+    }
+    let verified = post_review
+        .verify(
+            &review,
+            &runner,
+            &VerifyOptions {
+                model: verifier,
+                enabled: profile.verify,
+                timeout: task_timeout,
+                max_parallel: None,
+                cancel: options.cancel,
+                learnings: &[],
+                tool_hints: None,
+                documentation: inventory_run.as_ref().map(|run| &run.inventory),
+                memo: signature.as_deref().map(|model| VerifyMemoContext {
+                    store: state,
+                    repo,
+                    model,
+                }),
+                decision,
+                open_posted_fingerprints: Some(&open_posted),
+            },
+        )
+        .await;
+    let mut verified = match verified {
         Ok(verified) => verified,
         Err(CachedReviewError::Verification(error)) => {
             measured.verify(&error.partial);
+            let cost = StageAccounting::from_verified(&error.partial);
+            measured.cost = Some(aggregate_run_costs(
+                &review.reviewer_instances,
+                &models,
+                &prices,
+                &[
+                    review_costs.as_slice(),
+                    &[cost.cost_input("verifier", verifier)],
+                ]
+                .concat(),
+            ));
             return Err(error.into());
         }
         Err(error) => return Err(error.into()),
     };
     measured.verify(&verified);
-    guard_input.planned = plan.review_runs as usize
-        + fix.planned
-        + verified.task_counts.planned as usize
-        + usize::from(walkthrough_enabled);
     let base_verify_cost = StageAccounting::from_verified(&verified);
     measured.cost = Some(aggregate_run_costs(
         &review.reviewer_instances,
         &models,
         &prices,
         &[
-            fix_accounting.cost_input("fix-check", verifier),
-            base_verify_cost.cost_input("verifier", verifier),
-        ],
+            review_costs.as_slice(),
+            &[base_verify_cost.cost_input("verifier", verifier)],
+        ]
+        .concat(),
     ));
     if options.format == OutputFormat::Text {
         for warning in &verified.warnings {
             warn(warning);
         }
     }
-    events.emit(&json!({"type":"stage.completed","stage":"verify","counts":{"findings":verified.findings.len()}}))?;
-    if let Some(guard) = measured.guard(guard_input) {
+    if options.cancel.is_cancelled() {
+        return Err(ABORTED.into());
+    }
+    if let Some(guard) = measured.observed(guard_input, true) {
+        measured.counts.planned = measured.counts.planned.max(after_review.logical() as u64);
         return finish_refusal(
             options,
             stdout,
@@ -1165,67 +1576,70 @@ async fn review_pinned(
             warn,
         );
     }
-    let stamp = now();
-    let cache_groups = build_cache_for_runner(
+    let retained = ReviewPipeline::retain_verified_findings(&mut verified);
+    if skipped.is_none() && profile.verify {
+        events.emit(
+            &json!({"type":"stage.completed","stage":"verify","counts":{"findings":retained}}),
+        )?;
+    }
+    let verified_docs = inventory_run
+        .as_ref()
+        .map(|run| docs::verified_inventory(run.inventory.clone(), &mut verified));
+    let (merged, qualified) = ReviewPipeline::qualify(
         &cache,
-        &BuildFreshCacheGroups {
-            repo,
-            run_id: id,
-            created_at: &stamp,
-            review: &review,
-            verify: &verified,
-            execution_signature: None,
-            cancel: options.cancel,
-        },
-        &runner,
-    )?;
-    let accounting = persist_cache_for_runner(
-        &cache,
-        &PersistLocalCache {
-            repo,
-            run_id: id,
-            created_at: &stamp,
-            completion: &cache_groups,
-            state,
-            configured_signature: None,
-            execution_signature: None,
-            cancel: options.cancel,
-        },
-        &runner,
-        warn,
-    )?;
-    measured.cache(&accounting);
-    let provenance = review
-        .contributors
-        .iter()
-        .map(|(id, contributors)| {
-            let contributors = contributors
-                .iter()
-                .map(|contributor| Contributor {
-                    identity: contributor.task_id.clone(),
-                    custom_agent_name: None,
-                })
-                .collect();
-            (id.clone(), contributors)
-        })
-        .collect();
-    let complete = if review.complete {
-        review.contributors.keys().cloned().collect()
+        &review,
+        &verified,
+        verified_docs,
+        require_fresh_docs,
+    );
+    let accounting = if cache.active
+        && review.complete
+        && verified.complete
+        && !has_failed_builtin(&static_results)
+        && !fix.incomplete_threads
+        && !failed_fix_effect
+        && fix.completed == fix.successful
+        && !matches!(&snapshot, Some(SnapshotPreparation::Ready(binding)) if !binding.is_usable())
+    {
+        let stamp = now();
+        let cache_groups = build_cache_for_runner(
+            &cache,
+            &BuildFreshCacheGroups {
+                repo,
+                run_id: id,
+                created_at: &stamp,
+                review: &review,
+                verify: &verified,
+                execution_signature: None,
+                cancel: options.cancel,
+            },
+            &runner,
+        )?;
+        persist_cache_for_runner(
+            &cache,
+            &PersistLocalCache {
+                repo,
+                run_id: id,
+                created_at: &stamp,
+                completion: &cache_groups,
+                state,
+                configured_signature: None,
+                execution_signature: None,
+                cancel: options.cancel,
+            },
+            &runner,
+            warn,
+        )?
     } else {
-        Default::default()
+        cache.accounting.clone()
     };
-    let eligibility = fresh_equivalence_eligibility(&verified, &provenance, &complete);
-    let merged = merge_findings(&cache, &review, &verified, eligibility);
-    let failed_ids: std::collections::BTreeSet<_> = verified
-        .failures
-        .iter()
-        .flat_map(|failure| &failure.ids)
-        .collect();
-    let mut findings: Vec<_> = merged
-        .findings
-        .into_iter()
-        .filter(|finding| !failed_ids.contains(&finding.id))
-        .collect();
+    measured.cache(&accounting);
+    let mut findings = merged.findings;
+    if options.format == OutputFormat::Text
+        && let Some(note) = &qualified.diagnostic
+    {
+        warn(note);
+    }
     findings.extend(
         static_results
             .iter()
@@ -1235,7 +1649,9 @@ async fn review_pinned(
         risk.iter()
             .flat_map(|result| result.findings.iter().cloned()),
     );
-    events.emit(&json!({"type":"stage.started","stage":"filter"}))?;
+    if skipped.is_none() {
+        events.emit(&json!({"type":"stage.started","stage":"filter"}))?;
+    }
     let in_diff = |f: &Finding| {
         pinned
             .full_added_lines
@@ -1275,47 +1691,42 @@ async fn review_pinned(
             &models,
             &prices,
             &[
-                fix_accounting.cost_input("fix-check", verifier),
-                usage.cost_input("verifier", verifier),
-            ],
+                review_costs.as_slice(),
+                &[usage.cost_input("verifier", verifier)],
+            ]
+            .concat(),
         )
         .totals
     };
     let mut event_error = None;
-    let result = coordinate_finding_equivalence(
-        filter,
-        profile.verify,
-        &merged.equivalence,
-        &ToolPolicy::from_config(options.config),
-        &mut runner.fork()?,
-        &EquivalenceRunOptions {
-            model: verifier,
-            timeout: task_timeout,
-            variant: None,
-            telemetry: None,
-            cancel: options.cancel,
-        },
-        &mut EquivalenceExecution {
-            verifier: &mut verifier_accounting,
-            verifier_tasks: &mut verifier_tasks,
-            task_counts: &mut all_tasks,
-            base_planned: guard_input.planned,
-            max_planned_runs: if options.force { usize::MAX } else { max_runs },
-            max_cost,
-            walkthrough: walkthrough_enabled,
-            models: &models,
-            prices: &prices,
-            observed: &observe,
-            estimate: &|_| None,
-            plan_changed: &mut |_| {},
-            emit: &mut |event| {
-                if event_error.is_none() {
-                    event_error = events.emit(&event).err();
-                }
+    let result = post_review
+        .filter(
+            filter,
+            skipped.is_none() && profile.verify,
+            &merged.equivalence,
+            &ToolPolicy::from_config(options.config),
+            &mut runner.fork()?,
+            &mut EquivalenceExecution {
+                verifier: &mut verifier_accounting,
+                verifier_tasks: &mut verifier_tasks,
+                task_counts: &mut all_tasks,
+                base_planned: guard_input.planned,
+                max_planned_runs: if options.force { usize::MAX } else { max_runs },
+                max_cost: max_cost.filter(|_| !options.force),
+                walkthrough: walkthrough_enabled,
+                models: &models,
+                prices: &prices,
+                observed: &observe,
+                estimate: &|_| None,
+                plan_changed: &mut |_| {},
+                emit: &mut |event| {
+                    if event_error.is_none() {
+                        event_error = events.emit(&event).err();
+                    }
+                },
             },
-        },
-    )
-    .await;
+        )
+        .await;
     let extra = &verifier_accounting.attempt_costs[baseline.attempt_costs.len()..];
     for attempt in extra {
         let reported = attempt.cost_reported;
@@ -1333,31 +1744,23 @@ async fn review_pinned(
         &models,
         &prices,
         &[
-            fix_accounting.cost_input("fix-check", verifier),
-            verifier_accounting.cost_input("verifier", verifier),
-        ],
+            review_costs.as_slice(),
+            &[verifier_accounting.cost_input("verifier", verifier)],
+        ]
+        .concat(),
     ));
     if let Some(error) = event_error {
         return Err(error.into());
     }
     let duplicate = result?;
-    let filtered = duplicate.filtered;
-    let incomplete_equivalence = duplicate.status == "incomplete";
-    let duplicate = json!({"enabled":profile.verify,"status":duplicate.status,"reasons":duplicate.reasons,
-        "candidate_pairs":duplicate.selected_pairs + duplicate.omitted_pairs,"selected_pairs":duplicate.selected_pairs,
-        "omitted_pairs":duplicate.omitted_pairs,"requests":duplicate.requests,"same":duplicate.same,"different":duplicate.different,
-        "unsure":duplicate.unsure,"merged":filtered.merged_duplicates});
-    events.emit(&json!({"type":"stage.completed","stage":"filter","counts":{"findings":filtered.findings.len()}}))?;
-    events.emit(&json!({"type":"documentation.updated","documentation":documentation}))?;
-    if options.format == OutputFormat::Text {
-        warn(&format!(
-            "Duplicate checking: {}; {} request(s), {} omitted pair(s).",
-            duplicate["status"].as_str().unwrap_or_default(),
-            duplicate["requests"],
-            duplicate["omitted_pairs"]
-        ));
+    if options.cancel.is_cancelled() {
+        return Err(ABORTED.into());
     }
-    if let Some(guard) = measured.guard(guard_input) {
+    let guard_input = CostGuardInput {
+        planned: guard_input.planned + duplicate.requests,
+        ..guard_input
+    };
+    if let Some(guard) = measured.observed(guard_input, true) {
         return finish_refusal(
             options,
             stdout,
@@ -1373,46 +1776,53 @@ async fn review_pinned(
             warn,
         );
     }
+    let incomplete_equivalence = duplicate.status == "incomplete";
+    let duplicate_stats = equivalence::stats(&duplicate, profile.verify, false);
+    let filtered = duplicate.filtered;
+    let duplicate = duplicate_stats;
+    if skipped.is_none() {
+        events.emit(&json!({"type":"stage.completed","stage":"filter","counts":{"findings":filtered.findings.len()}}))?;
+    }
+    let documentation = qualified.output(doc_settings.enabled, &filtered.findings);
+    if options.format == OutputFormat::Text {
+        warn(&format!(
+            "Duplicate checking: {}; {} request(s), {} omitted pair(s).",
+            duplicate["status"].as_str().unwrap_or_default(),
+            duplicate["requests"],
+            duplicate["omitted_pairs"]
+        ));
+    }
     let walkthrough = if walkthrough_enabled {
-        events.emit(&json!({"type":"stage.started","stage":"walkthrough"}))?;
+        events.emit(&walkthrough_output::started())?;
         let mut session = runner.fork()?;
-        match run_comparison_walkthrough(
-            input,
-            &mut session,
-            verifier,
-            task_timeout,
-            options.cancel,
-        )
-        .await
-        {
+        match post_review.walkthrough(&mut session).await {
             Ok(walkthrough) => {
-                let failed = u64::from(walkthrough.note.is_some());
                 measured.stage(
                     &walkthrough.accounting,
-                    &TaskCounts {
-                        planned: 1,
-                        completed: 1,
-                        successful: 1 - failed,
-                        failed,
-                    },
+                    &walkthrough_output::counts(Some(&walkthrough)),
                 );
                 measured.cost = Some(aggregate_run_costs(
                     &review.reviewer_instances,
                     &models,
                     &prices,
                     &[
-                        fix_accounting.cost_input("fix-check", verifier),
-                        verifier_accounting.cost_input("verifier", verifier),
-                        walkthrough.accounting.cost_input("walkthrough", verifier),
-                    ],
+                        review_costs.as_slice(),
+                        &[
+                            verifier_accounting.cost_input("verifier", verifier),
+                            walkthrough.accounting.cost_input("walkthrough", verifier),
+                        ],
+                    ]
+                    .concat(),
                 ));
-                events.emit(&json!({"type":"stage.completed","stage":"walkthrough","counts":{"rows":walkthrough.rows.as_ref().map_or(0, Vec::len),"success":1-failed,"failure":failed}}))?;
+                events.emit(&walkthrough_output::completed(Some(&walkthrough)))?;
                 if let Some(note) = &walkthrough.note
                     && options.format == OutputFormat::Text
                 {
                     warn(note);
                 }
-                walkthrough.rows
+                walkthrough
+                    .rows
+                    .map(|rows| walkthrough_output::report_rows(&rows))
             }
             Err(error) => {
                 let mut accounting = StageAccounting::default();
@@ -1426,14 +1836,30 @@ async fn review_pinned(
                         failed: 0,
                     },
                 );
-                events.emit(&json!({"type":"stage.completed","stage":"walkthrough","counts":{"rows":0,"success":0,"failure":1}}))?;
+                measured.cost = Some(aggregate_run_costs(
+                    &review.reviewer_instances,
+                    &models,
+                    &prices,
+                    &[
+                        review_costs.as_slice(),
+                        &[
+                            verifier_accounting.cost_input("verifier", verifier),
+                            accounting.cost_input("walkthrough", verifier),
+                        ],
+                    ]
+                    .concat(),
+                ));
+                events.emit(&walkthrough_output::completed(None))?;
                 return Err(error.into());
             }
         }
     } else {
         None
     };
-    if let Some(guard) = measured.guard(guard_input) {
+    if options.cancel.is_cancelled() {
+        return Err(ABORTED.into());
+    }
+    if let Some(guard) = measured.observed(guard_input, true) {
         return finish_refusal(
             options,
             stdout,
@@ -1449,9 +1875,7 @@ async fn review_pinned(
             warn,
         );
     }
-    if options.cancel.is_cancelled() {
-        return Err(ABORTED.into());
-    }
+    events.emit(&docs::updated(&documentation))?;
     let partial = !review.complete
         || !verified.complete
         || !verified.failures.is_empty()
@@ -1475,7 +1899,6 @@ async fn review_pinned(
     record_approval(&mut stats, approval.as_ref());
     if let Some(reason) = skipped {
         stats["skipped_reason"] = json!(reason);
-        events.emit(&json!({"type":"run.skipped","reason":reason}))?;
     }
     stats["dropped_low"] = json!(filtered.dropped_low);
     stats["inline_overflow"] = json!(filtered.inline_overflow.len());
@@ -1521,7 +1944,9 @@ async fn review_pinned(
             .map(|failure| json!({"stage":failure.stage,"message":failure.message}))
             .collect::<Vec<_>>()
     );
-    stats["duplicate_check"] = duplicate.clone();
+    if skipped.is_none() {
+        stats["duplicate_check"] = duplicate.clone();
+    }
     let mut metrics = measured.metrics(filtered.findings.len(), Some(&profile.name));
     metrics.fix_checks = Some(fix.completed as i64);
     metrics.verifier_reused = Some(verified.reused as i64);
@@ -1536,7 +1961,9 @@ async fn review_pinned(
         metrics,
         ..Default::default()
     };
-    events.emit(&json!({"type":"stage.started","stage":"post"}))?;
+    if skipped.is_none() {
+        events.emit(&json!({"type":"stage.started","stage":"post"}))?;
+    }
     let posted_count = if should_post {
         let scope = ScopeOptions {
             kind: scope_name(pinned.scope).into(),
@@ -1666,6 +2093,7 @@ async fn review_pinned(
                         samples: Some(accounting.tasks_total),
                         chunks_reused: Some(accounting.cache.reused),
                         unverified: !profile.verify,
+                        gate: treatment.summary(&gate).as_ref(),
                         ..Default::default()
                     },
                     ..Default::default()
@@ -1720,12 +2148,18 @@ async fn review_pinned(
         code,
         false,
         partial,
+        Some(&documentation),
     )?;
     for finding in &filtered.findings {
         events.emit(&json!({"type":"finding.added","finding":finding}))?;
     }
-    events
-        .emit(&json!({"type":"stage.completed","stage":"post","counts":{"posted":posted_count}}))?;
+    if let Some(reason) = skipped {
+        events.emit(&json!({"type":"run.skipped","reason":reason}))?;
+    } else {
+        events.emit(
+            &json!({"type":"stage.completed","stage":"post","counts":{"posted":posted_count}}),
+        )?;
+    }
     let mut terminal = json!({"type":"run.completed","stats":stats,"exit_code":code});
     if partial {
         terminal["status"] = json!("partial");
@@ -1778,6 +2212,7 @@ fn finish_refusal(
         2,
         false,
         false,
+        None,
     )?;
     events.emit(&json!({"type":"run.completed","stats":stats,"exit_code":2}))?;
     Ok(2)
@@ -1787,6 +2222,7 @@ fn profile_for(
     options: &PrOptions<'_>,
     repository: Option<&Value>,
     inputs: Option<(&ReviewInput, &ReviewInput)>,
+    risk: Option<&revu_core::types::RiskReport>,
 ) -> Result<EffectiveProfile> {
     let explicit: Vec<_> = options.config["review_explicit_overrides"]
         .as_array()
@@ -1798,6 +2234,8 @@ fn profile_for(
         repo: repository,
         cli_profile: options.profile,
         ladder: true,
+        risk,
+        provider: options.config["context"]["provider"].as_str(),
         explicit_review_overrides: inputs.map(|_| explicit.as_slice()),
         input: inputs.map(|(raw, _)| ReviewScope {
             changed_files: &raw.changed_files,
@@ -1836,19 +2274,22 @@ fn final_json(
     code: u8,
     no_op: bool,
     partial: bool,
+    documentation: Option<&crate::output::documentation::DocumentationOutput>,
 ) -> Result<()> {
     if options.format == OutputFormat::Json {
         let input = &pinned.prepared.input;
-        let documentation = (!no_op)
-            .then(|| {
-                serde_json::to_value(documentation_output(
-                    options.config["documentation"]["enabled"]
-                        .as_bool()
-                        .unwrap_or(false),
-                    &[],
-                ))
-            })
-            .transpose()?;
+        let documentation = if let Some(documentation) = documentation {
+            Some(serde_json::to_value(documentation)?)
+        } else if !no_op {
+            Some(serde_json::to_value(documentation_output(
+                options.config["documentation"]["enabled"]
+                    .as_bool()
+                    .unwrap_or_default(),
+                &[],
+            ))?)
+        } else {
+            None
+        };
         write_final_json(
             stdout,
             &FinalJsonOutput::<_, Value> {
@@ -1997,6 +2438,15 @@ impl Accounting {
             accounting.attempt_costs.len(),
         );
     }
+    fn gate(&mut self, gate: &crate::stages::gate::GateResult) {
+        self.add(
+            &gate.usage,
+            &gate.task_counts(),
+            gate.cost_reported,
+            gate.cost_reported,
+            gate.attempts.len(),
+        );
+    }
     fn cache(&mut self, cache: &revu_core::types::CacheAccounting) {
         self.cache = Some(cache.clone());
     }
@@ -2085,21 +2535,13 @@ impl Accounting {
         self.incomplete_cost |= attempts != 0 && reported.is_none();
         self.attempts += attempts;
     }
-    fn guard(&self, input: CostGuardInput) -> Option<revu_core::cost_guard::CostGuardDecision> {
-        let (cost, complete) =
-            self.cost
-                .as_ref()
-                .map_or((self.known_cost, !self.incomplete_cost), |accounting| {
-                    let spend = real_spend_cost(
-                        accounting.totals.cost,
-                        accounting.totals.cost_components.as_ref(),
-                    );
-                    (spend.cost_usd, spend.cost_complete)
-                });
-        select_cost_guard(CostGuardInput {
-            measured_cost: Some(cost),
-            measured_cost_complete: Some(complete),
-            ..input
+    fn observed(
+        &self,
+        input: CostGuardInput,
+        post_review: bool,
+    ) -> Option<revu_core::cost_guard::CostGuardDecision> {
+        self.cost.as_ref().and_then(|accounting| {
+            observed_cost::guard(&accounting.totals, input.force, input.max_cost, post_review)
         })
     }
     fn stats(&self, findings: usize) -> Value {

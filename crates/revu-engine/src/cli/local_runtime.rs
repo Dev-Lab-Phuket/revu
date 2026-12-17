@@ -47,6 +47,32 @@ pub enum CallbackError {
     Stage(#[from] CachedReviewError),
 }
 
+impl crate::stages::decision_coordinator::DecisionRecorder for LocalRun<'_> {
+    fn insert_decision(
+        &self,
+        input: &crate::state::db::decisions::DecisionInput,
+    ) -> Result<String, crate::state::db::decisions::DecisionError> {
+        self.decision_state()?.insert_decision(input)
+    }
+
+    fn mark_decision_used(
+        &self,
+        id: &str,
+    ) -> Result<bool, crate::state::db::decisions::DecisionError> {
+        self.decision_state()?.mark_decision_used(id)
+    }
+
+    fn label_decision(
+        &self,
+        id: &str,
+        label: &str,
+        source: &str,
+    ) -> Result<bool, crate::state::db::decisions::DecisionError> {
+        self.decision_state()?
+            .label_decision(id, Some(label), Some(source))
+    }
+}
+
 /// Caller-provided resources shared by review stages. Wire mode is a lane
 /// decision and can differ from the mode stored on the run row.
 pub struct LocalRun<'a> {
@@ -57,6 +83,16 @@ pub struct LocalRun<'a> {
 }
 
 impl LocalRun<'_> {
+    fn decision_state(
+        &self,
+    ) -> Result<Ref<'_, StateDb>, crate::state::db::decisions::DecisionError> {
+        self.state().ok_or_else(|| {
+            crate::state::db::decisions::DecisionError::Invalid(
+                "decision recording requires caller-provided state".into(),
+            )
+        })
+    }
+
     pub fn check_cancelled(&self) -> Result<(), CallbackError> {
         if self.cancel.is_cancelled() {
             Err(CallbackError::Cancelled)

@@ -1,9 +1,11 @@
 //! Pure documentation evidence qualification, projection and output validation.
 
+mod merge;
 mod projection;
 mod receipts;
 mod render;
 
+pub use merge::{DocumentationMerge, merge_documentation};
 pub use projection::*;
 pub use receipts::*;
 pub use render::*;
