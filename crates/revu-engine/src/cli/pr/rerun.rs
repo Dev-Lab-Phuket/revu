@@ -8,10 +8,14 @@ use crate::{
     feedback::command_host::CommandGuards,
     input::{
         chunk::ReviewChunk,
-        git::{is_git_object_id, local::PrepareContext, snapshot::RecordedSnapshotCapture},
+        git::{
+            is_git_object_id,
+            local::{PrepareContext, comparison_changes, optional_blobs},
+            snapshot::RecordedSnapshotCapture,
+        },
         pr::{HunkSpan, PrScope, PreparedPrInput},
         recorded_input::build_recorded_run_input,
-        rerun::{RerunManifestV3, materialize_recorded_input, rerun_manifest_v3_digest},
+        rerun::{materialize_recorded_input, recorded_rerun_manifests},
     },
 };
 
@@ -55,7 +59,7 @@ pub(super) fn prepare(
     {
         return Err("recorded chunk belongs to another pull request".into());
     }
-    let materialized = materialize_recorded_input(
+    let mut materialized = materialize_recorded_input(
         context.git,
         root,
         context.tmp,
@@ -63,6 +67,28 @@ pub(super) fn prepare(
         context.options,
         context.diagnostic,
     )?;
+    let pinned = (|| -> Result<_> {
+        let cwd = materialized.worktree.cwd();
+        let input = &materialized.input;
+        let range = [input.base_sha.as_str(), input.head_sha.as_str()];
+        let changes = comparison_changes(context, cwd, &range)?;
+        let tree = context
+            .git
+            .resolve_tree(cwd, &input.head_sha, context.options)?;
+        let blobs = optional_blobs(context, cwd, &tree, &input.changed_files)?;
+        Ok((changes, tree, blobs))
+    })();
+    let (prepared_changes, reviewed_tree, head_blobs) = match pinned {
+        Ok(pinned) => pinned,
+        Err(error) => {
+            materialized
+                .worktree
+                .cleanup_after_failure(context.git, context.diagnostic);
+            return Err(error);
+        }
+    };
+    // The persisted slug was validated above; context resolves the trusted checkout path.
+    materialized.input.repo = root.to_string_lossy().into_owned();
     chunk.input = materialized.input.clone();
     let mut lines = BTreeMap::<String, Vec<u64>>::new();
     let mut spans = BTreeMap::<String, Vec<HunkSpan>>::new();
@@ -82,9 +108,9 @@ pub(super) fn prepare(
         reference: reference.clone(),
         prepared: crate::input::git::local::PreparedInput {
             input: materialized.input,
-            prepared_changes: Vec::new(),
-            head_blobs: None,
-            reviewed_tree: String::new(),
+            prepared_changes,
+            head_blobs,
+            reviewed_tree,
             snapshot: RecordedSnapshotCapture::unsupported(),
             checkout: materialized.worktree,
         },
@@ -99,59 +125,25 @@ pub(super) fn prepare(
     })
 }
 
-pub(super) struct Record(Option<Vec<RerunManifestV3>>);
-impl Record {
-    pub fn manifest(&self) -> Value {
-        self.0.as_ref().map_or_else(
-            || json!({"chunks":[{"unavailable":"storage-unavailable"}]}),
-            |refs| json!({"chunks":refs}),
-        )
-    }
-    pub fn digest(&self, chunk: &str) -> Option<&str> {
-        self.0
-            .as_ref()?
-            .iter()
-            .find(|row| row.chunk_id == chunk)
-            .map(|row| row.digest.as_str())
-    }
-}
-
 pub(super) fn record(
     state: &mut StateDb,
     id: &str,
     repo: &str,
     chunks: &[ReviewChunk],
     warn: &dyn Fn(&str),
-) -> Record {
-    if chunks.is_empty() {
-        return Record(Some(Vec::new()));
+) -> Value {
+    let recorded = (|| -> Result<_> {
+        let mut input = build_recorded_run_input(chunks)?;
+        // Persist the provider identity, not the host checkout path.
+        input.repo = repo.to_owned();
+        let input_ref = put_run_input(state, id, &input)?;
+        Ok(recorded_rerun_manifests(&input, &input_ref))
+    })();
+    match recorded {
+        Ok(chunks) => json!({"chunks":chunks}),
+        Err(error) => {
+            warn(&format!("Recorded PR rerun unavailable: {error}"));
+            json!({"chunks":[{"unavailable":"storage-unavailable"}]})
+        }
     }
-    Record(
-        (|| -> super::Result<_> {
-            let mut input = build_recorded_run_input(chunks)?;
-            // PR preparation carries a checkout path in ReviewInput.repo; persisted
-            // history uses the verified provider identity, not a host path.
-            input.repo = repo.to_owned();
-            // Publish references only after the immutable input is committed.
-            let input_ref = put_run_input(state, id, &input)?;
-            let refs: Vec<_> = input
-                .chunks
-                .iter()
-                .map(|chunk| RerunManifestV3 {
-                    version: 3,
-                    digest: rerun_manifest_v3_digest(&input_ref, &chunk.chunk.id),
-                    input_ref: input_ref.clone(),
-                    chunk_id: chunk.chunk.id.clone(),
-                })
-                .collect();
-            if serde_json::to_vec(&refs)?.len()
-                > crate::output::protocol::MAX_OUTPUT_EVENT_BYTES / 2
-            {
-                return Err("recorded chunk manifest too large".into());
-            }
-            Ok(refs)
-        })()
-        .map_err(|error| warn(&format!("Recorded PR rerun unavailable: {error}")))
-        .ok(),
-    )
 }

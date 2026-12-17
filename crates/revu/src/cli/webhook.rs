@@ -273,7 +273,7 @@ async fn run_service(
                     if mode != WebhookMode::Execute { return None; }
                     let index = policies.iter().position(|p|p.repo.eq_ignore_ascii_case(repo))?;
                     let (row,checkout) = &repositories[index];
-                    Some(CommandHost { config:&settings.config,repo:row,checkout,state_path:&path,tmp:&tmp,
+                    Some(CommandHost { config:&settings.config,config_dir:&settings.config_dir,repo:row,checkout,state_path:&path,tmp:&tmp,
                         home:settings.home.as_deref(),env:&env,overrides:&overrides,provider:vcs,cancel:&stop })
                 };
                 run_command_worker(&handler, &state, vcs, owner, &policies, &stop, mode, &host).await

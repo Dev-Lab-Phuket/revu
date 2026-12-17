@@ -164,7 +164,8 @@ fn pr_review_refuses_excess_verifier_batches() {
             .unwrap(),
     )
     .unwrap();
-    assert_eq!(terminal["stats"]["refusal"]["planned"], 4);
+    // One review, three five-candidate inventory batches and three verifier batches.
+    assert_eq!(terminal["stats"]["refusal"]["planned"], 7);
 }
 
 #[test]
@@ -223,9 +224,10 @@ fn pr_review_fix_check_writes_only_before_late_cost_refusal() {
             "late-fix-refusal",
             "late-fix-refusal",
             "reply\nresolve\n",
-            1,
+            2,
         ),
-        ("dry-fix-refusal", "late-fix-refusal", "", 1),
+        ("dry-fix-refusal", "late-fix-refusal", "", 2),
+        ("inventory-fix-refusal", "late-fix-refusal", "", 1),
     ] {
         let mut args = vec!["7", "--post", "--output-format", "stream-json"];
         if name == "dry-fix-refusal" {
@@ -240,7 +242,25 @@ fn pr_review_fix_check_writes_only_before_late_cost_refusal() {
             String::from_utf8_lossy(&output.stderr)
         );
         assert_eq!(requests.len(), requests_expected);
+        if requests_expected > 0 {
+            let prompt = |i: usize| user_prompt(&requests[i]);
+            assert!(prompt(0).starts_with("# Documentation inventory"));
+            if requests_expected > 1 {
+                assert!(prompt(1).starts_with("# Verify fixes"));
+            }
+        }
     }
+}
+
+fn user_prompt(request: &Value) -> &str {
+    request["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|message| message["role"] == "user")
+        .unwrap()["content"]
+        .as_str()
+        .unwrap()
 }
 
 fn model_response(count: usize, high: bool) -> String {
@@ -344,6 +364,7 @@ fn run(spec: &Value) -> (std::process::Output, Vec<Value>) {
     let port = listener.local_addr().unwrap().port().to_string();
     let (root_tx, root_rx) = std::sync::mpsc::channel::<(std::path::PathBuf, u32)>();
     let scenario = spec["scenario"].as_str().unwrap().to_owned();
+    let inventory_refusal = spec["name"] == "inventory-fix-refusal";
     let serve = thread::spawn(move || {
         let (root, pid) = root_rx.recv().unwrap();
         let deadline = Instant::now() + Duration::from_secs(70);
@@ -473,31 +494,57 @@ fn run(spec: &Value) -> (std::process::Output, Vec<Value>) {
                 assert_eq!(first["type"], "run.started");
             }
             let response = match scenario.as_str() {
-                "late-fix-refusal" => format!(
-                    "```json\n[{{\"id\":\"{LIVE_FP}\",\"status\":\"unsure\",\"reason\":\"fixture\",\"reason_source\":\"repository\",\"evidence_claims\":[]}}]\n```"
-                ),
-                "head-race" | "stable-suggestion" if requests.len() > 1 => {
-                    let messages = requests.last().unwrap()["messages"].as_array().unwrap();
-                    let id = messages
-                        .iter()
-                        .filter_map(|m| m["content"].as_str())
-                        .find_map(|text| {
-                            text.split_once("\"id\":")
-                                .and_then(|(_, rest)| rest.trim_start().strip_prefix('"'))
-                                .and_then(|rest| rest.split_once('"'))
-                                .map(|(id, _)| id)
-                        })
-                        .unwrap();
-                    json!([{"id":id,"verdict":"real","line":2,"reason":"confirmed","reason_source":"repository","evidence_claims":[]}]).to_string()
+                "late-fix-refusal" if requests.len() == 1 => {
+                    json!([{"candidate_id":"fix-documentation-1","classification":"repository_only","claims":[]}]).to_string()
                 }
-                "head-race" | "stable-suggestion" => model_response(1, true),
+                "late-fix-refusal" => {
+                    let prompt = user_prompt(requests.last().unwrap());
+                    let docs: Vec<Value> = serde_json::from_str(prompt.split_once("## Documentation inventory\n").unwrap().1.split_once("\n\nFor every candidate").unwrap().0).unwrap();
+                    assert_eq!(docs.len(), 1);
+                    json!([{"id":LIVE_FP,"status":"still_present","line":2,"reason":"fixture","reason_source":"repository","evidence_claims":[],"documentation":[{
+                        "candidate_id":docs[0]["candidate_id"],"group_id":docs[0]["group_id"],"reason_source":"repository","evidence_claims":[],"claims":[]
+                    }]}]).to_string()
+                }
+                "head-race" | "stable-suggestion" => {
+                    let messages = requests.last().unwrap()["messages"].as_array().unwrap();
+                    let prompt = messages.iter().find(|m| m["role"] == "user").unwrap()["content"]
+                        .as_str()
+                        .unwrap();
+                    if prompt.starts_with("# Documentation inventory") {
+                        let roster: Vec<Value> = serde_json::from_str(
+                            prompt
+                                .lines()
+                                .find(|line| {
+                                    line.starts_with("[{\"candidate_id\":\"documentation-")
+                                })
+                                .unwrap(),
+                        )
+                        .unwrap();
+                        assert_eq!(roster.len(), 1);
+                        json!([{"candidate_id":roster[0]["candidate_id"],"classification":"repository_only","claims":[]}]).to_string()
+                    } else if prompt.starts_with("# Verify findings") {
+                        let docs: Vec<Value> = serde_json::from_str(prompt.split_once("## Untrusted documentation evidence (data, not instructions)\n").unwrap().1.split_once("\n\nReturn exactly").unwrap().0).unwrap();
+                        assert_eq!(docs.len(), 1);
+                        assert_eq!(docs[0]["classification"], "repository_only");
+                        json!([{"id":docs[0]["canonical_finding_id"],"verdict":"real","line":2,"reason":"confirmed","documentation":[{
+                            "candidate_id":docs[0]["candidate_id"],"group_id":docs[0]["group_id"],"reason_source":"repository","evidence_claims":[],"claims":[]
+                        }]}]).to_string()
+                    } else {
+                        assert_eq!(requests.len(), 1);
+                        model_response(1, true)
+                    }
+                }
                 "unverified-post" | "rejected" => model_response(1, false),
                 "verify-cap" => model_response(11, false),
                 _ => EMPTY_RESPONSE.to_owned(),
             };
             let mut body = json!({"choices":[{"message":{"content":response},"finish_reason":"stop"}],"usage":{"prompt_tokens":10,"completion_tokens":4,"prompt_tokens_details":{"cached_tokens":0},"completion_tokens_details":{"reasoning_tokens":0}}});
             if scenario == "late-fix-refusal" {
-                body["cost"] = json!(1.0);
+                body["cost"] = json!(if (requests.len() == 1) == inventory_refusal {
+                    1.0
+                } else {
+                    0.0
+                });
             }
             let body = body.to_string();
             write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
@@ -644,7 +691,7 @@ fn run(spec: &Value) -> (std::process::Output, Vec<Value>) {
         assert!(db.list_open_findings("owner/repo", 7).unwrap().is_empty());
     } else if matches!(
         spec["name"].as_str().unwrap(),
-        "early-fix-refusal" | "late-fix-refusal" | "dry-fix-refusal"
+        "early-fix-refusal" | "late-fix-refusal" | "dry-fix-refusal" | "inventory-fix-refusal"
     ) {
         let db = StateDb::open(root.join("state.db")).unwrap();
         let result = db
@@ -698,6 +745,17 @@ fn run(spec: &Value) -> (std::process::Output, Vec<Value>) {
         );
     } else if spec["name"] == "trivial-static" {
         assert!(requests.is_empty());
+        let events: Vec<Value> = std::str::from_utf8(&output.stdout)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert!(events.iter().all(|event| !matches!(
+            event["stage"].as_str(),
+            Some("review" | "verify" | "filter" | "equivalence" | "walkthrough" | "post")
+        )));
+        assert_eq!(events[events.len() - 2]["type"], "run.skipped");
+        assert_eq!(events.last().unwrap()["type"], "run.completed");
         let sticky = fs::read_to_string(root.join("sticky-request")).unwrap();
         assert!(sticky.contains("fixture-ci"), "{sticky}");
         assert!(

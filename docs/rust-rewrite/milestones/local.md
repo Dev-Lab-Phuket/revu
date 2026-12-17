@@ -34,7 +34,7 @@ Added lines from `4f42419` after cutting (application/test): `revu-core` 4/0; `r
 
 ## Scope of verification
 
-The passing gates cover the local milestone's named review, cache, and scan paths. They do not establish end-to-end parity for optional local gate/classifier decisions, model-backed documentation or walkthroughs, or duplicate-equivalence review. The integrated runtime does not yet invoke those optional stages; this is a Rust coverage gap, not a shared TypeScript limit.
+The local milestone gates cover review, cache, and scan. The [pipeline milestone](pipeline.md) adds TypeScript capture and Rust replay for the enabled gate and typed classifier, documentation inventory and qualification, duplicate equivalence, and walkthrough; it also covers walkthrough omission and cancellation, cost refusal, and scan persistence fences. Offline fixtures do not establish live provider behavior.
 
 ## Known limits (shared with TypeScript)
 

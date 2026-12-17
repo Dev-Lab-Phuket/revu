@@ -183,6 +183,7 @@ pub struct SnapshotBinding {
     env: ChildEnv,
     leaves: Vec<Leaf>,
     metadata: Value,
+    preparation_diagnostics: Value,
     ingestion: Option<BTreeSet<String>>,
     oversized: BTreeSet<String>,
     live: AtomicBool,
@@ -218,6 +219,14 @@ fn prepare(
     input: &ReviewInput,
     options: &SnapshotOptions<'_>,
 ) -> Result<SnapshotBinding, &'static str> {
+    let start = Instant::now();
+    let mut last = start;
+    let mut phases = Vec::with_capacity(9);
+    let mut phase = |name| {
+        let now = Instant::now();
+        phases.push(json!({"phase": name, "elapsedMs": now.duration_since(last).as_millis()}));
+        last = now;
+    };
     if !is_git_object_id(&input.base_sha) || !is_git_object_id(&input.head_sha) {
         return Err("invalid pinned object identity");
     }
@@ -239,6 +248,7 @@ fn prepare(
             .ok_or("trusted PATH unavailable")?,
         [&source, &repo],
     )?;
+    phase("resolve");
     let owned = tempfile::Builder::new()
         .prefix("revu-gitnexus-snapshot-")
         .tempdir_in(options.tmp)
@@ -255,6 +265,7 @@ fn prepare(
     let mut budget = Budget::new(options.cancelled);
     let run =
         |budget: &mut Budget<'_>, cwd: &Path, args: &[&str]| budget.git(&git, cwd, args, None);
+    phase("setup");
     let source_type = run(&mut budget, &source, &["rev-parse", "--show-toplevel"])?;
     if Path::new(source_type.trim()) != source {
         return Err("snapshot source worktree mismatch");
@@ -309,6 +320,7 @@ fn prepare(
             path_text(&graph)?,
         ],
     )?;
+    phase("clone");
     for dir in [
         graph.clone(),
         graph.join(".git"),
@@ -341,6 +353,7 @@ fn prepare(
             return Err(label);
         }
     }
+    phase("preflight");
     run(
         &mut budget,
         &graph,
@@ -361,6 +374,7 @@ fn prepare(
         )?;
     }
     run(&mut budget, &graph, &["checkout-index", "-a", "-f", "-u"])?;
+    phase("checkout");
     let mut binding = SnapshotBinding {
         identity: SnapshotIdentity {
             version: 1,
@@ -387,11 +401,13 @@ fn prepare(
             .collect(),
         leaves,
         metadata: Value::Null,
+        preparation_diagnostics: Value::Null,
         ingestion: None,
         live: AtomicBool::new(true),
         owned: Mutex::new(Some(owned)),
     };
     binding.verify_source(&git, &mut budget)?;
+    phase("pre_validation");
     let mut command = binding.command("analyze");
     let (status, output, stderr_bytes, truncated) = capture_streams(
         command.arg(&binding.graph).args([
@@ -407,25 +423,44 @@ fn prepare(
         options.cancelled,
         true,
     )
-    .map_err(|_| "snapshot analyzer unavailable")?;
+    .map_err(|error| match error.kind() {
+        io::ErrorKind::TimedOut => "snapshot analyzer timed out",
+        _ => "snapshot analyzer unavailable",
+    })?;
     if truncated {
         return Err("snapshot output exceeded limit");
     }
     if !status.success() {
         return Err("snapshot analyzer command failed");
     }
+    phase("analysis");
     budget.deadline = Instant::now() + SNAPSHOT_PREPARE_TIMEOUT;
     budget.output -= output.len() + stderr_bytes;
     binding.verify_source(&git, &mut budget)?;
+    phase("post_validation");
     let metadata = binding.read_metadata()?;
     binding.identity.analyzer_identity =
         compatibility(&binding.analyzer, &metadata, &input.head_sha)?;
     binding.ingestion = ingestion(&metadata["fileHashes"]);
     binding.metadata = metadata;
+    phase("metadata");
+    binding.preparation_diagnostics = json!({
+        "leafCount": binding.leaves.len(),
+        "blobBytes": binding.leaves.iter().map(|leaf| leaf.size).sum::<usize>(),
+        "analyzerOutputBytes": output.len() + stderr_bytes,
+        "processCleanup": "settled",
+        "artifacts": "owned",
+        "phases": phases,
+        "totalMs": start.elapsed().as_millis(),
+    });
     Ok(binding)
 }
 
 impl SnapshotBinding {
+    pub(crate) fn preparation_diagnostics(&self) -> &Value {
+        &self.preparation_diagnostics
+    }
+
     pub fn identity(&self) -> &SnapshotIdentity {
         &self.identity
     }
@@ -453,7 +488,7 @@ impl SnapshotBinding {
                 .as_ref()
                 .is_some_and(|files| files.contains(path))
     }
-    pub(super) fn matches(&self, input: &ReviewInput) -> bool {
+    pub(crate) fn matches(&self, input: &ReviewInput) -> bool {
         self.is_usable()
             && input.head_sha == self.identity.head_sha
             && input.base_sha == self.base
@@ -485,6 +520,21 @@ impl SnapshotBinding {
             .envs(&self.env)
             .current_dir(&self.graph);
         command
+    }
+
+    pub(crate) fn call_reviewer(
+        &self,
+        method: &str,
+        arguments: Value,
+        timeout: Duration,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<Value, ProviderError> {
+        self.with_session(
+            timeout,
+            super::gitnexus::TOOL_OUTPUT,
+            Some(cancelled),
+            |session| session.call(method, arguments),
+        )
     }
 
     pub(super) fn with_session<T>(
@@ -554,7 +604,7 @@ impl SnapshotBinding {
 
     fn validate(&self, git: &Git, budget: &mut Budget<'_>) -> Result<(), ProviderError> {
         check(budget.cancelled)?;
-        let result = self
+        let valid = self
             .verify_source(git, budget)
             .and_then(|()| self.read_metadata())
             .is_ok_and(|metadata| metadata == self.metadata);
@@ -566,23 +616,38 @@ impl SnapshotBinding {
             )
             .into());
         }
-        if !result {
+        if !valid {
             self.live.store(false, Ordering::Release);
             return Err("snapshot graph provenance invalid".into());
         }
         Ok(())
     }
 
+    fn route_arguments(&self, name: &str, mut args: Value) -> Result<Value, ProviderError> {
+        const FORBIDDEN: &[&str] = &[
+            "repo", "worktree", "cwd", "revision", "base", "base_ref", "head", "head_ref",
+            "compare", "scope", "path", "branch",
+        ];
+        if !self.is_usable() || !matches!(name, "detect_changes" | "impact" | "context") {
+            return Err("snapshot graph tool unavailable".into());
+        }
+        let map = args.as_object_mut().ok_or("invalid graph arguments")?;
+        if map.keys().any(|key| FORBIDDEN.contains(&key.as_str())) {
+            return Err("snapshot routing override rejected".into());
+        }
+        map.insert("repo".into(), json!(self.graph));
+        if name == "detect_changes" {
+            map.insert("scope".into(), json!("compare"));
+            map.insert("base_ref".into(), json!(self.base));
+        }
+        Ok(args)
+    }
+
     fn verify_source(&self, git: &Git, budget: &mut Budget<'_>) -> Result<(), &'static str> {
         if dir_stamp(&self.root) != Some(self.stamp)
-            || [
-                &self.graph,
-                &self.graph.join(".git"),
-                &self.graph.join(".git/objects"),
-                &self.graph.join(".git/objects/info"),
-            ]
-            .into_iter()
-            .any(|path| dir_stamp(path).is_none())
+            || ["", ".git", ".git/objects", ".git/objects/info"]
+                .into_iter()
+                .any(|path| dir_stamp(&self.graph.join(path)).is_none())
         {
             return Err("snapshot ownership uncertain");
         }
@@ -625,10 +690,10 @@ impl SnapshotBinding {
         }
         for leaf in &self.leaves {
             budget.check()?;
+            let path = safe_leaf(&self.graph, &leaf.path)?;
             if leaf.materialized {
                 // Source may be binary; check bytes and reject every linked ancestor.
-                let path =
-                    safe_leaf(&self.graph, &leaf.path)?.ok_or("snapshot tracked path changed")?;
+                let path = path.ok_or("snapshot tracked path changed")?;
                 let file = fs::File::open(path).map_err(|_| "snapshot tracked path changed")?;
                 let mut bytes = Vec::with_capacity(leaf.size);
                 use std::io::Read;
@@ -638,7 +703,7 @@ impl SnapshotBinding {
                 if bytes.len() != leaf.size || !matches_git_blob_id(&bytes, &leaf.oid) {
                     return Err("snapshot tracked content changed");
                 }
-            } else if safe_leaf(&self.graph, &leaf.path)?.is_some() {
+            } else if path.is_some() {
                 return Err("snapshot linked path materialized");
             }
         }
@@ -677,24 +742,10 @@ impl BoundSession<'_> {
     pub fn remaining(&self) -> Duration {
         self.mcp.remaining()
     }
-    pub fn call(&mut self, name: &str, mut args: Value) -> Result<Value, ProviderError> {
-        const FORBIDDEN: &[&str] = &[
-            "repo", "worktree", "cwd", "revision", "base", "base_ref", "head", "head_ref",
-            "compare", "scope", "path", "branch",
-        ];
-        if !self.binding.is_usable() || !matches!(name, "detect_changes" | "impact" | "context") {
-            return Err("snapshot graph tool unavailable".into());
-        }
-        let map = args.as_object_mut().ok_or("invalid graph arguments")?;
-        if map.keys().any(|key| FORBIDDEN.contains(&key.as_str())) {
-            return Err("snapshot routing override rejected".into());
-        }
-        map.insert("repo".into(), json!(self.binding.graph));
-        if name == "detect_changes" {
-            map.insert("scope".into(), json!("compare"));
-            map.insert("base_ref".into(), json!(self.binding.base));
-        }
-        Ok(self.mcp.call(name, args)?)
+    pub fn call(&mut self, name: &str, args: Value) -> Result<Value, ProviderError> {
+        Ok(self
+            .mcp
+            .call(name, self.binding.route_arguments(name, args)?)?)
     }
 }
 
@@ -783,7 +834,7 @@ fn ingestion(value: &Value) -> Option<BTreeSet<String>> {
         .collect()
 }
 
-pub(super) fn outside_graph(path: &str) -> bool {
+pub(crate) fn outside_graph(path: &str) -> bool {
     path.rsplit('/').next() == Some(".gitignore")
         || path.rsplit_once('.').is_some_and(|(_, ext)| {
             matches!(

@@ -12,7 +12,7 @@ use super::{
     StateDb,
     transactions::{TransactionError, provider_id, stamp},
 };
-use crate::stages::gate::GateTreatment;
+use crate::stages::gate::{GateTreatment, GateVerdict};
 
 #[derive(Debug, Error)]
 pub enum StageStateError {
@@ -79,6 +79,29 @@ pub struct VerdictMemoAccounting {
 }
 
 impl StateDb {
+    pub(crate) fn replace_gate_run_decisions(
+        &self,
+        run_id: &str,
+        verdicts: &[GateVerdict],
+    ) -> Result<(), StageStateError> {
+        let tx = rusqlite::Transaction::new_unchecked(
+            self.connection(),
+            TransactionBehavior::Immediate,
+        )?;
+        tx.execute("DELETE FROM gate_decisions WHERE run_id = ?", [run_id])?;
+        for verdict in verdicts {
+            let entry = &verdict.entry;
+            let path = normalize_identity_path(&entry.key.path)?;
+            let blob = (!entry.key.blob_id.is_empty())
+                .then(|| super::transactions::sha(&entry.key.blob_id))
+                .transpose()?;
+            tx.execute("INSERT INTO gate_decisions(run_id, path, blob_id, treatment, reason, source) VALUES (?, ?, ?, ?, ?, ?)",
+                params![run_id, path, blob, entry.treatment.as_str(), bounded_text(&entry.reason, 120)?, verdict.source.as_str()])?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
     pub fn lookup_gate_verdict(
         &self,
         key: &GateVerdictMemoKey,

@@ -195,12 +195,17 @@ struct Endpoint {
 
 impl Endpoint {
     fn start(blocking: bool) -> Self {
+        Self::start_with(blocking, |_| RESPONSE.to_owned())
+    }
+
+    fn start_with(blocking: bool, response: impl Fn(usize) -> String + Send + 'static) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
         listener.set_nonblocking(true).unwrap();
         let (send, requests) = mpsc::channel();
         let (stop, done) = mpsc::channel();
         let worker = thread::spawn(move || {
+            let mut index = 0;
             loop {
                 if done.try_recv().is_ok() {
                     return;
@@ -212,10 +217,12 @@ impl Endpoint {
                             let _ = done.recv_timeout(Duration::from_secs(10));
                             return;
                         }
+                        let body = response(index);
+                        index += 1;
                         let _ = write!(
                             stream,
-                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{RESPONSE}",
-                            RESPONSE.len()
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
                         );
                     }
                     Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
@@ -845,7 +852,15 @@ async fn local_state_cache_history_refuses_before_dispatch() {
 #[tokio::test]
 async fn local_state_cache_review_guards_and_threshold_use_real_work() {
     let fixture = Fixture::new();
-    let endpoint = Endpoint::start(false);
+    let endpoint = Endpoint::start_with(false, |index| {
+        if index == 0 {
+            return RESPONSE.to_owned();
+        }
+        let mut response: Value = serde_json::from_str(RESPONSE).unwrap();
+        // Keep measured input but omit the required output counter.
+        response["usage"] = json!({"prompt_tokens": 1});
+        response.to_string()
+    });
     let config_for = |review: &str| {
         parse_config(
             &format!(
@@ -861,7 +876,10 @@ async fn local_state_cache_review_guards_and_threshold_use_real_work() {
         .unwrap()
     };
     let cap = config_for("max_planned_runs = 1");
-    let unknown_cost = config_for("max_cost_usd = 3");
+    // Price the reviewer so this tests missing usage, not the reference's
+    // legacy post-review exception for models without a configured price.
+    let unknown_cost =
+        config_for("max_cost_usd = 3\n[prices.fixture-model]\ninput = 1\noutput = 1");
     let models = ModelStats::new();
     let mut opts = fixture.options(&cap, &models, Mode::Branch(Some("main")));
     opts.no_cache = true;
@@ -914,6 +932,7 @@ async fn local_state_cache_review_guards_and_threshold_use_real_work() {
     assert!(refused.report_path.is_none());
     assert!(!events.iter().any(|e| e["stage"] == "verify"));
     assert_eq!(events.last().unwrap()["stats"]["refusal"]["reason"], "cost");
+    assert_eq!(events.last().unwrap()["stats"]["cost_complete"], false);
     assert_eq!(events.last().unwrap()["stats"]["tokens_input"], 1);
     assert_eq!(
         events.last().unwrap()["stats"]["task_counts"]["completed"],

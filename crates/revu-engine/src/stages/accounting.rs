@@ -84,11 +84,14 @@ impl StageAccounting {
 pub(super) fn attempt_cost(meta: &RunMeta, failed: bool) -> StageAttemptCost {
     stage_attempt_cost(
         StageAttemptCost {
-            usage: meta.usage.clone(),
+            usage: RunUsage {
+                first_turn_cache_read: None,
+                ..meta.usage.clone()
+            },
             usage_complete: Some(meta.usage_complete),
             usage_detail_complete: meta.usage_details_complete,
             billing: meta.billing,
-            backend: None,
+            backend: meta.backend.map(str::to_owned),
             provider: meta.provider.clone(),
             endpoint: meta.endpoint.clone(),
             fallback_from: meta.fallback_from.clone(),

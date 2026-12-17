@@ -145,7 +145,7 @@ impl DocumentationProvider {
         *self.0.cancelled.borrow()
     }
 
-    /// Targeted lookup for caller-supplied, trusted public API names only.
+    /// Targeted lookup for a validated API name on an approved public package.
     pub async fn lookup(
         &self,
         claim_id: &str,
@@ -156,16 +156,6 @@ impl DocumentationProvider {
             return LookupResult::failure(LookupStatus::Unavailable, 0);
         };
         self.lookup_query(claim_id, package, format!("API reference for {api}"))
-            .await
-    }
-
-    /// Inventory claims cannot prove that a model-supplied symbol is public.
-    pub(super) async fn lookup_package(
-        &self,
-        claim_id: &str,
-        package: &PublicPackage,
-    ) -> LookupResult {
-        self.lookup_query(claim_id, package, "Public API reference".into())
             .await
     }
 

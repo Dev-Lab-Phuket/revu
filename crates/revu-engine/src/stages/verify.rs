@@ -141,7 +141,7 @@ fn prefilter_hunk_lines<'a>(hunks: &'a [DiffHunk], finding: &Finding) -> Option<
     (!lines.is_empty()).then_some(lines)
 }
 
-pub const VERIFY_BATCH_SIZE: usize = 5;
+pub use revu_core::plan_guard::VERIFY_BATCH_SIZE;
 pub const VERIFY_PARALLELISM: usize = 4;
 
 pub fn verify_task_id(model: &str, ids: &[&str]) -> String {
@@ -245,11 +245,21 @@ pub struct VerificationDocumentation {
     pub assessments: Vec<DocumentationAssessment>,
 }
 
+#[doc(hidden)]
+#[derive(Debug)]
+pub struct VerifyBatchProgress {
+    pub(crate) attempts: std::ops::Range<usize>,
+    pub(crate) findings: usize,
+    pub(crate) failed: bool,
+}
+
 #[derive(Debug)]
 pub struct VerifyStageResult {
     pub findings: Vec<Finding>,
     pub dispositions: BTreeMap<String, VerifyDisposition>,
     pub attempts: Vec<VerifyAttempt>,
+    #[doc(hidden)]
+    pub batches: Vec<VerifyBatchProgress>,
     pub failures: Vec<VerifyFailure>,
     pub warnings: Vec<String>,
     pub reused: usize,
@@ -269,6 +279,7 @@ impl Default for VerifyStageResult {
             findings: Vec::new(),
             dispositions: BTreeMap::new(),
             attempts: Vec::new(),
+            batches: Vec::new(),
             failures: Vec::new(),
             warnings: Vec::new(),
             reused: 0,
@@ -477,7 +488,7 @@ fn fingerprint(repo: &str, finding: &Finding, line: &str) -> Option<String> {
 
 use super::documentation::documentation_policy_digest;
 
-fn docs_records<'a>(
+pub(crate) fn docs_records<'a>(
     documentation: Option<&'a DocumentationInventoryResult>,
     id: &str,
 ) -> Vec<&'a DocumentationCandidateRecord> {
@@ -629,7 +640,7 @@ fn doc_entries(verdict: &VerifyVerdict) -> Result<&[Value], &'static str> {
     }
 }
 
-fn validate_docs(
+pub(crate) fn validate_docs(
     verdicts: &[VerifyVerdict],
     inv: &DocumentationInventoryResult,
 ) -> Result<(), &'static str> {
@@ -742,7 +753,7 @@ fn validate_docs(
     Ok(())
 }
 
-fn update_docs(
+pub(crate) fn update_docs(
     output: &mut VerificationDocumentation,
     records: &[&DocumentationCandidateRecord],
     finding: &Finding,
@@ -855,29 +866,8 @@ fn render_verify_prompt(
         if let Some(seen) = &f.seen_in { row["seen_in"] = json!(seen); }
         row
     }).collect::<Vec<_>>();
-    let mut documentation = Vec::new();
-    if let Some(inv) = options.documentation {
-        for record in &inv.candidates {
-            if !batch.iter().any(|f| f.id == record.canonical_finding_id) {
-                continue;
-            }
-            let links: Vec<_> = inv
-                .links
-                .iter()
-                .filter(|l| record.claims.iter().any(|c| c.claim_id == l.claim_id))
-                .collect();
-            let mut row = json!({"id":record.canonical_finding_id,"canonical_finding_id":record.canonical_finding_id,"candidate_id":record.candidate_id,"group_id":record.group_id,"classification":record.kind});
-            if record.kind == DocumentationCandidateKind::Unknown {
-                row["assessment"] = json!("host-owned");
-            }
-            row["complete"] = json!(record.complete);
-            row["suppression_reason"] = json!(record.suppression_reason);
-            row["claims"]=json!(record.claims.iter().map(|c|json!({"claim_id":c.claim_id,"assertion":c.assertion,"resolved_version":c.resolved_version,"retrieval":c.retrieval})).collect::<Vec<_>>());
-            row["evidence"]=json!(inv.evidence.iter().filter(|e|links.iter().any(|l|l.evidence_id==e.evidence_id)).map(|e|json!({"evidence_id":e.evidence_id,"excerpt":e.excerpt,"version":e.version})).collect::<Vec<_>>());
-            row["links"] = json!(links);
-            documentation.push(row);
-        }
-    }
+    let documentation =
+        documentation_prompt(options.documentation, |id| batch.iter().any(|f| f.id == id));
     pack::fill_input_pack_template(
         prompts::VERIFY_BATCH,
         &[
@@ -901,13 +891,40 @@ fn render_verify_prompt(
                 "findings_json",
                 &serde_json::to_string_pretty(&findings).unwrap(),
             ),
-            (
-                "documentation_json",
-                &serde_json::to_string_pretty(&documentation).unwrap(),
-            ),
+            ("documentation_json", &documentation),
         ],
     )
     .expect("embedded verifier template")
+}
+
+pub(crate) fn documentation_prompt(
+    inventory: Option<&DocumentationInventoryResult>,
+    includes: impl Fn(&str) -> bool,
+) -> String {
+    let mut documentation = Vec::new();
+    if let Some(inv) = inventory {
+        for record in &inv.candidates {
+            if !includes(&record.canonical_finding_id) {
+                continue;
+            }
+            let links: Vec<_> = inv
+                .links
+                .iter()
+                .filter(|l| record.claims.iter().any(|c| c.claim_id == l.claim_id))
+                .collect();
+            let mut row = json!({"id":record.canonical_finding_id,"canonical_finding_id":record.canonical_finding_id,"candidate_id":record.candidate_id,"group_id":record.group_id,"classification":record.kind});
+            if record.kind == DocumentationCandidateKind::Unknown {
+                row["assessment"] = json!("host-owned");
+            }
+            row["complete"] = json!(record.complete);
+            row["suppression_reason"] = json!(record.suppression_reason);
+            row["claims"]=json!(record.claims.iter().map(|c|json!({"claim_id":c.claim_id,"assertion":c.assertion,"resolved_version":c.resolved_version,"retrieval":c.retrieval})).collect::<Vec<_>>());
+            row["evidence"]=json!(inv.evidence.iter().filter(|e|links.iter().any(|l|l.evidence_id==e.evidence_id)).map(|e|json!({"evidence_id":e.evidence_id,"excerpt":e.excerpt,"version":e.version})).collect::<Vec<_>>());
+            row["links"] = json!(links);
+            documentation.push(row);
+        }
+    }
+    serde_json::to_string_pretty(&documentation).expect("JSON documentation projection")
 }
 
 struct BatchResult {
@@ -1279,6 +1296,8 @@ pub async fn run_verify_stage(
         drop(jobs);
         let mut terminal = None;
         for (batch, row) in group.iter().zip(rows.into_iter().flatten()) {
+            let first_attempt = result.attempts.len();
+            let first_finding = result.findings.len();
             let own_terminal = row
                 .terminal
                 .as_ref()
@@ -1396,7 +1415,13 @@ pub async fn run_verify_stage(
                     }
                 }
             }
-            if result.failures.len() == before {
+            let failed = result.failures.len() != before;
+            result.batches.push(VerifyBatchProgress {
+                attempts: first_attempt..result.attempts.len(),
+                findings: result.findings.len() - first_finding,
+                failed,
+            });
+            if !failed {
                 result.task_counts.successful += 1;
             } else {
                 result.task_counts.failed += 1;
@@ -1415,6 +1440,34 @@ pub async fn run_verify_stage(
     }
     result.complete &= result.failures.is_empty();
     Ok(result)
+}
+
+pub(crate) fn task_events<'a>(
+    result: &'a VerifyStageResult,
+    model: &'a str,
+    prices: &'a revu_core::cost::Prices,
+) -> impl Iterator<Item = Value> + 'a {
+    result.batches.iter().enumerate().map(move |(index, batch)| {
+        let attempts = &result.attempts[batch.attempts.clone()];
+        let mut accounting = super::accounting::StageAccounting::default();
+        for attempt in attempts { accounting.record(&attempt.meta, attempt.interrupted); }
+        accounting.usage.first_turn_cache_read = attempts.first().and_then(|attempt| attempt.meta.usage.first_turn_cache_read);
+        let mut event = json!({"type":"task.completed","reviewer":"verifier","chunk":index+1,"sample":1,
+            "duration_ms":0,"findings_n":batch.findings,"completed":index+1,"total":result.task_counts.planned,
+            "usage":accounting.usage,"tokens_est":accounting.tokens_est,"remaining_est_ms":0});
+        if attempts.iter().all(|attempt| attempt.meta.cache_read_complete != Some(false)) {
+            event["cached_input_tokens"] = json!(accounting.usage.cache_read);
+        }
+        if batch.failed && let Some(attempt) = attempts.last() {
+            event["task_id"] = json!(attempt.task_id);
+            event["model"] = json!(model);
+            event["failed"] = json!(true);
+            event["failure"] = json!({"stage":"verify","task_id":attempt.task_id,"model":model,
+                "reason_code":if attempt.interrupted { "runner_error" } else { "invalid_assessment" }});
+        }
+        crate::pipeline::observed_cost::stage_cost(event.as_object_mut().unwrap(), accounting.cost_input("verifier", model), prices);
+        event
+    })
 }
 
 fn account_attempt(result: &mut VerifyStageResult, attempt: VerifyAttempt) {

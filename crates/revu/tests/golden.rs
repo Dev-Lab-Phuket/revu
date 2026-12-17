@@ -1,9 +1,75 @@
 mod golden_harness;
+mod pipeline_replay;
 mod pull_golden;
 mod service_golden;
 mod tui_reference;
 mod tui_support;
 mod tui_viewer;
+
+macro_rules! pipeline_case {
+    ($test:ident, $name:literal, $pr:literal) => {
+        #[test]
+        fn $test() {
+            pipeline_replay::run($name, $pr).unwrap_or_else(|error| panic!("{error:#}"));
+        }
+    };
+}
+
+pipeline_case!(pipeline_local_branch, "branch", false);
+pipeline_case!(pipeline_local_staged, "staged", false);
+pipeline_case!(pipeline_local_commit, "commit", false);
+pipeline_case!(pipeline_local_changes, "changes", false);
+pipeline_case!(pipeline_local_scan, "scan", false);
+pipeline_case!(
+    pipeline_local_walkthrough_disabled,
+    "walkthrough-disabled",
+    false
+);
+pipeline_case!(
+    pipeline_local_walkthrough_malformed,
+    "walkthrough-malformed",
+    false
+);
+pipeline_case!(pipeline_pr_post, "post", true);
+pipeline_case!(pipeline_local_enabled_stages, "local-stages", false);
+pipeline_case!(pipeline_local_shadow_gate, "local-shadow-gate", false);
+pipeline_case!(
+    pipeline_local_pre_gate_no_cache,
+    "local-pre-gate-no-cache",
+    false
+);
+pipeline_case!(pipeline_pr_enabled_stages, "pr-stages", true);
+
+#[test]
+fn pipeline_pr_fixcheck_documentation() {
+    pipeline_replay::pr_fixcheck().unwrap_or_else(|error| panic!("{error:#}"));
+}
+
+#[test]
+fn pipeline_pr_selected_config_calibration() {
+    pipeline_replay::pr_context(false).unwrap_or_else(|error| panic!("{error:#}"));
+}
+
+#[test]
+fn pipeline_pr_graph_and_linked_reviewer_pack() {
+    pipeline_replay::pr_context(true).unwrap_or_else(|error| panic!("{error:#}"));
+}
+
+macro_rules! pipeline_local_post_review {
+    ($name:ident, $case:literal) => {
+        #[test]
+        fn $name() {
+            pipeline_replay::local_post_review($case).unwrap_or_else(|error| panic!("{error:#}"));
+        }
+    };
+}
+
+pipeline_local_post_review!(pipeline_local_equivalence, "equivalence");
+pipeline_local_post_review!(pipeline_local_cost_before_walkthrough, "before-walkthrough");
+pipeline_local_post_review!(pipeline_local_cost_after_walkthrough, "after-walkthrough");
+pipeline_local_post_review!(pipeline_local_abort_walkthrough, "abort-walkthrough");
+pipeline_local_post_review!(pipeline_local_walkthrough_markup, "walkthrough-markup");
+pipeline_local_post_review!(pipeline_local_failed_verification, "failed-verification");
 
 macro_rules! local_review_case {
     ($test:ident, $case:literal) => {

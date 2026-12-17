@@ -3,6 +3,7 @@
 mod evidence;
 mod execute;
 mod outcome;
+pub(super) use outcome::{review_task_events, verifier_locations};
 mod wire;
 
 use std::{
@@ -27,8 +28,9 @@ use crate::{
         git::{
             Git, GitOptions,
             local::{
-                PrepareContext, PrepareError, PreparedInput, prepare_all_changes_input,
-                prepare_branch_input, prepare_commit_input, prepare_staged_input,
+                PrepareContext, PrepareError, PreparedInput, comparison_changes,
+                prepare_all_changes_input, prepare_branch_input, prepare_commit_input,
+                prepare_staged_input,
             },
         },
         rerun::materialize_recorded_input,
@@ -284,6 +286,25 @@ async fn run(
                         if tree.map_err(review_error)?.is_none() {
                             return Err(review_error("recorded tree unavailable"));
                         }
+                        let prepared = pinned.as_mut().expect("prepared checkout");
+                        let input = &prepared.input;
+                        let range = [input.base_sha.as_str(), input.head_sha.as_str()];
+                        let range = if input.mode == revu_core::types::ReviewMode::Staged {
+                            &["--cached"][..]
+                        } else {
+                            &range[..]
+                        };
+                        prepared.prepared_changes = comparison_changes(
+                            PrepareContext {
+                                git: options.git,
+                                tmp: options.tmp,
+                                options: git_options,
+                                diagnostic,
+                            },
+                            prepared.cwd(),
+                            range,
+                        )
+                        .map_err(review_error)?;
                     } else if pinned.is_none() {
                         pinned = Some(
                             with_prepare_context(

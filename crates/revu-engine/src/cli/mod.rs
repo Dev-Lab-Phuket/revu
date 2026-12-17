@@ -9,7 +9,7 @@ pub mod local_runtime;
 pub mod plan_cap;
 pub mod poll;
 pub mod pr;
-mod review_history;
+pub(crate) mod review_history;
 pub mod run_completion;
 pub mod static_resync;
 

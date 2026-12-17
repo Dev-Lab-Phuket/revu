@@ -1257,6 +1257,47 @@ pub(crate) async fn run_planned_reviews(
     Ok(stage)
 }
 
+pub(crate) fn prefix_cache_measurement(instances: &[ReviewerInstanceStats]) -> Option<(u64, u64)> {
+    let measured: std::collections::BTreeMap<_, _> = instances
+        .iter()
+        .filter_map(|instance| {
+            let read = instance.usage.as_ref()?.first_turn_cache_read?;
+            Some((
+                (
+                    instance.reviewer,
+                    instance.model.as_deref(),
+                    instance.chunk,
+                    instance.sample,
+                ),
+                read,
+            ))
+        })
+        .collect();
+    (!measured.is_empty()).then(|| {
+        (
+            measured.values().filter(|&&read| read > 0).count() as u64,
+            measured.len() as u64,
+        )
+    })
+}
+
+pub(crate) fn review_max_turns(
+    task: &PlannedReviewTask<'_>,
+    profile: &EffectiveProfile,
+    budget: usize,
+) -> usize {
+    task.config
+        .max_turns
+        .or_else(|| {
+            profile
+                .max_turns
+                .as_ref()?
+                .get(&task.config.reviewer)
+                .map(|n| *n as usize)
+        })
+        .unwrap_or(budget + 5)
+}
+
 pub(crate) fn review_pack_context<'a>(
     task: &'a PlannedReviewTask<'_>,
     input: &ReviewInput,
@@ -1355,18 +1396,7 @@ async fn execute_planned(
                 .map(Duration::from_millis)
         })
         .unwrap_or(options.timeout);
-    let max_turns = task
-        .config
-        .max_turns
-        .or_else(|| {
-            options
-                .profile
-                .max_turns
-                .as_ref()?
-                .get(&task.config.reviewer)
-                .map(|n| *n as usize)
-        })
-        .unwrap_or(budget + 5);
+    let max_turns = review_max_turns(task, options.profile, budget);
     let mut result = run_review_task(
         runner,
         ReviewExecution {

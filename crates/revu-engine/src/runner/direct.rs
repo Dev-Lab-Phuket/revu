@@ -195,6 +195,7 @@ impl DirectRunner {
         meta.session_id = Some(uuid::Uuid::new_v4().to_string());
         let (effort, ignored) = dispatch_effort(route, options.variant);
         meta.variant_ignored = ignored.then_some(true);
+        meta.backend = Some("direct");
         meta.endpoint = Some(route.alias().to_owned());
         meta.fallback_from = route.fallback_from().map(str::to_owned);
         meta.billing = Some(route.billing());

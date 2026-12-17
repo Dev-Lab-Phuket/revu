@@ -156,6 +156,7 @@ pub async fn preflight<'a>(
 
 pub struct CommandHost<'a> {
     pub config: &'a Config,
+    pub config_dir: &'a Path,
     pub repo: &'a Value,
     pub checkout: &'a Path,
     pub state_path: &'a Path,
@@ -208,6 +209,7 @@ impl CommandHost<'_> {
         run_pr_guarded(
             PrOptions {
                 config: self.config,
+                config_dir: self.config_dir,
                 root: self.checkout,
                 state_path: self.state_path,
                 tmp: self.tmp,

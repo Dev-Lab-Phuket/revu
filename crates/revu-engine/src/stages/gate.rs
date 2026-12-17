@@ -45,7 +45,7 @@ pub enum GateTreatment {
 }
 
 impl GateTreatment {
-    fn as_str(self) -> &'static str {
+    pub(crate) fn as_str(self) -> &'static str {
         match self {
             Self::Full => "full",
             Self::Light => "light",
@@ -61,6 +61,18 @@ pub enum GateSource {
     Decision,
     Model,
     Unavailable,
+}
+
+impl GateSource {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Floor => "floor",
+            Self::Memo => "memo",
+            Self::Decision => "decision",
+            Self::Model => "model",
+            Self::Unavailable => "unavailable",
+        }
+    }
 }
 
 #[derive(Clone, Debug, Default)]
@@ -745,7 +757,13 @@ fn batch_failure(task_id: &str, model: &str, reason_code: GateFailureReason) -> 
     }
 }
 
-fn failure(task_id: &str, model: &str, error: &RunError, aborted: bool) -> GateBatchFailure {
+pub(crate) fn task_run_failure(
+    stage: &'static str,
+    task_id: &str,
+    model: &str,
+    error: &RunError,
+    aborted: bool,
+) -> GateBatchFailure {
     use crate::state::subscription::Error as SubscriptionError;
     use GateFailureReason::*;
     let reason_code = if aborted || error.is_aborted() {
@@ -777,6 +795,7 @@ fn failure(task_id: &str, model: &str, error: &RunError, aborted: bool) -> GateB
         _ => None,
     };
     GateBatchFailure {
+        stage,
         http_status,
         fatal_code: error.fatal_code(),
         transport_code,
@@ -801,6 +820,17 @@ pub async fn execute_gate(
     options: &GateOptions<'_>,
     runner: &mut dyn Runner,
     timeout: Duration,
+) -> Result<GateResult, GateStopped> {
+    execute_gate_with_tokens(plan, options, runner, timeout, |_| {}).await
+}
+
+/// Report one token estimate for each completed attempt, including on early stop.
+pub(crate) async fn execute_gate_with_tokens(
+    plan: GatePlan,
+    options: &GateOptions<'_>,
+    runner: &mut dyn Runner,
+    timeout: Duration,
+    mut record_tokens: impl FnMut(u64) + Send,
 ) -> Result<GateResult, GateStopped> {
     if plan.repo != options.repo
         || plan.model != options.model
@@ -872,7 +902,8 @@ pub async fn execute_gate(
                 )
             }
             Err(error) => {
-                let detail = failure(&batch.task_id, options.model, &error.kind, aborted);
+                let detail =
+                    task_run_failure("gate", &batch.task_id, options.model, &error.kind, aborted);
                 if detail.fatal_code.is_some() {
                     stop = Some(error.kind);
                 }
@@ -881,13 +912,16 @@ pub async fn execute_gate(
         };
         add_usage(&mut result.usage, &meta.usage);
         result.usage_complete &= complete;
-        if returned {
-            result.tokens_est += meta.usage.input
+        let tokens_est = if returned {
+            meta.usage.input
                 + meta.usage.cache_read
                 + meta.usage.cache_write
                 + meta.usage.output
-                + meta.usage.reasoning;
-        }
+                + meta.usage.reasoning
+        } else {
+            0
+        };
+        result.tokens_est += tokens_est;
         reported.add(meta.cost_reported);
         result.cost_reported = reported.cost_reported();
         let attempt_cost = attempt_cost(&meta, partial);
@@ -896,12 +930,13 @@ pub async fn execute_gate(
         }
         result.attempts.push(GateAttempt {
             task_id: batch.task_id,
-            usage: meta.usage.clone(),
+            usage: attempt_cost.usage.clone(),
             usage_complete: attempt_cost.usage_complete.unwrap_or(false),
             cost_reported: meta.cost_reported,
             attempt_cost,
             failure: batch_failure,
         });
+        record_tokens(tokens_est);
         if let Some(kind) = stop {
             return Err(GateStopped {
                 result: Box::new(result),

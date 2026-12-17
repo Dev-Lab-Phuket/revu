@@ -27,10 +27,13 @@ use crate::{
         json_fence::extract_fenced_json,
         telemetry::RunTelemetry,
     },
-    stages::prompts::{DOCUMENTATION_INVENTORY, DOCUMENTATION_INVENTORY_RETRY},
+    stages::{
+        gate::{GateBatchFailure, task_run_failure},
+        prompts::{DOCUMENTATION_INVENTORY, DOCUMENTATION_INVENTORY_RETRY},
+    },
 };
 
-pub const DOCUMENTATION_BATCH_SIZE: usize = 5;
+pub use revu_core::plan_guard::DOCUMENTATION_BATCH_SIZE;
 const MAX_CLAIMS: usize = 3;
 
 #[derive(Clone, Debug)]
@@ -65,6 +68,14 @@ pub struct InventoryBatch {
     pub candidate_ids: Vec<String>,
     pub failed: bool,
     pub accounting: StageAccounting,
+}
+
+pub(crate) enum InventoryBatchFailure {
+    Run(GateBatchFailure),
+    Validation {
+        code: &'static str,
+        phase: &'static str,
+    },
 }
 
 #[derive(Debug)]
@@ -206,6 +217,15 @@ pub async fn run_documentation_inventory(
     runner: &mut dyn Runner,
     options: &InventoryOptions<'_>,
 ) -> Result<InventoryRun, InventoryFailure> {
+    run_documentation_inventory_with_failures(runner, options, |_| {}).await
+}
+
+/// Report one optional diagnostic for each completed batch, including partial runs.
+pub(crate) async fn run_documentation_inventory_with_failures(
+    runner: &mut dyn Runner,
+    options: &InventoryOptions<'_>,
+    mut record_failure: impl FnMut(Option<InventoryBatchFailure>) + Send,
+) -> Result<InventoryRun, InventoryFailure> {
     let records = roster(options.contributors, options.candidate_prefix);
     let selected: Vec<_> = records
         .iter()
@@ -253,6 +273,7 @@ pub async fn run_documentation_inventory(
             failed: true,
             accounting: StageAccounting::default(),
         };
+        let mut failure = None;
         let prompt = render(&batch);
         let mut parsed = Err("inventory batch failed");
         let mut execution_failed = false;
@@ -300,6 +321,11 @@ pub async fn run_documentation_inventory(
                         break;
                     }
                     let next = parse(&result.text, &batch, &packages, options.approved_packages);
+                    failure =
+                        validation_code(&next).map(|code| InventoryBatchFailure::Validation {
+                            code,
+                            phase: if phase == 0 { "initial" } else { "repair" },
+                        });
                     if phase == 0 {
                         parsed = next;
                     } else if let Ok(mut repaired) = next {
@@ -318,6 +344,13 @@ pub async fn run_documentation_inventory(
                 }
                 Err(error) => {
                     execution_failed = true;
+                    failure = Some(InventoryBatchFailure::Run(task_run_failure(
+                        "documentation",
+                        &progress.task_id,
+                        options.model,
+                        &error.kind,
+                        options.cancel.is_cancelled(),
+                    )));
                     output.accounting.record(&error.meta, true);
                     progress.accounting.record(&error.meta, true);
                     add_reason(
@@ -343,6 +376,11 @@ pub async fn run_documentation_inventory(
         progress.failed = execution_failed
             || options.cancel.is_cancelled()
             || !validation_error(&parsed).is_empty();
+        if (execution_failed || options.cancel.is_cancelled())
+            && matches!(failure, Some(InventoryBatchFailure::Validation { .. }))
+        {
+            failure = None;
+        }
         match parsed {
             Ok(parsed) => {
                 for (&index, item) in indexes.iter().zip(parsed) {
@@ -361,6 +399,7 @@ pub async fn run_documentation_inventory(
         } else {
             output.inventory.task_counts.successful += 1;
         }
+        record_failure(if progress.failed { failure } else { None });
         output.batches.push(progress);
         if fatal.is_some() || options.cancel.is_cancelled() {
             break;
@@ -453,6 +492,30 @@ struct Parsed {
     invalid: bool,
 }
 type BatchReply = Result<Vec<Parsed>, &'static str>;
+
+fn validation_code(reply: &BatchReply) -> Option<&'static str> {
+    let reason = match reply {
+        Err(reason) => *reason,
+        Ok(rows) => rows
+            .iter()
+            .find(|row| row.invalid)?
+            .record
+            .suppression_reason
+            .as_deref()?,
+    };
+    Some(match reason {
+        "inventory malformed invalid_json" => "invalid_json",
+        "inventory malformed not_array_or_length" => "invalid_shape_or_count",
+        "inventory malformed candidate_ids" => "invalid_candidate_ids",
+        "invalid inventory candidate schema" => "invalid_candidate_schema",
+        "unknown candidate has claims" | "repository-only candidate has claims" => {
+            "unexpected_claims"
+        }
+        "invalid inventory claim schema" => "invalid_claim_schema",
+        "duplicate inventory claim" => "duplicate_claim",
+        _ => return None,
+    })
+}
 
 fn validation_error(reply: &BatchReply) -> String {
     match reply {

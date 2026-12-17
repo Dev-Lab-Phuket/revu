@@ -229,6 +229,7 @@ async fn run(case: &str) {
         prepared,
         &mut FixtureModel(case == "moved"),
         "fixture/verifier",
+        None,
     )
     .await;
     let golden: Value =
@@ -358,9 +359,14 @@ async fn run(case: &str) {
                 let replay = fixcheck::prepare(&input, db.list_open_findings(REPO, 7).unwrap())
                     .await
                     .unwrap();
-                let mut replay =
-                    fixcheck::execute(&input, replay, &mut FixtureModel(false), "fixture/verifier")
-                        .await;
+                let mut replay = fixcheck::execute(
+                    &input,
+                    replay,
+                    &mut FixtureModel(false),
+                    "fixture/verifier",
+                    None,
+                )
+                .await;
                 fixcheck::apply_effects(&input, &db, &fixture.state, "replay", &mut replay)
                     .await
                     .unwrap();

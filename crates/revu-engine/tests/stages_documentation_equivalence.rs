@@ -804,7 +804,59 @@ mod integration {
     }
 
     #[tokio::test]
-    async fn stages_documentation_equivalence_lookup_keeps_private_identifiers_local() {
+    async fn stages_documentation_equivalence_provider_failure_withholds_external_claim_without_failing_inventory()
+     {
+        let root = tempdir().unwrap();
+        fs::write(root.path().join("package-lock.json"), json!({"lockfileVersion":3,"packages":{
+            "node_modules/react":{"version":"19.0.0","resolved":"https://registry.npmjs.org/react/-/react-19.0.0.tgz"}
+        }}).to_string()).unwrap();
+        let provider = DocumentationProvider::with_fixture(
+            Context7Options {
+                enabled: true,
+                api_key: Some("synthetic".into()),
+                ..Default::default()
+            },
+            |path, query| {
+                assert_eq!(path, "/api/v2/libs/search");
+                assert_eq!(query, &[("libraryName", "react")]);
+                Err(LookupStatus::Unavailable)
+            },
+        )
+        .unwrap();
+        let mut rows = contributors(&read_json(DOCS));
+        rows.truncate(1);
+        rows[0].finding.title = "useState".into();
+        rows[0].finding.verifier_reason = Some("Confirmed".into());
+        let approved = HashSet::from(["react".into()]);
+        let cancel = CancellationToken::new();
+        let mut options = doc_options(&rows, root.path(), &approved, &cancel);
+        options.provider = Some(&provider);
+        let mut runner = Fake::default();
+        runner.add(|opts| Ok(RunResult {
+            text: json!([{"candidate_id":inventory_ids(opts.prompt)[0],"classification":"external","claims":[{
+                "field":"title","start":0,"end":8,"assertion":"useState","library":"react","api":"useState","version":"19.0.0"
+            }]}]).to_string(), meta: metadata(1, None),
+        }));
+        let inventory = run_documentation_inventory(&mut runner, &options)
+            .await
+            .unwrap()
+            .inventory;
+        assert!(
+            inventory.complete,
+            "provider failure is not an inventory model failure"
+        );
+        assert_eq!(inventory.task_counts.successful, 1);
+        assert_eq!((inventory.http.attempted, inventory.http.failures), (1, 1));
+        assert_eq!(
+            inventory.claims[0].retrieval.as_ref().unwrap()["outcome"],
+            "failed"
+        );
+        assert!(inventory.evidence.is_empty());
+        assert!(qualify_documentation(&inventory).findings.is_empty());
+    }
+
+    #[tokio::test]
+    async fn stages_documentation_equivalence_inventory_uses_reference_symbol_query() {
         let root = tempdir().unwrap();
         fs::write(root.path().join("package-lock.json"), json!({"lockfileVersion":3,"packages":{
             "node_modules/react":{"version":"19.0.0","resolved":"https://registry.npmjs.org/react/-/react-19.0.0.tgz"}
@@ -821,7 +873,7 @@ mod integration {
                     Ok(json!({"results":[{"id":"/npm/react","title":"React","state":"finalized","versions":["19.0.0"]}]}))
                 }
                 "/api/v2/context" => {
-                    assert_eq!(query, &[("libraryId", "/npm/react/19.0.0"), ("query", "Public API reference"), ("type", "json")]);
+                    assert_eq!(query, &[("libraryId", "/npm/react/19.0.0"), ("query", "API reference for InternalBillingService"), ("type", "json")]);
                     Ok(json!({"infoSnippets":[{"pageId":"https://context7.com/react","content":"React reference evidence."}]}))
                 }
                 _ => panic!("unexpected endpoint"),
@@ -937,7 +989,7 @@ mod integration {
                     "/api/v2/context",
                     [
                         ["libraryId", "/npm/react/19.0.0"],
-                        ["query", "Public API reference"],
+                        ["query", "API reference for useState"],
                         ["type", "json"]
                     ]
                 ]

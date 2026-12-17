@@ -24,6 +24,7 @@ case $filter in
   local_review|local_state_cache|local_scan) inventory=local/shared ;;
   pr_review|pr_fixcheck|ask_offline) inventory=pull ;;
   service_feedback|service_fix|poll_offline|service_webhook) inventory=service/shared ;;
+  pipeline_local|pipeline_pr) inventory=pipeline ;;
 esac
 if [[ -n $inventory ]]; then
   # Render full passing test names even when a caller supplies --quiet.
@@ -41,7 +42,14 @@ case "$inventory" in
 esac
 awk -v gate="$filter" '
   FILENAME == ARGV[1] { if ($1 == gate) expected[$2] = 1; next }
-  $1 == "test" && $3 == "..." && $4 == "ok" { passed[$2] = 1 }
+  $1 == "test" && $3 == "..." {
+    pending = $2
+    if ($4 == "ok") { passed[pending] = 1; pending = "" }
+    else if ($4 == "ignored" || $4 == "FAILED") pending = ""
+    next
+  }
+  /^ok[[:space:]]*$/ && pending != "" { passed[pending] = 1; pending = "" }
+  /^test result:/ { pending = "" }
   END {
     for (test in expected) {
       count++

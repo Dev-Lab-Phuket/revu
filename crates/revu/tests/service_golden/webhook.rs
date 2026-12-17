@@ -629,6 +629,7 @@ esac
     let host = |_: &str| {
         Some(CommandHost {
             config: &config,
+            config_dir: &fixture.xdg_config,
             repo: &options,
             checkout: &fixture.repo,
             state_path: &fixture.state,

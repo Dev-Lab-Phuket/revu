@@ -107,6 +107,7 @@ pub(crate) async fn rerun_finding(
         let result = revu_engine::cli::pr::run_pr_exact_chunk(
             revu_engine::cli::pr::PrOptions {
                 config: options.config,
+                config_dir: options.config_home,
                 root: options.repo,
                 state_path,
                 tmp: options.tmp,

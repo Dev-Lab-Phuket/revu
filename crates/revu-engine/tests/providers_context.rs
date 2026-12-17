@@ -388,7 +388,7 @@ fn providers_context_linked_checkout() {
         evidence
             .consumers
             .iter()
-            .all(|row| row.file == "consumer.ts" && row.line == 1)
+            .all(|row| row.file == "./consumer.ts" && row.line == 1)
     );
     assert_eq!(evidence.provenance[0].branch, "main");
     assert_eq!(evidence.provenance[0].commit, head);

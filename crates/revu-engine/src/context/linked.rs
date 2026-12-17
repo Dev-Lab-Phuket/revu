@@ -411,7 +411,8 @@ fn collect_consumers(repo: &str, stdout: &str, out: &mut LinkedEvidence) {
     let mut seen = BTreeSet::new();
     let mut selected = Vec::new();
     for (file, line, text) in stdout.lines().filter_map(search_row) {
-        if !safe_source_path(file) || text.is_empty() {
+        // Validate the repository-relative target, but keep rg's spelling in evidence.
+        if !safe_source_path(file.strip_prefix("./").unwrap_or(file)) || text.is_empty() {
             let warning = format!("{repo}: dropped unsafe search path");
             if !out.diagnostics.contains(&warning) {
                 out.diagnostics.push(warning);

@@ -1,5 +1,5 @@
 //! Reconstruct recorded chunks and materialize only verified immutable inputs.
-use std::path::Path;
+use std::{collections::BTreeMap, path::Path};
 
 use revu_core::input::{DiffHunk, RecordedInputSnapshot, ReviewInput, ReviewMode};
 use serde::{Deserialize, Serialize};
@@ -77,6 +77,28 @@ pub fn rerun_manifest_v3_digest(input_ref: &str, chunk_id: &str) -> String {
     framed("revu-rerun/v3", [input_ref, chunk_id])
 }
 
+pub(crate) fn recorded_rerun_manifests(
+    input: &RecordedRunInput,
+    input_ref: &str,
+) -> Vec<RerunManifestV3> {
+    input
+        .chunks
+        .iter()
+        .map(|entry| manifest_v3(input_ref, &entry.chunk.id))
+        .collect()
+}
+
+pub(crate) fn rerun_manifest_digests(
+    rerun: &serde_json::Value,
+) -> BTreeMap<&str, &serde_json::Value> {
+    rerun["chunks"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|manifest| Some((manifest["chunk_id"].as_str()?, &manifest["digest"])))
+        .collect()
+}
+
 pub fn chunk_rerun_manifest_v3(
     input: &RecordedRunInput,
     chunk_id: &str,
@@ -89,12 +111,16 @@ pub fn chunk_rerun_manifest_v3(
     {
         return Err(RecordError::ChunkNotFound);
     }
-    Ok(RerunManifestV3 {
+    Ok(manifest_v3(&input_ref, chunk_id))
+}
+
+fn manifest_v3(input_ref: &str, chunk_id: &str) -> RerunManifestV3 {
+    RerunManifestV3 {
         version: 3,
-        digest: rerun_manifest_v3_digest(&input_ref, chunk_id),
-        input_ref,
+        digest: rerun_manifest_v3_digest(input_ref, chunk_id),
+        input_ref: input_ref.to_owned(),
         chunk_id: chunk_id.to_owned(),
-    })
+    }
 }
 
 pub fn reconstruct_recorded_chunk(

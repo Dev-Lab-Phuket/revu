@@ -666,6 +666,7 @@ impl Poll<'_> {
     ) -> CommandHost<'a> {
         CommandHost {
             config: &self.settings.config,
+            config_dir: &self.settings.config_dir,
             repo,
             checkout,
             state_path: self.path,

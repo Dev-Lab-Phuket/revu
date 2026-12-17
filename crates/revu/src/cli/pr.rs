@@ -71,6 +71,7 @@ pub(super) async fn review(
         .unwrap_or_default();
     let options = PrOptions {
         config: &settings.config,
+        config_dir: &settings.config_dir,
         root: &root,
         state_path: &state,
         tmp: &env::temp_dir(),
@@ -99,6 +100,13 @@ pub(super) async fn review(
     Ok(Outcome {
         stdout: result.stdout,
         stderr: result.stderr,
-        code: result.code,
+        code: if run_id.is_none()
+            && result.code == 130
+            && !std::io::IsTerminal::is_terminal(&std::io::stdout())
+        {
+            1
+        } else {
+            result.code
+        },
     })
 }

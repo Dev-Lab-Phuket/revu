@@ -34,6 +34,7 @@ pub enum Stage<'a> {
     Review(&'a ReviewStageResult),
     Verify(&'a VerifyStageResult),
     Equivalence(&'a EquivalenceStageResult),
+    OptionalPostReview(&'a TaskCounts),
     Legacy,
 }
 
@@ -65,6 +66,7 @@ pub fn finish_review_run(
                 (v.complete, &v.task_counts)
             }
             Stage::Equivalence(v) => (v.complete, &v.task_counts),
+            Stage::OptionalPostReview(counts) => (true, *counts),
             Stage::Legacy => {
                 complete = false;
                 continue;

@@ -1,0 +1,158 @@
+//! Admission using incurred usage, including failed and partial attempts.
+
+use revu_core::{
+    cost::{
+        AccountingTotals, Prices, StageAttemptCost, StageCostInput, aggregate_run_costs,
+        real_spend_cost,
+    },
+    cost_guard::{CostGuardDecision, CostGuardInput, select_cost_guard},
+};
+
+use serde_json::{Map, Value, json};
+
+use crate::stages::gate::GateResult;
+
+pub(crate) fn stage_cost(
+    event: &mut Map<String, Value>,
+    stage: StageCostInput<'_>,
+    prices: &Prices,
+) {
+    let costs = aggregate_run_costs(&[], &Default::default(), prices, &[stage]);
+    let totals = costs.totals;
+    event.insert(
+        "cost_usd".into(),
+        json!(
+            totals
+                .unpriced_models
+                .is_empty()
+                .then_some(totals.cost.cost_usd)
+        ),
+    );
+    event.insert("cost_complete".into(), json!(totals.cost.cost_complete));
+    if let Some(components) = totals.cost_components {
+        event.insert("cost_components".into(), json!(components));
+    }
+    if let Some(attempts) = costs.stage_attempts {
+        event.insert("stage_attempts".into(), json!(attempts));
+    }
+}
+
+pub(crate) fn add_counts(
+    target: &mut revu_core::types::TaskCounts,
+    source: &revu_core::types::TaskCounts,
+) {
+    target.planned += source.planned;
+    target.completed += source.completed;
+    target.successful += source.successful;
+    target.failed += source.failed;
+}
+
+pub(crate) struct GateCost<'a> {
+    gate: &'a GateResult,
+    attempt_costs: Vec<StageAttemptCost>,
+}
+
+impl<'a> GateCost<'a> {
+    pub(crate) fn new(gate: &'a GateResult) -> Self {
+        Self {
+            gate,
+            attempt_costs: gate
+                .attempts
+                .iter()
+                .map(|attempt| attempt.attempt_cost.clone())
+                .collect(),
+        }
+    }
+
+    pub(crate) fn input<'b>(&'b self, model: &'b str) -> StageCostInput<'b> {
+        StageCostInput {
+            name: "gate",
+            model,
+            usage: &self.gate.usage,
+            attempts: self.attempt_costs.len(),
+            usage_complete: Some(self.gate.usage_complete),
+            cost_reported: self.gate.cost_reported,
+            attempt_costs: Some(&self.attempt_costs),
+        }
+    }
+}
+
+/// Evaluate only incurred real spend. Planned and estimated work belong to the next
+/// admission checkpoint; already-incurred costs and earlier side effects remain recorded.
+pub(crate) fn guard(
+    totals: &AccountingTotals,
+    force: bool,
+    cap: Option<f64>,
+    post_review: bool,
+) -> Option<CostGuardDecision> {
+    select_cost_guard(usage_limits(
+        totals,
+        CostGuardInput {
+            force,
+            max_cost: cap,
+            ..Default::default()
+        },
+        post_review,
+        None,
+    ))
+}
+
+pub(crate) fn usage_limits(
+    totals: &AccountingTotals,
+    limits: CostGuardInput,
+    post_review: bool,
+    additional: Option<f64>,
+) -> CostGuardInput {
+    let skip_unpriced = post_review
+        && !totals.unpriced_models.is_empty()
+        && totals
+            .cost_components
+            .as_ref()
+            .is_none_or(|cost| cost.subscription.is_none());
+    let spend = real_spend_cost(totals.cost, totals.cost_components.as_ref());
+    CostGuardInput {
+        measured_cost: Some(if skip_unpriced { 0.0 } else { spend.cost_usd }),
+        measured_cost_complete: (!skip_unpriced).then_some(spend.cost_complete),
+        estimated_cost: additional
+            .filter(|_| !skip_unpriced)
+            .map(|cost| spend.cost_usd + cost),
+        ..limits
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use revu_core::cost::{CostComponents, CostTotal};
+
+    #[test]
+    fn observed_guard_charges_real_spend_and_refuses_unknown_telemetry() {
+        let mut totals = AccountingTotals {
+            cost_components: Some(CostComponents {
+                api: Some(CostTotal {
+                    cost_usd: 1.0,
+                    cost_complete: true,
+                }),
+                subscription: Some(CostTotal {
+                    cost_usd: 9.0,
+                    cost_complete: true,
+                }),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        assert!(guard(&totals, false, Some(1.0), false).is_none());
+        assert!(guard(&totals, false, Some(0.9), false).is_some());
+        totals
+            .cost_components
+            .as_mut()
+            .unwrap()
+            .api
+            .as_mut()
+            .unwrap()
+            .cost_complete = false;
+        let refusal =
+            guard(&totals, true, Some(1.0), false).expect("incomplete telemetry must refuse");
+        assert_eq!(refusal.accounting_incomplete, Some(true));
+    }
+}

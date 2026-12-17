@@ -9,7 +9,7 @@ use serde::Deserialize;
 
 use crate::state::StateDb;
 
-pub(super) fn median_task_cost(
+pub(crate) fn median_task_cost(
     state: &StateDb,
     repo: &str,
     reviewer: &str,

@@ -4,7 +4,7 @@ use revu_core::{cost::Prices, types::Billing};
 
 use crate::{
     cli::{
-        local_cache::LocalCachePlan,
+        local_cache::{LocalCachePlan, PrepareLocalCache, prepare_cache_for_runner},
         local_runtime::{CallbackError, LocalRun},
         review_history::median_task_cost,
     },
@@ -13,6 +13,28 @@ use crate::{
 };
 
 use super::review_error;
+
+pub(super) fn prepare_cache<'p, 'a>(
+    run: &LocalRun<'_>,
+    planned: &'p PlannedReviews<'a>,
+    args: &PrepareLocalCache<'_>,
+    runner: &dyn Runner,
+    warn: &dyn Fn(&str),
+) -> Result<LocalCachePlan<'p, 'a>, CallbackError> {
+    let state = run.state();
+    prepare_cache_for_runner(
+        planned,
+        &PrepareLocalCache {
+            state: state
+                .as_deref()
+                .map(|db| db as &dyn crate::state::db::chunk_cache::CacheState),
+            ..*args
+        },
+        runner,
+        warn,
+    )
+    .map_err(|_| CallbackError::Cancelled)
+}
 
 pub(super) fn rejected_fingerprints(
     run: &LocalRun<'_>,
@@ -28,6 +50,26 @@ pub(super) fn rejected_fingerprints(
         .query_map([run.repo], |row| row.get(0))
         .map_err(review_error)?;
     Ok(Some(rows.collect::<Result<_, _>>().map_err(review_error)?))
+}
+
+pub(super) fn estimate_gate_cost(
+    run: &LocalRun<'_>,
+    runner: &dyn Runner,
+    prices: &Prices,
+    model: &str,
+    runs: usize,
+) -> f64 {
+    if runs == 0 || runner.billing_for_model(model) == Some(Billing::Subscription) {
+        return 0.0;
+    }
+    run.state()
+        .and_then(|state| {
+            median_task_cost(&state, run.repo, "gate", model, prices)
+                .ok()
+                .flatten()
+        })
+        .unwrap_or_default()
+        * runs as f64
 }
 
 pub(super) fn estimate_cost(

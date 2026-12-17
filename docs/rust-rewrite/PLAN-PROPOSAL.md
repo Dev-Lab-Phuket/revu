@@ -119,6 +119,13 @@ Each block is one implementation workflow run. Estimates are Rust application/te
 - `cargo test --workspace --locked pr_fixcheck` — moved/unchanged/unsure resolution, reanchor, idempotent effects and lease loss under replay, with no writes on refused/dry-run paths (`src/stages/fixcheck.ts:35–49,212–457,886–947`; `src/feedback/finding.ts:5–28`; `src/state/db.ts:4550–4559`).
 - `cargo test -p revu --locked --test golden ask_offline` — pinned citations, limits, prompt/rendering and read-only scope, one terminal `ask.completed`, no linked-repo expansion, exact error codes (`src/cli/index.ts:236–247`; `src/ask/service.ts:21–26,81–154,323–595`; `src/cli/ask.ts:47–120,146–176`; `src/output/protocol.ts:637–649`).
 
+### Integration · `pipeline` — review-pipeline parity
+
+- **dependsOn:** `[local, pull, ops]`.
+- Share review-stage sequencing while preserving comparison selection, PR fix-check and publication, scan persistence, and mode-specific ordering. Capture TypeScript parity before the cut.
+- `ci/accept.sh pipeline_local -p revu --test golden` — local and scan replay, including shadow-gate order and no-cache admission.
+- `ci/accept.sh pipeline_pr -p revu --test golden` — pinned PR replay, historical inventory and qualification, and exact fake publication bodies.
+
 ### 12 · `ops` — administration, learnings and release-facing diagnostics
 
 - **dependsOn:** `[stages]`. **LOC:** 6,500 app / 5,600 test. Doctor's explicit model probe uses the real pack/role/finding parser; inspection reads stored cache metadata, not the live cache planner (`src/cli/doctor.ts:440–499`; `src/cli/runs-inspect.ts:1–7,37–96`; `src/cli/index.ts:1164–1178`).

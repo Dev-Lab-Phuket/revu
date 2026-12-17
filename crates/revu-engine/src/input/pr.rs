@@ -3,6 +3,11 @@
 pub mod base_recovery;
 mod incremental;
 
+pub use crate::pipeline::pr_snapshot::PrSnapshotOptions;
+use crate::pipeline::{linked, pr_snapshot};
+
+use revu_core::types::ReviewInput;
+
 use self::base_recovery::{FETCH_TIMEOUT, ensure_base_commit};
 use self::incremental::{Comparison, Scoped, full_added_lines, scope};
 use super::git::check_cancelled;
@@ -56,6 +61,81 @@ pub struct PreparedPrInput {
     pub scoped_files: Option<Vec<String>>,
     pub delta_hunks: Option<Vec<DiffHunk>>,
     pub delta_unverifiable_files: Option<BTreeSet<String>>,
+}
+
+impl PreparedPrInput {
+    /// Scope context evidence without changing the base/head or the full
+    /// comparison metadata used for GitHub comment placement.
+    fn context_input(&self, selected: &ReviewInput) -> std::io::Result<ReviewInput> {
+        let pinned = &self.prepared.input;
+        if selected.mode != ReviewMode::Pr
+            || selected.repo != pinned.repo
+            || selected.cwd != pinned.cwd
+            || selected.base_sha != pinned.base_sha
+            || selected.head_sha != pinned.head_sha
+        {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "PR context comparison does not match the pinned checkout",
+            ));
+        }
+        let mut input = selected.clone();
+        if let Some(scoped) = &self.scoped_files {
+            let paths: BTreeSet<_> = scoped
+                .iter()
+                .map(String::as_str)
+                .chain(selected.hunks.iter().map(|h| h.file.as_str()))
+                .collect();
+            input
+                .changed_files
+                .retain(|file| paths.contains(file.as_str()));
+        }
+        Ok(input)
+    }
+
+    pub async fn prepare_context_snapshot(
+        &self,
+        selected: &ReviewInput,
+        options: &PrSnapshotOptions<'_>,
+    ) -> std::io::Result<Option<crate::context::snapshot::SnapshotPreparation>> {
+        pr_snapshot::prepare(&self.context_input(selected)?, options).await
+    }
+
+    /// Pass a host-minted binding independently of the configured context provider.
+    /// Only install the corresponding ToolPolicy binding when this returns a handler.
+    pub fn snapshot_reviewer_tools(
+        &self,
+        snapshot: &crate::context::snapshot::SnapshotPreparation,
+        host: &crate::tools::policy::GitNexusBinding,
+    ) -> Option<Box<dyn crate::tools::policy::ToolHandler>> {
+        pr_snapshot::reviewer_tools(&self.prepared.input, snapshot, host)
+    }
+
+    pub async fn context_risk(
+        &self,
+        selected: &super::selection::SelectionResult,
+        snapshot: Option<&crate::context::snapshot::SnapshotPreparation>,
+        options: &PrSnapshotOptions<'_>,
+    ) -> std::io::Result<Option<crate::stages::risk::RiskStageResult>> {
+        pr_snapshot::risk(
+            &self.context_input(&selected.input)?,
+            &selected.classifications,
+            snapshot,
+            options,
+        )
+        .await
+    }
+
+    pub async fn collect_linked_context(
+        &self,
+        selected: &ReviewInput,
+        links: &[String],
+        trivial: bool,
+        env: &revu_core::child_env::ChildEnv,
+        cancel: &tokio_util::sync::CancellationToken,
+    ) -> std::io::Result<Option<crate::context::linked::LinkedEvidence>> {
+        linked::collect(&self.context_input(selected)?, links, trivial, env, cancel).await
+    }
 }
 
 pub enum PrRequest<'a> {
