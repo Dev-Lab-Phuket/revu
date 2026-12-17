@@ -1,29 +1,31 @@
 use revu_core::control::{has_ascii_control, utf16_prefix};
 use revu_engine::{
-    output::protocol::{EventKind, MAX_OUTPUT_EVENT_BYTES, OutputEvent},
+    output::{
+        protocol::{EventKind, MAX_OUTPUT_EVENT_BYTES, OutputEvent},
+        stored_event::StoredOutputEvent,
+    },
     state::StateDb,
 };
-use revu_tui::contracts::StoredOutputEvent;
 use serde_json::{Value, json};
 
 use super::Error;
 
 const MAX_EVENTS: usize = 10_000;
-pub(super) const MAX_HISTORY_BYTES: usize = 64 * 1024 * 1024;
 const MAX_SEQUENCE: u64 = 9_007_199_254_740_991;
-
-pub(crate) type Envelope = StoredOutputEvent<OutputEvent>;
 
 #[derive(Clone, Copy, Default)]
 pub(in crate::cli::tui) struct Position {
     pub sequence: u64,
-    pub bytes: usize,
     terminal: bool,
 }
 
 /// Validate an entire read before exposing any event to an action.
 #[cfg(test)]
-pub(super) fn read_history(db: &StateDb, run_id: &str, after: u64) -> Result<Vec<Envelope>, Error> {
+pub(super) fn read_history(
+    db: &StateDb,
+    run_id: &str,
+    after: u64,
+) -> Result<Vec<StoredOutputEvent>, Error> {
     let mut events = Vec::new();
     visit_history(
         db,
@@ -46,7 +48,7 @@ pub(in crate::cli::tui) fn visit_history(
     db: &StateDb,
     run_id: &str,
     mut position: Position,
-    mut visit: impl FnMut(Envelope) -> Result<(), Error>,
+    mut visit: impl FnMut(StoredOutputEvent) -> Result<(), Error>,
 ) -> Result<Position, Error> {
     if run_id.is_empty()
         || run_id.encode_utf16().count() > 255
@@ -78,12 +80,6 @@ pub(in crate::cli::tui) fn visit_history(
         }
         if i == MAX_EVENTS {
             return Err(format!("run {run_id} event history exceeds {MAX_EVENTS}").into());
-        }
-        position.bytes += raw.len();
-        if position.bytes > MAX_HISTORY_BYTES {
-            return Err(
-                format!("run {run_id} event history exceeds {MAX_HISTORY_BYTES} bytes").into(),
-            );
         }
         let event = decode(&raw)?;
         if event.run_id() != run_id {

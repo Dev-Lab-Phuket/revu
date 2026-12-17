@@ -1,7 +1,4 @@
-use revu_core::{
-    output::wire::{AskResult, AskStatus},
-    types::{LearningKind, LearningScope},
-};
+use revu_core::output::wire::{AskResult, AskStatus};
 
 /// Present only the accounting and content provided by the service.
 pub fn ask_lines(result: &AskResult) -> Vec<String> {
@@ -53,38 +50,4 @@ pub fn ask_lines(result: &AskResult) -> Vec<String> {
         lines.push("Usage detail incomplete".into());
     }
     lines
-}
-
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct Proposal {
-    pub reason: String,
-    pub kind: LearningKind,
-    pub scope: LearningScope,
-    pub statement: String,
-    pub pattern: String,
-}
-
-impl Proposal {
-    pub fn cycle_kind(&mut self) {
-        self.kind = match self.kind {
-            LearningKind::Exception => LearningKind::Rule,
-            LearningKind::Rule => LearningKind::Preference,
-            LearningKind::Preference => LearningKind::Exception,
-        };
-    }
-    pub fn cycle_scope(&mut self) {
-        self.scope = match self.scope {
-            LearningScope::File => LearningScope::Path,
-            LearningScope::Path => LearningScope::Rule,
-            LearningScope::Rule => LearningScope::Repo,
-            LearningScope::Repo => LearningScope::File,
-        };
-    }
-    pub fn confirmed_pattern(&self) -> &str {
-        if self.scope == LearningScope::Repo {
-            "**"
-        } else {
-            &self.pattern
-        }
-    }
 }

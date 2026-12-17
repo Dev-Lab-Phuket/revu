@@ -192,7 +192,7 @@ fn tui_actions_atomic_fallback_preserves_previous_and_rejects_symlinks() {
 }
 
 #[test]
-fn tui_actions_fallback_parent_replacement_and_unlink_failure_keep_original_error() {
+fn tui_actions_fallback_rejects_parent_replacement() {
     let repo = tempfile::tempdir().unwrap();
     let outside = tempfile::tempdir().unwrap();
     let dir = repo.path().join(".revu");
@@ -209,24 +209,4 @@ fn tui_actions_fallback_parent_replacement_and_unlink_failure_keep_original_erro
     assert_eq!(fs::read(moved.join("fix-prompt.md")).unwrap(), b"old");
     assert_eq!(fs::read_dir(&moved).unwrap().count(), 1);
     assert_eq!(fs::read_dir(outside.path()).unwrap().count(), 0);
-    let directory = File::open(&moved).unwrap();
-    let attempted = std::cell::Cell::new(false);
-    let error = publish_owned(
-        &directory,
-        b"new",
-        |_, _| Err(io::Error::other("owned write failure")),
-        |_| Ok(()),
-        |_, _| {
-            attempted.set(true);
-            Err(io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                "denied unlink",
-            ))
-        },
-    )
-    .unwrap_err();
-    assert!(attempted.get());
-    assert_eq!(error.to_string(), "owned write failure");
-    assert_eq!(fs::read(moved.join("fix-prompt.md")).unwrap(), b"old");
-    assert_eq!(fs::read_dir(&moved).unwrap().count(), 2);
 }

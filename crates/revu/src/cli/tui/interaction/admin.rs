@@ -54,8 +54,7 @@ impl Shortcuts<'_> {
             repo_context::root(self.args, &settings)
         };
         let context = learning_context(&settings, &git, &root, repo)?;
-        let run = viewer.run_id().map(str::to_owned);
-        let mut service = Learnings::new(&context, run.as_deref(), &[]);
+        let service = Learnings(&context);
         let mut selected = 0usize;
         loop {
             let loaded = service.list();
@@ -179,16 +178,16 @@ impl Shortcuts<'_> {
                             )?,
                         ),
                         'p' => {
-                            let (diff, warning) = service.preview(row)?;
-                            let preview = format!(
-                                "Promote learning to .revu.yaml?\n{}\n{diff}",
-                                warning.unwrap_or_default()
+                            let preview = service.preview(row)?;
+                            let prompt = format!(
+                                "Promote learning to .revu.yaml?\n{}\n{}",
+                                preview.warning.unwrap_or_default(),
+                                preview.diff(),
                             );
-                            if !modal::confirm(terminal, &preview)? {
-                                service.cancel_preview();
+                            if !modal::confirm(terminal, &prompt)? {
                                 continue;
                             }
-                            service.promote(row)
+                            service.promote(preview)
                         }
                         _ => unreachable!(),
                     };
@@ -231,7 +230,6 @@ impl Shortcuts<'_> {
             ))
             .or_insert_with(new_run_id)
             .clone();
-        let track = self.triage.for_run(&target.run_id);
         let mut request = None;
         if action != 'u' {
             let loaded = modal::run(terminal, "Loading triage state…", false, |_| async {
@@ -250,12 +248,7 @@ impl Shortcuts<'_> {
                     memory: Some(memory.as_ref()),
                     repo,
                 };
-                let mut guard = track.lock().await;
-                let saved = guard.load_recovered(&mut service, &target).await?;
-                let revision = guard
-                    .cached_revision(&target)
-                    .ok_or("triage revision unavailable")?;
-                Ok((saved.finding, revision))
+                Ok(self.triage.load(&mut service, &target).await?)
             })?;
             let (reason, learning) = if action == 'r' {
                 let Some(reason) = modal::text(terminal, "Rejection reason", "")? else {
@@ -302,9 +295,9 @@ impl Shortcuts<'_> {
                 session_id: session.clone(),
                 run_id: target.run_id.clone(),
                 finding_id: target.finding_id.clone(),
-                expected_revision: loaded.1,
+                expected_revision: loaded.revision,
                 author: "local".into(),
-                finding: loaded.0,
+                finding: loaded.finding,
                 outcome: match action {
                     'a' => Outcome::Accepted,
                     'd' => Outcome::Question,
@@ -336,11 +329,12 @@ impl Shortcuts<'_> {
                 memory: Some(memory.as_ref()),
                 repo,
             };
-            let mut guard = track.lock().await;
             Ok(if let Some(request) = &request {
-                guard.apply(&mut service, request).await
+                self.triage.apply(&mut service, request).await
             } else {
-                guard.undo(&mut service, &session).await
+                self.triage
+                    .undo(&mut service, &target.run_id, &session)
+                    .await
             })
         })?;
         let mut message = "Triage saved".to_owned();

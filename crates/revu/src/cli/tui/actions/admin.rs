@@ -16,72 +16,21 @@ use revu_engine::{
     state::{StateDb, db::triage::SavedFinding},
 };
 use revu_tui::actions::{FindingRef, Receipt, Refresh};
-use std::{
-    collections::{BTreeMap, BTreeSet},
-    path::Path,
-};
+use std::{collections::BTreeSet, path::Path};
 
 #[cfg(test)]
 mod tests;
 
-pub(crate) struct Learnings<'a> {
-    pub context: &'a LearningContext,
-    pub run_id: Option<&'a str>,
-    // The host resolves historical aliases; never infer them from the active cwd.
-    pub aliases: &'a [&'a LearningContext],
-    preview: Option<Promotion>,
-}
-struct Promotion {
-    repo: String,
-    run: Option<String>,
-    id: String,
-    hash: String,
-    store: std::path::PathBuf,
-    root: std::path::PathBuf,
-    operation: LearningPromotion,
-}
-impl<'a> Learnings<'a> {
-    pub fn new(
-        context: &'a LearningContext,
-        run_id: Option<&'a str>,
-        aliases: &'a [&'a LearningContext],
-    ) -> Self {
-        Self {
-            context,
-            run_id,
-            aliases,
-            preview: None,
-        }
-    }
+pub(crate) struct Learnings<'a>(pub &'a LearningContext);
+
+impl Learnings<'_> {
     pub fn list(&self) -> LearningLoad {
-        let mut seen = BTreeSet::new();
-        let mut result = LearningLoad::default();
-        for context in std::iter::once(self.context).chain(self.aliases.iter().copied()) {
-            let loaded = context.store.load();
-            result.diagnostics.extend(loaded.diagnostics);
-            result.learnings.extend(
-                loaded
-                    .learnings
-                    .into_iter()
-                    .filter(|row| seen.insert((row.id.clone(), row.source.thread.clone()))),
-            );
-        }
-        result
-    }
-    fn owner(&self, row: &Learning) -> &LearningContext {
-        std::iter::once(self.context)
-            .chain(self.aliases.iter().copied())
-            .find(|context| {
-                context.store.load().learnings.iter().any(|candidate| {
-                    candidate.id == row.id && candidate.source.thread == row.source.thread
-                })
-            })
-            .unwrap_or(self.context)
+        self.0.store.load()
     }
     fn mutated(&self) -> Receipt<()> {
         Receipt::Committed {
             value: (),
-            refresh: Some(Refresh::Learnings(self.context.repo_key.clone())),
+            refresh: Some(Refresh::Learnings(self.0.repo_key.clone())),
         }
     }
     pub fn edit(&self, row: &Learning, mut edit: LearningEdit) -> Receipt<()> {
@@ -89,7 +38,7 @@ impl<'a> Learnings<'a> {
             edit.pattern = Some("**".into());
         }
         match self
-            .owner(row)
+            .0
             .store
             .update_if_unchanged(&row.id, &learning_record_hash(row), edit)
         {
@@ -102,7 +51,7 @@ impl<'a> Learnings<'a> {
         if !confirmed {
             return Receipt::Aborted("learning removal cancelled".into());
         }
-        match self.owner(row).store.remove_if_unchanged(
+        match self.0.store.remove_if_unchanged(
             &row.id,
             &row.source.thread,
             &learning_record_hash(row),
@@ -113,70 +62,18 @@ impl<'a> Learnings<'a> {
         }
     }
     pub async fn assess(&self, git: &Git, classifier: Option<ConflictClassifier<'_>>) -> Conflicts {
-        let mut report = assess_learning_conflicts(
-            &self.context.store,
-            effective_rules(git, &self.context.promotion_root),
+        assess_learning_conflicts(
+            &self.0.store,
+            effective_rules(git, &self.0.promotion_root),
             classifier,
         )
-        .await;
-        if !self.aliases.is_empty() {
-            // Do not claim the assessment covered alias rows the engine's single-store
-            // port did not examine. Include the actual deduplicated total.
-            let total = self
-                .list()
-                .learnings
-                .iter()
-                .filter(|row| row.scope == LearningScope::Repo)
-                .count();
-            if total > report.total {
-                report.total = total;
-                report.status = "partial";
-                report.truncated = true;
-                report.reason = Some(match report.reason.take() {
-                    Some(reason) => format!("{reason}; additional learning owners not assessed"),
-                    None => "additional learning owners not assessed".into(),
-                });
-            }
-        }
-        report
+        .await
     }
-    pub fn preview(
-        &mut self,
-        row: &Learning,
-    ) -> Result<(String, Option<&'static str>), LearningError> {
-        self.preview = None;
-        let store = self.owner(row).store.path().to_owned();
-        let operation = preview_learning_promotion(&self.context.promotion_root, row)?;
-        let preview = (operation.diff(), operation.warning);
-        self.preview = Some(Promotion {
-            repo: self.context.repo_key.clone(),
-            run: self.run_id.map(str::to_owned),
-            id: row.id.clone(),
-            hash: learning_record_hash(row),
-            store,
-            root: self.context.promotion_root.clone(),
-            operation,
-        });
-        Ok(preview)
+    pub fn preview(&self, row: &Learning) -> Result<LearningPromotion, LearningError> {
+        preview_learning_promotion(&self.0.promotion_root, row)
     }
-    pub fn cancel_preview(&mut self) {
-        self.preview = None;
-    }
-    pub fn promote(&mut self, row: &Learning) -> Receipt<()> {
-        let Some(preview) = self.preview.take() else {
-            return Receipt::Failed("preview promotion first".into());
-        };
-        let store = &self.owner(row).store;
-        if preview.repo != self.context.repo_key
-            || preview.root != self.context.promotion_root
-            || preview.run.as_deref() != self.run_id
-            || preview.id != row.id
-            || preview.hash != learning_record_hash(row)
-            || preview.store != store.path()
-        {
-            return Receipt::Failed("preview promotion first".into());
-        }
-        match preview.operation.publish(store, true) {
+    pub fn promote(&self, preview: LearningPromotion) -> Receipt<()> {
+        match preview.publish(&self.0.store, true) {
             Ok(()) => self.mutated(),
             Err(error) if is_learning_conflict(&error) => Receipt::Conflict(error.to_string()),
             Err(error) => Receipt::Failed(error.to_string()),
@@ -189,71 +86,41 @@ fn is_learning_conflict(error: &LearningError) -> bool {
 }
 
 #[derive(Default)]
-pub(crate) struct TriageCallbacks {
-    by_run: BTreeMap<String, std::sync::Arc<tokio::sync::Mutex<RunTriage>>>,
-}
+pub(crate) struct TriageCallbacks(BTreeSet<String>);
+
 impl TriageCallbacks {
-    /// Callers for the same run share one recovery/revision sequence, including
-    /// while recovery is pending. Different runs do not take each other's lock.
-    pub fn for_run(&mut self, run_id: &str) -> std::sync::Arc<tokio::sync::Mutex<RunTriage>> {
-        self.by_run.entry(run_id.into()).or_default().clone()
-    }
-}
-#[derive(Default)]
-pub(crate) struct RunTriage {
-    recovered: bool,
-    revisions: BTreeMap<(String, String), i64>,
-}
-impl RunTriage {
     async fn recover(
         &mut self,
         service: &mut Triage<'_>,
+        run_id: &str,
     ) -> Result<(), Box<Receipt<TriageReceipt>>> {
-        if self.recovered {
-            return Ok(());
+        if !self.0.contains(run_id) {
+            let result = service.recover(None).await;
+            if !matches!(&result, Ok(receipt) if receipt.status == TriageStatus::Committed) {
+                return Err(Box::new(convert(result)));
+            }
+            self.0.insert(run_id.into());
         }
-        let receipt = service
-            .recover(None)
-            .await
-            .map_err(|e| Box::new(Receipt::Failed(e.to_string())))?;
-        if receipt.status != TriageStatus::Committed {
-            return Err(Box::new(convert(receipt, None)));
-        }
-        self.recovered = true;
         Ok(())
     }
-    pub async fn load_recovered(
+
+    pub async fn load(
         &mut self,
         service: &mut Triage<'_>,
         target: &FindingRef,
     ) -> Result<SavedFinding, String> {
-        self.recover(service)
+        self.recover(service, &target.run_id)
             .await
             .map_err(|receipt| match *receipt {
                 Receipt::Failed(error) | Receipt::Conflict(error) => error,
                 _ => "triage recovery incomplete".into(),
             })?;
-        self.load(service.db, service.repo, target)
+        service
+            .db
+            .read_tui_finding(service.repo, &target.run_id, &target.finding_id)
             .map_err(|error| error.to_string())
     }
-    pub fn cached_revision(&self, target: &FindingRef) -> Option<i64> {
-        self.revisions
-            .get(&(target.run_id.clone(), target.finding_id.clone()))
-            .copied()
-    }
-    pub fn load(
-        &mut self,
-        db: &StateDb,
-        repo: &str,
-        target: &FindingRef,
-    ) -> Result<SavedFinding, super::Error> {
-        let row = db.read_tui_finding(repo, &target.run_id, &target.finding_id)?;
-        self.revisions.insert(
-            (target.run_id.clone(), target.finding_id.clone()),
-            row.revision,
-        );
-        Ok(row)
-    }
+
     pub async fn apply(
         &mut self,
         service: &mut Triage<'_>,
@@ -271,71 +138,46 @@ impl RunTriage {
                 return Receipt::Failed("rejection proposal unavailable".into());
             }
         }
-        if let Err(receipt) = self.recover(service).await {
+        if let Err(receipt) = self.recover(service, &request.run_id).await {
             return *receipt;
         }
-        let target = FindingRef {
-            run_id: request.run_id.clone(),
-            finding_id: request.finding_id.clone(),
-        };
-        match service.apply(request).await {
-            Ok(result) => self.settle(service, result, Some(target)),
-            Err(error) => Receipt::Failed(error.to_string()),
-        }
+        convert(service.apply(request).await)
     }
+
     pub async fn undo(
         &mut self,
         service: &mut Triage<'_>,
+        run_id: &str,
         session: &str,
     ) -> Receipt<TriageReceipt> {
-        if let Err(receipt) = self.recover(service).await {
+        if let Err(receipt) = self.recover(service, run_id).await {
             return *receipt;
         }
-        match service.undo_last(session).await {
-            Ok(result) => self.settle(service, result, None),
-            Err(error) => Receipt::Failed(error.to_string()),
-        }
-    }
-    fn settle(
-        &mut self,
-        service: &Triage<'_>,
-        receipt: TriageReceipt,
-        requested: Option<FindingRef>,
-    ) -> Receipt<TriageReceipt> {
-        let actual = receipt.projection.as_ref().and_then(|value| {
-            Some(FindingRef {
-                run_id: value["runId"].as_str()?.into(),
-                finding_id: value["findingId"].as_str()?.into(),
-            })
-        });
-        if receipt.status == TriageStatus::Conflict {
-            if let Some(target) = actual.or(requested) {
-                self.revisions.remove(&(target.run_id, target.finding_id));
-            } else {
-                self.revisions.clear();
-            }
-            return convert(receipt, None);
-        }
-        if receipt.status == TriageStatus::Committed {
-            let Some(target) = actual else {
-                return Receipt::Failed("triage receipt has no affected finding".into());
-            };
-            self.revisions
-                .remove(&(target.run_id.clone(), target.finding_id.clone()));
-            if let Err(error) = self.load(service.db, service.repo, &target) {
-                return Receipt::Failed(error.to_string());
-            }
-            return convert(receipt, Some(Refresh::Finding(target)));
-        }
-        convert(receipt, None)
+        convert(service.undo_last(session).await)
     }
 }
-fn convert(receipt: TriageReceipt, refresh: Option<Refresh>) -> Receipt<TriageReceipt> {
+
+fn convert(result: Result<TriageReceipt, LearningError>) -> Receipt<TriageReceipt> {
+    let receipt = match result {
+        Ok(receipt) => receipt,
+        Err(error) => return Receipt::Failed(error.to_string()),
+    };
     match receipt.status {
-        TriageStatus::Committed => Receipt::Committed {
-            value: receipt,
-            refresh,
-        },
+        TriageStatus::Committed => {
+            let target = receipt.projection.as_ref().and_then(|value| {
+                Some(FindingRef {
+                    run_id: value["runId"].as_str()?.into(),
+                    finding_id: value["findingId"].as_str()?.into(),
+                })
+            });
+            match target {
+                Some(target) => Receipt::Committed {
+                    value: receipt,
+                    refresh: Some(Refresh::Finding(target)),
+                },
+                None => Receipt::Failed("triage receipt has no affected finding".into()),
+            }
+        }
         TriageStatus::Pending => Receipt::Pending,
         TriageStatus::Conflict => {
             Receipt::Conflict(receipt.error.unwrap_or_else(|| "triage conflict".into()))

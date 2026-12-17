@@ -12,9 +12,9 @@ use revu_engine::state::StateDb;
 use revu_tui::viewer::{Command, DetailRequest, Excerpt, Input, TerminalView, Viewer};
 use tokio_util::sync::CancellationToken;
 
-use super::super::repo_context;
+use super::super::{interaction::Shortcuts, repo_context};
 use super::{
-    Error, Shortcuts, TICK, attach,
+    Error, TICK, attach,
     cli::{Outcome, doctor::configured, value},
     dashboard::{Enrichment, Projection, Repositories, enrich},
     excerpt::excerpt,
@@ -24,7 +24,7 @@ use super::{
 
 pub(in crate::cli::tui) fn standalone(
     args: &ArgMatches,
-    shortcuts: &mut impl Shortcuts,
+    shortcuts: &mut Shortcuts<'_>,
 ) -> Result<Outcome, Error> {
     let duration = attach::timeout(value(args, "attach_timeout"))?;
     let settings = configured(args)?;
@@ -150,7 +150,7 @@ pub(in crate::cli::tui) fn standalone(
                 }
             }
         }
-        if !viewer.is_suspended() && timer.due(Instant::now()) {
+        if timer.due(Instant::now()) {
             if dashboard_poll {
                 let mut diagnostic = None;
                 match projection.poll(&db, &mut viewer.dashboard, |error| diagnostic = Some(error))

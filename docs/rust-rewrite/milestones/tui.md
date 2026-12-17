@@ -76,3 +76,36 @@ Rust packages native tree-sitter grammars and highlight queries for the 17 verif
 
 - **Highlighted:** `c`, `c_sharp`, `cpp`, `elixir`, `go`, `java`, `javascript`, `lua`, `php`, `python`, `ruby`, `rust`, `scala`, `swift`, `tsx` (viewer filetype `typescriptreact`), `typescript`, `zig`.
 - **Plain text:** `ada`, `angular`, `arduino`, `asm`, `astro`, `bash`, `bibtex`, `clojure`, `cmake`, `comment`, `commonlisp`, `css`, `csv`, `cuda`, `d`, `dart`, `desktop`, `diff`, `dockerfile`, `dtd`, `editorconfig`, `elisp`, `elm`, `embedded_template`, `erlang`, `fortran`, `gdscript`, `gdshader`, `git_config`, `git_rebase`, `gitattributes`, `gitignore`, `gleam`, `glsl`, `godot_resource`, `graphql`, `groovy`, `haskell`, `hcl`, `html`, `ini`, `json`, `julia`, `just`, `kdl`, `kotlin`, `latex`, `liquid`, `make`, `markdown`, `markdown_inline`, `matlab`, `nginx`, `nim`, `nix`, `objc`, `ocaml`, `ocaml_interface`, `ocaml_type`, `perl`, `powershell`, `prisma`, `proto`, `psv`, `qmljs`, `query`, `r`, `racket`, `razor`, `regex`, `requirements`, `rescript`, `scheme`, `sln`, `solidity`, `sql`, `ssh_config`, `svelte`, `templ`, `terraform`, `toml`, `tsv`, `typst`, `vim`, `vimdoc`, `vue`, `xml`, `yaml`.
+
+## Cutting pass
+
+- Removed the unused action scheduler and proposal model, the custom reducer and shortcut traits, and the viewer suspension flag. Modal actions still run one at a time; editor handoff pauses the event loop and restores the terminal before redraw.
+- Learning promotion now passes the engine's exact preview through confirmation without a second preview state or unused multi-store support. Triage keeps the existing recovery call, persisted revision check, typed receipts, and session undo without an adapter lock or revision cache.
+- Removed the Rust-only 64 MiB aggregate history cap and the extra empty-history recheck; the reference's per-read event count, per-record validation, and attach terminal-event handling remain. The viewer reuses the engine's stored event envelope and shares one display-line wrapper.
+- Clipboard fallback uses the existing UUID generator instead of a temporary-name retry loop and retains no-follow checks, ownership checks, atomic rename, and failed-write cleanup. Theme publication retains the snapshot comparison and atomic write, without a Rust-only check of the replaced file's writable bit.
+- Removed tests of deleted machinery and a redundant gap test; sequence-gap coverage still crosses 1,000 records. Picker failure still verifies rollback and a fresh preview, now using a layout the TypeScript writer rejects.
+
+Added lines since `43601e2` (including hand-written fixture lines as tests; excluding generated data and runtime syntax assets):
+
+| Crate | Application | Tests | Excluded data |
+| --- | ---: | ---: | --- |
+| `revu-core` | 0 | 0 | — |
+| `revu-engine` | 436 | 0 | — |
+| `revu-tui` | 2,972 | 355 | 647 derived catalog lines; 233 vendored C# query/license lines |
+| `revu` | 4,251 | 4,254 | 1,433 generated text lines; 671,744-byte SQLite fixture |
+| **Total / budget** | **7,659 / 9,800** | **4,609 / 8,800** | |
+
+GitNexus did not resolve the branch-only Rust symbols; direct call-site checks confined the cuts to TUI dispatch, appearance, replay/follow, and action adapters. No engine, state schema, or TypeScript files changed in this pass.
+
+| Check | Exit | Result |
+| --- | ---: | --- |
+| `cargo fmt --all` and `cargo fmt --all -- --check` | 0 | Formatted; no differences |
+| `cargo clippy --workspace --all-targets --locked -- -D warnings` | 0 | No warnings |
+| `cargo test --workspace --locked` | 0 | 668 passed, 13 existing ignores |
+| `ci/accept.sh tui_replay` | 0 | 22 passed |
+| `ci/accept.sh tui_actions` | 0 | 21 passed |
+| `ci/accept.sh tui_render` | 0 | 23 passed |
+| `git diff --quiet 9edfdfb HEAD -- src test package.json bun.lock bunfig.toml tsconfig.json biome.json .github/workflows/lint.yml scripts agents prompts themes skills` | 0 | Reference unchanged |
+| `git diff --check` | 0 | No whitespace errors |
+
+The final test commands ran with `RUST_TEST_THREADS=4` after default-concurrency attempts hit fixture child deadlines under shared host load. No timeout or test assertion was relaxed.

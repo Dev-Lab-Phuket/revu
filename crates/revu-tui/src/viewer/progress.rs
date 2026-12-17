@@ -7,7 +7,7 @@ use revu_core::types::{Finding, TaskCounts};
 
 use super::{
     app::Filter,
-    text::{pad, wrap},
+    text::{pad, physical, wrap},
 };
 
 #[derive(Clone, Debug, PartialEq)]
@@ -408,10 +408,6 @@ pub fn progress_rows(state: &ProgressState, width: usize, height: usize) -> Vec<
     }
     body.extend(summary);
     body
-}
-
-pub(super) fn physical(lines: &[String], width: usize) -> Vec<String> {
-    lines.iter().flat_map(|line| wrap(line, width)).collect()
 }
 
 #[cfg(test)]

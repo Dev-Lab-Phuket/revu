@@ -31,13 +31,6 @@ pub(super) fn write_theme(
     if next == text {
         return Ok(());
     }
-    if snapshot
-        .metadata
-        .as_ref()
-        .is_some_and(|entry| entry.permissions().readonly())
-    {
-        return Err("config target is not writable".into());
-    }
     let mut temp = tempfile::NamedTempFile::new_in(parent).map_err(display)?;
     if let Some(metadata) = &snapshot.metadata {
         temp.as_file()

@@ -6,7 +6,7 @@ use revu_core::{
     types::{Finding, Outcome, ReviewInput, ReviewMode, Verdict},
 };
 use revu_engine::{
-    cli::{local_repo::safe_repo_key, run_completion::get_run_input},
+    cli::{local_repo::safe_repo_key, local_review::new_run_id, run_completion::get_run_input},
     input::{
         git::{Git, GitOptions, is_git_object_id},
         rerun::materialize_recorded_input,
@@ -456,9 +456,7 @@ fn publish(
     if (pinned.dev(), pinned.ino()) != (metadata.dev(), metadata.ino()) {
         return Err(io::Error::other(".revu changed before write"));
     }
-    publish_owned(&directory, prompt, write, check, |directory, name| {
-        rustix::fs::unlinkat(directory, name, rustix::fs::AtFlags::empty()).map_err(Into::into)
-    })?;
+    publish_owned(&directory, prompt, write, check)?;
     let _ = directory.sync_all();
     Ok(target)
 }
@@ -468,60 +466,34 @@ fn publish_owned(
     prompt: &[u8],
     write: impl FnOnce(&mut File, &[u8]) -> io::Result<()>,
     check: impl Fn(&str) -> io::Result<()>,
-    unlink: impl FnOnce(&File, &str) -> io::Result<()>,
 ) -> io::Result<()> {
-    use rustix::fs::{Mode, OFlags, fstat, openat, renameat};
-    use std::sync::atomic::{AtomicU64, Ordering};
-    static NEXT: AtomicU64 = AtomicU64::new(0);
-    let mut candidate = None;
-    for _ in 0..32 {
-        let name = format!(
-            ".fix-prompt.{}-{}.tmp",
-            std::process::id(),
-            NEXT.fetch_add(1, Ordering::Relaxed)
-        );
-        let flags =
-            OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC;
-        match openat(directory, name.as_str(), flags, Mode::RUSR | Mode::WUSR) {
-            Ok(fd) => {
-                candidate = Some((name, File::from(fd)));
-                break;
-            }
-            Err(rustix::io::Errno::EXIST) => (),
-            Err(error) => return Err(error.into()),
-        }
-    }
-    let (name, mut file) =
-        candidate.ok_or_else(|| io::Error::other("fix prompt temporary name unavailable"))?;
+    use rustix::fs::{AtFlags, Mode, OFlags, fstat, openat, renameat, statat, unlinkat};
+
+    let name = format!(".fix-prompt.{}.tmp", new_run_id());
+    let flags = OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let mut file = File::from(openat(
+        directory,
+        name.as_str(),
+        flags,
+        Mode::RUSR | Mode::WUSR,
+    )?);
+    let ours = fstat(&file)?;
+    let owns_name = || {
+        statat(directory, name.as_str(), AtFlags::SYMLINK_NOFOLLOW)
+            .is_ok_and(|leaf| (leaf.st_dev, leaf.st_ino) == (ours.st_dev, ours.st_ino))
+    };
     let result = (|| {
         write(&mut file, prompt)?;
         file.sync_all()?;
-        check("during write")?;
         check("before rename")?;
-        let stat = fstat(&file)?;
-        let leaf = rustix::fs::statat(
-            directory,
-            name.as_str(),
-            rustix::fs::AtFlags::SYMLINK_NOFOLLOW,
-        )?;
-        if (stat.st_dev, stat.st_ino) != (leaf.st_dev, leaf.st_ino) {
+        if !owns_name() {
             return Err(io::Error::other("fix prompt temporary file changed"));
         }
         renameat(directory, name.as_str(), directory, "fix-prompt.md")?;
         Ok(())
     })();
-    if result.is_err()
-        && let (Ok(ours), Ok(leaf)) = (
-            fstat(&file),
-            rustix::fs::statat(
-                directory,
-                name.as_str(),
-                rustix::fs::AtFlags::SYMLINK_NOFOLLOW,
-            ),
-        )
-        && (ours.st_dev, ours.st_ino) == (leaf.st_dev, leaf.st_ino)
-    {
-        let _ = unlink(directory, &name);
+    if result.is_err() && owns_name() {
+        let _ = unlinkat(directory, name.as_str(), AtFlags::empty());
     }
     result
 }

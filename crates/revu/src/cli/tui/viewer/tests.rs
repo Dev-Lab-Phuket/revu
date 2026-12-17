@@ -1,13 +1,10 @@
 use super::{
     follow::{Follow, replay_run},
-    history::{MAX_HISTORY_BYTES, read_history},
+    history::read_history,
     reducer::reduce,
 };
 use revu_core::test_support::TestContext;
-use revu_engine::{
-    output::protocol::{MAX_OUTPUT_EVENT_BYTES, OutputEvent},
-    state::StateDb,
-};
+use revu_engine::{output::protocol::OutputEvent, state::StateDb};
 use revu_tui::viewer::ProgressState;
 use serde_json::{Value, json};
 
@@ -241,55 +238,6 @@ fn large_finding(id: &str) -> String {
         "verdict":"real","confidence":1}}),
         ID,
     )
-}
-
-#[test]
-fn tui_replay_rejects_aggregate_bytes_across_follow_polls() {
-    let (_context, mut db) = db();
-    let start = raw(start(), ID);
-    insert(&db, 1, &start);
-    let heartbeat = raw(json!({"type":"heartbeat"}), ID);
-    // Valid JSON with a small projection, to exercise the byte limit without
-    // retaining 64 MiB of findings inside the test process.
-    let mut padded = heartbeat.clone();
-    padded.extend(std::iter::repeat_n(
-        ' ',
-        MAX_OUTPUT_EVENT_BYTES - padded.len(),
-    ));
-    let (mut follow, mut state) = Follow::open(&db, ID).unwrap();
-    append(&mut db, 2, 128, &padded);
-    assert!(follow.tick(&db, ID, &mut state).unwrap());
-    append(&mut db, 129, 256, &padded);
-    let mut last = heartbeat.clone();
-    last.extend(std::iter::repeat_n(
-        ' ',
-        MAX_HISTORY_BYTES - start.len() - 255 * padded.len() - last.len(),
-    ));
-    insert(&db, 257, &last);
-    assert!(follow.tick(&db, ID, &mut state).unwrap());
-    assert_eq!(follow.cursor(), 257);
-    insert(
-        &db,
-        258,
-        &raw(json!({"type":"stage.started","stage":"review"}), ID),
-    );
-    let expected = format!("exceeds {MAX_HISTORY_BYTES} bytes");
-    assert!(
-        follow
-            .tick(&db, ID, &mut state)
-            .unwrap_err()
-            .to_string()
-            .contains(&expected)
-    );
-    assert_eq!(follow.cursor(), 257);
-    assert!(!follow.active);
-    assert!(state.stages.is_empty());
-    assert!(
-        replay_run(&db, ID)
-            .unwrap_err()
-            .to_string()
-            .contains(&expected)
-    );
 }
 
 #[test]

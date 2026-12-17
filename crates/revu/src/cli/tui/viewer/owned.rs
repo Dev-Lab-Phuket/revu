@@ -12,9 +12,9 @@ use revu_engine::{
 use revu_tui::viewer::{Command, Input, ProgressState, TerminalView, Viewer, is_cancel_key};
 use tokio_util::sync::CancellationToken;
 
-use super::super::{event_bridge::LiveEvents, repo_context};
+use super::super::{event_bridge::LiveEvents, interaction::Shortcuts, repo_context};
 use super::{
-    Error, Shortcuts, TICK,
+    Error, TICK,
     cli::{Outcome, doctor::configured, flag, local, pr, value},
     dashboard::{Enrichment, enrich},
     launch,
@@ -27,7 +27,7 @@ const STARTUP_INPUT: Duration = Duration::from_millis(75);
 pub(in crate::cli::tui) fn review(
     name: &str,
     args: &ArgMatches,
-    shortcuts: &mut impl Shortcuts,
+    shortcuts: &mut Shortcuts<'_>,
 ) -> Result<Outcome, Error> {
     if name == "pr" && !flag(args, "dry_run") {
         return Err("pr --tui requires --dry-run".into());

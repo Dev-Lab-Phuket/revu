@@ -14,15 +14,13 @@ mod tests;
 
 use std::{path::PathBuf, time::Duration};
 
+use super::super as cli;
+use super::appearance::Appearance;
 use clap::ArgMatches;
 use revu_engine::{
     cli::local_repo::local_review_root,
     input::git::{Git, GitOptions},
 };
-use revu_tui::viewer::{KeyEvent, TerminalView, Viewer};
-
-use super::super as cli;
-use super::appearance::Appearance;
 
 pub(super) use follow::replay_run;
 pub(super) use history::{Position, visit_history};
@@ -31,18 +29,6 @@ pub(super) use standalone::standalone;
 
 pub(crate) type Error = Box<dyn std::error::Error>;
 const TICK: Duration = Duration::from_millis(30);
-
-/// An action adapter can use the active run and selected finding, suspend reads
-/// around an editor, or invalidate the excerpt to request a fresh source read.
-pub(crate) trait Shortcuts {
-    fn shortcut(
-        &mut self,
-        key: KeyEvent,
-        viewer: &mut Viewer,
-        appearance: &mut Appearance,
-        terminal: &mut TerminalView,
-    ) -> Result<(), Error>;
-}
 
 fn launch(
     settings: &cli::doctor::Configured,

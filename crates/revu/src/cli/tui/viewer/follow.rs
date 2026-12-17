@@ -54,8 +54,7 @@ impl Follow {
             let stopped_before_start = next.sequence == 0
                 && db
                     .get_run(run_id)?
-                    .is_none_or(|row| row.status != "running")
-                && !has_events(db, run_id)?;
+                    .is_some_and(|row| row.status != "running");
             for update in updates {
                 update.apply(state);
             }
@@ -68,14 +67,6 @@ impl Follow {
         }
         result
     }
-}
-
-fn has_events(db: &StateDb, run_id: &str) -> Result<bool, Error> {
-    Ok(db.connection().query_row(
-        "SELECT EXISTS(SELECT 1 FROM run_events WHERE run_id = ?1)",
-        [run_id],
-        |row| row.get(0),
-    )?)
 }
 
 /// Strict initial replay for stored inputs. Sparse handling belongs to Follow.

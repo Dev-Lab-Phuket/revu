@@ -71,6 +71,16 @@ pub fn wrap(text: &str, limit: usize) -> Vec<String> {
     out
 }
 
+pub(super) fn physical(
+    lines: impl IntoIterator<Item = impl AsRef<str>>,
+    width: usize,
+) -> Vec<String> {
+    lines
+        .into_iter()
+        .flat_map(|line| wrap(line.as_ref(), width))
+        .collect()
+}
+
 pub(super) fn pad(text: &str, min: usize) -> String {
     format!("{text}{}", " ".repeat(min.saturating_sub(width(text))))
 }

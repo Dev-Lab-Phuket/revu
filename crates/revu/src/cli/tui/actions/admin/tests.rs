@@ -42,11 +42,10 @@ fn context(root: &Path, key: &str) -> LearningContext {
     }
 }
 
-#[tokio::test]
-async fn tui_actions_learning_preview_cancel_conflict_and_authoritative_edit() {
+#[test]
+fn tui_actions_learning_preview_cancel_conflict_and_authoritative_edit() {
     let temp = TestContext::new().unwrap();
     let primary = context(&temp.repo, "primary");
-    let alias = context(&temp.repo, "alias");
     let unrelated = primary
         .store
         .add(AddLearning {
@@ -54,37 +53,28 @@ async fn tui_actions_learning_preview_cancel_conflict_and_authoritative_edit() {
             ..learning("Keep another rule")
         })
         .unwrap();
-    let selected = alias
+    let selected = primary
         .store
         .add(learning("Preserve the fixture invariant"))
         .unwrap();
-    let aliases = [&alias];
-    let mut actions = Learnings::new(&primary, Some("historic"), &aliases);
+    let actions = Learnings(&primary);
     assert_eq!(actions.list().learnings.len(), 2);
-    assert!(
-        matches!(actions.promote(&selected),Receipt::Failed(error) if error == "preview promotion first")
-    );
     let rules = temp.repo.join(".revu.yaml");
-    assert!(
-        actions
-            .preview(&selected)
-            .unwrap()
-            .0
-            .contains(&selected.statement)
-    );
+    let preview = actions.preview(&selected).unwrap();
+    assert!(preview.diff().contains(&selected.statement));
     assert!(!rules.exists());
-    actions.cancel_preview();
+    drop(preview);
     assert!(!rules.exists());
-    actions.preview(&selected).unwrap();
+    let preview = actions.preview(&selected).unwrap();
     std::fs::write(&rules, "# external edit\n").unwrap();
-    assert!(matches!(actions.promote(&selected), Receipt::Conflict(_)));
+    assert!(matches!(actions.promote(preview), Receipt::Conflict(_)));
     assert_eq!(
         std::fs::read_to_string(&rules).unwrap(),
         "# external edit\n"
     );
-    actions.preview(&selected).unwrap();
+    let preview = actions.preview(&selected).unwrap();
     assert_eq!(
-        actions.promote(&selected).refresh(),
+        actions.promote(preview).refresh(),
         Some(&Refresh::Learnings("primary".into()))
     );
     assert!(
@@ -103,11 +93,16 @@ async fn tui_actions_learning_preview_cancel_conflict_and_authoritative_edit() {
         actions.edit(&selected, edit),
         Receipt::Committed { .. }
     ));
-    let current = alias.store.load().learnings.pop().unwrap();
+    let current = primary
+        .store
+        .load()
+        .learnings
+        .into_iter()
+        .find(|row| row.id == selected.id)
+        .unwrap();
     assert_eq!(current.scope, LearningScope::Repo);
     assert_eq!(&current.pattern, "**");
     assert_eq!(current.statement, "Updated actual rule");
-    assert_eq!(primary.store.load().learnings[0].id, unrelated.id);
     assert!(matches!(
         actions.remove(&selected, true),
         Receipt::Conflict(_)
@@ -116,12 +111,14 @@ async fn tui_actions_learning_preview_cancel_conflict_and_authoritative_edit() {
         actions.remove(&current, false),
         Receipt::Aborted(_)
     ));
-    assert_eq!(alias.store.load().learnings.len(), 1);
+    assert_eq!(primary.store.load().learnings.len(), 2);
     assert!(matches!(
         actions.remove(&current, true),
         Receipt::Committed { .. }
     ));
-    assert!(alias.store.load().learnings.is_empty());
+    let remaining = primary.store.load().learnings;
+    assert_eq!(remaining.len(), 1);
+    assert_eq!(remaining[0].id, unrelated.id);
 }
 
 #[tokio::test]
@@ -161,18 +158,14 @@ async fn tui_actions_triage_conflict_requires_reload_and_undo_refreshes_receipt_
         run_id: "fixture".into(),
         finding_id: "two".into(),
     };
-    let mut callbacks = TriageCallbacks::default();
-    let callback = callbacks.for_run("fixture");
-    assert!(std::sync::Arc::ptr_eq(
-        &callback,
-        &callbacks.for_run("fixture")
-    ));
-    assert!(!std::sync::Arc::ptr_eq(
-        &callback,
-        &callbacks.for_run("other")
-    ));
-    let mut callback = callback.lock().await;
-    let row = callback.load(&db, repo, &first).unwrap();
+    let mut callback = TriageCallbacks::default();
+    let mut service = Triage {
+        db: &mut db,
+        store: &store,
+        memory: None,
+        repo,
+    };
+    let row = callback.load(&mut service, &first).await.unwrap();
     let request = TriageRequest {
         request_id: "request-one".into(),
         session_id: "session".into(),
@@ -188,12 +181,6 @@ async fn tui_actions_triage_conflict_requires_reload_and_undo_refreshes_receipt_
         retention: None,
         learning: None,
     };
-    let mut service = Triage {
-        db: &mut db,
-        store: &store,
-        memory: None,
-        repo,
-    };
     assert_eq!(
         callback.apply(&mut service, &request).await.refresh(),
         Some(&Refresh::Finding(first.clone()))
@@ -207,25 +194,27 @@ async fn tui_actions_triage_conflict_requires_reload_and_undo_refreshes_receipt_
         callback.apply(&mut service, &stale).await,
         Receipt::Conflict(_)
     ));
-    assert_eq!(callback.cached_revision(&first), None);
     assert_eq!(
-        callback.load(service.db, repo, &first).unwrap().outcome,
+        callback.load(&mut service, &first).await.unwrap().outcome,
         Some(Outcome::Accepted)
     );
     assert_eq!(
-        callback.load(service.db, repo, &second).unwrap().outcome,
+        callback.load(&mut service, &second).await.unwrap().outcome,
         None
     );
     assert_eq!(
-        callback.undo(&mut service, "session").await.refresh(),
+        callback
+            .undo(&mut service, &second.run_id, "session")
+            .await
+            .refresh(),
         Some(&Refresh::Finding(first.clone()))
     );
     assert_eq!(
-        callback.load(service.db, repo, &first).unwrap().outcome,
+        callback.load(&mut service, &first).await.unwrap().outcome,
         None
     );
     assert_eq!(
-        callback.load(service.db, repo, &second).unwrap().outcome,
+        callback.load(&mut service, &second).await.unwrap().outcome,
         None
     );
 }

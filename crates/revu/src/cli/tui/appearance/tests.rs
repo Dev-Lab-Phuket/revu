@@ -141,12 +141,10 @@ fn tui_render_picker_ignores_queued_confirmation_from_earlier_preview() {
 
 #[test]
 fn tui_render_picker_save_failure_restores_original_and_accepts_fresh_preview() {
-    use std::os::unix::fs::PermissionsExt;
     let temp = tempfile::tempdir().unwrap();
     let path = temp.path().join("config.toml");
-    let text = "[tui]\ntheme = \"default\"\n";
+    let text = "tui = { theme = \"default\" }\n";
     fs::write(&path, text).unwrap();
-    fs::set_permissions(&path, fs::Permissions::from_mode(0o400)).unwrap();
     let config = revu_core::config::parse_config(text, None, temp.path()).unwrap();
     let mut app = Appearance::launch(
         &config,
@@ -171,7 +169,7 @@ fn tui_render_picker_save_failure_restores_original_and_accepts_fresh_preview() 
     let generation = app.picker.confirm().unwrap();
     assert_eq!(
         app.save_preview(generation),
-        Err("config target is not writable".into())
+        Err("unsupported TOML theme layout".into())
     );
     assert_eq!(app.theme.name, "default");
     assert_eq!(fs::read_to_string(&path).unwrap(), text);

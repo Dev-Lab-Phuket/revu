@@ -14,7 +14,7 @@ use revu_core::types::{
 use super::{
     KeyCode, KeyEvent, Progress, ProgressState, clip, progress_rows,
     terminal::{is_interrupt, plain},
-    text::{pad, width},
+    text::{pad, physical, width},
     wrap,
 };
 
@@ -91,7 +91,6 @@ pub struct Viewer {
     help: bool,
     parent: bool,
     closed: bool,
-    suspended: bool,
     run: Option<String>,
     row: usize,
     row_scroll: usize,
@@ -143,12 +142,6 @@ impl Viewer {
         self.closed
     }
     /// Action adapters can suspend subscription reads during external editor ownership.
-    pub fn set_suspended(&mut self, suspended: bool) {
-        self.suspended = suspended;
-    }
-    pub fn is_suspended(&self) -> bool {
-        self.suspended
-    }
     pub fn selected_finding(&self) -> Option<&Finding> {
         let index = *self
             .progress
@@ -332,7 +325,7 @@ impl Viewer {
 
     pub fn render(&mut self, frame: &mut Frame<'_>) {
         let full = frame.area();
-        if self.closed || self.suspended || full.is_empty() {
+        if self.closed || full.is_empty() {
             return;
         }
         if let Some(theme) = &self.theme {
@@ -881,12 +874,6 @@ fn paint(frame: &mut Frame<'_>, rect: Rect, lines: &[String]) {
     frame.render_widget(Paragraph::new(text), rect);
 }
 
-fn physical<'a>(lines: impl IntoIterator<Item = &'a str>, width: usize) -> Vec<String> {
-    lines
-        .into_iter()
-        .flat_map(|line| wrap(line, width))
-        .collect()
-}
 fn below(area: Rect, rows: usize) -> Rect {
     let delta = rows.min(area.height.into()) as u16;
     Rect {

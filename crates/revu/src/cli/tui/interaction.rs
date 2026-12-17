@@ -53,8 +53,8 @@ impl<'a> Shortcuts<'a> {
     }
 }
 
-impl viewer::Shortcuts for Shortcuts<'_> {
-    fn shortcut(
+impl Shortcuts<'_> {
+    pub(super) fn shortcut(
         &mut self,
         key: KeyEvent,
         viewer: &mut Viewer,
@@ -100,11 +100,9 @@ impl viewer::Shortcuts for Shortcuts<'_> {
             'o' => {
                 let env = actions::system::action_env(&env, &settings.config);
                 let git = Git::new(&env);
-                viewer.set_suspended(true);
                 let receipt = terminal.with_editor(|| {
                     actions::system::edit_recorded(&db, &target, &root, &tmp, &env, &git, &|_| {})
                 });
-                viewer.set_suspended(false);
                 if matches!(receipt, Ok(Receipt::Committed { .. })) {
                     viewer.invalidate_excerpt();
                 }

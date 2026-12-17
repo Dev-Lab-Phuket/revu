@@ -3,7 +3,6 @@
 use std::io::{self, Write};
 
 use revu_engine::output::protocol::OutputEvent;
-use revu_tui::contracts::EventReducer;
 
 #[cfg(test)]
 use super::viewer::{Position, visit_history};
@@ -14,10 +13,10 @@ use revu_engine::state::StateDb;
 fn replay(
     db: &StateDb,
     run_id: &str,
-    reducer: &mut impl EventReducer<OutputEvent>,
+    mut reducer: impl FnMut(OutputEvent),
 ) -> Result<u64, super::Error> {
     let position = visit_history(db, run_id, Position::default(), |row| {
-        reducer.event(row.event);
+        reducer(row.event);
         Ok(())
     })?;
     Ok(position.sequence)
@@ -40,7 +39,7 @@ impl<'a, R> LiveEvents<'a, R> {
     }
 }
 
-impl<R: EventReducer<OutputEvent>> Write for LiveEvents<'_, R> {
+impl<R: FnMut(OutputEvent)> Write for LiveEvents<'_, R> {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
         for part in bytes.split_inclusive(|byte| *byte == b'\n') {
             let complete = part.last() == Some(&b'\n');
@@ -69,7 +68,7 @@ impl<R: EventReducer<OutputEvent>> Write for LiveEvents<'_, R> {
                     "live event run id mismatch",
                 ));
             }
-            self.reducer.event(event);
+            (self.reducer)(event);
             self.line.clear();
         }
         Ok(bytes.len())
@@ -108,7 +107,7 @@ mod tests {
             Ok(())
         }).await.unwrap();
         let mut stored = Vec::new();
-        assert_eq!(replay(&db, id, &mut |event| stored.push(event)).unwrap(), 2);
+        assert_eq!(replay(&db, id, |event| stored.push(event)).unwrap(), 2);
         assert_eq!(live, stored);
     }
 
@@ -146,32 +145,6 @@ mod tests {
     }
 
     #[test]
-    fn tui_replay_typescript_gap_is_rejected_at_binary_boundary() {
-        let context = TestContext::new().unwrap();
-        std::fs::write(
-            &context.state,
-            include_bytes!("../../../tests/golden/tui/history.db"),
-        )
-        .unwrap();
-        let state = StateDb::open(&context.state).unwrap();
-        let id = "fixture-tui-history";
-        assert_eq!(
-            state
-                .connection()
-                .execute(
-                    "DELETE FROM run_events WHERE run_id = ?1 AND sequence = 2",
-                    [id]
-                )
-                .unwrap(),
-            1
-        );
-        let mut events = Vec::new();
-        let error = replay(&state, id, &mut |event| events.push(event)).unwrap_err();
-        assert!(error.to_string().contains("non-contiguous event history"));
-        assert_eq!(events.len(), 1);
-    }
-
-    #[test]
     fn tui_replay_typescript_pages_reach_binary_boundary_in_order() {
         let context = TestContext::new().unwrap();
         std::fs::write(
@@ -181,7 +154,7 @@ mod tests {
         .unwrap();
         let state = StateDb::open(&context.state).unwrap();
         let mut recorded = Vec::new();
-        let cursor = replay(&state, "fixture-tui-history", &mut |event: OutputEvent| {
+        let cursor = replay(&state, "fixture-tui-history", |event: OutputEvent| {
             recorded.push(event.to_json())
         })
         .unwrap();
