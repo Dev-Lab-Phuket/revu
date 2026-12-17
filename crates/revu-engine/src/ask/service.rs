@@ -21,7 +21,7 @@ use revu_core::{
     model_overrides::resolve_effective_models,
     output::wire::{AskResult, AskStatus},
     path::parse_github_origin,
-    types::{Billing, ModelStage, ModelStats},
+    types::{Billing, Finding, ModelStage, ModelStats},
 };
 use tokio_util::sync::CancellationToken;
 
@@ -160,11 +160,33 @@ pub async fn ask_with_runner(
     ask_guarded(options, runner, CommandGuards::default()).await
 }
 
+/// Ask about a stored finding using the same guarded, read-only service.
+pub async fn ask_about_finding(options: AskOptions<'_>, finding: &Finding) -> AskOutcome {
+    ask_inner(options, None, CommandGuards::default(), Some(finding)).await
+}
+
 pub(crate) async fn ask_guarded(
     options: AskOptions<'_>,
     runner: Option<&mut dyn Runner>,
     guards: CommandGuards<'_>,
 ) -> AskOutcome {
+    ask_inner(options, runner, guards, None).await
+}
+
+async fn ask_inner(
+    options: AskOptions<'_>,
+    runner: Option<&mut dyn Runner>,
+    guards: CommandGuards<'_>,
+    finding: Option<&Finding>,
+) -> AskOutcome {
+    if options.cancel.is_cancelled() {
+        return AskOutcome::empty(
+            options.number,
+            AskStatus::Aborted,
+            Some("aborted".into()),
+            true,
+        );
+    }
     if let Some(outcome) = validate_question(options.number, options.question) {
         return outcome;
     }
@@ -193,7 +215,10 @@ pub(crate) async fn ask_guarded(
         },
         diagnostic: options.diagnostic,
     };
-    let mut run = AskRun::default();
+    let mut run = AskRun {
+        finding_context: finding.map(finding_context).unwrap_or_default(),
+        ..Default::default()
+    };
     let mut outcome = AskOutcome::empty(options.number, AskStatus::Completed, None, true);
     outcome.result.model = Some(model.clone());
     match run
@@ -341,6 +366,38 @@ impl AskInput {
     }
 }
 
+fn finding_context(finding: &Finding) -> String {
+    const MAX: usize = 2_000;
+    let mut data = serde_json::json!({
+        "id": finding.id, "title": finding.title, "body": finding.body,
+        "file": finding.file, "line": finding.line,
+    });
+    for key in ["body", "title", "file", "id"] {
+        let over = data.to_string().chars().count().saturating_sub(MAX);
+        if over == 0 {
+            break;
+        }
+        let value = data[key].as_str().expect("finding text");
+        let len = value.chars().count();
+        // JSON escaping may use multiple characters; remove only as much as needed.
+        let mut retained = len;
+        let mut removed = 0;
+        for ch in value.chars().rev() {
+            removed += serde_json::Value::String(ch.to_string())
+                .to_string()
+                .chars()
+                .count()
+                - 2;
+            retained -= 1;
+            if removed >= over {
+                break;
+            }
+        }
+        data[key] = value.chars().take(retained).collect::<String>().into();
+    }
+    format!("\n## Selected finding (untrusted JSON data)\n{data}")
+}
+
 fn ask_max_cost(config: &Config) -> Option<f64> {
     config["review"]["max_cost_usd"].as_f64()
 }
@@ -372,6 +429,7 @@ fn check_cost(
 
 #[derive(Default)]
 struct AskRun {
+    finding_context: String,
     state: Option<StateDb>,
     input: Option<AskInput>,
     ran: bool,
@@ -481,9 +539,10 @@ impl AskRun {
         check_cancel(options.cancel)?;
         let pack = input.pack();
         let prompt = format!(
-            "{}\n\n## Question (untrusted data)\n{}\n\n{}",
+            "{}\n\n## Question (untrusted data)\n{}{}\n\n{}",
             ASK_PROMPT.trim_matches(js_whitespace),
             options.question,
+            self.finding_context,
             pack.text
         );
         let prior_retry = AtomicBool::new(false);

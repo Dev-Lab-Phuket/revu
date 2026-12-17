@@ -1,4 +1,4 @@
-use std::ffi::OsStr;
+use std::{ffi::OsStr, fs, path::Path};
 
 use revu_core::test_support::{ChildLimits, TestContext};
 
@@ -205,14 +205,51 @@ fn cli_surface_ask_question_refusal() {
 }
 
 #[test]
-fn cli_surface_unported_dispatch() {
+fn tui_render_attach_flags_require_a_terminal() {
     let result = parse(&["tui", "--attach", "--attach-timeout", "2"]);
     assert!(result.stdout.is_empty());
     assert_eq!(result.code, 1);
-    assert_eq!(
-        result.stderr,
-        "revu tui: not yet implemented in the Rust port\n"
-    );
+    assert_eq!(result.stderr, "revu tui requires a TTY\n");
+}
+
+#[test]
+fn cli_surface_milestone_commands_refuse_without_side_effects() {
+    let context = TestContext::new().unwrap();
+    let config = "[deliberately unparseable\n";
+    let path = context.repo.join("sentinel.toml");
+    fs::write(&path, config).unwrap();
+    let config_error = revu_core::config::parse_config(config, None, Path::new("/")).unwrap_err();
+    let config_stderr = format!("{config_error}\n");
+    for (args, stderr) in [
+        (&["feedback"][..], config_stderr.as_str()),
+        (&["poll", "--once"], config_stderr.as_str()),
+        (&["webhook", "serve"], config_stderr.as_str()),
+        (&["tui"], "revu tui requires a TTY\n"),
+    ] {
+        let command: Vec<_> = ["--config", "sentinel.toml"]
+            .into_iter()
+            .chain(args.iter().copied())
+            .map(OsStr::new)
+            .collect();
+        let mut child = context
+            .spawn_in(
+                env!("CARGO_BIN_EXE_revu"),
+                &command,
+                ChildLimits::default(),
+                &context.repo,
+            )
+            .unwrap();
+        let output = child.wait_output().unwrap();
+        assert_eq!(output.status.code(), Some(1), "{args:?}");
+        assert!(output.stdout.is_empty(), "{args:?}");
+        assert_eq!(output.stderr, stderr.as_bytes(), "{args:?}");
+        assert!(
+            fs::read_dir(child.root()).unwrap().next().is_none(),
+            "{args:?}"
+        );
+        assert_eq!(fs::read_dir(&context.repo).unwrap().count(), 1, "{args:?}");
+        assert_eq!(fs::read_to_string(&path).unwrap(), config, "{args:?}");
+    }
 }
 
 #[test]

@@ -1,1 +1,1 @@
-revu tui: not yet implemented in the Rust port
+revu tui requires a TTY

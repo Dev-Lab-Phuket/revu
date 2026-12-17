@@ -91,7 +91,7 @@ pub(super) struct Tui {
         help = "replay a stored run"
     )]
     run: Option<String>,
-    #[arg(long, value_name = "run", num_args = 0..=1, allow_negative_numbers = true, help = "follow newest running run or attach to run id/prefix")]
+    #[arg(long, value_name = "run", num_args = 0..=1, default_missing_value = "", value_parser = attach_prefix, allow_negative_numbers = true, help = "follow newest running run or attach to run id/prefix")]
     attach: Option<Option<String>>,
     #[arg(
         long,
@@ -109,6 +109,10 @@ pub(super) struct Tui {
     theme: Option<String>,
     #[arg(long, help = "reject theme contrast repairs")]
     strict_theme: bool,
+}
+
+fn attach_prefix(value: &str) -> Result<Option<String>, std::convert::Infallible> {
+    Ok((!value.is_empty()).then(|| value.to_owned()))
 }
 
 #[derive(Args)]

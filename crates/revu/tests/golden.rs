@@ -1,6 +1,9 @@
 mod golden_harness;
 mod pull_golden;
 mod service_golden;
+mod tui_reference;
+mod tui_support;
+mod tui_viewer;
 
 macro_rules! local_review_case {
     ($test:ident, $case:literal) => {
@@ -175,7 +178,7 @@ fn vector(group: &str) -> serde_json::Value {
 }
 
 #[test]
-fn providers_context_later_command_remains_unimplemented() {
+fn providers_context_tui_refuses_without_a_terminal() {
     golden_harness::run_group("providers_context").unwrap_or_else(|e| panic!("{e:#}"));
 }
 

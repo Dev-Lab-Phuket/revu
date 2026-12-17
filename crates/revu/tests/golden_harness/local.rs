@@ -172,9 +172,20 @@ pub fn run_state_cache() -> Result<()> {
             )
             .collect();
         let before = fake.calls.load(Ordering::Relaxed);
+        // A review's own task deadline is 10s. Keep the outer fixture watchdog
+        // above it, as in the other local review cases, even under suite load.
         let output = context
-            .spawn_in("/bin/sh", &command, ChildLimits::default(), &context.repo)?
-            .output()?;
+            .spawn_in(
+                "/bin/sh",
+                &command,
+                ChildLimits {
+                    timeout: Duration::from_secs(30),
+                    ..ChildLimits::default()
+                },
+                &context.repo,
+            )?
+            .output()
+            .with_context(|| format!("state cache sample {} ({extra:?})", samples.len() + 1))?;
         let stderr = String::from_utf8(output.stderr)?;
         ensure!(output.status.success(), "{stderr}");
         let value: Value = serde_json::from_slice(&output.stdout)?;

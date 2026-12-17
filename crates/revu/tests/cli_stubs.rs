@@ -247,14 +247,3 @@ fn decisions_bundle_doctor_uses_calibration_next_to_explicit_config() {
         .collect();
     assert!(offsets.windows(2).all(|window| window[0] < window[1]));
 }
-
-#[test]
-fn tui_reports_deferred_dispatch_without_side_effects() {
-    let output = invoke(&["tui"]);
-    assert_eq!(output.status.code(), Some(1));
-    assert!(output.stdout.is_empty());
-    assert_eq!(
-        output.stderr,
-        b"revu tui: not yet implemented in the Rust port\n"
-    );
-}

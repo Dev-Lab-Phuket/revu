@@ -220,6 +220,20 @@ impl StateDb {
         Ok(saved)
     }
 
+    /// TUI uses the same authoritative projection as a TUI-origin mutation,
+    /// including PR findings. The one-shot CLI retains its local-only lookup.
+    pub fn read_tui_finding(
+        &self,
+        repo: &str,
+        run_id: &str,
+        finding_id: &str,
+    ) -> Result<SavedFinding> {
+        let transaction = self.connection().unchecked_transaction()?;
+        let saved = read_finding(&transaction, repo, run_id, finding_id, false)?;
+        transaction.commit()?;
+        Ok(saved)
+    }
+
     pub fn triage_request_phase(&self, request_id: &str) -> Result<Option<String>> {
         Ok(self.triage_request(request_id)?.map(|action| action.phase))
     }

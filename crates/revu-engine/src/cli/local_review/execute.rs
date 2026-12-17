@@ -31,7 +31,7 @@ use crate::{
         strings,
     },
     input::{
-        chunk::{ChunkLimits, ChunkOptions, chunk_review_input},
+        chunk::{ChunkLimits, ChunkOptions, ReviewChunk, chunk_review_input},
         git::local::PreparedInput,
         pack::InputPackContext,
         recorded_input::build_recorded_run_input,
@@ -80,6 +80,7 @@ use super::{
 
 pub(super) struct PreparedScope<'a> {
     pub root: &'a Path,
+    pub exact: Option<&'a ReviewChunk>,
     pub scan: Option<(&'a [ScanFile], &'a [ScanExclusion])>,
 }
 
@@ -92,7 +93,7 @@ pub(super) async fn review(
     diagnostic: &dyn Fn(&str),
     after_report: impl AsyncFnOnce(&ResultReport) -> Result<(), CallbackError>,
 ) -> Result<ResultReport, CallbackError> {
-    let PreparedScope { root, scan } = scope;
+    let PreparedScope { root, scan, exact } = scope;
     let human = |s: &str| {
         if opts.format == OutputFormat::Text {
             diagnostic(s);
@@ -171,7 +172,7 @@ pub(super) async fn review(
     let trivial = detect_trivial_change(
         opts.git,
         original,
-        Some(TrivialChangeSource {
+        (exact.is_none()).then_some(TrivialChangeSource {
             mode: match opts.mode {
                 Mode::Scan => TrivialMode::Scan,
                 Mode::Changes | Mode::Staged => TrivialMode::Staged,
@@ -255,6 +256,13 @@ pub(super) async fn review(
         )
     });
     let learnings = LearningStore::match_loaded(&projection.learnings, &input.changed_files, None);
+    if let Some(chunk) = exact
+        && (input.hunks.is_empty() || !exclusions.is_empty() || input.hunks != chunk.input.hunks)
+    {
+        return Err(review_error(
+            "recorded chunk no longer matches repository selection",
+        ));
+    }
     let skip = if input.hunks.is_empty() {
         Some("no reviewable changes")
     } else if !opts.force {
@@ -265,6 +273,13 @@ pub(super) async fn review(
     } else {
         None
     };
+    if exact.is_some()
+        && let Some(reason) = skip
+    {
+        return Err(review_error(format!(
+            "recorded chunk cannot be reviewed: {reason}"
+        )));
+    }
     let limits = ChunkLimits {
         max_files: profile.chunk_max_files as usize,
         max_diff_lines: profile.chunk_max_lines as usize,
@@ -272,6 +287,8 @@ pub(super) async fn review(
     let cancelled = || run.cancel.is_cancelled();
     let chunks = if skip.is_some() {
         vec![]
+    } else if let Some(chunk) = exact {
+        vec![chunk.clone()]
     } else if let Some((files, _)) = scan {
         scan_review_chunks(input, files, limits, None)
     } else {
@@ -524,7 +541,11 @@ pub(super) async fn review(
         risk: Some(&risk.report),
         static_results: Some(&static_results),
         learnings: &learnings,
-        author_instructions: opts.prompt,
+        author_instructions: if exact.is_some() {
+            input.author_instructions.as_deref()
+        } else {
+            opts.prompt
+        },
         recall: recall
             .as_ref()
             .filter(|recall| !recall.hits.is_empty() || !recall.notes.is_empty()),

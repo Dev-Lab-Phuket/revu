@@ -1,6 +1,9 @@
 //! Pull request review orchestration shared by PR callers.
 
 mod publication;
+mod rerun;
+
+pub use rerun::run_pr_exact_chunk;
 
 use std::{
     cell::RefCell,
@@ -150,6 +153,48 @@ pub async fn run_pr_guarded(
     intent: Option<ReviewIntent>,
     guards: CommandGuards<'_>,
 ) -> Result<PrOutput> {
+    run_pr_inner(options, stream, None, None, intent, guards).await
+}
+
+/// A viewer may reserve the run identity before starting a guarded dry run.
+pub async fn run_pr_with_owned_events(
+    options: PrOptions<'_>,
+    stream: impl Write,
+    run_id: Option<&str>,
+) -> Result<PrOutput> {
+    run_pr_inner(
+        options,
+        stream,
+        run_id,
+        None,
+        None,
+        CommandGuards::default(),
+    )
+    .await
+}
+
+async fn run_pr_inner(
+    options: PrOptions<'_>,
+    stream: impl Write,
+    run_id: Option<&str>,
+    exact: Option<crate::input::chunk::ReviewChunk>,
+    intent: Option<ReviewIntent>,
+    guards: CommandGuards<'_>,
+) -> Result<PrOutput> {
+    if let Some(run_id) = run_id {
+        if !options.dry_run || options.post {
+            return Err("owned PR review requires a dry run without posting".into());
+        }
+        if options.cancel.is_cancelled() {
+            return Ok(PrOutput {
+                stdout: String::new(),
+                stderr: String::new(),
+                code: 130,
+                posted: false,
+                run_id: run_id.to_owned(),
+            });
+        }
+    }
     let number = i64::try_from(options.number)
         .ok()
         .filter(|pr| *pr > 0)
@@ -200,7 +245,7 @@ pub async fn run_pr_guarded(
     }
     let mut state = StateDb::open(options.state_path)?;
     let events_state = StateDb::open(options.state_path)?;
-    let id = uuid::Uuid::new_v4().to_string();
+    let id = run_id.map_or_else(|| uuid::Uuid::new_v4().to_string(), str::to_owned);
     state.start_run(StartRun {
         id: &id,
         repo: &reference.repo,
@@ -237,7 +282,12 @@ pub async fn run_pr_guarded(
             Some(&reference.repo),
             app_state,
         )?;
-        let prior = state.get_pr_state(&reference.repo, number)?;
+        let prior = if exact.is_none() {
+            state.get_pr_state(&reference.repo, number)?
+        } else {
+            None
+        };
+        let mut exact = exact;
         let profile = profile_for(&options, repository.as_ref(), None, intent)?;
         let review_ignore = strings(&options.config["review"]["ignore"]);
         let repo_ignore = strings(&repository.as_ref().unwrap_or(&Value::Null)["ignore"]);
@@ -271,14 +321,30 @@ pub async fn run_pr_guarded(
             selection_options: selection(),
             ..Default::default()
         };
-        let input = prepare_pr_input(
-            context,
-            &root,
-            PrRequest::Ref(&reference),
-            &provider,
-            &prepare,
-        )?;
-        let selected = select_review_input(&git, &input.prepared.input, selection());
+        let input = if let Some(chunk) = exact.as_mut() {
+            rerun::prepare(context, &root, &reference, chunk)?
+        } else {
+            prepare_pr_input(
+                context,
+                &root,
+                PrRequest::Ref(&reference),
+                &provider,
+                &prepare,
+            )?
+        };
+        let mut selected = select_review_input(&git, &input.prepared.input, selection());
+        if exact.is_some() {
+            // Apply today's policy without ever substituting a different comparison.
+            if selected.input.changed_files != input.prepared.input.changed_files
+                || selected.input.hunks != input.prepared.input.hunks
+            {
+                if let Err(error) = input.prepared.cleanup(&git) {
+                    warn(&format!("Worktree cleanup failed: {error}"));
+                }
+                return Err("recorded chunk is excluded by current review policy".into());
+            }
+            selected.input = input.prepared.input.clone();
+        }
         let result = review_pinned(
             &options,
             &id,
@@ -296,6 +362,8 @@ pub async fn run_pr_guarded(
             &warn,
             intent,
             guards,
+            exact,
+            run_id.is_some(),
         )
         .await;
         if let Err(error) = input.prepared.cleanup(&git) {
@@ -367,7 +435,7 @@ pub async fn run_pr_guarded(
                 warn(&format!("Failed to finish run: {error}"));
             }
             warn(if aborted { ABORTED } else { &message });
-            1
+            if aborted && run_id.is_some() { 130 } else { 1 }
         }
     };
     drop(events);
@@ -398,6 +466,8 @@ async fn review_pinned(
     warn: &dyn Fn(&str),
     intent: Option<ReviewIntent>,
     guards: CommandGuards<'_>,
+    exact: Option<crate::input::chunk::ReviewChunk>,
+    record_rerun: bool,
 ) -> Result<u8> {
     guards.check()?;
     let repo = &pinned.reference.repo;
@@ -412,7 +482,7 @@ async fn review_pinned(
     )?;
     if no_op {
         let plan = empty_plan();
-        start(events, started, pinned, &profile, &plan)?;
+        start(events, started, pinned, &profile, &plan, None)?;
         let reason = if pinned.scope_reason == "unchanged rewrite"
             || prior.and_then(|p| p.last_reviewed_sha.as_deref()) == Some(&input.head_sha)
         {
@@ -512,17 +582,22 @@ async fn review_pinned(
             )
         })
         .collect();
-    let mut chunks = chunk_review_input(
-        input,
-        &rules.rules,
-        ChunkLimits {
-            max_files: profile.chunk_max_files as usize,
-            max_diff_lines: profile.chunk_max_lines as usize,
+    let mut chunks = exact.map_or_else(
+        || {
+            chunk_review_input(
+                input,
+                &rules.rules,
+                ChunkLimits {
+                    max_files: profile.chunk_max_files as usize,
+                    max_diff_lines: profile.chunk_max_lines as usize,
+                },
+                ChunkOptions {
+                    target_base_sha: Some(&pinned.target_base_sha),
+                    ..Default::default()
+                },
+            )
         },
-        ChunkOptions {
-            target_base_sha: Some(&pinned.target_base_sha),
-            ..Default::default()
-        },
+        |chunk| vec![chunk],
     );
     if skipped.is_some() {
         chunks.clear();
@@ -735,7 +810,8 @@ async fn review_pinned(
         warn,
     )?;
     plan.review_runs = runnable.len().saturating_sub(cache.reused_tasks.len()) as u64;
-    start(events, started, pinned, &profile, &plan)?;
+    let rerun = record_rerun.then(|| rerun::record(state, id, repo, &chunks, warn));
+    start(events, started, pinned, &profile, &plan, rerun.as_ref())?;
     measured.cache(&cache.accounting);
     let documentation = documentation_output(
         options.config["documentation"]["enabled"]
@@ -1768,7 +1844,14 @@ async fn review_pinned(
         partial,
     )?;
     for finding in &filtered.findings {
-        events.emit(&json!({"type":"finding.added","finding":finding}))?;
+        let mut event = json!({"type":"finding.added","finding":finding});
+        if let Some(chunk) = merged.attributions.get(&finding.id)
+            && let Some(digest) = rerun.as_ref().and_then(|record| record.digest(chunk))
+        {
+            event["chunk_id"] = json!(chunk);
+            event["manifest_digest"] = json!(digest);
+        }
+        events.emit(&event)?;
     }
     events
         .emit(&json!({"type":"stage.completed","stage":"post","counts":{"posted":posted_count}}))?;
@@ -1866,11 +1949,16 @@ fn start(
     pinned: &PreparedPrInput,
     profile: &EffectiveProfile,
     plan: &OutputPlan,
+    rerun: Option<&rerun::Record>,
 ) -> Result<()> {
     let input = &pinned.prepared.input;
-    events.emit(&json!({"type":"run.started","mode":"pr","repo":pinned.reference.repo,"profile":profile.name,"reason":profile.reason,
+    let mut event = json!({"type":"run.started","mode":"pr","repo":pinned.reference.repo,"profile":profile.name,"reason":profile.reason,
         "plan":plan,"base_sha":input.base_sha,"head_sha":input.head_sha,
-        "scope":match pinned.scope {PrScope::Full=>"full",PrScope::Incremental=>"incremental"},"scope_reason":pinned.scope_reason}))?;
+        "scope":match pinned.scope {PrScope::Full=>"full",PrScope::Incremental=>"incremental"},"scope_reason":pinned.scope_reason});
+    if let Some(record) = rerun {
+        event["rerun"] = record.manifest();
+    }
+    events.emit(&event)?;
     *started = true;
     Ok(())
 }
