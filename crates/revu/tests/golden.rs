@@ -32,6 +32,11 @@ pipeline_case!(pipeline_local_enabled_stages, "local-stages", false);
 pipeline_case!(pipeline_pr_enabled_stages, "pr-stages", true);
 
 #[test]
+fn pipeline_pr_fixcheck_documentation() {
+    pipeline_replay::pr_fixcheck().unwrap_or_else(|error| panic!("{error:#}"));
+}
+
+#[test]
 fn pipeline_pr_selected_config_calibration() {
     pipeline_replay::pr_context(false).unwrap_or_else(|error| panic!("{error:#}"));
 }

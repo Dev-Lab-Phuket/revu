@@ -25,9 +25,29 @@ TypeScript oracle: `9edfdfb73dab85e739a73b6014fbc1b9e6d36574`. Rust integration 
 
 - Fixture projection is not a byte-for-byte assertion over all NDJSON fields. It checks ordered stages, selected event payloads, finding and output contracts and exact posted bodies. Repeated captures differed only in gate task identities and a PR application-prompt digest; the ephemeral endpoint affects route signatures and the linked checkout path enters the prompt. Live inference quality, provider acceptance, cross-repository coverage completeness, and production performance are not established.
 - PR head refresh is not atomic with publication; a remote write already in flight cannot be recalled. A stale head suppresses suggestions, while publication still targets the original pin. Linked text evidence is advisory and lower-bound. No rollback or additional recovery mechanism was added.
-- Repository documentation inventory and verifier qualification are distinct from the legacy docs-contract reviewer lane and historical fix-check documentation inventory. Those two paths are not exercised by the new CLI goldens; historical fix-check currently withholds documentation-dependent resolutions rather than accepting them without evidence.
+- The legacy docs-contract reviewer lane remains distinct from repository documentation inventory and verifier qualification and is not exercised by these CLI goldens.
 - The TypeScript suite from the implementation run had five failures which passed on targeted reruns. No protected TypeScript code changed in this integration, and this baseline load sensitivity is not a Rust test result.
 - Gate and second-sample orchestration, cache admission, and output callbacks still have mode-specific sequencing; `ReviewPipeline` shares dispatch and the verified-evidence handoff, but is not a single end-to-end state machine. In local mode the active gate runs before static/recall; shadow gate and the pre-gate no-cache roster still need a dedicated TypeScript-ordering parity case.
+
+## Integration step 1: historical fix-check inventory
+
+- TypeScript prepares historical work only with a prior reviewed SHA and verification enabled (`src/cli/pr.ts:638–681`). Only candidates that need model rechecking and have usable excerpts become inventory contributors; they use the historical finding snapshot and `fix:<fingerprint>` task identity (`src/stages/fixcheck.ts:415–445, 847–875`). `documentation.enabled` controls provider retrieval, not inventory dispatch (`src/cli/pr.ts:678–689`).
+- TypeScript reserves the inventory and fix-verifier batches together (`src/cli/pr.ts:1430–1441`), runs the inventory with the pinned checkout, configured packages and verifier model, and checks observed spend before passing it to fix verification (`src/cli/pr.ts:1784–1884`). The fix-verifier prompt receives only its batch’s inventory; qualification binds the conclusion before effects (`src/stages/fixcheck.ts:659–775, 1106–1224`).
+- Rust uses the shared inventory runner, evidence projection, receipt validation and output accounting. The historical stage is costed separately as `fix-documentation`; a refusal at that checkpoint prevents fix-verifier dispatch and effects. Deterministic fix-check decisions do not enter the inventory.
+- Capture: `bun parity/pipeline/capture.ts pr-fixcheck crates/revu/tests/golden/pipeline-pr-fixcheck.json`. A second TypeScript capture matched byte-for-byte. With retrieval disabled, the fixture still runs inventory before fix verification and review, qualifies one repository-only historical conclusion, and makes no GitHub writes in dry-run. The Rust golden compares the exact request order, documentation task identity and usage, qualification output, and terminal counts. The PR cost regression also checks zero dispatch at the plan cap, no effects on a post-inventory refusal, and preserved late-refusal and dry-run fences.
+- The primary-checkout GitNexus graph does not resolve these Rust worktree symbols; impact remains unknown in that graph. The source traces resolve `run_pr_with_events` → `review_pinned` → historical inventory → `fixcheck::execute`, and confirm that local review is the other caller of the shared inventory helpers.
+
+Step 1 verification in this worktree (`RUST_TEST_THREADS=1`):
+
+| Check | Exit | Evidence |
+| --- | ---: | --- |
+| `cargo check --workspace --all-targets --locked` | 0 | All workspace targets checked. |
+| `ci/accept.sh pr_fixcheck` | 0 | 3 passed. |
+| `ci/accept.sh pipeline_pr -p revu --test golden` | 0 | 5 passed; includes the historical inventory replay. |
+| `cargo fmt --all -- --check` | 0 | Clean. |
+| `cargo clippy --workspace --all-targets --locked -- -D warnings` | 0 | No Clippy errors; existing manifest dependency warnings. |
+| `cargo test --workspace --locked` | 0 | 634 passed, 13 ignored, 0 failed. |
+| Protected TypeScript diff against `9edfdfb`; `git diff --check` | 0 | Protected paths unchanged; no whitespace errors. |
 
 ## Cutting pass
 

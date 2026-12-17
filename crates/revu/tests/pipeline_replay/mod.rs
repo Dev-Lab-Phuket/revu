@@ -17,6 +17,9 @@ use revu_core::test_support::{ChildLimits, TestContext};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
+mod pr_fixcheck;
+pub(super) use pr_fixcheck::run as pr_fixcheck;
+
 const LOCAL: &str = include_str!("../../../../parity/pipeline/local.json");
 const PR: &str = include_str!("../../../../parity/pipeline/pr.json");
 const VARIANTS: &str = include_str!("../../../../parity/pipeline/local-variants.json");
@@ -49,6 +52,7 @@ enum Reply {
     CalibratedPr,
     GraphPr,
     Enabled,
+    FixCheck,
 }
 
 struct Server {
@@ -266,6 +270,12 @@ fn respond(
             _ => json!({"rows":[{"path":if pr {"api.ts"} else {"sample.ts"},"change":"Updates value","reason":"Fixture change"}]}).to_string(),
         })
     } else if prompt.starts_with("# Documentation inventory") {
+        let historical = matches!(reply, Reply::FixCheck);
+        let stage = if historical {
+            "fix-documentation"
+        } else {
+            "documentation"
+        };
         let roster: Vec<Value> = prompt
             .lines()
             .find_map(|line| {
@@ -273,12 +283,23 @@ fn respond(
                 rows.first()?
                     .get("candidate_id")?
                     .as_str()?
-                    .starts_with("documentation-")
+                    .strip_prefix(stage)
+                    .is_some_and(|suffix| suffix.starts_with('-'))
                     .then_some(rows)
             })
             .context("inventory candidates")?;
         let rows: Vec<_> = roster.iter().map(|r| json!({"candidate_id":r["candidate_id"], "classification":"repository_only", "claims":[]})).collect();
-        ("documentation", format!("```json\n{}\n```", json!(rows)))
+        if historical {
+            ensure!(roster.len() == 1 && roster[0]["body"] == "Historical issue");
+            assert_eq!(
+                roster[0]["task_ids"],
+                json!([format!("fix:{}", pr_fixcheck::FP)])
+            );
+        }
+        (stage, format!("```json\n{}\n```", json!(rows)))
+    } else if prompt.starts_with("# Verify fixes") {
+        ensure!(matches!(reply, Reply::FixCheck));
+        ("fix-check", pr_fixcheck::verdict(prompt)?)
     } else if let Some(candidates) = prompt
         .strip_prefix("# Verify findings")
         .and_then(|p| p.split_once("## Candidates\n"))

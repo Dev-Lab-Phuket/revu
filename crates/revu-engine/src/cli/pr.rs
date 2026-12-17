@@ -15,7 +15,7 @@ use revu_core::{
     child_env::ChildEnv,
     config::{Config, resolve_repo_runtime_config},
     cost::{Prices, UsageCostTotals, aggregate_run_costs},
-    cost_guard::{CostGuardInput, select_cost_guard},
+    cost_guard::CostGuardInput,
     model_overrides::{model_for_reviewer, resolve_effective_models},
     output::wire::OutputFormat,
     path::parse_github_origin,
@@ -724,6 +724,15 @@ async fn review_pinned(
         Some(context) => Some(fixcheck::prepare(context, open).await?),
         None => None,
     };
+    let fix_contributors = planned_fix
+        .as_ref()
+        .map_or_else(Vec::new, fixcheck::PreparedFixCheck::contributors);
+    let fix_inventory_runs =
+        crate::stages::documentation::documentation_inventory_task_count(&fix_contributors);
+    let fix_runs = fix_inventory_runs
+        + planned_fix
+            .as_ref()
+            .map_or(0, fixcheck::PreparedFixCheck::planned);
     let delta =
         (pinned.scope == PrScope::Incremental && review_cfg["delta_classes"] == true).then(|| {
             crate::stages::delta::classify_scoped_delta_hunks(
@@ -800,7 +809,7 @@ async fn review_pinned(
         routes.extend((profile.verify || walkthrough_enabled).then_some(verifier.as_str()));
         routes.extend((gate_mode != Default::default()).then_some(gate_model.as_str()));
     }
-    if planned_fix.as_ref().is_some_and(|fix| fix.planned() > 0) {
+    if fix_runs > 0 {
         routes.push(verifier);
     }
     routes.sort_unstable();
@@ -862,18 +871,14 @@ async fn review_pinned(
                 .count();
             ReviewPlan {
                 fresh,
-                fix_check: planned_fix
-                    .as_ref()
-                    .map_or(0, fixcheck::PreparedFixCheck::planned),
+                fix_check: fix_runs,
                 verify: profile.verify,
                 walkthrough: walkthrough_enabled,
                 ..Default::default()
             }
             .chargeable()
         } else {
-            planned_fix
-                .as_ref()
-                .map_or(0, fixcheck::PreparedFixCheck::planned)
+            fix_runs
         };
         decisions::run_gate(
             &gate_files,
@@ -980,6 +985,7 @@ async fn review_pinned(
         options.cancel,
         ReviewPlan {
             gate: gate.planned,
+            fix_check: fix_runs,
             verify: profile.verify,
             walkthrough: walkthrough_enabled,
             ..Default::default()
@@ -1098,7 +1104,7 @@ async fn review_pinned(
         gate: gate.planned,
         fresh: plan.review_runs as usize,
         logical_review: planned.tasks.len(),
-        fix_check: 0,
+        fix_check: fix_runs,
         verify: profile.verify,
         walkthrough: walkthrough_enabled,
         findings: 0,
@@ -1132,17 +1138,49 @@ async fn review_pinned(
             warn,
         );
     }
+    let post_review = ReviewPipeline {
+        input,
+        model: verifier,
+        timeout: task_timeout,
+        cancel: options.cancel,
+    };
     let should_post =
         !options.dry_run && (options.post || repo_cfg["post"].as_bool().unwrap_or(false));
     let mut fix = fixcheck::FixCheckResult::default();
-    let mut fix_accounting = StageAccounting::default();
-    let mut failed_fix_effect = false;
-    let open = if let Some((context, prepared)) = fix_context.as_ref().zip(planned_fix) {
-        let guard_with_fix = CostGuardInput {
-            planned: guard_input.planned + prepared.planned(),
-            ..guard_input
+    let fix_inventory = if fix_inventory_runs > 0 {
+        let mut session = runner.fork()?;
+        let (inventory, failures) = docs::inventory(
+            &mut session,
+            &doc_settings.inventory_options(
+                &fix_contributors,
+                pinned.prepared.cwd(),
+                &post_review,
+                "fix-documentation",
+            ),
+        )
+        .await;
+        let attempted = match &inventory {
+            Ok(run) => run,
+            Err(error) => &error.partial,
         };
-        if let Some(guard) = select_cost_guard(guard_with_fix) {
+        measured.stage(&attempted.accounting, &attempted.inventory.task_counts);
+        let stages = [
+            gate_stages.as_slice(),
+            &[attempted
+                .accounting
+                .cost_input("fix-documentation", verifier)],
+        ]
+        .concat();
+        measured.cost = Some(aggregate_run_costs(&[], &models, &prices, &stages));
+        for event in docs::task_events(attempted, &failures, verifier, &prices, "fix-documentation")
+        {
+            events.emit(&event)?;
+        }
+        if options.cancel.is_cancelled() {
+            return Err(ABORTED.into());
+        }
+        let inventory = inventory?;
+        if let Some(guard) = measured.observed(guard_input, false) {
             return finish_refusal(
                 options,
                 stdout,
@@ -1154,13 +1192,31 @@ async fn review_pinned(
                 events,
                 state,
                 guard,
-                guard_with_fix,
+                guard_input,
                 warn,
             );
         }
+        Some(inventory)
+    } else {
+        None
+    };
+    let (fix_inventory, fix_inventory_accounting) = fix_inventory.map_or_else(
+        || (None, None),
+        |run| (Some(run.inventory), Some(run.accounting)),
+    );
+    let failed_fix_inventory = fix_inventory
+        .as_ref()
+        .is_some_and(|inventory| inventory.task_counts.failed > 0);
+    let mut review_costs = gate_stages;
+    if let Some(accounting) = &fix_inventory_accounting {
+        review_costs.push(accounting.cost_input("fix-documentation", verifier));
+    }
+    let mut fix_accounting = StageAccounting::default();
+    let mut failed_fix_effect = false;
+    let open = if let Some((context, prepared)) = fix_context.as_ref().zip(planned_fix) {
         let mut fix_runner = runner.fork()?;
         events.emit(&json!({"type":"stage.started","stage":"fix-check"}))?;
-        fix = fixcheck::execute(context, prepared, &mut fix_runner, verifier).await;
+        fix = fixcheck::execute(context, prepared, &mut fix_runner, verifier, fix_inventory).await;
         measured.fix(&fix);
         for attempt in &fix.attempts {
             fix_accounting.record(attempt, false);
@@ -1170,7 +1226,7 @@ async fn review_pinned(
             &models,
             &prices,
             &[
-                gate_stages.as_slice(),
+                review_costs.as_slice(),
                 &[fix_accounting.cost_input("fix-check", verifier)],
             ]
             .concat(),
@@ -1195,7 +1251,7 @@ async fn review_pinned(
                 warn(diagnostic);
             }
         }
-        if let Some(guard) = measured.observed(guard_with_fix, false) {
+        if let Some(guard) = measured.observed(guard_input, false) {
             return finish_refusal(
                 options,
                 stdout,
@@ -1207,7 +1263,7 @@ async fn review_pinned(
                 events,
                 state,
                 guard,
-                guard_with_fix,
+                guard_input,
                 warn,
             );
         }
@@ -1295,12 +1351,6 @@ async fn review_pinned(
             "task_id":task.task_id,"duration_ms":0,"findings_n":0,"tokens_est":0,"remaining_est_ms":0,
             "completed":completed,"total":runnable.len(),"usage":RunUsage::default(),"cost_usd":0,"cached_input_tokens":0,"reused":true}))?;
     }
-    let post_review = ReviewPipeline {
-        input,
-        model: verifier,
-        timeout: task_timeout,
-        cancel: options.cancel,
-    };
     let review = run_cached_reviews(
         &cache,
         &runner,
@@ -1361,15 +1411,12 @@ async fn review_pinned(
         }
         events.emit(&event)?;
     }
+    review_costs.push(fix_accounting.cost_input("fix-check", verifier));
     measured.cost = Some(aggregate_run_costs(
         &review.reviewer_instances,
         &models,
         &prices,
-        &[
-            gate_stages.as_slice(),
-            &[fix_accounting.cost_input("fix-check", verifier)],
-        ]
-        .concat(),
+        &review_costs,
     ));
     if skipped.is_none() {
         events.emit(&json!({"type":"stage.completed","stage":"review","counts":{"findings":review.findings.len()}}))?;
@@ -1385,7 +1432,6 @@ async fn review_pinned(
     let inventory_runs =
         docs::inventory_runs(false, profile.verify, initial_plan.fresh, &contributors);
     let after_review = ReviewPlan {
-        fix_check: fix.planned,
         findings: review.findings.len(),
         inventory_runs: Some(inventory_runs),
         ..initial_plan
@@ -1429,20 +1475,23 @@ async fn review_pinned(
             warn,
         );
     }
-    let mut review_costs = gate_stages.clone();
-    review_costs.push(fix_accounting.cost_input("fix-check", verifier));
     let inventory_run = if inventory_runs > 0 {
         let mut session = runner.fork()?;
         let (inventory, failures) = docs::inventory(
             &mut session,
-            &doc_settings.inventory_options(&contributors, pinned.prepared.cwd(), &post_review),
+            &doc_settings.inventory_options(
+                &contributors,
+                pinned.prepared.cwd(),
+                &post_review,
+                "documentation",
+            ),
         )
         .await;
         let attempted = match &inventory {
             Ok(run) => run,
             Err(error) => &error.partial,
         };
-        for event in docs::task_events(attempted, &failures, verifier, &prices) {
+        for event in docs::task_events(attempted, &failures, verifier, &prices, "documentation") {
             events.emit(&event)?;
         }
         measured.stage(&attempted.accounting, &attempted.inventory.task_counts);
@@ -1592,6 +1641,7 @@ async fn review_pinned(
         && !has_failed_builtin(&static_results)
         && !fix.incomplete_threads
         && !failed_fix_effect
+        && !failed_fix_inventory
         && fix.completed == fix.successful
         && !matches!(&snapshot, Some(SnapshotPreparation::Ready(binding)) if !binding.is_usable())
     {
@@ -1777,7 +1827,11 @@ async fn review_pinned(
     if skipped.is_none() {
         events.emit(&json!({"type":"stage.completed","stage":"filter","counts":{"findings":filtered.findings.len()}}))?;
     }
-    let documentation = qualified.output(doc_settings.enabled, &filtered.findings);
+    let documentation = qualified.output_with_history(
+        doc_settings.enabled,
+        &filtered.findings,
+        fix.documentation.as_ref(),
+    );
     if options.format == OutputFormat::Text {
         warn(&format!(
             "Duplicate checking: {}; {} request(s), {} omitted pair(s).",
@@ -1873,6 +1927,7 @@ async fn review_pinned(
         || !verified.failures.is_empty()
         || fix.incomplete_threads
         || failed_fix_effect
+        || failed_fix_inventory
         || fix.completed != fix.successful
         || has_failed_builtin(&static_results)
         || incomplete_equivalence;

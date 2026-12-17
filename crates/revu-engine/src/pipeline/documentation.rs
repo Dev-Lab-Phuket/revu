@@ -96,22 +96,23 @@ impl Settings {
         &'a self,
         contributors: &'a [InventoryContributor],
         root: &'a std::path::Path,
-        post_review: &super::execute::ReviewPipeline<'a>,
+        pipeline: &super::execute::ReviewPipeline<'a>,
+        candidate_prefix: &'static str,
     ) -> crate::stages::documentation::InventoryOptions<'a> {
         crate::stages::documentation::InventoryOptions {
             contributors,
             root,
             approved_packages: &self.approved_packages,
             provider: self.provider.as_ref(),
-            model: post_review.model,
-            candidate_prefix: "documentation",
+            model: pipeline.model,
+            candidate_prefix,
             max_turns: None,
             tool_budget: None,
-            timeout: post_review.timeout,
+            timeout: pipeline.timeout,
             transport_retries: true,
             telemetry: None,
             variant: None,
-            cancel: post_review.cancel,
+            cancel: pipeline.cancel,
         }
     }
 }
@@ -125,6 +126,7 @@ pub(crate) fn task_events<'a>(
     batch_failures: &'a [Option<InventoryBatchFailure>],
     model: &'a str,
     prices: &'a Prices,
+    stage: &'static str,
 ) -> impl Iterator<Item = Value> + 'a {
     assert_eq!(run.batches.len(), batch_failures.len());
     run.batches.iter().zip(batch_failures).enumerate().map(move |(index, (batch, failure))| {
@@ -148,7 +150,7 @@ pub(crate) fn task_events<'a>(
                 event_fields.insert("failure".into(), failure);
             }
         }
-        stage_cost(event_fields, batch.accounting.cost_input("documentation", model), prices);
+        stage_cost(event_fields, batch.accounting.cost_input(stage, model), prices);
         event
     })
 }
@@ -250,17 +252,36 @@ impl QualifiedDocumentation {
     }
 
     pub(crate) fn output(&self, enabled: bool, findings: &[Finding]) -> DocumentationOutput {
-        match (&self.inventory, &self.qualification) {
-            (Some(inventory), Some(qualification)) => documentation_output(
-                enabled,
-                &[DocumentationOutputScope {
+        self.output_with_history(enabled, findings, None)
+    }
+
+    pub(crate) fn output_with_history(
+        &self,
+        enabled: bool,
+        findings: &[Finding],
+        history: Option<&DocumentationInventoryResult>,
+    ) -> DocumentationOutput {
+        let historical_qualification =
+            history.map(|inventory| qualify_documentation(inventory).wire_qualification());
+        let scopes = self
+            .inventory
+            .as_deref()
+            .zip(self.qualification.as_ref())
+            .map(|(inventory, qualification)| DocumentationOutputScope {
+                inventory,
+                qualification,
+                findings,
+            })
+            .into_iter()
+            .chain(history.zip(historical_qualification.as_ref()).map(
+                |(inventory, qualification)| DocumentationOutputScope {
                     inventory,
                     qualification,
-                    findings,
-                }],
-            ),
-            _ => DocumentationOutput::empty(enabled),
-        }
+                    findings: &qualification.findings,
+                },
+            ))
+            .collect::<Vec<_>>();
+        documentation_output(enabled, &scopes)
     }
 }
 

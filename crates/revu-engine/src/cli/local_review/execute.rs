@@ -946,14 +946,25 @@ pub(super) async fn review(
             let mut session = runner.fork().map_err(review_error)?;
             let (inventory, failures) = docs::inventory(
                 &mut session,
-                &doc_settings.inventory_options(&contributors, prepared.cwd(), &post_review),
+                &doc_settings.inventory_options(
+                    &contributors,
+                    prepared.cwd(),
+                    &post_review,
+                    "documentation",
+                ),
             )
             .await;
             let attempted = match &inventory {
                 Ok(run) => run,
                 Err(error) => &error.partial,
             };
-            for event in docs::task_events(attempted, &failures, verifier_model, &prices) {
+            for event in docs::task_events(
+                attempted,
+                &failures,
+                verifier_model,
+                &prices,
+                "documentation",
+            ) {
                 events.emit(event)?;
             }
             let mut stages = gate_stages.clone();

@@ -477,7 +477,7 @@ fn fingerprint(repo: &str, finding: &Finding, line: &str) -> Option<String> {
 
 use super::documentation::documentation_policy_digest;
 
-fn docs_records<'a>(
+pub(crate) fn docs_records<'a>(
     documentation: Option<&'a DocumentationInventoryResult>,
     id: &str,
 ) -> Vec<&'a DocumentationCandidateRecord> {
@@ -629,7 +629,7 @@ fn doc_entries(verdict: &VerifyVerdict) -> Result<&[Value], &'static str> {
     }
 }
 
-fn validate_docs(
+pub(crate) fn validate_docs(
     verdicts: &[VerifyVerdict],
     inv: &DocumentationInventoryResult,
 ) -> Result<(), &'static str> {
@@ -742,7 +742,7 @@ fn validate_docs(
     Ok(())
 }
 
-fn update_docs(
+pub(crate) fn update_docs(
     output: &mut VerificationDocumentation,
     records: &[&DocumentationCandidateRecord],
     finding: &Finding,
@@ -855,29 +855,8 @@ fn render_verify_prompt(
         if let Some(seen) = &f.seen_in { row["seen_in"] = json!(seen); }
         row
     }).collect::<Vec<_>>();
-    let mut documentation = Vec::new();
-    if let Some(inv) = options.documentation {
-        for record in &inv.candidates {
-            if !batch.iter().any(|f| f.id == record.canonical_finding_id) {
-                continue;
-            }
-            let links: Vec<_> = inv
-                .links
-                .iter()
-                .filter(|l| record.claims.iter().any(|c| c.claim_id == l.claim_id))
-                .collect();
-            let mut row = json!({"id":record.canonical_finding_id,"canonical_finding_id":record.canonical_finding_id,"candidate_id":record.candidate_id,"group_id":record.group_id,"classification":record.kind});
-            if record.kind == DocumentationCandidateKind::Unknown {
-                row["assessment"] = json!("host-owned");
-            }
-            row["complete"] = json!(record.complete);
-            row["suppression_reason"] = json!(record.suppression_reason);
-            row["claims"]=json!(record.claims.iter().map(|c|json!({"claim_id":c.claim_id,"assertion":c.assertion,"resolved_version":c.resolved_version,"retrieval":c.retrieval})).collect::<Vec<_>>());
-            row["evidence"]=json!(inv.evidence.iter().filter(|e|links.iter().any(|l|l.evidence_id==e.evidence_id)).map(|e|json!({"evidence_id":e.evidence_id,"excerpt":e.excerpt,"version":e.version})).collect::<Vec<_>>());
-            row["links"] = json!(links);
-            documentation.push(row);
-        }
-    }
+    let documentation =
+        documentation_prompt(options.documentation, |id| batch.iter().any(|f| f.id == id));
     pack::fill_input_pack_template(
         prompts::VERIFY_BATCH,
         &[
@@ -901,13 +880,40 @@ fn render_verify_prompt(
                 "findings_json",
                 &serde_json::to_string_pretty(&findings).unwrap(),
             ),
-            (
-                "documentation_json",
-                &serde_json::to_string_pretty(&documentation).unwrap(),
-            ),
+            ("documentation_json", &documentation),
         ],
     )
     .expect("embedded verifier template")
+}
+
+pub(crate) fn documentation_prompt(
+    inventory: Option<&DocumentationInventoryResult>,
+    includes: impl Fn(&str) -> bool,
+) -> String {
+    let mut documentation = Vec::new();
+    if let Some(inv) = inventory {
+        for record in &inv.candidates {
+            if !includes(&record.canonical_finding_id) {
+                continue;
+            }
+            let links: Vec<_> = inv
+                .links
+                .iter()
+                .filter(|l| record.claims.iter().any(|c| c.claim_id == l.claim_id))
+                .collect();
+            let mut row = json!({"id":record.canonical_finding_id,"canonical_finding_id":record.canonical_finding_id,"candidate_id":record.candidate_id,"group_id":record.group_id,"classification":record.kind});
+            if record.kind == DocumentationCandidateKind::Unknown {
+                row["assessment"] = json!("host-owned");
+            }
+            row["complete"] = json!(record.complete);
+            row["suppression_reason"] = json!(record.suppression_reason);
+            row["claims"]=json!(record.claims.iter().map(|c|json!({"claim_id":c.claim_id,"assertion":c.assertion,"resolved_version":c.resolved_version,"retrieval":c.retrieval})).collect::<Vec<_>>());
+            row["evidence"]=json!(inv.evidence.iter().filter(|e|links.iter().any(|l|l.evidence_id==e.evidence_id)).map(|e|json!({"evidence_id":e.evidence_id,"excerpt":e.excerpt,"version":e.version})).collect::<Vec<_>>());
+            row["links"] = json!(links);
+            documentation.push(row);
+        }
+    }
+    serde_json::to_string_pretty(&documentation).expect("JSON documentation projection")
 }
 
 struct BatchResult {

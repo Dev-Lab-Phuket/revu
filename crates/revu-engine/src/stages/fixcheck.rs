@@ -10,6 +10,7 @@ use std::{
     time::Duration,
 };
 
+use revu_core::types::{Finding, Severity, Verdict as FindingVerdict};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
@@ -18,14 +19,26 @@ use crate::{
     diff::map::{
         LineMapResult, LineMapStatus, MapStatus, MappedLine, map_blob_to_blob, map_old_to_new,
     },
+    feedback::finding::{FeedbackState, finding_from_thread},
     input::{
         git::{Git, GitOptions, is_git_object_id},
         reviewed_source::list_git_tree_blobs,
     },
-    output::github::{ACK_MARKER, strip_agent_prompt},
+    output::{
+        documentation::{
+            DocumentationInventoryResult, documentation_candidate_digest,
+            documentation_receipt_digest,
+        },
+        github::{ACK_MARKER, strip_agent_prompt},
+    },
     runner::contracts::{RunError, RunMeta, RunOptions, Runner},
     state::db::{fixcheck::PendingEffect, transactions::FindingRecord},
     vcs::{ExcerptStatus, Gh, OriginalRef, PrRef, ReviewThread, ThreadComment},
+};
+
+use super::{
+    documentation::{InventoryContributor, apply_verifier_documentation, qualify_documentation},
+    verify::{self, VerifyDisposition, VerifyKind, VerifySource, VerifyStageResult, VerifyVerdict},
 };
 
 const BATCH_SIZE: usize = 5;
@@ -114,6 +127,23 @@ impl PreparedFixCheck {
         self.candidates.len().div_ceil(BATCH_SIZE)
     }
 
+    pub(crate) fn contributors(&self) -> Vec<InventoryContributor> {
+        self.candidates
+            .iter()
+            .map(|candidate| {
+                let finding = &candidate.finding;
+                InventoryContributor {
+                    task_id: format!("fix:{}", finding.id),
+                    raw_id: Some(finding.id.clone()),
+                    canonical_finding_id: Some(finding.id.clone()),
+                    finding: finding.clone(),
+                    canonical_finding: Some(finding.clone()),
+                    ineligible: false,
+                }
+            })
+            .collect()
+    }
+
     pub(crate) fn locations(&self) -> Vec<super::delta::FixLocation<'_>> {
         self.candidates
             .iter()
@@ -130,6 +160,7 @@ impl PreparedFixCheck {
 
 struct Candidate {
     decision: Decision,
+    finding: Finding,
     prompt: Value,
     start: u64,
     end: u64,
@@ -145,6 +176,7 @@ pub struct FixCheckResult {
     pub successful: usize,
     pub incomplete_threads: bool,
     pub stopped: Option<RunError>,
+    pub documentation: Option<DocumentationInventoryResult>,
 }
 
 pub async fn prepare(
@@ -186,6 +218,7 @@ pub async fn prepare(
                 prompt: candidate.0,
                 start: candidate.1,
                 end: candidate.2,
+                finding: candidate.3,
             });
         } else {
             prepared.decisions.push(decision);
@@ -207,7 +240,7 @@ async fn classify(
     decision: &mut Decision,
     thread: Option<&ReviewThread>,
     incomplete: bool,
-) -> Result<Option<(Value, u64, u64)>, RunError> {
+) -> Result<Option<(Value, u64, u64, Finding)>, RunError> {
     let Some(thread) = thread else {
         decision.set(
             Status::Skipped,
@@ -399,7 +432,31 @@ async fn classify(
     if let Some(rule) = &decision.snapshot.rule_id {
         prompt["rule_id"] = json!(rule);
     }
-    Ok(Some((prompt, new.start_line as u64, new.end_line as u64)))
+    let snapshot = &decision.snapshot;
+    let mut finding = finding_from_thread(
+        thread,
+        &FeedbackState {
+            fingerprint: snapshot.fingerprint.clone(),
+            comment_id: snapshot.comment_id.clone(),
+            severity: match snapshot.severity.as_str() {
+                "critical" => Severity::Critical,
+                "high" => Severity::High,
+                "low" => Severity::Low,
+                _ => Severity::Medium,
+            },
+            file: snapshot.file.clone(),
+            line: u64::try_from(snapshot.line).unwrap_or_default(),
+            rule_id: snapshot.rule_id.clone(),
+        },
+    );
+    finding.id.clone_from(&snapshot.fingerprint);
+    finding.fingerprint = Some(snapshot.fingerprint.clone());
+    Ok(Some((
+        prompt,
+        new.start_line as u64,
+        new.end_line as u64,
+        finding,
+    )))
 }
 
 pub async fn execute(
@@ -407,6 +464,7 @@ pub async fn execute(
     prepared: PreparedFixCheck,
     runner: &mut dyn Runner,
     model: &str,
+    mut documentation: Option<DocumentationInventoryResult>,
 ) -> FixCheckResult {
     let mut result = FixCheckResult {
         planned: prepared.planned(),
@@ -415,6 +473,7 @@ pub async fn execute(
         decisions: prepared.decisions,
         ..Default::default()
     };
+    let mut verified = VerifyStageResult::default();
     let mut candidates = prepared.candidates.into_iter();
     loop {
         let batch: Vec<_> = candidates.by_ref().take(BATCH_SIZE).collect();
@@ -429,8 +488,102 @@ pub async fn execute(
             &batch.iter().map(|item| &item.prompt).collect::<Vec<_>>(),
         )
         .expect("JSON values serialize");
-        let prompt = fill_prompt(input, &evidence);
-        let run = runner
+        let docs = verify::documentation_prompt(documentation.as_ref(), |id| {
+            batch.iter().any(|candidate| candidate.finding.id == id)
+        });
+        let prompt = fill_prompt(input, &evidence, &docs);
+        let verdicts = match verify_batch(
+            input,
+            runner,
+            model,
+            prompt,
+            &batch,
+            documentation.as_ref(),
+            &mut result.attempts,
+        )
+        .await
+        {
+            Ok(verdicts) => verdicts,
+            Err(error) => {
+                result.completed += 1;
+                result.stopped = Some(error);
+                break;
+            }
+        };
+        result.completed += 1;
+        result.successful += usize::from(verdicts.is_some());
+        let mut verdicts = verdicts.unwrap_or_default();
+        for Candidate {
+            mut decision,
+            mut finding,
+            start,
+            end,
+            ..
+        } in batch
+        {
+            if let Some(verdict) = verdicts.remove(&decision.fingerprint) {
+                if let Some(line) = verdict.line.filter(|line| (start..=end).contains(line)) {
+                    decision.line = Some(line);
+                }
+                if let Some(inventory) = &documentation {
+                    finding.file = decision.file.clone().unwrap_or(finding.file);
+                    finding.line = decision.line.unwrap_or(finding.line);
+                    record_conclusion(&mut verified, inventory, finding, &verdict);
+                    decision.set(verdict.status, verdict.reason);
+                } else if verdict.reason_source != "repository"
+                    || !verdict.evidence_claims.is_empty()
+                    || verdict.has_documentation()
+                {
+                    decision.set(Status::Unsure, "documentation qualification unavailable");
+                } else {
+                    decision.set(verdict.status, verdict.reason);
+                }
+            } else {
+                decision.set(Status::Skipped, "fix verification failed");
+            }
+            result.decisions.push(decision);
+        }
+    }
+    if let Some(inventory) = documentation.as_mut() {
+        apply_verifier_documentation(inventory, &verified);
+        let qualification = qualify_documentation(inventory);
+        let qualified: BTreeMap<_, _> = qualification.findings.iter().map(|f| (&f.id, f)).collect();
+        for decision in &mut result.decisions {
+            if let Some(conclusion) = verified
+                .findings
+                .iter()
+                .find(|f| f.id == decision.fingerprint)
+                && !qualified.get(&decision.fingerprint).is_some_and(|finding| {
+                    finding.file == conclusion.file
+                        && finding.line == conclusion.line
+                        && finding.fingerprint == conclusion.fingerprint
+                        && documentation_candidate_digest(finding)
+                            == documentation_candidate_digest(conclusion)
+                        && documentation_receipt_digest(finding)
+                            == documentation_receipt_digest(conclusion)
+                })
+            {
+                decision.set(Status::Unsure, "documentation qualification unavailable");
+            }
+        }
+    }
+    result.documentation = documentation;
+    result
+}
+
+// The reference repairs an invalid verdict once, retaining the original inventory roster.
+async fn verify_batch(
+    input: &FixCheckInput<'_>,
+    runner: &mut dyn Runner,
+    model: &str,
+    mut prompt: String,
+    batch: &[Candidate],
+    documentation: Option<&DocumentationInventoryResult>,
+    attempts: &mut Vec<RunMeta>,
+) -> Result<Option<BTreeMap<String, Verdict>>, RunError> {
+    for ordinal in 0..2 {
+        check_cancel(input)?;
+        match runner
             .run(RunOptions {
                 model,
                 agent: "fix-verifier",
@@ -446,55 +599,71 @@ pub async fn execute(
                 variant: None,
                 cancel: input.cancel,
             })
-            .await;
-        let verdicts = match run {
+            .await
+        {
             Ok(run) => {
-                result.attempts.push(run.meta);
-                parse_verdicts(&run.text, &batch)
+                attempts.push(run.meta);
+                let verdicts = parse_verdicts(&run.text, batch, documentation);
+                if verdicts.is_some() || documentation.is_none() || ordinal == 1 {
+                    return Ok(verdicts);
+                }
+                use std::fmt::Write as _;
+                write!(
+                    prompt,
+                    "\nPrevious invalid output: {}\nReturn only one JSON array.",
+                    run.text
+                )
+                .expect("format into string");
             }
             Err(error) => {
-                result.attempts.push(*error.meta);
-                if error.kind.is_terminal() {
-                    result.stopped = Some(error.kind);
-                    break;
-                }
-                None
-            }
-        };
-        result.completed += 1;
-        result.successful += usize::from(verdicts.is_some());
-        let mut verdicts = verdicts.unwrap_or_default();
-        for Candidate {
-            mut decision,
-            start,
-            end,
-            ..
-        } in batch
-        {
-            if let Some(verdict) = verdicts.remove(&decision.fingerprint) {
-                if let Some(line) = verdict.line.filter(|line| (start..=end).contains(line)) {
-                    decision.line = Some(line);
-                }
-                if verdict.reason_source != "repository"
-                    || !verdict.evidence_claims.is_empty()
-                    || verdict.documentation.as_ref().is_some_and(|value| {
-                        value.as_array().is_none_or(|entries| !entries.is_empty())
-                    })
-                {
-                    decision.set(Status::Unsure, "documentation qualification unavailable");
+                attempts.push(*error.meta);
+                return if error.kind.is_terminal() {
+                    Err(error.kind)
                 } else {
-                    decision.set(verdict.status, verdict.reason);
-                }
-            } else {
-                decision.set(Status::Skipped, "fix verification failed");
+                    Ok(None)
+                };
             }
-            result.decisions.push(decision);
         }
     }
-    result
+    unreachable!("at most one fix verifier retry")
 }
 
-fn fill_prompt(input: &FixCheckInput<'_>, candidates: &str) -> String {
+fn record_conclusion(
+    verified: &mut VerifyStageResult,
+    inventory: &DocumentationInventoryResult,
+    mut conclusion: Finding,
+    verdict: &Verdict,
+) {
+    let adapted = verdict.adapt(conclusion.line);
+    conclusion.verdict = adapted.verdict;
+    conclusion.verifier_reason = Some(adapted.reason.clone());
+    let mut assessed = conclusion;
+    let kind = if adapted.verdict == FindingVerdict::Unsure {
+        if assessed.severity == Severity::Medium {
+            assessed.severity = Severity::Low;
+        }
+        VerifyKind::Unsure
+    } else {
+        VerifyKind::Real
+    };
+    let records = verify::docs_records(Some(inventory), &assessed.id);
+    verify::update_docs(&mut verified.documentation, &records, &assessed, &adapted);
+    verified.dispositions.insert(
+        assessed.id.clone(),
+        VerifyDisposition {
+            source: VerifySource::Runner,
+            kind,
+            verdict: Some(adapted.verdict),
+            reason: assessed.verifier_reason.clone(),
+            line: Some(assessed.line),
+            successful: true,
+            cache_eligible: false,
+        },
+    );
+    verified.findings.push(assessed);
+}
+
+fn fill_prompt(input: &FixCheckInput<'_>, candidates: &str, documentation: &str) -> String {
     static PLACEHOLDER: LazyLock<regex::Regex> =
         LazyLock::new(|| regex::Regex::new(r"\{\{([a-z_]+)\}\}").unwrap());
     PLACEHOLDER
@@ -503,7 +672,7 @@ fn fill_prompt(input: &FixCheckInput<'_>, candidates: &str) -> String {
             "old_sha" => input.old,
             "new_sha" => input.head,
             "candidates_json" => candidates,
-            "documentation_json" => "[]",
+            "documentation_json" => documentation,
             _ => "",
         })
         .into_owned()
@@ -522,7 +691,45 @@ struct Verdict {
     documentation: Option<Value>,
 }
 
-fn parse_verdicts(text: &str, batch: &[Candidate]) -> Option<BTreeMap<String, Verdict>> {
+impl Verdict {
+    fn adapt(&self, line: u64) -> VerifyVerdict {
+        VerifyVerdict {
+            id: self.id.clone(),
+            verdict: if self.status == Status::Unsure {
+                FindingVerdict::Unsure
+            } else {
+                FindingVerdict::Real
+            },
+            line,
+            reason: format!(
+                "{}: {}",
+                match self.status {
+                    Status::Fixed => "fixed",
+                    Status::StillPresent => "still_present",
+                    Status::Moved => "moved",
+                    Status::Unsure => "unsure",
+                    Status::Unchanged | Status::Skipped => unreachable!("not a model verdict"),
+                },
+                self.reason
+            ),
+            reason_source: Some(self.reason_source.clone()),
+            evidence_claims: Some(self.evidence_claims.clone()),
+            documentation: self.documentation.clone(),
+        }
+    }
+
+    fn has_documentation(&self) -> bool {
+        self.documentation
+            .as_ref()
+            .is_some_and(|value| value.as_array().is_none_or(|entries| !entries.is_empty()))
+    }
+}
+
+fn parse_verdicts(
+    text: &str,
+    batch: &[Candidate],
+    documentation: Option<&DocumentationInventoryResult>,
+) -> Option<BTreeMap<String, Verdict>> {
     let body = crate::runner::json_fence::extract_json(text).ok()?;
     let parsed: Vec<Verdict> = serde_json::from_str(body).ok()?;
     if parsed.len() != batch.len() {
@@ -536,11 +743,30 @@ fn parse_verdicts(text: &str, batch: &[Candidate]) -> Option<BTreeMap<String, Ve
         ) || !batch
             .iter()
             .any(|candidate| candidate.decision.fingerprint == verdict.id)
+            || !matches!(
+                verdict.reason_source.as_str(),
+                "repository" | "documentation"
+            )
             || verdict.reason.trim().is_empty()
             || verdicts.insert(verdict.id.clone(), verdict).is_some()
         {
             return None;
         }
+    }
+    if let Some(inventory) = documentation {
+        let mut covered = Vec::new();
+        for verdict in verdicts.values() {
+            if inventory
+                .candidates
+                .iter()
+                .any(|record| record.canonical_finding_id == verdict.id)
+            {
+                covered.push(verdict.adapt(verdict.line.unwrap_or(1)));
+            } else if verdict.has_documentation() {
+                return None;
+            }
+        }
+        verify::validate_docs(&covered, inventory).ok()?;
     }
     Some(verdicts)
 }
