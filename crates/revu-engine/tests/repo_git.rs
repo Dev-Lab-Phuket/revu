@@ -714,6 +714,9 @@ fn repo_git_pr_fetch_sequence_never_substitutes_tip() {
     let f = Fixture::new();
     let head = initial_changes(&f);
     let missing = "1234567890abcdef1234567890abcdef12345678";
+    // Both attempts use the same timeout. Leave headroom for the successful
+    // fallback under load and block the exact fetch well beyond that timeout.
+    let fetch_timeout = Duration::from_secs(10);
     let git = wrapper(
         &f,
         &format!(
@@ -723,12 +726,13 @@ if [ "$7" = cat-file ] && [ "${{9}}" = '{missing}^{{commit}}' ]; then
 fi
 if [ "$7" = fetch ]; then
     printf '%s\n' "${{11}}" >> "$TMPDIR/fetches"
-    mode=$(/bin/cat "$TMPDIR/mode")
+    mode=
+    IFS= read -r mode < "$TMPDIR/mode"
     if [ "${{11}}" = '{missing}' ]; then
-        case "$mode" in exact) touch "$TMPDIR/present"; exit 0;; timeout) exec /bin/sleep 2;; *) exit 1;; esac
+        case "$mode" in exact) : > "$TMPDIR/present"; exit 0;; timeout) exec /bin/sleep 60;; *) exit 1;; esac
     fi
     if [ "$mode" = failed ]; then printf '%s' 'fallback fetch failed' >&2; exit 5; fi
-    if [ "$mode" != moved ]; then touch "$TMPDIR/present"; fi
+    if [ "$mode" != moved ]; then : > "$TMPDIR/present"; fi
     exit 0
 fi"#
         ),
@@ -740,7 +744,7 @@ fi"#
         f.repo(),
         &head,
         "main",
-        Duration::from_secs(1),
+        fetch_timeout,
         f.ctx().options,
     )
     .unwrap();
@@ -775,21 +779,21 @@ fi"#
     ] {
         let _ = fs::remove_file(&mark);
         let _ = fs::remove_file(&log);
-        fs::write(f.test.root().join("mode"), mode).unwrap();
+        fs::write(f.test.root().join("mode"), format!("{mode}\n")).unwrap();
         let result = ensure_base_commit(
             &git,
             f.repo(),
             missing,
             ref_name,
-            if mode == "timeout" {
-                Duration::from_secs(1)
-            } else {
-                Duration::from_secs(10)
-            },
+            fetch_timeout,
             f.ctx().options,
         );
-        assert_eq!(result.err().map(|err| err.to_string()), expected_error);
-        assert_eq!(fs::read_to_string(&log).unwrap(), expected_log);
+        assert_eq!(
+            result.err().map(|err| err.to_string()),
+            expected_error,
+            "{mode}"
+        );
+        assert_eq!(fs::read_to_string(&log).unwrap(), expected_log, "{mode}");
     }
     f.assert_clean();
 }
