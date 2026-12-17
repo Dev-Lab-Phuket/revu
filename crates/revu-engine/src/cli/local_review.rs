@@ -23,6 +23,7 @@ use crate::{
         local_runtime::{CallbackError, CallbackInput, run_review_callback, with_prepare_context},
     },
     input::{
+        chunk::ReviewChunk,
         git::{
             Git, GitOptions,
             local::{
@@ -30,6 +31,7 @@ use crate::{
                 prepare_branch_input, prepare_commit_input, prepare_staged_input,
             },
         },
+        rerun::materialize_recorded_input,
         scan::ScanInput,
     },
     state::db::transactions::{FinishRun, RunStatus},
@@ -124,6 +126,7 @@ pub async fn run_scan_input(
         options,
         callback,
         Some(input),
+        None,
         stdout,
         diagnostic,
         after_report,
@@ -141,6 +144,39 @@ pub async fn run_local(
         options,
         callback,
         None,
+        None,
+        stdout,
+        diagnostic,
+        async |_| Ok(()),
+    )
+    .await
+}
+
+/// Review one reconstructed chunk through ordinary guards, never through PR publication.
+pub async fn run_exact_chunk(
+    options: &Options<'_>,
+    callback: CallbackInput<'_>,
+    chunk: ReviewChunk,
+    stdout: &mut dyn Write,
+    diagnostic: &dyn Fn(&str),
+) -> Result<ResultReport, CallbackError> {
+    if options.profile != Some("deep")
+        || options.force
+        || options.mode != Mode::Changes
+        || chunk.input.mode == revu_core::types::ReviewMode::Pr
+    {
+        return Err(review_error(
+            "exact rerun requires deep profile without guard bypass",
+        ));
+    }
+    if callback.cancel.is_cancelled() {
+        return Err(CallbackError::Cancelled);
+    }
+    run(
+        options,
+        callback,
+        None,
+        Some(chunk),
         stdout,
         diagnostic,
         async |_| Ok(()),
@@ -152,6 +188,7 @@ async fn run(
     options: &Options<'_>,
     callback: CallbackInput<'_>,
     scan: Option<Result<ScanInput, PrepareError>>,
+    mut exact: Option<ReviewChunk>,
     stdout: &mut dyn Write,
     diagnostic: &dyn Fn(&str),
     after_report: impl AsyncFnOnce(&ResultReport) -> Result<(), CallbackError>,
@@ -199,7 +236,55 @@ async fn run(
                             Err(prepare_error(options.mode, error))
                         };
                     }
-                    if pinned.is_none() {
+                    if let Some(chunk) = exact.as_mut() {
+                        if chunk.input.repo != run.repo {
+                            return Err(review_error(
+                                "recorded chunk belongs to another repository",
+                            ));
+                        }
+                        let cancelled = || run.cancel.is_cancelled();
+                        let git_options = GitOptions {
+                            cancelled: Some(&cancelled),
+                            ..Default::default()
+                        };
+                        let materialized = materialize_recorded_input(
+                            options.git,
+                            &root,
+                            options.tmp,
+                            &chunk.input,
+                            git_options,
+                            diagnostic,
+                        )
+                        .map_err(review_error)?;
+                        let mut prepared = PreparedInput {
+                            snapshot:
+                                crate::input::git::snapshot::RecordedSnapshotCapture::unsupported(),
+                            input: materialized.input,
+                            checkout: materialized.worktree,
+                            prepared_changes: Vec::new(),
+                            head_blobs: None,
+                            reviewed_tree: String::new(),
+                        };
+                        let tree = if prepared.input.mode == revu_core::types::ReviewMode::Staged {
+                            options
+                                .git
+                                .text(prepared.cwd(), &["write-tree"], git_options)
+                        } else {
+                            options.git.text(
+                                prepared.cwd(),
+                                &["rev-parse", "HEAD^{tree}"],
+                                git_options,
+                            )
+                        };
+                        if let Ok(Some(tree)) = &tree {
+                            prepared.reviewed_tree = tree.trim().to_owned();
+                        }
+                        chunk.input = prepared.input.clone();
+                        pinned = Some(prepared);
+                        if tree.map_err(review_error)?.is_none() {
+                            return Err(review_error("recorded tree unavailable"));
+                        }
+                    } else if pinned.is_none() {
                         pinned = Some(
                             with_prepare_context(
                                 options.git,
@@ -220,14 +305,17 @@ async fn run(
                     }
                     let prepared = pinned.as_mut().expect("prepared checkout");
                     prepared.input.repo = run.repo.to_owned();
-                    prepared.input.author_instructions =
-                        options.prompt.filter(|p| !p.is_empty()).map(str::to_owned);
+                    if exact.is_none() {
+                        prepared.input.author_instructions =
+                            options.prompt.filter(|p| !p.is_empty()).map(str::to_owned);
+                    }
                     execute::review(
                         options,
                         run,
                         prepared,
                         execute::PreparedScope {
                             root: &root,
+                            exact: exact.as_ref(),
                             scan: scan_data.as_ref().map(|(files, exclusions)| {
                                 (files.as_slice(), exclusions.as_slice())
                             }),

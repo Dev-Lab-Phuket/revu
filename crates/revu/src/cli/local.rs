@@ -1,18 +1,16 @@
 //! Binary adapter for branch, staged, commit and changes.
 
-use std::{cell::RefCell, env, io::Write, path::Path};
+use std::{cell::RefCell, env, io::Write};
 
 use clap::ArgMatches;
-use revu_core::{
-    model_overrides::parse_model_overrides, output::wire::OutputFormat, path::canonical_path,
-};
+use revu_core::{model_overrides::parse_model_overrides, output::wire::OutputFormat};
 use revu_engine::{
     cli::{
         local_review::{self as review, Mode, Options},
         local_runtime::{CallbackError, CallbackInput},
     },
     input::git::Git,
-    state::{StateDb, state_path},
+    state::StateDb,
 };
 use tokio_util::sync::CancellationToken;
 
@@ -28,7 +26,33 @@ pub(super) fn dispatch(args: &ArgMatches, mode: Mode<'_>) -> Outcome {
         Err(error) => return Outcome::error(error),
     };
     drive(args, async |cancel, stdout, diagnostic| {
-        run(args, mode, &settings, cancel, stdout, diagnostic).await
+        let mut state =
+            match super::tui::repo_context::database_path(&settings).and_then(StateDb::open) {
+                Ok(state) => Some(state),
+                Err(error) => {
+                    if output_format(args) == OutputFormat::Text {
+                        diagnostic(&format!(
+                            "State DB unavailable; cost guard and verifier memo disabled: {error}"
+                        ));
+                    }
+                    None
+                }
+            };
+        run(
+            args,
+            mode,
+            &settings,
+            output_format(args),
+            CallbackInput {
+                run_id: &review::new_run_id(),
+                state: state.as_mut(),
+                cancel,
+            },
+            stdout,
+            diagnostic,
+        )
+        .await
+        .map(|report| report.exit_code)
     })
 }
 
@@ -118,21 +142,18 @@ impl Write for Flushed<'_> {
     }
 }
 
-async fn run(
+pub(super) async fn run(
     args: &ArgMatches,
     mode: Mode<'_>,
     settings: &Configured,
-    cancel: &CancellationToken,
+    format: OutputFormat,
+    callback: CallbackInput<'_>,
     stdout: &mut dyn Write,
     diagnostic: &dyn Fn(&str),
-) -> Result<u8, CallbackError> {
+) -> Result<review::ResultReport, CallbackError> {
     let env = env::vars_os().collect();
     let git = Git::new(&env);
-    let repo = value(args, "repo").map_or_else(
-        || settings.cwd.clone(),
-        |path| canonical_path(path, settings.home.as_deref(), &settings.cwd),
-    );
-    let format = output_format(args);
+    let repo = super::tui::repo_context::root(args, settings);
     let overrides = value(args, "model")
         .filter(|s| !s.is_empty())
         .map(parse_model_overrides)
@@ -142,22 +163,6 @@ async fn run(
     let fail_on = value(args, "fail_on")
         .filter(|s| !s.is_empty())
         .and_then(|s| serde_json::from_value(serde_json::json!(s)).ok());
-    let mut state = match state_path(
-        settings.home.as_deref().unwrap_or(Path::new("/")),
-        env::var_os("REVU_STATE_PATH").as_deref(),
-    )
-    .and_then(StateDb::open)
-    {
-        Ok(state) => Some(state),
-        Err(error) => {
-            if format == OutputFormat::Text {
-                diagnostic(&format!(
-                    "State DB unavailable; cost guard and verifier memo disabled: {error}"
-                ));
-            }
-            None
-        }
-    };
     let tmp = env::temp_dir();
     let options = Options {
         mode,
@@ -178,17 +183,5 @@ async fn run(
         fix_prompt: flag(args, "fix_prompt"),
         quiet: flag(args, "quiet"),
     };
-    let run_id = review::new_run_id();
-    let result = review::run_local(
-        &options,
-        CallbackInput {
-            run_id: &run_id,
-            state: state.as_mut(),
-            cancel,
-        },
-        stdout,
-        diagnostic,
-    )
-    .await?;
-    Ok(result.exit_code)
+    review::run_local(&options, callback, stdout, diagnostic).await
 }

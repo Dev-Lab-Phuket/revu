@@ -1,0 +1,40 @@
+{
+  "id": "fixture-tui-history",
+  "events": 1005,
+  "run": {
+    "planned": 1001,
+    "completed": 1001,
+    "successful": 1001,
+    "failed": 0,
+    "status": "completed",
+    "tokens_est": 2002
+  },
+  "reducer": {
+    "stages": {
+      "review": {
+        "state": "completed",
+        "duration_ms": 5005
+      }
+    },
+    "review": {
+      "completed": 1001,
+      "total": 1001
+    },
+    "verifier": {
+      "completed": 0,
+      "total": 0
+    },
+    "tasks": 1001,
+    "terminal": {
+      "type": "run.completed",
+      "stats": {
+        "tokens_est": 2002,
+        "findings_n": 0,
+        "chunks_reused": 0
+      },
+      "exit_code": 0,
+      "ts": "2026-09-06T00:00:00.000Z",
+      "run_id": "fixture-tui-history"
+    }
+  }
+}

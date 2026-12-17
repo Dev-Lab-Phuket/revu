@@ -1,5 +1,7 @@
 mod golden_harness;
 mod pull_golden;
+mod tui_support;
+mod tui_viewer;
 
 macro_rules! local_review_case {
     ($test:ident, $case:literal) => {

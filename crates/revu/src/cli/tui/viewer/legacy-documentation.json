@@ -1,0 +1,25 @@
+{
+  "type": "documentation.updated",
+  "documentation": {
+    "schema_version": 1,
+    "enabled": true,
+    "diagnostics": {
+      "inventory_complete": false,
+      "task_counts": {"planned": 1, "completed": 1, "successful": 0, "failed": 1},
+      "candidates": {"repository_only": 0, "external": 0, "unknown": 1},
+      "claims": 0,
+      "assessments": {"affirmative": 0, "negative": 0, "unknown": 0, "missing": 0},
+      "http": {"attempted": 0, "deduped": 0, "failures": 0, "omitted": 0, "unusable": 0},
+      "qualified_findings": 0,
+      "suppressed_candidates": 1,
+      "suppression_reasons": {
+        "incomplete": 0, "unknown": 1, "missing_assessment": 0, "missing_evidence": 0,
+        "duplicate": 0, "overflow": 0, "disabled": 0, "unresolved": 0,
+        "capped": 0, "failed": 0, "aborted": 0, "other": 0
+      }
+    },
+    "citations": [],
+    "evidence": [],
+    "omitted": {"citations": 0, "evidence": 0}
+  }
+}

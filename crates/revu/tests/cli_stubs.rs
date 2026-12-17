@@ -254,7 +254,6 @@ fn valid_commands_report_deferred_dispatch_without_side_effects() {
         ("feedback", &["feedback"][..]),
         ("poll", &["poll", "--once"]),
         ("webhook serve", &["webhook", "serve"]),
-        ("tui", &["tui"]),
     ] {
         let output = invoke(args);
         assert_eq!(output.status.code(), Some(1), "{name}");
@@ -265,4 +264,12 @@ fn valid_commands_report_deferred_dispatch_without_side_effects() {
             "{args:?}"
         );
     }
+}
+
+#[test]
+fn tui_requires_a_tty() {
+    let output = invoke(&["tui"]);
+    assert_eq!(output.status.code(), Some(1));
+    assert!(output.stdout.is_empty());
+    assert_eq!(output.stderr, b"revu tui requires a TTY\n");
 }

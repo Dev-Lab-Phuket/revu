@@ -25,6 +25,7 @@ mod runs_inspect;
 mod scan;
 mod setup;
 mod skills;
+mod tui;
 
 use std::{ffi::OsString, io::IsTerminal, process::ExitCode};
 
@@ -151,6 +152,7 @@ pub(super) fn evaluate(args: impl IntoIterator<Item = OsString>, tty: bool) -> O
         .or_else(|| auth::evaluate(&names, leaf, tty))
         .or_else(|| decisions::dispatch(&names, leaf))
         .or_else(|| bench::dispatch(&names, leaf))
+        .or_else(|| tui::dispatch(&names, leaf, tty))
         .or_else(|| dispatch_local(&names, leaf))
         .or_else(|| (names == ["pr"]).then(|| pr::run(leaf)))
         .or_else(|| (names == ["ask"]).then(|| ask::run(leaf)))

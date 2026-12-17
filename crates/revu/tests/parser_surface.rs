@@ -205,21 +205,25 @@ fn cli_surface_ask_question_refusal() {
 }
 
 #[test]
+fn tui_render_attach_flags_require_a_terminal() {
+    let result = parse(&["tui", "--attach", "--attach-timeout", "2"]);
+    assert!(result.stdout.is_empty());
+    assert_eq!(result.code, 1);
+    assert_eq!(result.stderr, "revu tui requires a TTY\n");
+}
+
+#[test]
 fn cli_surface_unported_dispatch() {
-    for args in [
-        &["tui", "--attach", "--attach-timeout", "2"][..],
-        &["webhook", "serve"],
-    ] {
-        let result = parse(args);
-        assert!(result.stdout.is_empty(), "{args:?}: {result:?}");
-        assert_eq!(result.code, 1, "{args:?}: {result:?}");
-        assert!(
-            result
-                .stderr
-                .ends_with(": not yet implemented in the Rust port\n"),
-            "{args:?}: {result:?}"
-        );
-    }
+    let args = &["webhook", "serve"];
+    let result = parse(args);
+    assert!(result.stdout.is_empty(), "{args:?}: {result:?}");
+    assert_eq!(result.code, 1, "{args:?}: {result:?}");
+    assert!(
+        result
+            .stderr
+            .ends_with(": not yet implemented in the Rust port\n"),
+        "{args:?}: {result:?}"
+    );
 }
 
 #[test]
