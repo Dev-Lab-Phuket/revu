@@ -1,6 +1,9 @@
 # Spec: runner architecture
 
-Status: Phase 8 Direct-only runtime. Historical phase descriptions remain below; Direct is the sole/default runner and legacy OpenCode configurations require the explicit migration in §11.8.
+Status: the Rust binary uses Direct as its sole/default runner. Legacy OpenCode
+configurations require the explicit migration in §11.8. Historical phase
+records and TypeScript source references below belong to the archived rollout;
+see [the Rust engineering brief](docs/rust-rewrite/BRIEF.md) for the current workspace.
 
 Historical private evaluation details omitted. Retained limitations and gates are
 not synthetic measurements or a new claim of live recall, cost or backend acceptance.
@@ -65,12 +68,17 @@ Requirements that follow from that table:
 ## 3. Architecture
 
 ```
-stages ──► createRunner ──► DirectRunner
-                               ├─ transport: openai-compatible
-                               └─ transport: anthropic
+stages ──► create_runner ──► DirectRunner
+                                ├─ transport: openai-compatible
+                                ├─ transport: anthropic
+                                └─ transport: openai-codex
 ```
 
-- **`createRunner`** constructs only `DirectRunner`, which implements `Runner`. Configured model-to-endpoint mappings select the transport; no routing wrapper or backend fallback remains.
+- **`create_runner`** in `crates/revu-engine/src/runner/direct.rs` constructs only
+  `DirectRunner`, which implements `Runner`. Trusted model-to-endpoint mappings
+  select the transport. The optional [native Codex transport](openai-subscription.md)
+  uses loopback PKCE OAuth and bounded Responses SSE. Its explicitly configured,
+  admission-only endpoint fallback is not a fallback to another runner.
 - **The revu agent registry** (§5) supplies every runtime agent's prompt, tool set and output contract.
 - **The revu tool layer** (§6) provides the path sandbox, budget accounting and evidence recording used by Direct.
 

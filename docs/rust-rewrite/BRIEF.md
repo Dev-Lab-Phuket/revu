@@ -1,6 +1,10 @@
 # Rust rewrite engineering brief
 
-Branch `rust-rewrite`, TypeScript reference commit `9edfdfb` (origin/main when the rewrite started).
+The Rust cutover is complete: this checkout builds and tests the Rust binary only.
+`9edfdfb73dab85e739a73b6014fbc1b9e6d36574` (origin/main when the rewrite started)
+remains the archived TypeScript reference. Check it out in a separate worktree to
+regenerate a fixture (see [Tests](#tests)). Parity and acceptance receipts are
+recorded in [the cut milestone](milestones/cut.md).
 
 ## Sources of truth
 
@@ -15,7 +19,7 @@ A full feature-parity Rust re-implementation that builds one `revu` binary and i
 
 - the same commands, flags, help semantics, JSON and NDJSON events, exit codes and stdout/stderr separation;
 - the same config files and schema (`~/.config/revu/config.toml` with XDG resolution, `.revu.yaml`, `.coderabbit.yaml` fallback);
-- it opens and migrates existing SQLite state databases (`REVU_STATE_PATH`), and while both implementations exist the TypeScript CLI can still open a database the Rust binary has written;
+- it opens and migrates existing SQLite state databases (`REVU_STATE_PATH`); the archived TypeScript CLI can still open a database the Rust binary has written, as checked before removal;
 - identical finding fingerprints, rule_id formats, registry digest, OpenAI-compatible and Anthropic runner signatures, chunk cache keys, Hindsight bank ids (`review::owner__name`), PR markers, and report and comment bytes;
 - bundled `agents/`, `prompts/`, `themes/` and `skills/` stay as data files with unchanged bytes and are embedded in the binary, so it runs without the source tree.
 
@@ -24,7 +28,7 @@ A full feature-parity Rust re-implementation that builds one `revu` binary and i
 - Root Cargo workspace: `crates/revu-core`, `crates/revu-engine`, `crates/revu-tui` and `crates/revu` (the binary). Crate purposes and source mapping are in the plan proposal.
 - Rust edition 2024. `rust-toolchain.toml` pins the stable toolchain chosen in the base milestone. `Cargo.lock` is committed. `/target` is git-ignored.
 - Rust modules mirror the TypeScript layout: `src/runner/direct.ts` becomes `crates/revu-engine/src/runner/direct.rs`, and so on. One Rust module per TypeScript module unless two are trivially small.
-- Until the cut milestone, never modify the TypeScript implementation or its tooling: `src/`, `test/`, `package.json`, `bun.lock`, `bunfig.toml`, `tsconfig.json`, `biome.json`, `.github/workflows/lint.yml`, `scripts/`, `agents/`, `prompts/`, `themes/`, `skills/`. New scripts that only generate parity vectors and golden outputs from the TypeScript code go under `parity/`. Their outputs are committed as fixtures, so `cargo test` never needs Bun.
+- The cut removed the TypeScript implementation, its tests, build tooling and runnable TypeScript parity harnesses from this checkout. `parity/` retains the committed inputs, fixtures and SQLite seeds used by Rust. The shipped `agents/`, `prompts/`, `themes/` and `skills/` remain byte-identical to the archived reference.
 - `ci/accept.sh FILTER [CARGO_TEST_ARGS...]` (created in the base milestone) runs `cargo test --locked` with the given arguments (default `--workspace`) and the filter, prints the output, and exits nonzero when cargo fails or when no test matched the filter. Acceptance commands use it so an empty filter can never pass.
 
 ## House style
@@ -76,7 +80,9 @@ Per milestone, the estimated code and test lines in the plan proposal (about 92,
 4. `git diff --quiet 9edfdfb HEAD -- agents prompts themes skills` (the shipped data is untouched). Before the cut milestone, the same check also covered the TypeScript source and tooling.
 5. The milestone's own acceptance commands.
 
-Shell tools used by agents have short default timeouts. Pass an explicit long timeout (for example 3600000 milliseconds) for cargo builds, test runs and Revu reviews.
+For long validation runs, use a scratch script under `$TMPDIR` to capture
+stdout, stderr and exit status separately. Start it in the background when the
+shell tool has a short foreground limit and wait for the exit-status file.
 
 ## TypeScript baseline
 

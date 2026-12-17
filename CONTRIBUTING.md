@@ -4,7 +4,10 @@ Revu is a Rust CLI. Start with the [README](README.md) for setup and the [engine
 
 ## Development
 
-Use the pinned `rust-toolchain.toml` and checked-in `Cargo.lock`:
+Use the toolchain pinned in `rust-toolchain.toml` and the checked-in `Cargo.lock`.
+The workspace contains `revu-core` (shared types and configuration), `revu-engine`
+(review execution, providers, and state), `revu-tui` (terminal UI), and `revu`
+(CLI). Run the standard checks with default features; `onnx` is opt-in:
 
 ```sh
 cargo run --locked -p revu -- --help
@@ -14,7 +17,8 @@ cargo test --workspace --locked
 cargo build --release --locked -p revu
 ```
 
-Use `ci/accept.sh FILTER` for a focused check that fails if no test matches. Tests use owned temporary state and sandbox `HOME`, XDG paths and `REVU_STATE_PATH` on child processes. Never read or modify a contributor's real state or credentials. Mock provider, GitHub, OAuth, and model boundaries. CI must not run live inference or authentication.
+Install from the checkout with `cargo install --path crates/revu --locked`.
+Use `ci/accept.sh FILTER [CARGO_TEST_ARGS...]` for a focused check that fails if no test matches. Tests use owned temporary state and sandbox `HOME`, XDG paths and `REVU_STATE_PATH` on child processes. Never read or modify a contributor's real state or credentials. Mock provider, GitHub, OAuth, and model boundaries. CI must not run live inference or authentication.
 
 See [Development checks](docs/development.md) for the optional local lint hook. Installing it is explicit; dependency installation must not change Git hooks.
 
@@ -27,7 +31,9 @@ See [Development checks](docs/development.md) for the optional local lint hook. 
 - Use newly authored synthetic fixtures. Do not submit private repository code, provider transcripts, real credentials, account identifiers, or third-party material without compatible permission and attribution. Label synthetic provenance accurately.
 - Record checks actually run and their limitations. Passing mocked tests does not establish live backend compatibility or measured review quality.
 
-Revu's completed non-posting self-review is a maintainer PR gate after opening a PR and after each change to its head; see `AGENTS.md`. This is a separate authorized operation that can incur model charges; contributors should not supply credentials or bypass cost/run guards to satisfy it. A refused, partial, failed, aborted, or timed-out run is not a completed review.
+A completed `revu pr <number> --dry-run`, run with the Rust binary, is a
+maintainer PR gate after opening a PR and after each push that changes its head;
+see `AGENTS.md`. This is a separate authorized operation that can incur model charges; contributors should not supply credentials or bypass cost/run guards to satisfy it. A refused, partial, failed, aborted, or timed-out run is not a completed review.
 
 ## Security and license
 

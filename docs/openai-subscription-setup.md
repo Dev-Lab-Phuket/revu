@@ -1,6 +1,6 @@
 # OpenAI Codex subscription setup
 
-The `openai-codex` transport runs reviews using the owner’s ChatGPT Plus/Pro subscription. It runs inside DirectRunner. Revu keeps its prompts, tools, sandbox, budgets and finalizer. The standalone Rust binary supplies native loopback OAuth and Responses transport, without an agent harness.
+The `openai-codex` transport runs reviews using the owner’s ChatGPT Plus/Pro subscription. The standalone Rust binary implements loopback PKCE OAuth and bounded Responses server-sent events (SSE) natively, without a transport SDK or agent harness. DirectRunner retains its prompts, tools, sandbox, budgets and finalizer.
 
 **unofficial subscription access; may change or stop working**
 
@@ -8,7 +8,7 @@ Use this only on the owner’s machine, for that single user. It is not an offic
 
 ## Prerequisites
 
-- An installed Revu binary (or build it with `cargo build --release --locked -p revu`).
+- The Rust `revu` binary. From the checkout use `cargo install --path crates/revu --locked`, or build with `cargo build --release --locked -p revu` and use the absolute path to `target/release/revu` in the commands below.
 - The owner’s ChatGPT subscription, a browser for consent and an interactive terminal outside CI for login.
 - Trusted host config and a private credential path outside repositories and Codex/Pi credential locations.
 - Exact model IDs the account can use. Revu does not guess aliases.
@@ -51,7 +51,7 @@ notional prices and guards remain authoritative.
 
 ### Credential location and permissions
 
-Set `auth_file` explicitly. The historical schema default, `~/.config/revu/auth/openai-codex.json`, is reserved for the unlocked G1 checker and refused in production. It is never imported or migrated. Without configured Codex endpoints, auth commands use `~/.config/revu/auth-owner/openai-codex.json`, independent of `XDG_CONFIG_HOME`.
+Set `auth_file` explicitly. The historical schema default, `~/.config/revu/auth/openai-codex.json`, was used by the archived G1 checker and is refused by the Rust binary. It is never imported or migrated. You can keep an existing safe production `auth_file` in place when upgrading. Without configured Codex endpoints, auth commands use `~/.config/revu/auth-owner/openai-codex.json`, independent of `XDG_CONFIG_HOME`.
 
 The file must be current-user-owned, single-link and regular, with mode exactly `0600`. Its leaf directory must be current-user-owned with mode `0700`. Ancestors must be non-symlink directories owned by the current user or root, without group/world write access. Unsafe metadata is refused, not repaired. Login creates private storage. Do not copy tokens from another client or the G1 checker. Tokens are not printed in logs or status output.
 
@@ -109,7 +109,7 @@ max_cost_usd = 5
 max_daily_cost_usd = 20
 ```
 
-Prices use USD per million tokens. `input` and `output` are required for an explicit price entry; `cached_input` and `cache_write` are optional. Configured review and daily-cost guards still apply to notional cost. Incomplete usage does not become complete just because prices are configured.
+Prices use USD per million tokens. `input` and `output` are required for an explicit price entry; `cached_input` and `cache_write` are optional. The guards apply to real spend, such as usage on a metered fallback, not to notional subscription dollars. Run, quota, and admission guards still apply. Incomplete usage does not become complete just because prices are configured.
 
 ## Explicit fallback only
 

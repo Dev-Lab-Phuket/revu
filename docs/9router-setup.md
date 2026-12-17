@@ -8,6 +8,9 @@ Native `openai-codex` credential isolation and admission-only fallback are separ
 
 ## Configure
 
+Start with the [Rust binary setup](../README.md#get-started). Use the installed
+`revu` binary for the diagnostics below.
+
 Set `NINEROUTER_KEY` outside the configuration file (Dashboard → Keys). Never
 commit keys or upstream credentials. An unauthenticated local gateway may omit
 `api_key_env`; an explicitly configured variable must be set. Use HTTPS for remote

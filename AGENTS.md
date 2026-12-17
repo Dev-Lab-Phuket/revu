@@ -10,7 +10,7 @@ Revu self-review is a blocking PR gate. Immediately after opening a PR—and aft
 Implemented review, feedback, scanning, fixer, and TUI pipelines. Direct is the sole/default model runner; endpoints and exact model mappings come from trusted configuration.
 
 - `crates/revu-core/src/` — finding, learning, risk, usage and configuration contracts. Do not rename wire fields or change fingerprint and rule_id formats.
-- `crates/revu-engine/src/runner/` — DirectRunner, host-trusted routing, native Codex OAuth/Responses, finalization, usage and cache telemetry. `state/subscription/` coordinates admission and cooldown.
+- `crates/revu-engine/src/runner/` — DirectRunner, host-trusted routing, native Codex OAuth and Responses SSE, finalization, usage and cache telemetry. `crates/revu-engine/src/state/subscription/` coordinates admission and cooldown.
 - `crates/revu-engine/src/{context,memory,stages,vcs}/` — provider contracts, optional integrations and static checks.
 - `crates/revu-engine/src/tools/` — sandboxed read tools, trusted GitNexus policy, and allowlisted fixer edits.
 - `crates/revu/src/cli/` — public CLI, owner-local auth/doctor and command output.
@@ -44,8 +44,8 @@ Preserve finding/fingerprint identities, filtered incremental scope, cache corre
 - Review model strings and endpoint routing come from trusted configuration. DirectRunner remains the sole/default runner; OpenAI-compatible and native Anthropic API endpoints remain supported. The owner-approved `openai-subscription.md` §§4–9/10.2–10.3 permits native owner-local OpenAI Codex OAuth and Responses transport inside DirectRunner. Revu retains registry prompts/tools, execution loop, sandbox, budgets, evidence, stable-tool finalization with execution disabled, telemetry and run guards. No Pi/Codex/OpenCode harness, OpenCode fallback, implicit paid fallback, repository/environment credential source, hosted/multi-user subscription use, or relaxation of runtime trust boundaries is permitted. Credentials come only from the host-trusted auth_file. Endpoint fallback is permitted only through explicit trusted configuration, must be visibly labelled, and must use the actual endpoint's signature and billing. Agents may perform owner-local subscription inference and necessary token refresh using the saved host-trusted auth_file when explicitly authorized by the owner’s task; routine calls within that scope need no per-call cost approval. Tests and CI never perform live inference or OAuth calls. Interactive login, account changes, or credential changes beyond necessary token refresh require explicit owner direction. Configured cost/run/quota/concurrency/cooldown guards remain binding; no unlimited spend or automatic --force. Task authorization does not permit unrelated accounts/actions, paid fallback, secrets in logs, or changes to immutable tool scope/read-only reviewer boundaries. Unknown §3 results remain documented defaults, not backend acceptance or Phase 4 benchmark evidence.
 - Configured OpenAI-compatible gateways (including 9Router) are opaque endpoints and may use API/subscription upstreams and upstream fallback. Gateway credentials may come from the host-configured api_key_env; upstream credentials remain gateway-owned. This narrow exception supersedes API-only/no-subscription-proxy restrictions, not native openai-codex auth_file, owner-local or admission-only fallback safeguards. Mark mixed/paid fallback routes metered; subscription dollars are notional and excluded from real-spend guards. Keep sandbox, immutable tools/read-only reviewers, host-trusted routing, no secrets in logs and no live test inference unchanged.
 - Never load the user's OpenCode/global agent configuration. Runtime prompts and tools come only from the bundled registry and trusted tool policy.
-- Reviewer, verifier, gate, fix-verifier, and classifier agents are read-only. Only fixer may receive a host-minted immutable writeScope; edit_file is its only write tool. Finalizers retain stable tool definitions with execution disabled.
-- Keep usage/cost/cache telemetry, timeout/cap partial accounting, run guards, CLI events and exit codes intact. Adding classifier changes the registry digest once. Preserve existing OpenAI-compatible and Anthropic Direct signatures; permit only the new OpenAI Codex transport contribution required by `openai-subscription.md` §4.4 and actual configured-fallback endpoint identity required by §6.4. Never include account identifiers or credentials in signatures.
+- Reviewer, verifier, gate, fix-verifier, and classifier agents are read-only. Only fixer may receive a host-minted immutable `WriteScope`; `edit_file` is its only write tool. Finalizers retain stable tool definitions with execution disabled.
+- Keep usage/cost/cache telemetry, timeout/cap partial accounting, run guards, CLI events and exit codes intact. Adding classifier changes the registry digest once. Preserve byte-identical OpenAI-compatible and Anthropic Direct signatures. The Rust cut accepts one Codex-only cache miss for the revu-owned revision in `openai-subscription.md` §4.4. Keep actual configured-fallback endpoint identity as required by §6.4. Never include account identifiers or credentials in signatures.
 - Deleting engine.mcp is the GitNexus relocation: keep the existing trusted tool-policy boundary; add no replacement key.
 - Never write to Hindsight banks named `opencode::*`. revu owns
   `review::<repo>` only, via HTTP.
@@ -67,10 +67,12 @@ Preserve finding/fingerprint identities, filtered incremental scope, cache corre
 
 ## Conventions
 
-- Use the pinned Rust toolchain and the default Cargo feature set for acceptance.
+- Use the toolchain pinned in `rust-toolchain.toml` and default Cargo features for
+  acceptance. `onnx` is opt-in and not required for the release binary or CI.
   Run `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets --locked -- -D warnings`,
   `cargo test --workspace --locked`, and `cargo build --release --locked -p revu`.
   Use `ci/accept.sh FILTER` for focused acceptance with a nonempty test filter.
+  Install locally from the checkout with `cargo install --path crates/revu --locked`.
 - Small modules, one responsibility each, matching the Rust workspace layout.
 - No plugin system. Interfaces are enough; second implementations come in
   rollout stage 2 (DESIGN §14b).

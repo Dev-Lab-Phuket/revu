@@ -27,8 +27,8 @@ branches, which may not have the Cargo workspace. Git's `--no-verify` option
 bypasses any local hook; it does not bypass CI.
 
 CI runs format, Clippy, and workspace tests on Linux and macOS with locked
-Cargo dependencies, read-only repository permissions, and no saved checkout
-credentials or supplied secrets. Tests use mock model/OAuth boundaries and
+Cargo dependencies and default features (`onnx` is opt-in). CI has read-only
+repository permissions and no saved checkout credentials or supplied secrets. Tests use mock model/OAuth boundaries and
 isolated state. Administrators must configure required checks separately.
 
 The installer and hook can be exercised with disposable Git repositories and

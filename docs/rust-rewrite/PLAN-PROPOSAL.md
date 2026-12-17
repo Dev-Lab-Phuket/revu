@@ -1,5 +1,11 @@
 # Revu Rust rewrite — milestone proposal
 
+This proposal preserves the pre-cutover plan and TypeScript source references.
+For the current checkout, use the [engineering brief](BRIEF.md) and the
+[cut milestone receipts](milestones/cut.md). The cut used default Cargo features
+(`onnx` is opt-in), the approved Codex-only compatibility revision, and the
+owner-authorized self-review exception for this rewrite only.
+
 ## Target and baseline
 
 - Target: one `revu` binary, no Bun/Node runtime dependency for Revu itself. Drop-in parity includes the CLI, config, SQLite, cache and identity bytes, report/comment formats, provider boundaries, and optional workflows. Keep the TypeScript source and tests untouched on `rust-rewrite` through the pre-cutover parity gate. Release and rollback use the same state/config, not a parallel Rust namespace.

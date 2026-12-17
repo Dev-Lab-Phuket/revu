@@ -22,7 +22,14 @@ Edit the generated host config at `~/.config/revu/config.toml` (or under `XDG_CO
 ./target/release/revu --help
 ```
 
-Copy the binary onto your `PATH` or run it by absolute path from the repository you want to review:
+To install from the checkout instead of calling the build output directly:
+
+```sh
+cargo install --path crates/revu --locked
+```
+
+Make sure Cargo's bin directory is on your `PATH`, or use the absolute path to
+`target/release/revu`. Run Revu from the repository you want to review:
 
 ```sh
 revu branch
@@ -37,6 +44,27 @@ Revu uses `.revu.yaml` for writable repository rules and reads `.coderabbit.yaml
 - [Security and sensitive data](SECURITY.md)
 - [Development hooks](docs/development.md)
 - [License](LICENSE)
+
+## Build options and workspace
+
+The default release binary needs no ONNX Runtime library. Typed decisions can
+be `off` or use `laya-http` in the default build. To enable `laya-onnx`, build
+with `cargo build --release --locked -p revu --features onnx` and configure a
+compatible local ONNX Runtime library and model bundle. CI uses default features.
+
+The workspace consists of [`revu-core`](crates/revu-core) (shared contracts and
+configuration), [`revu-engine`](crates/revu-engine) (review pipeline, providers,
+runner, and state), [`revu-tui`](crates/revu-tui) (terminal UI), and
+[`revu`](crates/revu) (CLI and binary). The binary embeds the shipped agents,
+prompts, themes, and skills; no source checkout is needed at runtime.
+
+For development, run `cargo test --workspace --locked` or `ci/accept.sh FILTER`
+for a focused check. Run `cargo fmt --all -- --check` and
+`cargo clippy --workspace --all-targets --locked -- -D warnings` before submitting changes.
+
+If redistributing the binary, include the applicable dependency licenses and
+notices for your build target. See [third-party notices](THIRD_PARTY_NOTICES.md)
+and [theme attribution](themes/NOTICE.md).
 
 ## Built-in config syntax check
 
@@ -99,16 +127,9 @@ use `revu pr <n> --fresh --dry-run` (or your normal authorized posting mode).
 reuse; it is **not fix-check-only** and can incur full-review model cost. Existing
 run/cost guards and human-thread decisions still apply.
 
-The default release binary needs no ONNX Runtime library. The `off` and `laya-http` decision modes are always available. To opt in to `laya-onnx`, build with `cargo build --release --locked -p revu --features onnx` and configure a compatible local ONNX Runtime library and model bundle. CI checks the default build.
-
-The commands above build for your current platform.
-If you redistribute it, include the applicable dependency licenses and notices for
-that target; see [third-party notices](THIRD_PARTY_NOTICES.md). Theme attribution
-is retained in [themes/NOTICE.md](themes/NOTICE.md).
-
-`revu init` creates only a commented Direct template at `~/.config/revu/config.toml` (or under `XDG_CONFIG_HOME`). Existing files are left untouched; no engine directory is generated or refreshed. Configure endpoints and model mappings before running `doctor` or a review. The template records only an `api_key_env` variable name, never a secret.
-
 ## Runner configuration and migration
+
+`revu init` creates only a commented Direct template at `~/.config/revu/config.toml` (or under `XDG_CONFIG_HOME`). Existing files are left untouched; no engine directory is generated or refreshed. Configure endpoints and model mappings before running `revu doctor` or a review. The template records only an `api_key_env` variable name, never a secret.
 
 Direct is the sole/default backend. OpenAI-compatible example:
 
@@ -170,8 +191,9 @@ does not prove entitlement, non-streaming tool round-trips, or quota availabilit
 
 ## OpenAI Codex subscription transport
 
-Optional owner-local Codex authentication and transport run natively inside
-DirectRunner, without an external SDK or agent harness.
+Optional owner-local Codex uses native OAuth with a loopback PKCE callback and
+bounded Responses server-sent events (SSE) inside DirectRunner, without a
+transport SDK or agent harness.
 Revu retains its registry prompts/tools, sandbox, budgets, evidence and stable-tool
 finalization with execution disabled. Backend instruction acceptance, account
 entitlement, cache effectiveness and benchmark parity are not established by
@@ -194,7 +216,7 @@ Owner-local setup (never through an agent, CI, hosted/multi-user/on-behalf servi
 Explicit stores must be host-owned 0600 single-link files in private 0700 directories,
 outside repositories and Codex/Pi credential locations. Unsafe modes/ancestors/symlinks
 are refused, not repaired. The legacy schema default `auth/openai-codex.json` belongs
-only to the unlocked G1 checker: production refuses it, never imports/migrates it.
+to the archived G1 checker: the Rust binary refuses it and never imports or migrates it.
 No repository/environment subscription credentials or client credential discovery.
 
 Aliases sharing one store share native request slots and durable cooldown, independent
@@ -210,8 +232,9 @@ Fallback is empty by default. An explicit trusted `[engine.direct.fallback]` is 
 It is visibly labelled and uses the actual target's signatures/billing. No mid-task
 switch, tool replay, auth/unknown-quota/transient fallback or implicit paid fallback.
 This deliberately reduces availability in exchange for predictable billing and identity.
-Configured prices produce **notional** subscription cost, not an API invoice; existing
-max-cost/daily-cost guards still apply. Missing usage/prices remain incomplete/unknown.
+Configured prices produce **notional** subscription cost, not an API invoice.
+Notional dollars are excluded from real-spend guards; run, quota, and admission
+guards still apply. Missing usage/prices remain incomplete/unknown.
 
 Normal doctor/status never refresh or infer. Doctor inspects configured expiry,
 permissions, native OAuth/transport availability, concurrency, registry-exact instruction policy
@@ -220,8 +243,8 @@ permissions, native OAuth/transport availability, concurrency, registry-exact in
 no-tool request per selected endpoint, 60 s deadline, latency/usage only, no inference
 retry or paid fallback. It uses the first explicit model_map entry; `--model-probe`
 can explicitly choose another mapped model with the same deep/endpoint guards.
-SIGINT/SIGTERM cancels the whole probe operation (exit 130/143) after draining the active
-worker and releasing admission; no remaining endpoints or later diagnostics run. Measured
+SIGINT/SIGTERM cancels the whole probe operation (exit 130/143), unwinds the active
+request, and releases admission; no remaining endpoints or later diagnostics run. Measured
 failure usage survives auth refresh failure or the no-inference-retry fuse without double-counting.
 Agents/tests never perform this live check; offline tests use fake credentials and transports.
 
@@ -233,7 +256,7 @@ See [the staged spec](openai-subscription.md).
 Record an independently checked miss against a saved immutable PR/branch/commit run:
 
 ```sh
-revu learnings propose-miss RUN --repo . --file src/a.ts --line 12 --commit SHA --source human --external-ref COMMENT_ID --title "Missing guard" --reason "Why real" --evidence "Code/tests checked" --json
+revu learnings propose-miss RUN --repo . --file src/lib.rs --line 12 --commit SHA --source human --external-ref COMMENT_ID --title "Missing guard" --reason "Why real" --evidence "Code/tests checked" --json
 revu learnings apply-miss proposal.json --repo . --confirm DIGEST --json
 revu learnings list-misses --repo . --json
 ```

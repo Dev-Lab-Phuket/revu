@@ -39,11 +39,13 @@ the finalizer, usage accounting and cache identity.
 ### Native transport, not an agent harness
 
 `openai-codex` runs inside `DirectRunner`, beside `openai-compatible` and
-`anthropic`. Native loopback PKCE OAuth handles login and refresh. The native
-HTTP client sends Responses requests and consumes bounded SSE. Revu builds
-every instruction and tool definition from its registry and tool layer and
-owns the loop, budget and finalizer. No external runtime, credential discovery
-or agent harness is involved. The same runner contracts apply to all transports.
+`anthropic`. In `crates/revu-engine/src/runner/`, `codex_auth.rs` and `codex_oauth.rs`
+handle PKCE login with a loopback callback, and `codex_refresh.rs` coordinates
+refresh. `codex_adapter.rs` builds native Responses requests and `codex_sse.rs`
+validates the bounded server-sent event stream. Revu builds every instruction
+and tool definition from its registry and tool layer and owns the loop, budget
+and finalizer. There is no transport SDK, credential discovery or agent harness.
+The same runner contracts apply to all transports.
 
 ### Constraints
 
@@ -182,17 +184,13 @@ reasoning_effort = true
   - computed from `[prices]` when the owner provides them;
   - marked `billing: "subscription"` on the run and reviewer instances.
 
-  `revu runs` shows `notional` beside the cost. Cost guards
-  (`max_cost_usd`, `max_daily_cost_usd`) keep working on notional cost,
-  because they protect quota as well as money. Missing usage fields remain
-  incomplete; configured prices on measured fields still yield a notional
-  lower bound. Completed subscription tasks with a positive, fully priced
-  lower bound contribute to historical run-budget estimates. Local and PR
-  post-review guards include measured spend plus any available remaining-task
-  estimate, and refuse when measured spend alone exceeds the limit even if
-  there is no remaining-task history. Unpriced or unmeasured subscription
-  history does not create an estimate; post-review run guards retain the existing
-  missing-price skip. Completeness flags are never upgraded.
+  `revu runs` shows `notional` beside the cost. Real-spend guards
+  (`max_cost_usd`, `max_daily_cost_usd`) exclude identified subscription dollars;
+  metered routes, including an explicit metered fallback, retain their actual
+  spend treatment. Run, quota, concurrency and cooldown guards still apply.
+  Missing usage fields remain incomplete; configured prices on measured fields
+  still yield a notional lower bound. Cost reporting does not upgrade usage
+  completeness or establish the amount of remaining subscription allowance.
 
 ### 4.4 Signature
 
@@ -204,10 +202,13 @@ The transport's signature contribution is:
   the registry-exact instruction policy;
 - the registry digest and tool layer version, as for other transports.
 
-The revision replaces the retired transport version in the existing signature
-shape. This causes one accepted cache miss for Codex routes only;
-OpenAI-compatible and Anthropic signatures stay byte-identical. Account IDs
-and credentials are never included.
+`CODEX_COMPATIBILITY_REVISION` in `crates/revu-engine/src/runner/codex_capabilities.rs`
+replaces the retired transport version in the existing `sdk` signature field.
+The field name is retained for compatibility; it is not an SDK dependency or
+the Cargo package version. The Rust cut accepts one cache miss for Codex routes
+only. Existing cache rows are not migrated or purged; OpenAI-compatible and
+Anthropic signatures stay byte-identical, including when they are configured
+fallback targets. Account IDs and credentials are never included.
 
 ## 5. Authentication
 
@@ -227,9 +228,11 @@ Login requires an interactive owner terminal outside CI; logout is serialized/id
 
 ### 5.2 Storage
 
-G1 retains its manual-only `~/.config/revu/auth/openai-codex.json` store. Production
-reserves/refuses that unlocked namespace and uses `auth-owner` instead; no automatic
-import or migration occurs. Obtain a fresh owner login, never copy checker tokens.
+The archived G1 checker used `~/.config/revu/auth/openai-codex.json`. The Rust
+binary refuses that unlocked namespace; use a private `auth_file`, such as the
+`auth-owner` path above. An existing safe production credential file can be
+used in place with the same JSON format and permissions; there is no automatic
+import or migration. Never copy checker or other clients' tokens.
 
 - **File.** The credential file is revu's own. It is created with mode
   `0600` inside a `0700` directory. revu refuses to read it when it's
@@ -340,8 +343,9 @@ after successful refresh, without double-counting the original request. Tests us
 
 ## 9. Tests
 
-Run `cargo test --workspace --locked`. Native transport and OAuth tests use
-recorded payloads, injected fakes or disposable loopback servers. They use no
+Run `cargo test --workspace --locked`, or use `ci/accept.sh codex_sse -p revu-engine`
+for focused stream checks. Native transport and OAuth tests use recorded payloads,
+injected fakes or disposable loopback servers. They use no
 live providers, real credentials or live login, refresh or inference. Catalog
 and route identity tests pin compatibility independently of any owner account.
 
@@ -366,7 +370,8 @@ and route identity tests pin compatibility independently of any owner account.
     poll;
   - there is no implicit fallback;
   - an explicit fallback is used and labelled.
-- **Cost:** costs are marked notional, and guards still apply.
+- **Cost:** subscription cost is marked notional and excluded from real spend.
+  Run, quota and admission guards still apply.
 - **Manual live integration check (optional, later phase):** runs outside the
   automated test suite and never in CI; requires explicit authorization in the
   owner’s task, `REVU_LIVE_OPENAI_CODEX=1`, and the owner’s saved login. It sends
@@ -383,8 +388,8 @@ and route identity tests pin compatibility independently of any owner account.
 3. **Transport (G3 Phase 3 shipped):** `openai-codex` inside `DirectRunner`, strict
    endpoint/model config, isolated bounded requests, native shared slots/cooldown,
    fatal limit handling, explicit admission-only fallback, actual endpoint identity,
-   persisted usage/notional billing and guarded owner doctor probes. Offline runner
-   contract and compiled stub tests are acceptance, not live §3 evidence.
+   persisted usage/notional billing and guarded owner doctor probes. Offline Rust
+   runner, stream, auth and CLI tests are acceptance, not live §3 evidence.
 4. **Phase 4 benchmark acceptance is not established.** An authorized adjudicated
    golden set should compare the subscription transport with an API endpoint in
    the same model family: recall, precision, turns/task, cached share, failures

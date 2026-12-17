@@ -97,3 +97,25 @@ Run locally on macOS arm64 using the pinned Rust toolchain (`1.100.0`) and defau
 | `git diff --quiet 9edfdfb HEAD -- agents prompts themes skills` | 0 | All 52 protected assets unchanged. |
 
 `ci/accept.sh release_smoke -p revu --release --test release_smoke` also passed both tests against the optimized executable. `git diff --check`, the shell syntax checks, and the disposable hook fixture passed.
+
+## Step 4: Rust setup and release documentation
+
+- Starting HEAD: `78b6ef7` on `rust-cut`, clean. Documented Cargo source builds and installation, the four-crate layout, default-feature checks, and opt-in ONNX. Updated the owner-local Codex setup and native OAuth/Responses SSE contract, including the accepted one-time Codex-only cache miss and unchanged API signatures. Notional cost remains separate from real-spend guards.
+- Retained the AGENTS.md hard constraints and blocking Rust-binary self-review command for future PRs. The generated GitNexus block and all protected shipped assets were verified unchanged. No runtime, tests, fixtures, or build tooling changed in this step.
+- Marked historical source references as archival and linked fixture regeneration from the brief to the pinned TypeScript oracle and pre-removal harness checkpoint.
+
+| Command or check | Exit | Result |
+| --- | ---: | --- |
+| `ci/accept.sh cutover_inventory -p revu --test cutover` | 0 | 4 passed; 0 failed or ignored. |
+| `cargo build --release --locked -p revu` | 0 | Optimized default-feature binary on macOS arm64. |
+| `cargo install --path crates/revu --locked` (temporary `--root`, reused `--target-dir target`) | 0 | Temporary installed binary reports `0.1.0`. |
+| `cargo fmt --all -- --check` | 0 | Clean. |
+| `cargo clippy --workspace --all-targets --locked -- -D warnings` | 0 | No warnings. |
+| `cargo test --workspace --locked` | 0 | 752 passed; 0 failed; 12 pre-existing ignores. |
+| `ci/accept.sh codex_sse -p revu-engine` | 0 | 12 passed; 0 failed or ignored. |
+| Rust CLI help smoke | 0 | Checked 33 documented command routes and their flags without dispatch. |
+| `git diff --check` and `git diff --quiet 9edfdfb -- agents prompts themes skills` | 0 | Clean; protected bytes unchanged. |
+
+Cargo checks used pinned Rust `1.100.0`. No hosted CI, optional ONNX build,
+provider inference, or OAuth was exercised here. The owner waived this
+rewrite's self-review only. The checkpoint stayed local.
