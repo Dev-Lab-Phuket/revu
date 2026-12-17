@@ -243,7 +243,7 @@ impl ToolHandler for ToolSpy {
     }
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn codex_sse_task_timeout_finalizes_with_stable_tools_but_never_dispatches() {
     let fixture = CodexFixture::new().unwrap();
     seed_runner_credentials(&fixture);
@@ -257,10 +257,20 @@ async fn codex_sse_task_timeout_finalizes_with_stable_tools_but_never_dispatches
     );
     runner.freeze_routes(&[MODEL]).unwrap();
     let cancel = CancellationToken::new();
+    let task_timeout = Duration::from_millis(350);
+    // Hold the paused clock through admission and socket I/O so the regular
+    // request reaches the server before the task deadline can expire.
+    let (release_clock, hold_clock) = std::sync::mpsc::channel();
+    let clock_guard =
+        tokio::task::spawn_blocking(move || hold_clock.recv_timeout(Duration::from_secs(10)));
     let serve = async {
         let (_stalled, first) = accept(&world).await;
         let first: Value = serde_json::from_slice(&first.body).unwrap();
         assert_eq!(first["tool_choice"], "auto");
+        tokio::time::advance(task_timeout).await;
+        tokio::time::resume();
+        release_clock.send(()).unwrap();
+        clock_guard.await.unwrap().unwrap();
         let (mut finalizer, final_request) = accept(&world).await;
         let final_request: Value = serde_json::from_slice(&final_request.body).unwrap();
         assert_eq!(final_request["tools"], first["tools"]);
@@ -282,7 +292,7 @@ async fn codex_sse_task_timeout_finalizes_with_stable_tools_but_never_dispatches
     };
     let (result, ()) = tokio::try_join!(
         runner.run(revu_engine::runner::contracts::RunOptions {
-            timeout: Duration::from_millis(350),
+            timeout: task_timeout,
             finalize_on_limit: true,
             ..options(&cancel)
         }),
