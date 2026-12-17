@@ -13,3 +13,5 @@ engine/opencode/.xdg-data/
 **/.local/
 .opencode/workflows/runs/
 /target
+/node_modules/
+/dist/
