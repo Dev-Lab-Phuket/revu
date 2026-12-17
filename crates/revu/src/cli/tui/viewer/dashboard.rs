@@ -120,7 +120,7 @@ pub(super) fn repositories(settings: &Configured, cancel: &CancellationToken) ->
     let git = Git::default();
     let cancelled = || cancel.is_cancelled();
     let limits = GitOptions {
-        timeout: Some(Duration::from_secs(1)),
+        timeout: Some(Duration::from_secs(10)),
         stdout_limit: Some(16_384),
         cancelled: Some(&cancelled),
         ..Default::default()

@@ -159,7 +159,10 @@ impl ProgressState {
 
     pub fn stage(&mut self, name: String, state: Stage) {
         if let Some((_, old)) = self.stages.iter_mut().find(|(key, _)| key == &name) {
-            *old = state;
+            // A redelivered start must not undo a completed stage.
+            if !old.done || state.done {
+                *old = state;
+            }
         } else {
             self.stages.push((name, state));
         }

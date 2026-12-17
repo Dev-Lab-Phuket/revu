@@ -35,6 +35,13 @@ pub(super) fn tool(context: &TestContext, name: &str, script: &str) -> Result<()
     Ok(())
 }
 
+pub(super) fn fixture_limits() -> ChildLimits {
+    ChildLimits {
+        timeout: Duration::from_secs(30),
+        ..ChildLimits::default()
+    }
+}
+
 pub(super) fn pipe(context: &TestContext, args: &[&str]) -> Result<std::process::Output> {
     // The existing bounded child harness owns the pipes, deadline and process group.
     let mut command: Vec<_> = ["-c", "export XDG_CACHE_HOME=\"$HOME\" XDG_STATE_HOME=\"$HOME\" PATH=\"$PWD/bin:$PATH\"; exec \"$@\"", "revu-test", BINARY]
@@ -169,6 +176,7 @@ pub(crate) fn pty_steps(
     command.env("PULL_FIXTURE", context.root());
     command.env("TERM", "xterm-256color");
     command.env("EDITOR", "fixture-editor");
+    command.env("TUI_FIXTURE_ROUTE", "synthetic-route-credential");
     command.env("HOME", &context.home);
     command.env("XDG_CONFIG_HOME", &context.xdg_config);
     command.env("XDG_DATA_HOME", &context.xdg_data);
@@ -201,7 +209,7 @@ pub(crate) fn pty_steps(
             steps.iter().map(|(keys, _)| keys.len()).sum::<usize>() <= 128,
             "PTY input exceeds fixture bound"
         );
-        let deadline = Instant::now() + Duration::from_secs(8);
+        let deadline = Instant::now() + fixture_limits().timeout;
         let mut sent = 0;
         loop {
             if let Some((keys, ready_to_send)) = steps.get(sent) {
@@ -390,7 +398,9 @@ fn tui_replay_tui_actions_tui_render_stored_excerpt_editor_clipboard_and_error_r
     let config = context.root().join("fixture.toml");
     fs::write(
         &config,
-        "[context]\nprovider = 'git'\n[memory]\nprovider = 'file'\n",
+        "[context]\nprovider = 'git'\n[memory]\nprovider = 'file'\n\
+         [engine.direct.endpoints.fixture]\ntransport = 'openai-compatible'\n\
+         base_url = 'http://127.0.0.1:1/v1'\napi_key_env = 'TUI_FIXTURE_ROUTE'\n",
     )?;
     let config = config.to_str().unwrap();
     let id = "fixture-review";
@@ -422,14 +432,14 @@ fn tui_replay_tui_actions_tui_render_stored_excerpt_editor_clipboard_and_error_r
     tool(
         &context,
         "fixture-editor",
-        "printf '%s\\n' \"$1\" \"$2\" > \"$PULL_FIXTURE/edited\"; /bin/cat \"$2\" > \"$PULL_FIXTURE/editor-content\"",
+        "[ -z \"${TUI_FIXTURE_ROUTE+x}\" ] || exit 99; printf '%s\\n' \"$1\" \"$2\" > \"$PULL_FIXTURE/edited\"; /bin/cat \"$2\" > \"$PULL_FIXTURE/editor-content\"",
     )?;
     // Clipboard writes stay inside the fixture; prove the actual shortcut uses the fallback tool.
     tool(&context, "pbcopy", "exit 1")?;
     tool(
         &context,
         "xclip",
-        "[ \"$*\" = '-selection clipboard' ] || exit 1; cat > \"$PULL_FIXTURE/copied\"",
+        "[ -z \"${TUI_FIXTURE_ROUTE+x}\" ] || exit 99; [ \"$*\" = '-selection clipboard' ] || exit 1; cat > \"$PULL_FIXTURE/copied\"",
     )?;
     let expected = crate::tui_reference::vectors()?;
     // The PTY gives XDG_CACHE_HOME the fixture HOME. Leave an opaque legacy
@@ -493,6 +503,10 @@ fn tui_replay_tui_actions_tui_render_stored_excerpt_editor_clipboard_and_error_r
         .replace(head, &"b".repeat(40));
     assert_eq!(prompt, expected["clipboard"]["prompt"]);
     assert!(text.contains("excerptMarker"), "{text}");
+    assert!(
+        !text.contains("\x1b[6n"),
+        "editor resume must not wait for a cursor-position reply: {text}"
+    );
     assert_eq!(
         db.connection().execute(
             "DELETE FROM run_events WHERE run_id = ?1 AND sequence = 2",
@@ -504,6 +518,7 @@ fn tui_replay_tui_actions_tui_render_stored_excerpt_editor_clipboard_and_error_r
     let text = String::from_utf8_lossy(&output);
     assert_eq!(code, 1, "{text}");
     assert!(text.contains("non-contiguous event history"), "{text}");
+    assert!(text.contains("\x1b[?1049l"), "{text}");
     Ok(())
 }
 
@@ -559,7 +574,7 @@ fn tui_replay_tty_branch_runs_through_local_dispatch() -> Result<()> {
         .spawn_in(
             "/bin/sh",
             &[OsStr::new("-c"), OsStr::new(SETUP)],
-            ChildLimits::default(),
+            fixture_limits(),
             &context.repo,
         )?
         .output()?;
@@ -587,7 +602,7 @@ fn tui_replay_tty_branch_runs_through_local_dispatch() -> Result<()> {
         ],
         b"q",
         PtySize::default(),
-        |_| run_has_status(&context, "completed"),
+        |bytes| run_finished_on_screen(&context, bytes),
     )?;
     assert_eq!(status, 0, "{}", String::from_utf8_lossy(&bytes));
     assert!(bytes.windows(8).any(|window| window == b"\x1b[?1049l"));
@@ -606,7 +621,13 @@ fn tui_replay_tty_branch_runs_through_local_dispatch() -> Result<()> {
     Ok(())
 }
 
-pub(super) fn run_has_status(context: &TestContext, status: &str) -> Result<bool> {
+// The run row is finished before the terminal event is delivered. Sending
+// quit on the row update alone can cancel a review that is still settling.
+pub(super) fn run_finished_on_screen(context: &TestContext, bytes: &[u8]) -> Result<bool> {
+    Ok(screen_text(bytes).contains("status: completed") && run_has_status(context, "completed")?)
+}
+
+fn run_has_status(context: &TestContext, status: &str) -> Result<bool> {
     if !context.state.exists() {
         return Ok(false);
     }
@@ -651,7 +672,7 @@ fn tui_replay_owned_pr_dry_run_never_posts_and_ctrl_c_drains() -> Result<()> {
                     OsStr::new("/usr/bin/true"),
                     OsStr::new("rust"),
                 ],
-                ChildLimits::default(),
+                fixture_limits(),
                 &context.repo,
             )?
             .output()?;
@@ -684,7 +705,7 @@ fn tui_replay_owned_pr_dry_run_never_posts_and_ctrl_c_drains() -> Result<()> {
             ],
             if aborted { b"\x03" } else { b"q" },
             PtySize::default(),
-            |_| match &received {
+            |bytes| match &received {
                 Some(received) => match received.try_recv() {
                     Ok(()) => {
                         ensure!(run_has_status(&context, "running")?);
@@ -693,7 +714,7 @@ fn tui_replay_owned_pr_dry_run_never_posts_and_ctrl_c_drains() -> Result<()> {
                     Err(mpsc::TryRecvError::Empty) => Ok(false),
                     Err(error) => Err(error.into()),
                 },
-                None => run_has_status(&context, "completed"),
+                None => run_finished_on_screen(&context, bytes),
             },
         )?;
         assert_eq!(
@@ -765,7 +786,7 @@ async fn tui_actions_exact_rerun_guard_refuses_then_admits_to_local_model() -> R
         .spawn_in(
             "/bin/sh",
             &[OsStr::new("-c"), OsStr::new(SETUP)],
-            ChildLimits::default(),
+            fixture_limits(),
             &context.repo,
         )?
         .output()?;
@@ -943,7 +964,7 @@ async fn tui_actions_ask_finding_uses_bounded_context_and_local_model() -> Resul
                 context.root().as_os_str(),
                 OsStr::new("normal"),
             ],
-            ChildLimits::default(),
+            fixture_limits(),
             &context.repo,
         )?
         .output()?;

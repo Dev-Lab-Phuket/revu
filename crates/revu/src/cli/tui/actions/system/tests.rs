@@ -58,8 +58,8 @@ fn tui_actions_editor_uses_one_executable_fixed_argv_and_boundary() {
     assert!(!capture.exists());
 }
 
-#[test]
-fn tui_actions_clipboard_falls_through_in_order_and_renders_before_spawn() {
+#[tokio::test]
+async fn tui_actions_clipboard_falls_through_in_order_and_renders_before_spawn() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path();
     let bin = root.join("bin");
@@ -80,14 +80,15 @@ fn tui_actions_clipboard_falls_through_in_order_and_renders_before_spawn() {
         ("TRACE".into(), trace.clone().into_os_string()),
         ("OUTPUT".into(), output.clone().into_os_string()),
     ]);
+    let cancel = CancellationToken::new();
     assert!(matches!(
-        copy(root, &env, 1, || Err("renderer error".into())),
+        copy(root, &env, 1, &cancel, || Err("renderer error".into())).await,
         Receipt::Failed(_)
     ));
     assert!(!trace.exists());
     let payload = "exact payload\n\n";
     assert!(matches!(
-        copy(root, &env, 2, || Ok(payload.into())),
+        copy(root, &env, 2, &cancel, || Ok(payload.into())).await,
         Receipt::Committed {
             value: Copied {
                 count: 2,
@@ -101,6 +102,53 @@ fn tui_actions_clipboard_falls_through_in_order_and_renders_before_spawn() {
         "pbcopy\n\nxclip\n-selection clipboard\n"
     );
     assert_eq!(fs::read_to_string(output).unwrap(), payload);
+    assert!(!root.join(".revu").exists());
+}
+
+#[tokio::test]
+async fn tui_actions_clipboard_cancel_reaps_blocked_child_without_writing_fallback() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let bin = root.join("bin");
+    fs::create_dir(&bin).unwrap();
+    let script = bin.join("pbcopy");
+    fs::write(
+        &script,
+        "#!/bin/sh\nprintf '%s\\n' \"$$\" > \"$PID_FILE\"\nexec /bin/sleep 30\n",
+    )
+    .unwrap();
+    fs::set_permissions(script, fs::Permissions::from_mode(0o700)).unwrap();
+    let pid_file = root.join("pid");
+    let env = ChildEnv::from([
+        ("PATH".into(), bin.into_os_string()),
+        ("PID_FILE".into(), pid_file.clone().into_os_string()),
+    ]);
+    let cancel = CancellationToken::new();
+    let stop = async {
+        let pid = loop {
+            if let Ok(value) = fs::read_to_string(&pid_file)
+                && let Ok(pid) = value.trim().parse::<i32>()
+            {
+                break rustix::process::Pid::from_raw(pid).unwrap();
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        };
+        cancel.cancel();
+        pid
+    };
+    let (result, pid) = tokio::time::timeout(Duration::from_secs(3), async {
+        tokio::join!(
+            copy(root, &env, 1, &cancel, || Ok("x".repeat(1024 * 1024))),
+            stop
+        )
+    })
+    .await
+    .unwrap();
+    assert!(matches!(result, Receipt::Aborted(_)));
+    assert_eq!(
+        rustix::process::test_kill_process(pid),
+        Err(rustix::io::Errno::SRCH)
+    );
     assert!(!root.join(".revu").exists());
 }
 

@@ -31,7 +31,44 @@ The golden registry keeps the existing `tui_support` and `tui_viewer` declaratio
 | `cargo fmt --all -- --check` | 0 | No formatting differences |
 | `cargo clippy --workspace --all-targets --locked -- -D warnings` | 0 | No warnings |
 
-The full workspace suite is the next integration step's gate.
+## Integration step 3 — audit
+
+- **Receipts and paid actions:** `src/tui/app.ts` and `src/cli/tui-{ask,rerun,triage,learnings}.ts` are the reference. Rust refreshes triage and learnings on committed receipts and opens a rerun only after the recorded review succeeds. Rerun still requires confirmation and uses the deep profile, normal plan/cost guards, and PR dry-run without posting or force; Ask still uses the guarded read-only service with the stored PR and bounded selected finding. Offline model fixtures check zero dispatch on refusal and cancellation.
+- **Editor and clipboard:** `src/cli/tui-system-actions.ts` and the adapters in `src/cli/tui.ts` use fixed argv, checked repository paths, recorded source, and atomic fallback. Rust now also strips all configured endpoint credential variables from both subprocess environments, including names without a secret-like suffix. The clipboard worker bounds both the stdin transfer and child exit; cancellation reaps the blocked child without launching the next helper or publishing a fallback. Tests cover exact argv and prompt bytes, credential exclusion, symlink rejection, and cancellation with a full pipe.
+- **TTY and PTY:** Termios snapshots check restoration on repeated quit, Ctrl-C, and a corrupt history error. Earlier PTY logs showed both a cursor-position query after editor resume and live sessions timing out after the quit or interrupt byte was sent. The existing renderer rebuild avoids the cursor query; the fixture now asserts it never occurs. Interactive polling uses a positive, bounded input turn. Successful owned-review fixtures wait for the terminal frame **and** the completed row before quitting, rather than using the row as a proxy for terminal delivery. Repository discovery and action lookup use a bounded 10-second Git deadline so a loaded host does not incorrectly drop a valid checkout after one second.
+- **Full-suite failure:** The unchanged step-2 checkpoint had 670 passes and 13 existing ignores. A subsequent full run failed `local_state_cache_cold_warm_fresh_and_disabled_match_typescript` at the generic 5-second fixture watchdog, shorter than its 10-second review task limit. Like the other local review goldens, this fixture now uses a 30-second outer watchdog and reports the sample on failure. PTY integration had the same mismatch: a whole review was capped at eight seconds despite a 10–15-second task timeout, and multi-command Git setup could exhaust a single command's five-second allowance. The fixture setup/watchdog is now bounded at 30 seconds without changing the model, run, terminal, or state assertions.
+- **Attach and duplicates:** The timeout remains a whole number from 1 to 3,600 seconds (default 120), matching `src/cli/index.ts`. History is checked for contiguous positions and terminal order before a follow batch reaches the renderer. Task, finding, and retry duplicates do not add counts; a redelivered stage start cannot overwrite a completion. Finding callbacks accept an identical stored redelivery but still reject conflicting events for the same finding.
+- **Scope:** TypeScript remains untouched. The performance bar is TypeScript parity only; accessibility, localization, and compliance stay at TypeScript keyboard, focus, layout, contrast, and Unicode-cell parity. No external benchmark or compliance certification is claimed. No extra report or handoff file remained in the checkout.
+
+Rust lines added since `43601e2` (test modules under `src/` counted as tests; generated fixtures, assets, parity capture, manifests, and deleted lines excluded):
+
+| Crate | Application | Tests |
+| --- | ---: | ---: |
+| `revu-core` | 0 | 0 |
+| `revu-engine` | 436 | 0 |
+| `revu-tui` | 3,160 | 395 |
+| `revu` | 4,533 | 4,287 |
+| **Total / proposal budget** | **8,129 / 9,800** | **4,682 / 8,800** |
+
+Final receipts from the real milestone worktree:
+
+| Check | Exit | Result |
+| --- | ---: | --- |
+| `cargo fmt --all -- --check` | 0 | No formatting differences |
+| `cargo clippy --workspace --all-targets --locked -- -D warnings` | 0 | No warnings |
+| `cargo test --workspace --locked` | 0 | 671 passed, 13 existing ignores |
+| `ci/accept.sh tui_replay` | 0 | 24 passed |
+| `ci/accept.sh tui_actions` | 0 | 22 passed |
+| `ci/accept.sh tui_render` | 0 | 23 passed |
+| `git diff --quiet 9edfdfb HEAD -- src test package.json bun.lock bunfig.toml tsconfig.json biome.json .github/workflows/lint.yml scripts agents prompts themes skills` | 0 | TypeScript reference unchanged |
+
+GitNexus detected the changed files but has no symbols for this worktree's Rust TUI additions. The worktree call sites show that the changes are limited to the terminal poller used by attach, owned/live, standalone, and modals; the viewer reducer; TUI action dispatch and repository discovery; and the affected Rust fixtures. No CI, schema, or model-runner changes were made in step 3.
+
+## Known limits (shared with TypeScript)
+
+- A review can persist a completed run row before appending its terminal event. A partial history with no terminal envelope is not a completed review; neither TUI invents a terminal event or repairs an interrupted writer. See `src/cli/tui.ts` run subscription and the stored-history fixtures.
+- An already-started dashboard doctor check can outlive the UI; quit drops late results rather than waiting for or rerunning that work (`src/cli/tui.ts`, `runTuiCommand`).
+- An external editor remains an owner-selected executable with terminal control while it runs. Canonical path checks do not provide an OS sandbox or eliminate every race between path validation and the editor opening a file (`src/cli/tui-system-actions.ts`).
 
 ## Deliberate syntax difference from TypeScript
 

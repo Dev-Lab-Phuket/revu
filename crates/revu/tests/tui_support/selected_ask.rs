@@ -1,10 +1,9 @@
 use std::{ffi::OsStr, fs};
 
-use revu_core::test_support::ChildLimits;
 use serde_json::json;
 
 use super::{
-    fixtures::{pty_steps, screen_text},
+    fixtures::{fixture_limits, pty_steps, screen_text},
     model,
 };
 use revu_engine::state::StateDb;
@@ -29,7 +28,7 @@ fn tui_actions_selected_ask_uses_the_stored_pr_and_finding() -> anyhow::Result<(
                 context.root().as_os_str(),
                 OsStr::new("normal"),
             ],
-            ChildLimits::default(),
+            fixture_limits(),
             &context.repo,
         )?
         .output()?;

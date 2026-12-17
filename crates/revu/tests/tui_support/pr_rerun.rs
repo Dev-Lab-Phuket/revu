@@ -2,7 +2,7 @@ use std::{ffi::OsStr, fs};
 
 use anyhow::{Result, ensure};
 use portable_pty::PtySize;
-use revu_core::test_support::{ChildLimits, TestContext};
+use revu_core::test_support::TestContext;
 use revu_engine::{
     output::protocol::OutputEvent,
     state::{StateDb, db::events::OutputEventPage},
@@ -10,7 +10,7 @@ use revu_engine::{
 use serde_json::{Value, json};
 
 use super::{
-    fixtures::{pty_steps, run_has_status, screen_text},
+    fixtures::{fixture_limits, pty_steps, run_finished_on_screen, screen_text},
     model::FakeModel,
 };
 
@@ -35,7 +35,7 @@ fn tui_actions_pr_rerun_keeps_the_pinned_comparison_and_never_posts() -> Result<
                 OsStr::new("/usr/bin/true"),
                 OsStr::new("rust"),
             ],
-            ChildLimits::default(),
+            fixture_limits(),
             &context.repo,
         )?
         .output()?;
@@ -59,7 +59,7 @@ fn tui_actions_pr_rerun_keeps_the_pinned_comparison_and_never_posts() -> Result<
         &context,
         &["--config", config_path, "pr", "7", "--tui", "--dry-run"],
         PtySize::default(),
-        &[(b"q", &|_| run_has_status(&context, "completed"))],
+        &[(b"q", &|bytes| run_finished_on_screen(&context, bytes))],
     )?;
     assert_eq!(code, 0, "{}", String::from_utf8_lossy(&bytes));
     assert!(!source_model.finish()?.is_empty());

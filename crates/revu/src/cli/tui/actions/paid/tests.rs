@@ -91,6 +91,20 @@ fn tui_actions_exact_recorded_v2_v3_selection_and_unavailable_histories() {
             true,
         ),
         (
+            "duplicate-finding",
+            vec![v2_wire.clone()],
+            v2.source.digest.as_str(),
+            true,
+            true,
+        ),
+        (
+            "conflicting-finding",
+            vec![v2_wire.clone()],
+            v2.source.digest.as_str(),
+            true,
+            false,
+        ),
+        (
             "wrong",
             vec![v2_wire.clone()],
             v3.digest.as_str(),
@@ -150,7 +164,21 @@ fn tui_actions_exact_recorded_v2_v3_selection_and_unavailable_histories() {
         if id != "without-start" {
             append(&state, id, &started(manifests));
         }
-        append(&state, id, &finding_event("one", "chunk-0", digest));
+        let finding = finding_event("one", "chunk-0", digest);
+        append(&state, id, &finding);
+        match id {
+            "duplicate-finding" => {
+                append(&state, id, &finding);
+                assert!(selection(&state, &reference(id)).is_ok());
+            }
+            "conflicting-finding" => {
+                let mut other = finding;
+                other["finding"]["title"] = json!("conflicting identity");
+                append(&state, id, &other);
+                assert!(selection(&state, &reference(id)).is_err());
+            }
+            _ => (),
+        }
         if end {
             append(&state, id, &completed());
         }

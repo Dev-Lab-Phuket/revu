@@ -98,7 +98,9 @@ impl TerminalView {
     }
 
     pub fn poll(timeout: Duration) -> io::Result<Option<Input>> {
-        if !event::poll(timeout)? {
+        // The Unix poll backend can expire a zero timeout before checking the
+        // terminal or its parser queue. Always allow one bounded input turn.
+        if !event::poll(timeout.max(Duration::from_millis(1)))? {
             return Ok(None);
         }
         Ok(match event::read()? {

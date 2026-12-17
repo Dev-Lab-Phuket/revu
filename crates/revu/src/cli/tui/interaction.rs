@@ -98,6 +98,8 @@ impl viewer::Shortcuts for Shortcuts<'_> {
                 return self.triage(action, target, &run.repo, &root, viewer, terminal);
             }
             'o' => {
+                let env = actions::system::action_env(&env, &settings.config);
+                let git = Git::new(&env);
                 viewer.set_suspended(true);
                 let receipt = terminal.with_editor(|| {
                     actions::system::edit_recorded(&db, &target, &root, &tmp, &env, &git, &|_| {})
@@ -109,11 +111,19 @@ impl viewer::Shortcuts for Shortcuts<'_> {
                 receipt_text(receipt?, |_| "Editor closed".into())
             }
             'f' | 'F' => {
-                let receipt = if action == 'f' {
-                    actions::system::copy_selected(&db, &target, &root, &env)
-                } else {
-                    actions::system::copy_verified_run(&db, &target.run_id, &root, &env)
-                };
+                let env = actions::system::action_env(&env, &settings.config);
+                let receipt = modal::run(terminal, "Copying fix prompt…", true, |cancel| {
+                    let selected = (action == 'f').then_some(&target);
+                    let run_id = &target.run_id;
+                    let (path, root, env) = (&path, &root, &env);
+                    async move {
+                        let db = StateDb::open(path)?;
+                        Ok(
+                            actions::system::copy_run(&db, run_id, selected, root, env, &cancel)
+                                .await,
+                        )
+                    }
+                })?;
                 receipt_text(receipt, |copy| match copy.destination {
                     CopyDestination::Clipboard => {
                         format!("Copied fix prompt ({} findings)", copy.count)
@@ -264,7 +274,8 @@ fn action_root(
     repo: &str,
 ) -> Result<PathBuf, Error> {
     let limits = GitOptions {
-        timeout: Some(Duration::from_secs(1)),
+        timeout: Some(Duration::from_secs(10)),
+        stdout_limit: Some(16_384),
         ..Default::default()
     };
     let candidates = std::iter::once(repo_context::root(args, settings)).chain(

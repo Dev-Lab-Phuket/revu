@@ -21,10 +21,13 @@ pub(super) fn selection(state: &StateDb, target: &FindingRef) -> Result<(Finding
             if event["finding"]["id"] == target.finding_id
                 || event["finding"]["fingerprint"] == target.finding_id
             {
-                if found.is_some() {
-                    return Err("finding not found for run".into());
+                match &found {
+                    Some((_, first)) if first == &event => (),
+                    Some(_) => return Err("finding not found for run".into()),
+                    None => {
+                        found = Some((serde_json::from_value(event["finding"].clone())?, event));
+                    }
                 }
-                found = Some((serde_json::from_value(event["finding"].clone())?, event));
             }
         }
         Ok(())

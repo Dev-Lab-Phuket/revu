@@ -1,6 +1,7 @@
 use super::{Position, selection, visit_history};
 use revu_core::{
     child_env::{ChildEnv, sanitized_child_env},
+    config::Config,
     path::is_repo_relative_path,
     types::{Finding, Outcome, ReviewInput, ReviewMode, Verdict},
 };
@@ -23,7 +24,10 @@ use std::{
     os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
     process::{Command, Stdio},
+    time::Duration,
 };
+use tokio::io::AsyncWriteExt;
+use tokio_util::sync::CancellationToken;
 
 pub(crate) fn edit_recorded(
     state: &StateDb,
@@ -184,6 +188,20 @@ fn editor(root: &Path, file: &str, line: u64, env: &ChildEnv) -> Result<PathBuf,
     Ok(path)
 }
 
+/// Remove configured endpoint credentials even when their names do not look secret.
+pub(in crate::cli::tui) fn action_env(env: &ChildEnv, config: &Config) -> ChildEnv {
+    let mut env = env.clone();
+    if let Some(endpoints) = config["engine"]["direct"]["endpoints"].as_object() {
+        for name in endpoints
+            .values()
+            .filter_map(|endpoint| endpoint["api_key_env"].as_str())
+        {
+            env.remove(std::ffi::OsStr::new(name));
+        }
+    }
+    env
+}
+
 fn command(executable: &str, env: &ChildEnv) -> Command {
     let mut command = Command::new(executable);
     let mut child = sanitized_child_env(env);
@@ -226,31 +244,17 @@ pub(crate) enum CopyDestination {
     File(PathBuf),
 }
 
-pub(crate) fn copy_selected(
-    state: &StateDb,
-    target: &FindingRef,
-    root: &Path,
-    env: &ChildEnv,
-) -> Receipt<Copied> {
-    copy_run(state, &target.run_id, Some(target), root, env)
-}
-
-pub(crate) fn copy_verified_run(
-    state: &StateDb,
-    run_id: &str,
-    root: &Path,
-    env: &ChildEnv,
-) -> Receipt<Copied> {
-    copy_run(state, run_id, None, root, env)
-}
-
-fn copy_run(
+pub(crate) async fn copy_run(
     state: &StateDb,
     run_id: &str,
     target: Option<&FindingRef>,
     root: &Path,
     env: &ChildEnv,
+    cancel: &CancellationToken,
 ) -> Receipt<Copied> {
+    if cancel.is_cancelled() {
+        return copy_cancelled();
+    }
     let prepared = (|| -> Result<_, super::Error> {
         let run = state.get_run(run_id)?.ok_or("run not found")?;
         let mut findings = Vec::new();
@@ -318,54 +322,86 @@ fn copy_run(
         Ok(Some((prompt, count)))
     })();
     match prepared {
-        Ok(Some((prompt, count))) => copy(root, env, count, || Ok(prompt)),
+        Ok(Some((prompt, count))) => copy(root, env, count, cancel, || Ok(prompt)).await,
         Ok(None) => Receipt::Failed("No verified findings to copy.".into()),
         Err(error) => Receipt::Failed(format!("fix prompt unavailable: {error}")),
     }
 }
 
-fn copy(
+async fn copy(
     root: &Path,
     env: &ChildEnv,
     count: usize,
+    cancel: &CancellationToken,
     render: impl FnOnce() -> Result<String, String>,
 ) -> Receipt<Copied> {
-    let result = render().and_then(|prompt| {
-        for (executable, args) in [
-            ("pbcopy", &[][..]),
-            ("xclip", &["-selection", "clipboard"][..]),
-        ] {
-            if clipboard(executable, args, env, prompt.as_bytes()) {
-                return Ok(CopyDestination::Clipboard);
-            }
+    let prompt = match render() {
+        Ok(prompt) => prompt,
+        Err(error) => return Receipt::Failed(format!("fix prompt unavailable: {error}")),
+    };
+    for (executable, args) in [
+        ("pbcopy", &[][..]),
+        ("xclip", &["-selection", "clipboard"][..]),
+    ] {
+        if cancel.is_cancelled() {
+            return copy_cancelled();
         }
-        publish(root, prompt.as_bytes(), |file, bytes| file.write_all(bytes))
-            .map(CopyDestination::File)
-            .map_err(|error| error.to_string())
-    });
-    match result {
-        Ok(destination) => Receipt::Committed {
-            value: Copied { count, destination },
-            refresh: None,
-        },
+        if clipboard(executable, args, env, prompt.as_bytes(), cancel).await {
+            return copied(count, CopyDestination::Clipboard);
+        }
+    }
+    if cancel.is_cancelled() {
+        return copy_cancelled();
+    }
+    match publish(root, prompt.as_bytes(), |file, bytes| file.write_all(bytes)) {
+        Ok(path) => copied(count, CopyDestination::File(path)),
         Err(error) => Receipt::Failed(format!("fix prompt unavailable: {error}")),
     }
 }
-fn clipboard(executable: &str, args: &[&str], env: &ChildEnv, prompt: &[u8]) -> bool {
-    let Ok(mut child) = command(executable, env)
+
+fn copied(count: usize, destination: CopyDestination) -> Receipt<Copied> {
+    Receipt::Committed {
+        value: Copied { count, destination },
+        refresh: None,
+    }
+}
+
+fn copy_cancelled() -> Receipt<Copied> {
+    Receipt::Aborted("fix prompt copy aborted".into())
+}
+
+async fn clipboard(
+    executable: &str,
+    args: &[&str],
+    env: &ChildEnv,
+    prompt: &[u8],
+    cancel: &CancellationToken,
+) -> bool {
+    let Ok(mut child) = tokio::process::Command::from(command(executable, env))
         .args(args)
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
+        .kill_on_drop(true)
         .spawn()
     else {
         return false;
     };
-    let written = child
-        .stdin
-        .take()
-        .is_some_and(|mut stdin| stdin.write_all(prompt).is_ok());
-    child.wait().is_ok_and(|status| status.success()) && written
+    let result = tokio::select! {
+        biased;
+        () = cancel.cancelled() => None,
+        result = tokio::time::timeout(Duration::from_secs(5), async {
+            let mut stdin = child.stdin.take().expect("clipboard stdin is piped");
+            let written = stdin.write_all(prompt).await.is_ok();
+            drop(stdin);
+            Ok::<_, io::Error>(child.wait().await?.success() && written)
+        }) => result.ok().and_then(Result::ok),
+    };
+    if result.is_none() {
+        let _ = child.start_kill();
+        let _ = child.wait().await;
+    }
+    result.unwrap_or(false)
 }
 
 fn publish(

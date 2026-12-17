@@ -240,9 +240,12 @@ pub(crate) fn recorded_chunk(
             EventKind::RunStarted => started = Some(serde_json::to_value(row.event)?),
             EventKind::FindingAdded => {
                 let event = serde_json::to_value(row.event)?;
-                if event["finding"]["id"] == target.finding_id && selected.replace(event).is_some()
-                {
-                    return Err(UNAVAILABLE.into());
+                if event["finding"]["id"] == target.finding_id {
+                    match &selected {
+                        Some(first) if first == &event => (),
+                        Some(_) => return Err(UNAVAILABLE.into()),
+                        None => selected = Some(event),
+                    }
                 }
             }
             EventKind::RunCompleted | EventKind::RunFailed => terminal = true,

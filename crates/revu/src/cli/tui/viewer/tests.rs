@@ -114,8 +114,11 @@ fn tui_replay_counts_task_variants_without_advancing_gate_progress() {
         &mut state,
         json!({"type":"stage.completed","stage":"review","duration_ms":50,"counts":{"findings":1}}),
     );
+    // A late duplicate of stage.started must not rewind the projection.
+    apply(&mut state, json!({"type":"stage.started","stage":"review"}));
     assert!(state.stages[0].1.done);
     assert_eq!(state.stages[0].1.duration_ms, Some(50));
+    assert_eq!(state.stages[0].1.counts["findings"], 1);
     apply(
         &mut state,
         json!({"type":"heartbeat","reviewer":"correctness","turns":1,"max_turns":3}),
