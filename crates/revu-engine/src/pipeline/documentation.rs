@@ -16,8 +16,7 @@ use crate::{
     stages::{
         documentation::{
             Context7Options, DocumentationProvider, InventoryBatchFailure, InventoryContributor,
-            InventoryRun, apply_verifier_documentation, documentation_inventory_task_count,
-            qualify_documentation,
+            InventoryRun, apply_verifier_documentation, qualify_documentation,
         },
         verify::VerifyStageResult,
     },
@@ -46,23 +45,6 @@ pub(crate) fn chunks(
         Some(&cancelled),
     )
     .map(Some)
-}
-
-pub(crate) fn fresh_eligible(scan: bool, verify: bool, fresh_review_runs: usize) -> bool {
-    !scan && verify && fresh_review_runs > 0
-}
-
-pub(crate) fn inventory_runs(
-    scan: bool,
-    verify: bool,
-    fresh_review_runs: usize,
-    contributors: &[InventoryContributor],
-) -> usize {
-    if fresh_eligible(scan, verify, fresh_review_runs) {
-        documentation_inventory_task_count(contributors)
-    } else {
-        0
-    }
 }
 
 pub(crate) struct Settings {

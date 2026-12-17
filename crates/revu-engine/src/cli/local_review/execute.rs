@@ -18,10 +18,7 @@ use serde_json::{Value, json};
 
 use crate::{
     cli::{
-        local_cache::{
-            CachedReviewError, PersistLocalCache, PrepareLocalCache, build_cache_for_runner,
-            persist_cache_for_runner, run_cached_reviews, verify_cached_reviews,
-        },
+        local_cache::{CachedReviewError, PrepareLocalCache, run_cached_reviews},
         local_cache_fresh::BuildFreshCacheGroups,
         local_learnings::Projection,
         local_runtime::{CallbackError, LocalRun},
@@ -55,7 +52,7 @@ use crate::{
         decisions::{self, GateChunkTreatments},
         documentation::{self as docs, QualifiedDocumentation},
         equivalence,
-        execute::ReviewPipeline,
+        execute::{ReviewFollowups, ReviewPipeline, VerifyEvidence, write_review_cache},
         linked as linked_context,
         observed_cost::{self, GateCost},
         planned_cost::{ReviewPlan, estimated_followups},
@@ -76,7 +73,7 @@ use crate::{
         r#static::{
             StaticStageOptions, has_failed_builtin, project_static_checks, run_static_stage,
         },
-        verify::{VerifyMemoContext, VerifyOptions, VerifyStageResult},
+        verify::VerifyStageResult,
     },
     state::db::transactions::{FinishRun, RunStatus},
     tools::policy::{ToolPolicy, Worktree},
@@ -1081,17 +1078,16 @@ pub(super) async fn review(
         events.stage("review", "completed", Some(result.findings.len()))?;
         let accounting =
             aggregate_run_costs(&result.reviewer_instances, &models, &prices, &gate_stages);
-        let contributors = crate::cli::local_cache::documentation_contributors(&result);
-        require_fresh_docs =
-            docs::fresh_eligible(scan.is_some(), profile.verify, fresh) && !contributors.is_empty();
-        let inventory_runs =
-            docs::inventory_runs(scan.is_some(), profile.verify, fresh, &contributors);
-        let after_review = ReviewPlan {
-            logical_review: result.task_counts.planned as usize,
-            findings: result.findings.len(),
-            inventory_runs: Some(inventory_runs),
-            ..initial_plan
-        };
+        let followups = ReviewFollowups::new(
+            ReviewPlan {
+                logical_review: result.task_counts.planned as usize,
+                ..initial_plan
+            },
+            &result,
+            scan.is_some(),
+        );
+        require_fresh_docs = followups.requires_fresh_docs();
+        let after_review = followups.plan;
         chargeable = after_review.chargeable();
         let mut counts = result.task_counts.clone();
         observed_cost::add_counts(&mut counts, &gate.task_counts());
@@ -1138,25 +1134,15 @@ pub(super) async fn review(
                 (opts.format, &human),
             );
         }
-        if inventory_runs > 0 {
-            let mut session = runner.fork().map_err(review_error)?;
-            let (inventory, failures) = docs::inventory(
-                &mut session,
-                &doc_settings.inventory_options(
-                    &contributors,
-                    prepared.cwd(),
-                    &post_review,
-                    "documentation",
-                ),
-            )
-            .await;
-            let attempted = match &inventory {
-                Ok(run) => run,
-                Err(error) => &error.partial,
-            };
+        if let Some(inventory) = followups
+            .inventory(&post_review, &runner, &doc_settings, prepared.cwd())
+            .await
+            .map_err(review_error)?
+        {
+            let attempted = inventory.measured();
             for event in docs::task_events(
                 attempted,
-                &failures,
+                &inventory.failures,
                 verifier_model,
                 &prices,
                 "documentation",
@@ -1191,7 +1177,7 @@ pub(super) async fn review(
             );
             events.stats(&checkpoint);
             run.check_cancelled()?;
-            inventory_run = Some(inventory.map_err(review_error)?);
+            inventory_run = Some(inventory.result.map_err(review_error)?);
             if let Some(guard) =
                 observed_cost::guard(&accounting.totals, opts.force, max_cost, true)
             {
@@ -1208,37 +1194,25 @@ pub(super) async fn review(
             progress("verify", "start");
             events.stage("verify", "started", None)?;
         }
-        let signature = runner.signature(verifier_model, "verifier");
         let state = run.state();
-        let decision = Decisions::verify_prefilter(planning_decision.as_ref());
-        let memo = state
-            .as_deref()
-            .filter(|_| scan.is_none())
-            .zip(signature.as_deref())
-            .map(|(store, model)| VerifyMemoContext {
-                store,
-                repo: run.repo,
-                model,
-            });
-        let verification = verify_cached_reviews(
-            input,
-            &result,
-            &runner,
-            &VerifyOptions {
-                model: verifier_model,
-                enabled: profile.verify,
-                timeout,
-                max_parallel: None,
-                cancel: run.cancel,
-                learnings: &learnings,
-                tool_hints: Some(hints),
-                documentation: inventory_run.as_ref().map(|run| &run.inventory),
-                memo,
-                decision,
-                open_posted_fingerprints: None,
-            },
-        )
-        .await;
+        let verification = post_review
+            .verify(
+                &result,
+                profile.verify,
+                &runner,
+                VerifyEvidence {
+                    learnings: &learnings,
+                    tool_hints: hints,
+                    inventory: inventory_run.as_ref(),
+                    memo: state
+                        .as_deref()
+                        .filter(|_| scan.is_none())
+                        .map(|state| (state as &dyn crate::stages::verify::VerifyMemo, run.repo)),
+                    decision: planning_decision.as_ref(),
+                    open_posted_fingerprints: None,
+                },
+            )
+            .await;
         drop(state);
         verified = match verification {
             Ok(verified) => verified,
@@ -1333,15 +1307,11 @@ pub(super) async fn review(
         }
         review = Some(result);
     }
-    let (verified_docs, inventory_accounting, inventory_counts) = inventory_run.map_or_else(
+    let (inventory, inventory_accounting, inventory_counts) = inventory_run.map_or_else(
         || (None, StageAccounting::default(), TaskCounts::default()),
         |run| {
             let counts = run.inventory.task_counts.clone();
-            (
-                Some(docs::verified_inventory(run.inventory, &mut verified)),
-                run.accounting,
-                counts,
-            )
+            (Some(run.inventory), run.accounting, counts)
         },
     );
     let mut cache_accounting = cache.accounting.clone();
@@ -1351,7 +1321,7 @@ pub(super) async fn review(
     let mut eligibility = Default::default();
     let (mut findings, qualified) = if let Some(review) = &review {
         let (merged, qualified) =
-            ReviewPipeline::qualify(&cache, review, &verified, verified_docs, require_fresh_docs);
+            ReviewPipeline::qualify(&cache, review, &mut verified, inventory, require_fresh_docs);
         eligibility = merged.equivalence;
         cache_runs = merged.cache_runs;
         attributions = merged.attributions;
@@ -1530,7 +1500,7 @@ pub(super) async fn review(
         && let Some(state) = run.state().filter(|_| scan.is_none() && cache.active)
     {
         let stamp = now();
-        let completion = build_cache_for_runner(
+        cache_accounting = write_review_cache(
             &cache,
             &BuildFreshCacheGroups {
                 repo: run.repo,
@@ -1541,23 +1511,9 @@ pub(super) async fn review(
                 execution_signature: None,
                 cancel: run.cancel,
             },
+            &*state,
             &runner,
-        )
-        .map_err(|_| CallbackError::Cancelled)?;
-        cache_accounting = persist_cache_for_runner(
-            &cache,
-            &PersistLocalCache {
-                repo: run.repo,
-                run_id: run.id,
-                created_at: &stamp,
-                completion: &completion,
-                state: &*state,
-                configured_signature: None,
-                execution_signature: None,
-                cancel: run.cancel,
-            },
-            &runner,
-            human,
+            &human,
         )
         .map_err(|_| CallbackError::Cancelled)?;
     }

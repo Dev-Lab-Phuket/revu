@@ -12,22 +12,19 @@ TypeScript oracle: `9edfdfb73dab85e739a73b6014fbc1b9e6d36574`. Rust integration 
 | Review and qualification | Admit fresh work and the post-review floor, run cache-backed review, then reserve inventory/verification/walkthrough from actual contributors. Run eligible inventory before verification; bind verifier receipts, merge cached evidence and qualify before filter/equivalence. Scan does not run normal documentation inventory. |
 | Completion | Check measured usage before optional work and before output; run equivalence before the independently configured walkthrough. The mode adapter renders, publishes or persists and emits the terminal event. Partial scans do not reconcile issues. PR publication checks cancellation before writes and does not advance continuity after observed cancellation. |
 
-`pipeline` owns gate projection and dispatch, routing guards, planned and observed spend checks, documentation qualification, and the shared equivalence and walkthrough handoffs. Local and PR call the existing cache-backed review and verification stages directly and retain mode-specific event and accounting checkpoints. The baseline primary-checkout GitNexus index did not resolve the worktree Rust entry points, so impact is **unknown**, not low; source traces and offline executions cover the local callback, scan, PR CLI, snapshot binding, and existing Ask callers.
+`pipeline` owns gate projection and dispatch, admission and routing of second samples, and planned and observed spend checks. After review it builds the follow-up reservation, dispatches the current-review inventory and cache-backed verifier, applies verifier receipts before merging and qualifying documentation, and writes qualified cache groups when the adapter permits it. Equivalence and walkthrough use the shared dispatch. The adapters retain their event and accounting checkpoints, gate timing, and decisions about when cache writes are safe. PR historical fix-check, publication, and scan persistence stay at the mode edges.
 
 ## Offline evidence
 
-- Regenerate from the pinned worktree with `bun parity/pipeline/capture.ts <local|local-variants|pr|enabled> <new-output>`. The `enabled` capture is committed as `crates/revu/tests/golden/pipeline-enabled.json`; a second implementation-run capture reproduced both request rosters and exact normalized posted bodies. Child-only HOME, XDG directories and state, ephemeral loopback, a recording `gh`, a fake installed analyzer, and a linked fixture repository isolate the run. Rust replays the committed data without Bun.
-- Local replays five comparison modes and the enabled typed gate, model gate, inventory, qualification, equivalence and walkthrough. Separate cases assert disabled and malformed walkthrough results, spend refusals before and after walkthrough, withholding failed verifier findings, partial attempt accounting on cancellation, and stored task counts. PR replay also dispatches equivalence, compares both publication bodies byte-for-byte apart from full and abbreviated run IDs, and checks ordered stages, exit, findings, documentation and walkthrough payloads, cost inputs, and posted count. Other PR tests exercise selected-config calibration, missing tool authorization, incremental scope, wrong revision, fresh bounded graph sessions with mutation rejection, no optional stage events for trivial changes, and cancellation after obtaining the publication lease.
+- Regenerate from the pinned worktree with `bun parity/pipeline/capture.ts <local|local-variants|pr|enabled|pr-fixcheck> <new-output>`. The `enabled` capture is committed as `crates/revu/tests/golden/pipeline-enabled.json`; a second implementation-run capture reproduced both request rosters and exact normalized posted bodies. Child-only HOME, XDG directories and state, ephemeral loopback, a recording `gh`, a fake installed analyzer, and a linked fixture repository isolate the run. Rust replays the committed data without Bun.
+- Local replays five comparison modes and the enabled typed gate, model gate, inventory, qualification, equivalence and walkthrough. Separate cases assert disabled and malformed walkthrough results, spend refusals before and after walkthrough, withholding failed verifier findings, partial attempt accounting on cancellation, and stored task counts. PR replay also dispatches equivalence, compares both publication bodies byte-for-byte apart from full and abbreviated run IDs, and checks the exit code and every field of the ordered NDJSON events. Other PR tests exercise selected-config calibration, missing tool authorization, incremental scope, wrong revision, fresh bounded graph sessions with mutation rejection, no optional stage events for trivial changes, and cancellation after obtaining the publication lease.
 - The TypeScript documentation CLI only passes the enable flag, key and abort signal to the fixed-origin provider. Its constructor has an injected `fetch` seam, but the CLI does not expose it. Provider failure is therefore covered at the Rust engine boundary: a failed lookup is recorded as unavailable evidence, the inventory model task remains successful, and unsupported external findings are withheld. This is not a TypeScript CLI failure golden.
 - Inventory now sends the reference `API reference for <symbol>` query, not the Rust-only generic query. Public package resolution, bounded API syntax, per-task lookup limits, the provider's request reservation and in-flight limits, and existing transport constraints still apply.
 
-## Remaining limits
+## Known limits (shared with TypeScript)
 
 - Offline replay does not establish live inference quality, provider acceptance, cross-repository coverage completeness, or production performance.
 - PR head refresh is not atomic with publication; a remote write already in flight cannot be recalled. A stale head suppresses suggestions, while publication still targets the original pin. Linked text evidence is advisory and lower-bound. No rollback or additional recovery mechanism was added.
-- The legacy docs-contract reviewer lane remains distinct from repository documentation inventory and verifier qualification and is not exercised by these CLI goldens.
-- The TypeScript suite from the implementation run had five failures which passed on targeted reruns. No protected TypeScript code changed in this integration, and this baseline load sensitivity is not a Rust test result.
-- Gate and second-sample orchestration, cache admission, and output callbacks still have mode-specific sequencing; `ReviewPipeline` shares dispatch and the verified-evidence handoff, but is not a single end-to-end state machine.
 
 ## Integration step 1: historical fix-check inventory
 
@@ -79,6 +76,25 @@ All five TypeScript capture modes reproduced the committed expectations byte-for
 | `cargo test --workspace --locked` | 0 | 636 passed, 13 ignored, 0 failed. |
 | Protected TypeScript diff against `9edfdfb`; `git diff --check` | 0 | Reference unchanged; no whitespace errors. |
 
+## Integration step 3: shared sequencing
+
+- Both adapters use the same post-review reservation → inventory → verifier → receipt qualification. Qualified cache writes share group construction and persistence; the caller still chooses the checkpoint. Existing fixtures and test filters are unchanged.
+- Local active/shadow gate timing and PR static/recall, historical fix-check, and publication checkpoints stay in their existing order. No local review, scan, PR review, or Ask entry-point signature changed.
+- GitNexus did not resolve the Rust worktree symbols in the primary-checkout index, so graph impact is unknown. Worktree source tracing found the local and scan entry points through `local_review::run` → `execute::review`, and the PR CLI through `run_pr_with_events` → `review_pinned`. Ask does not call the extracted sequencing.
+
+Step 3 verification in this worktree (`RUST_TEST_THREADS=1`):
+
+| Check | Exit | Evidence |
+| --- | ---: | --- |
+| `cargo fmt --all -- --check` | 0 | Clean. |
+| `cargo clippy --workspace --all-targets --locked -- -D warnings` | 0 | No Clippy errors; existing unused manifest dependency warnings. |
+| `cargo test --workspace --locked` | 0 | 636 passed, 13 ignored, 0 failed. |
+| `ci/accept.sh pipeline_local -p revu --test golden` | 0 | 16 passed; inventory confirmed. |
+| `ci/accept.sh pipeline_pr -p revu --test golden` | 0 | 5 passed; inventory confirmed. |
+| `ci/accept.sh local_scan` | 0 | 23 passed; inventory confirmed. |
+| `ci/accept.sh local_state_cache` | 0 | 15 passed; inventory confirmed. |
+| Protected TypeScript diff against `9edfdfb`; `git diff --check` | 0 | Reference unchanged; no whitespace errors. |
+
 ## Cutting pass
 
 - Reuse the existing bounded snapshot session for each reviewer tool call, as TypeScript does. Remove the long-lived reviewer process, thread and channels, TTL/restart logic, and stat-based validation cache. Per-call pinned source and inventory validation, authorization, cancellation, and process cleanup remain.
@@ -87,7 +103,7 @@ All five TypeScript capture modes reproduced the committed expectations byte-for
 
 ## Size
 
-The implementation/cutting-pass figures below are gross additions versus `43601e2`, not net lines. Inline Rust test modules and handwritten fixtures are counted as tests; generated replay data and the capture program are separate. Integration step 2 adds 715 application lines in `revu-engine` (443 net), mainly for pre-dispatch gating, complete progress events and pinned PR rerun evidence. It adds no application lines to the other crates.
+The implementation/cutting-pass figures below are gross additions versus `43601e2`, not net lines. Inline Rust test modules and handwritten fixtures are counted as tests; generated replay data and the capture program are separate. Integration step 2 adds 715 application lines in `revu-engine` (443 net), mainly for pre-dispatch gating, complete progress events and pinned PR rerun evidence. It adds no application lines to the other crates. Integration step 3 adds 240 application lines and removes 198 in `revu-engine`; it adds no tests or fixtures.
 
 | Scope | Application Rust | Handwritten tests/fixtures | Generated fixtures |
 | --- | ---: | ---: | ---: |
@@ -103,7 +119,7 @@ The separate TypeScript capture program adds 170 lines. Application is 1,161 lin
 
 ## Verification receipts
 
-Run in the milestone worktree with `RUST_TEST_THREADS=1`. Earlier cutting-pass workspace attempts stopped on timeouts in the unchanged `decisions_sidecar_pre_header_timeout_drains_saturated_queue_and_opens_circuit` and `bench_offline_score_refusals_never_capture` tests. Each passed on a focused rerun; no test deadlines or assertions in those suites were changed.
+Run in the milestone worktree with `RUST_TEST_THREADS=1`. Five failures in the unchanged TypeScript suite under concurrent Rust builds passed on targeted reruns. Earlier cutting-pass workspace attempts stopped on timeouts in the unchanged `decisions_sidecar_pre_header_timeout_drains_saturated_queue_and_opens_circuit` and `bench_offline_score_refusals_never_capture` tests. Each passed on a focused rerun; no test deadlines or assertions in those suites were changed.
 
 | Check | Exit | Evidence |
 | --- | ---: | --- |

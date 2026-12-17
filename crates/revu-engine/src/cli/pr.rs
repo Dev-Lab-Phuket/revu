@@ -32,9 +32,7 @@ use tokio_util::sync::CancellationToken;
 use crate::{
     cli::{
         local_cache::{
-            CachedReviewError, PersistLocalCache, PrepareLocalCache, build_cache_for_runner,
-            persist_cache_for_runner, prepare_cache_for_runner, run_cached_reviews,
-            verify_cached_reviews,
+            CachedReviewError, PrepareLocalCache, prepare_cache_for_runner, run_cached_reviews,
         },
         local_cache_fresh::BuildFreshCacheGroups,
         local_repo::local_review_root,
@@ -77,7 +75,7 @@ use crate::{
         contracts::{Decisions, apply_second_samples, route_admitted_samples},
         decisions::{self, GateChunkTreatments},
         documentation as docs, equivalence,
-        execute::ReviewPipeline,
+        execute::{ReviewFollowups, ReviewPipeline, VerifyEvidence, write_review_cache},
         observed_cost::{self, GateCost},
         planned_cost::{ReviewPlan, estimated_followups},
         scope::trivial_skip,
@@ -99,7 +97,6 @@ use crate::{
             StaticStageOptions, StaticToolConfig, has_failed_builtin, project_static_checks,
             run_static_stage,
         },
-        verify::{VerifyMemoContext, VerifyOptions},
     },
     state::{
         StateDb,
@@ -1461,16 +1458,8 @@ async fn review_pinned(
     }
     // Reserve an upper bound before dispatch. Memo hits and invalid locations may
     // reduce the actual verifier plan, but cannot add batches.
-    let contributors = crate::cli::local_cache::documentation_contributors(&review);
-    let require_fresh_docs =
-        docs::fresh_eligible(false, profile.verify, initial_plan.fresh) && !contributors.is_empty();
-    let inventory_runs =
-        docs::inventory_runs(false, profile.verify, initial_plan.fresh, &contributors);
-    let after_review = ReviewPlan {
-        findings: review.findings.len(),
-        inventory_runs: Some(inventory_runs),
-        ..initial_plan
-    };
+    let followups = ReviewFollowups::new(initial_plan, &review, false);
+    let after_review = followups.plan;
     let guard_input = CostGuardInput {
         planned: after_review.chargeable(),
         estimated_cost: None,
@@ -1510,23 +1499,19 @@ async fn review_pinned(
             warn,
         );
     }
-    let inventory_run = if inventory_runs > 0 {
-        let mut session = runner.fork()?;
-        let (inventory, failures) = docs::inventory(
-            &mut session,
-            &doc_settings.inventory_options(
-                &contributors,
-                pinned.prepared.cwd(),
-                &post_review,
-                "documentation",
-            ),
-        )
-        .await;
-        let attempted = match &inventory {
-            Ok(run) => run,
-            Err(error) => &error.partial,
-        };
-        for event in docs::task_events(attempted, &failures, verifier, &prices, "documentation") {
+    let mut inventory_run = None;
+    if let Some(inventory) = followups
+        .inventory(&post_review, &runner, &doc_settings, pinned.prepared.cwd())
+        .await?
+    {
+        let attempted = inventory.measured();
+        for event in docs::task_events(
+            attempted,
+            &inventory.failures,
+            verifier,
+            &prices,
+            "documentation",
+        ) {
             events.emit(&event)?;
         }
         measured.stage(&attempted.accounting, &attempted.inventory.task_counts);
@@ -1544,7 +1529,7 @@ async fn review_pinned(
         if options.cancel.is_cancelled() {
             return Err(ABORTED.into());
         }
-        let inventory = inventory?;
+        let inventory = inventory.result?;
         if let Some(guard) = measured.observed(guard_input, true) {
             measured.counts.planned = measured.counts.planned.max(after_review.logical() as u64);
             return finish_refusal(
@@ -1562,42 +1547,30 @@ async fn review_pinned(
                 warn,
             );
         }
-        Some(inventory)
-    } else {
-        None
-    };
+        inventory_run = Some(inventory);
+    }
     if let Some(inventory) = &inventory_run {
         review_costs.push(inventory.accounting.cost_input("documentation", verifier));
     }
     let posted = state.posted_fingerprints(repo, options.number as i64)?;
-    let signature = runner.signature(verifier, "verifier");
-    let decision = Decisions::verify_prefilter(planning_decision.as_ref());
     if skipped.is_none() && profile.verify {
         events.emit(&json!({"type":"stage.started","stage":"verify"}))?;
     }
-    let verified = verify_cached_reviews(
-        input,
-        &review,
-        &runner,
-        &VerifyOptions {
-            model: verifier,
-            enabled: profile.verify,
-            timeout: task_timeout,
-            max_parallel: None,
-            cancel: options.cancel,
-            learnings: &[],
-            tool_hints: Some(tool_hints),
-            documentation: inventory_run.as_ref().map(|run| &run.inventory),
-            memo: signature.as_deref().map(|model| VerifyMemoContext {
-                store: state,
-                repo,
-                model,
-            }),
-            decision,
-            open_posted_fingerprints: Some(&open_posted),
-        },
-    )
-    .await;
+    let verified = post_review
+        .verify(
+            &review,
+            profile.verify,
+            &runner,
+            VerifyEvidence {
+                learnings: &[],
+                tool_hints,
+                inventory: inventory_run.as_ref(),
+                memo: Some((state, repo)),
+                decision: planning_decision.as_ref(),
+                open_posted_fingerprints: Some(&open_posted),
+            },
+        )
+        .await;
     let mut verified = match verified {
         Ok(verified) => verified,
         Err(CachedReviewError::Verification(error)) => {
@@ -1663,15 +1636,12 @@ async fn review_pinned(
             &json!({"type":"stage.completed","stage":"verify","counts":{"findings":retained}}),
         )?;
     }
-    let verified_docs = inventory_run
-        .as_ref()
-        .map(|run| docs::verified_inventory(run.inventory.clone(), &mut verified));
     let (merged, qualified) = ReviewPipeline::qualify(
         &cache,
         &review,
-        &verified,
-        verified_docs,
-        require_fresh_docs,
+        &mut verified,
+        inventory_run.as_ref().map(|run| run.inventory.clone()),
+        followups.requires_fresh_docs(),
     );
     let accounting = if cache.active
         && review.complete
@@ -1684,7 +1654,7 @@ async fn review_pinned(
         && !matches!(&snapshot, Some(SnapshotPreparation::Ready(binding)) if !binding.is_usable())
     {
         let stamp = now();
-        let cache_groups = build_cache_for_runner(
+        write_review_cache(
             &cache,
             &BuildFreshCacheGroups {
                 repo,
@@ -1695,20 +1665,7 @@ async fn review_pinned(
                 execution_signature: None,
                 cancel: options.cancel,
             },
-            &runner,
-        )?;
-        persist_cache_for_runner(
-            &cache,
-            &PersistLocalCache {
-                repo,
-                run_id: id,
-                created_at: &stamp,
-                completion: &cache_groups,
-                state,
-                configured_signature: None,
-                execution_signature: None,
-                cancel: options.cancel,
-            },
+            state,
             &runner,
             warn,
         )?
