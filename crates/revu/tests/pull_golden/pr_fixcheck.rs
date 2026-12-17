@@ -2,7 +2,7 @@
 
 use std::{fs, os::unix::fs::PermissionsExt, path::Path};
 
-use revu_core::test_support::{ChildLimits, TestContext};
+use revu_core::test_support::{ChildLimits, TEST_WATCHDOG, TestContext};
 use revu_engine::{
     input::git::Git,
     runner::contracts::{BoxFuture, RunFailure, RunOptions, RunResult, Runner},
@@ -306,7 +306,7 @@ async fn run(case: &str) {
         fs::write(fixture.root().join("allow-effects"), "").unwrap();
         let lease_race = async {
             if case == "lease-lost-on-reply" {
-                tokio::time::timeout(std::time::Duration::from_secs(3), async {
+                tokio::time::timeout(TEST_WATCHDOG, async {
                     while !fixture.root().join("writes").exists() {
                         tokio::time::sleep(std::time::Duration::from_millis(10)).await;
                     }

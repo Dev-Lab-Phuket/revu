@@ -1,5 +1,5 @@
 use std::{
-    fs::{File, OpenOptions},
+    fs::File,
     io::{BufRead, BufReader, Read},
     path::Path,
 };
@@ -8,7 +8,7 @@ use revu_core::input::declarations::{DeclarationParse, parse_declarations};
 use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
 
-use super::policy::ToolContext;
+use super::{path::open_read_nofollow, policy::ToolContext};
 
 pub const MAX_LINES: u64 = 400;
 const MAX_BYTES: usize = 256 * 1024;
@@ -16,17 +16,10 @@ const MAX_LINE_UNITS: usize = 2_000;
 const NOTICE: &str = "Output truncated at 400 lines, 256 KiB, or 2,000 characters per line.";
 
 pub(crate) fn open_regular(path: &Path) -> std::io::Result<File> {
-    let mut options = OpenOptions::new();
-    options.read(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
-    }
     if !path.symlink_metadata()?.is_file() {
         return Err(std::io::ErrorKind::InvalidInput.into());
     }
-    let file = options.open(path)?;
+    let file = open_read_nofollow(path)?;
     if !file.metadata()?.is_file() {
         return Err(std::io::ErrorKind::InvalidInput.into());
     }

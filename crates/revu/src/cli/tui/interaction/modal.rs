@@ -221,10 +221,7 @@ pub(super) fn run<T: Send, F: Future<Output = Result<T, Error>>>(
     std::thread::scope(|scope| {
         let token = cancel.clone();
         let worker = scope.spawn(move || -> Result<T, String> {
-            let runtime = tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-                .map_err(|e| e.to_string())?;
+            let runtime = crate::cli::doctor::runtime().map_err(|e| e.to_string())?;
             runtime.block_on(run(token)).map_err(|e| e.to_string())
         });
         let _cancel_on_error = cancellable.then(|| cancel.clone().drop_guard());

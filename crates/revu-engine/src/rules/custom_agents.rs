@@ -1,13 +1,12 @@
 //! Reviewed-checkout agent instructions, scoped path matching and stable hashes.
 
 use super::config::{PathGlob, js_sort};
-use crate::input::chunk::sha256;
+use crate::{input::chunk::sha256, tools::path::open_read_nofollow};
 use revu_core::control::js_whitespace;
 use revu_core::path::is_repo_relative_path;
 use serde::{Deserialize, Serialize};
-use std::fs::{self, OpenOptions};
+use std::fs;
 use std::io::{self, Read};
-use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 
 pub const CUSTOM_AGENT_MAX_CODE_POINTS: usize = 10_000;
@@ -174,11 +173,7 @@ fn read_instructions(root: &Path, file: &str) -> Result<(String, bool), CustomAg
     if !meta.is_file() {
         return Err(FileNonregular);
     }
-    let handle = OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-        .open(&target)
-        .map_err(io_code)?;
+    let handle = open_read_nofollow(&target).map_err(io_code)?;
     let meta = handle.metadata().map_err(io_code)?;
     if !meta.is_file() {
         return Err(FileNonregular);

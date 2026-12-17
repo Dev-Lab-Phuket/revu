@@ -3,12 +3,12 @@
 use crate::memory::learnings::{
     LearningError, LearningStore, learning_record_hash, with_filesystem_lock,
 };
-use crate::rules::config::CONFIG_BYTES;
+use crate::{rules::config::read_open_config, tools::path::open_read_nofollow};
 use revu_core::{path::is_repo_relative_path, rules::config::REPO_CONFIG_FILES};
 use std::{
-    fs::{self, File, Metadata, OpenOptions},
-    io::{self, Read, Write},
-    os::unix::fs::{MetadataExt, OpenOptionsExt},
+    fs::{self, File, Metadata},
+    io::{self, Write},
+    os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
 };
 
@@ -276,25 +276,10 @@ fn absent_configs(root: &Path) -> io::Result<()> {
 }
 
 fn read_regular(path: &Path) -> io::Result<Option<Vec<u8>>> {
-    let file = match OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-        .open(path)
-    {
+    let file = match open_read_nofollow(path) {
         Ok(file) => file,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(error),
     };
-    let meta = file.metadata()?;
-    if !meta.is_file() || meta.len() > CONFIG_BYTES as u64 {
-        return Err(io::Error::other(
-            "configuration is not a bounded regular file",
-        ));
-    }
-    let mut bytes = Vec::new();
-    file.take(CONFIG_BYTES as u64 + 1).read_to_end(&mut bytes)?;
-    if bytes.len() > CONFIG_BYTES {
-        return Err(io::Error::other("configuration exceeds the read limit"));
-    }
-    Ok(Some(bytes))
+    read_open_config(file).map(Some)
 }

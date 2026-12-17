@@ -1,6 +1,6 @@
 use std::time::Duration;
 
-use crate::input::git::{Git, GitOptions, is_git_object_id, tree_fields};
+use crate::input::git::{Git, GitOptions, is_git_sha1, tree_fields};
 use crate::runner::http::redact_secrets;
 use revu_core::control::utf16_prefix;
 
@@ -8,10 +8,6 @@ use super::*;
 
 const MAX_BLOB: usize = 1024 * 1024;
 const MAX_EXCERPT: usize = 12000;
-
-pub(super) fn sha(oid: &str) -> bool {
-    oid.len() == 40 && is_git_object_id(oid)
-}
 
 pub(super) fn read(
     repo: &str,
@@ -52,7 +48,7 @@ pub(super) fn read(
         .filter(|(mode, kind, oid, path)| {
             matches!(*mode, "100644" | "100755")
                 && *kind == "blob"
-                && sha(oid)
+                && is_git_sha1(oid)
                 && *path == location.file
         })
         .map(|(_, _, oid, _)| oid)

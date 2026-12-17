@@ -5,7 +5,7 @@ use std::{
     fs::{self, File},
     io::{self, Read, Write},
     os::unix::fs::OpenOptionsExt,
-    path::{Component, Path, PathBuf},
+    path::{Path, PathBuf},
     time::Duration,
 };
 
@@ -647,17 +647,10 @@ pub(crate) fn sync_written_directory(path: &Path) -> Result<(), LearningError> {
 }
 
 fn lexical_absolute(path: &Path) -> io::Result<PathBuf> {
-    let mut out = PathBuf::new();
-    for part in std::path::absolute(path)?.components() {
-        match part {
-            Component::ParentDir => {
-                out.pop();
-            }
-            Component::CurDir => (),
-            part => out.push(part.as_os_str()),
-        }
-    }
-    Ok(out)
+    Ok(revu_core::path::lexical_absolute(
+        &std::path::absolute(path)?,
+        Path::new("/"),
+    ))
 }
 
 pub fn canonical_learning_path(path: &Path) -> Result<PathBuf, LearningError> {

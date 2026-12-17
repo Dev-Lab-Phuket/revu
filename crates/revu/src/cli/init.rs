@@ -254,10 +254,7 @@ fn secure_directory(path: &Path) -> io::Result<()> {
 }
 
 fn gh_warning(cwd: &Path) -> Result<Option<String>, String> {
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .map_err(|e| e.to_string())?;
+    let runtime = super::doctor::runtime().map_err(|e| e.to_string())?;
     let cancel = CancellationToken::new();
     match runtime.block_on(SystemProcess.run(
         &["gh", "auth", "status"],

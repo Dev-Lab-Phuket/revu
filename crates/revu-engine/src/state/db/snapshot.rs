@@ -11,6 +11,7 @@ use tempfile::TempDir;
 use thiserror::Error;
 
 use super::{SCHEMA_VERSION, StateDb, StateError, schema};
+use crate::tools::path::open_read_nofollow;
 
 const LIMIT: u64 = 8 * 1024 * 1024 * 1024;
 const RECOVERED_LIMIT: &str = "recovered state database exceeds 8 GiB preview limit";
@@ -152,11 +153,7 @@ fn capture(
     for index in 0..2 {
         let Some(info) = &before[index] else { continue };
         before_open(index, &paths[index])?;
-        let mut source = match OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-            .open(&paths[index])
-        {
+        let mut source = match open_read_nofollow(&paths[index]) {
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
                 return Err(SnapshotError::Changed);
             }

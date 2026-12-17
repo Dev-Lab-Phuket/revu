@@ -36,10 +36,7 @@ pub(super) fn sha(value: &str) -> Result<String, GhError> {
 }
 
 pub(super) fn provider_id(value: &str) -> Result<(), GhError> {
-    if value.is_empty()
-        || value.encode_utf16().count() > 255
-        || revu_core::control::has_ascii_control(value)
-    {
+    if !crate::state::db::valid_provider_id(value) {
         Err(GhError::Invalid("provider ID"))
     } else {
         Ok(())

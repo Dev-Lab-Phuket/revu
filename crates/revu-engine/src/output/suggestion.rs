@@ -1,8 +1,8 @@
 //! Validate proposed edits against reviewed source before rendering native suggestions.
+use crate::diff::parse::safe_tree_path;
 use crate::input::git::is_git_object_id;
 use revu_core::{
     output::js_number::MAX_SAFE_INTEGER,
-    path::is_repo_relative_path,
     types::{Finding, FindingSource, Verdict},
 };
 use std::collections::BTreeSet;
@@ -79,10 +79,7 @@ pub(super) fn eligible(f: &Finding) -> bool {
         && !f.rule_id.as_deref().is_some_and(|r| r.starts_with("docs:"))
 }
 pub(super) fn valid_path(path: &str) -> bool {
-    is_repo_relative_path(path)
-        && !path.contains('\\')
-        && !path.bytes().any(|b| b.is_ascii_control())
-        && path.split('/').all(|p| !p.is_empty() && p != ".")
+    safe_tree_path(path)
 }
 fn safe_text(text: &str) -> bool {
     !text.chars().any(|c| (c.is_control() && !matches!(c, '\n' | '\t')) || matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' | '\u{061c}' | '\u{200e}' | '\u{200f}'))

@@ -175,9 +175,7 @@ fn serve(args: &ArgMatches) -> Outcome {
         mode,
     };
     let result = (|| {
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()?;
+        let runtime = super::doctor::runtime()?;
         Ok::<_, std::io::Error>(runtime.block_on(run_service(
             &settings,
             state.clone(),

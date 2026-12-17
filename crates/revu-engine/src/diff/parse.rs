@@ -1,6 +1,7 @@
 //! Unified diff hunks and NUL-delimited change metadata.
 
 use regex::Regex;
+use revu_core::control::has_ascii_control;
 use revu_core::input::DiffHunk;
 use revu_core::input::repo_contracts::{ChangeStatus, PreparedChange};
 use revu_core::path::is_repo_relative_path;
@@ -183,6 +184,10 @@ pub fn changed_paths(changes: &[PreparedChange]) -> Vec<String> {
 
 pub(crate) fn safe_source_path(path: &str) -> bool {
     safe_git_path(path) && is_repo_relative_path(path) && !path.contains('\0')
+}
+
+pub(crate) fn safe_tree_path(path: &str) -> bool {
+    safe_source_path(path) && !has_ascii_control(path)
 }
 
 pub(crate) fn safe_git_path(path: &str) -> bool {

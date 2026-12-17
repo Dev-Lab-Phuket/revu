@@ -1,9 +1,10 @@
 use std::collections::BTreeMap;
 
-use revu_core::{control::has_ascii_control, output::js_number::MAX_SAFE_INTEGER};
+use revu_core::output::js_number::MAX_SAFE_INTEGER;
 
 use crate::{
-    diff::parse::safe_source_path,
+    diff::parse::safe_tree_path,
+    input::git::is_git_sha1,
     output::fix_prompt::{FixPromptInput, render_fix_prompt},
 };
 
@@ -36,14 +37,9 @@ pub struct FixPlan {
     pub prompt: String,
 }
 
-pub(crate) fn lowercase_sha(value: &str) -> bool {
-    value.len() == 40 && crate::input::git::is_git_object_id(value)
-}
-
 pub(crate) fn safe_path(path: &str) -> bool {
     let root = path.split('/').next().unwrap_or_default();
-    safe_source_path(path)
-        && !has_ascii_control(path)
+    safe_tree_path(path)
         && ![
             ".git",
             ".github",
@@ -61,7 +57,7 @@ pub fn build_fix_plan(input: &FixPromptInput<'_>) -> Result<FixPlan, &'static st
         let fingerprint = finding
             .fingerprint
             .as_deref()
-            .filter(|s| lowercase_sha(s))
+            .filter(|s| is_git_sha1(s))
             .ok_or("invalid fix target fingerprint")?;
         if !safe_path(&finding.file) {
             return Err("invalid fix target path");

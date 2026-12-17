@@ -22,6 +22,7 @@ use crate::{
         local_cache_fresh::BuildFreshCacheGroups,
         local_learnings::Projection,
         local_runtime::{CallbackError, LocalRun},
+        poll,
         run_completion::Stage,
         strings,
     },
@@ -81,7 +82,7 @@ use crate::{
 
 use super::{
     Mode, Options, ResultReport, evidence, outcome, review_error,
-    wire::{Events, now, report_error},
+    wire::{Events, report_error},
 };
 
 pub(super) struct PreparedScope<'a> {
@@ -1504,7 +1505,7 @@ pub(super) async fn review(
         && !has_failed_builtin(&static_results)
         && let Some(state) = run.state().filter(|_| scan.is_none() && cache.active)
     {
-        let stamp = now();
+        let stamp = poll::now();
         cache_accounting = write_review_cache(
             &cache,
             &BuildFreshCacheGroups {

@@ -1,8 +1,7 @@
 //! Read reviewed bytes from a pinned Git object or a captured snapshot.
 
 use super::git::{Git, GitError, GitOptions, check_cancelled, is_git_object_id, tree_fields};
-use crate::diff::parse::{hunk_geometry, safe_source_path};
-use revu_core::control::has_ascii_control;
+use crate::diff::parse::{hunk_geometry, safe_source_path, safe_tree_path};
 use revu_core::input::DiffHunk;
 use revu_core::input::repo_contracts::BaseTreeReadOutcome;
 use std::collections::{BTreeMap, BTreeSet};
@@ -360,10 +359,6 @@ fn unavailable<T>(result: Result<Option<T>, GitError>) -> Result<Option<T>, GitE
         Err(_) => Ok(None),
         result => result,
     }
-}
-
-pub(super) fn safe_tree_path(path: &str) -> bool {
-    safe_source_path(path) && !has_ascii_control(path)
 }
 
 fn regular_mode(mode: &str) -> bool {

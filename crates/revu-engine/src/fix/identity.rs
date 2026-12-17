@@ -2,7 +2,7 @@ use sha2::{Digest, Sha256};
 
 use revu_core::output::js_number::MAX_SAFE_INTEGER;
 
-use super::plan::lowercase_sha;
+use crate::input::git::is_git_sha1;
 
 pub const DEFAULT_BRANCH_PREFIX: &str = "revu/fix";
 
@@ -18,7 +18,7 @@ pub fn fix_branch_name(
     if comment_id.is_empty() || !comment_id.bytes().all(|b| b.is_ascii_digit()) {
         return Err("invalid comment id");
     }
-    if !lowercase_sha(head) {
+    if !is_git_sha1(head) {
         return Err("invalid head SHA");
     }
     if !safe_git_branch(prefix, 79) {

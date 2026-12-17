@@ -1,4 +1,5 @@
 //! Shared GitHub comment marker and byte-limit handling.
+use crate::input::pack::{fence_for, longest_tick_run};
 use crate::output::{
     custom_agent_footer::strip_custom_agent_footer, suggestion::strip_suggestion_section,
 };
@@ -56,11 +57,8 @@ pub(crate) fn canonical_trailing_marker(body: &str) -> Option<usize> {
     trailing(&CANONICAL, body)
 }
 
-pub(super) fn longest_tick_run(text: &str) -> usize {
-    text.split(|c| c != '`').map(str::len).max().unwrap_or(0)
-}
 pub(crate) fn fence(text: &str, language: &str) -> String {
-    let fence = "`".repeat(longest_tick_run(text).max(2) + 1);
+    let fence = fence_for(text);
     format!("{fence}{language}\n{text}\n{fence}")
 }
 fn strip_agent_prompt_only(body: &str) -> String {

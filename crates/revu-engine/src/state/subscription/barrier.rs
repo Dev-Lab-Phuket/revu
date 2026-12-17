@@ -8,7 +8,10 @@ use std::{
 use serde::{Deserialize, Serialize};
 
 use super::{Error, timestamp};
-use crate::state::codex_lock::{inode, open_read, private_file, private_metadata, sync_directory};
+use crate::{
+    state::codex_lock::{inode, private_file, private_metadata, sync_directory},
+    tools::path::open_read_nofollow,
+};
 
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -29,7 +32,7 @@ pub(super) fn read(path: &Path, uid: u32) -> Result<Option<i64>, Error> {
     if !(1..=256).contains(&meta.len()) {
         return Err(Error::Storage);
     }
-    let file = open_read(path).map_err(|_| Error::Storage)?;
+    let file = open_read_nofollow(path).map_err(|_| Error::Storage)?;
     let opened = file.metadata().map_err(|_| Error::Storage)?;
     if !private_metadata(&opened, uid, false)
         || (inode(&opened), opened.len()) != (inode(&meta), meta.len())

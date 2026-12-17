@@ -1,14 +1,14 @@
 use std::{
     collections::{BTreeMap, HashSet},
-    fs::File,
     io::Read,
-    path::{Component, Path},
+    path::Path,
     sync::LazyLock,
 };
 
 use regex::Regex;
-use rustix::fs::{CWD, Mode, OFlags, openat};
 use serde_json::Value;
+
+use crate::tools::path::open_absolute_nofollow;
 
 pub const PACKAGE_LOCK_MAX_BYTES: usize = 2 * 1024 * 1024;
 
@@ -101,18 +101,7 @@ fn read_lock(root: &Path) -> Option<Value> {
         return None;
     }
     // Bind the canonical path beneath root without following replacement symlinks.
-    let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
-    let mut parent = openat(CWD, "/", flags | OFlags::DIRECTORY, Mode::empty()).ok()?;
-    for component in path.parent()?.components() {
-        match component {
-            Component::RootDir => (),
-            Component::Normal(part) => {
-                parent = openat(&parent, part, flags | OFlags::DIRECTORY, Mode::empty()).ok()?
-            }
-            _ => return None,
-        }
-    }
-    let file = File::from(openat(&parent, path.file_name()?, flags, Mode::empty()).ok()?);
+    let file = open_absolute_nofollow(&path).ok()?;
     let stat = file.metadata().ok()?;
     if !stat.is_file() || stat.len() > PACKAGE_LOCK_MAX_BYTES as u64 {
         return None;

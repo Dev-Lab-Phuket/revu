@@ -4,14 +4,16 @@ pub use revu_core::rules::config::{
     REPO_CONFIG_FILES, RepoConfig, RepoConfigSource, resolve_repo_config,
 };
 
-use crate::input::git::{Git, GitError, git_options};
+use crate::{
+    input::git::{Git, GitError, git_options},
+    tools::path::open_read_nofollow,
+};
 use globset::{GlobBuilder, GlobMatcher};
 use revu_core::control::{js_whitespace, utf16_prefix};
 use serde_json::Value;
 use std::collections::HashMap;
-use std::fs::OpenOptions;
+use std::fs::File;
 use std::io::{self, Read};
-use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 
 pub(crate) const CONFIG_BYTES: usize = 1024 * 1024;
@@ -43,22 +45,7 @@ pub(crate) fn read_checkout_config(root: &Path, path: &str) -> io::Result<Option
         if !real.starts_with(root) {
             return Err(io::Error::other("configuration escapes reviewed root"));
         }
-        let limit = CONFIG_BYTES as u64;
-        let handle = OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-            .open(real)?;
-        let metadata = handle.metadata()?;
-        if !metadata.is_file() || metadata.len() > limit {
-            return Err(io::Error::other(
-                "configuration is not a bounded regular file",
-            ));
-        }
-        let mut bytes = Vec::new();
-        handle.take(limit + 1).read_to_end(&mut bytes)?;
-        if bytes.len() > CONFIG_BYTES {
-            return Err(io::Error::other("configuration exceeds the read limit"));
-        }
+        let bytes = read_open_config(open_read_nofollow(&real)?)?;
         Ok(String::from_utf8_lossy(&bytes).into_owned())
     })();
     match result {
@@ -69,6 +56,22 @@ pub(crate) fn read_checkout_config(root: &Path, path: &str) -> io::Result<Option
             format!("{}: {error}", file.display()),
         )),
     }
+}
+
+pub(crate) fn read_open_config(file: File) -> io::Result<Vec<u8>> {
+    let limit = CONFIG_BYTES as u64;
+    let metadata = file.metadata()?;
+    if !metadata.is_file() || metadata.len() > limit {
+        return Err(io::Error::other(
+            "configuration is not a bounded regular file",
+        ));
+    }
+    let mut bytes = Vec::new();
+    file.take(limit + 1).read_to_end(&mut bytes)?;
+    if bytes.len() > CONFIG_BYTES {
+        return Err(io::Error::other("configuration exceeds the read limit"));
+    }
+    Ok(bytes)
 }
 
 pub(crate) fn read_base_file(

@@ -25,10 +25,7 @@ pub(super) fn run(args: &ArgMatches) -> Outcome {
 }
 
 fn assess(context: &LocalContext) -> Result<Conflicts, String> {
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .map_err(|error| error.to_string())?;
+    let runtime = crate::cli::doctor::runtime().map_err(|error| error.to_string())?;
     let store = &context.learning.store;
     let root = &context.learning.promotion_root;
     let routes = TrustedRoutes::from_config(&context.config);

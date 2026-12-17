@@ -13,7 +13,7 @@ pub fn is_repo_relative_path(value: &str) -> bool {
         && !value.split(['/', '\\']).any(|part| part == "..")
 }
 
-pub(crate) fn lexical_absolute(path: &Path, cwd: &Path) -> PathBuf {
+pub fn lexical_absolute(path: &Path, cwd: &Path) -> PathBuf {
     let mut out = PathBuf::from("/");
     let joined = cwd.join(path);
     for component in joined.components() {

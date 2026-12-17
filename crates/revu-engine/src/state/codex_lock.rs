@@ -3,7 +3,7 @@
 use std::{
     collections::HashSet,
     ffi::{OsStr, OsString},
-    fs::{self, File, Metadata, OpenOptions},
+    fs::{self, Metadata, OpenOptions},
     io::{self, Read},
     os::unix::fs::{MetadataExt, OpenOptionsExt},
     path::{Path, PathBuf},
@@ -12,6 +12,8 @@ use std::{
 };
 
 use rusqlite::{Connection, ErrorCode, OpenFlags};
+
+use crate::tools::path::open_read_nofollow;
 
 pub(crate) const LOCK_SCHEMA: &str = "CREATE TABLE revu_auth_lock (id INTEGER PRIMARY KEY)";
 const CREATE_LOCK: &str = "CREATE TABLE IF NOT EXISTS revu_auth_lock (id INTEGER PRIMARY KEY)";
@@ -126,7 +128,7 @@ pub(crate) fn check_sidecars(path: &Path, uid: u32, initializing: bool) -> Resul
         if meta.len() == 0 {
             continue;
         }
-        let file = match open_read(&sidecar) {
+        let file = match open_read_nofollow(&sidecar) {
             Ok(file) => file,
             // A peer may have committed and removed the journal.
             Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
@@ -171,13 +173,6 @@ pub(crate) fn suffix(path: &Path, suffix: impl AsRef<OsStr>) -> PathBuf {
     let mut out = OsString::from(path);
     out.push(suffix);
     out.into()
-}
-
-pub(crate) fn open_read(path: &Path) -> io::Result<File> {
-    OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-        .open(path)
 }
 
 pub(crate) fn sync_directory(path: &Path) -> io::Result<()> {

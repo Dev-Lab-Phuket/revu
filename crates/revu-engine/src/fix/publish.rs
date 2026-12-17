@@ -2,6 +2,7 @@ use chrono::{DateTime, SecondsFormat};
 use revu_core::output::js_number::MAX_SAFE_INTEGER;
 use tokio_util::sync::CancellationToken;
 
+use crate::input::git::is_git_sha1;
 use crate::vcs::{
     CommitAuthor, CommitComparison, CommitFile, CreatedCommit, CreatedRef, Gh, GhError, Operation,
     PrRef, PullRequest, RefStatus, WriteOptions,
@@ -10,7 +11,7 @@ use crate::vcs::{
 use super::{
     diff::FixDiff,
     identity::safe_git_branch,
-    plan::{Limits, lowercase_sha, safe_path},
+    plan::{Limits, safe_path},
 };
 
 #[derive(Debug)]
@@ -170,13 +171,13 @@ fn validate(input: &PublishInput<'_>) -> bool {
         .split_once('/')
         .is_some_and(|(owner, name)| safe_chars(owner, false) && safe_chars(name, false))
         && (1..=MAX_SAFE_INTEGER).contains(&info.number)
-        && lowercase_sha(&info.head_sha)
-        && lowercase_sha(&info.base_sha)
+        && is_git_sha1(&info.head_sha)
+        && is_git_sha1(&info.base_sha)
         && safe_ref(&info.base_ref)
         && safe_ref(&snapshot.head_ref)
         && snapshot.head_repo.as_deref() == Some(info.repo.as_str())
         && snapshot.is_cross_repository == Some(false)
-        && lowercase_sha(&input.diff.parent_tree_sha)
+        && is_git_sha1(&input.diff.parent_tree_sha)
         && DateTime::parse_from_rfc3339(input.created_at).is_ok_and(|date| {
             let iso = date.to_rfc3339_opts(SecondsFormat::Millis, true);
             input.created_at == iso
@@ -273,8 +274,8 @@ pub async fn publish_prepared_fix(
             input.cancel,
         )
         .await?;
-    if !lowercase_sha(&commit.commit_sha)
-        || !lowercase_sha(&commit.tree_sha)
+    if !is_git_sha1(&commit.commit_sha)
+        || !is_git_sha1(&commit.tree_sha)
         || commit.base_tree_sha != input.diff.parent_tree_sha
         || commit.blob_count != files.len()
     {
@@ -360,7 +361,7 @@ pub async fn recover_fix_ref(
     receipt: &FixReceipt,
     cancel: &CancellationToken,
 ) -> Result<RefStatus, PublicationError> {
-    if !safe_git_branch(&receipt.branch, 120) || !lowercase_sha(&receipt.commit_sha) {
+    if !safe_git_branch(&receipt.branch, 120) || !is_git_sha1(&receipt.commit_sha) {
         return Err(PublicationError::Refused("invalid fix publication receipt"));
     }
     guarded_ref(host, repo, receipt, cancel).await

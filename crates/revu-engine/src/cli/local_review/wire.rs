@@ -1,11 +1,14 @@
 use std::io::{self, Write};
 
-use chrono::{SecondsFormat, Utc};
+use chrono::Utc;
 use revu_core::{output::wire::OutputFormat, types::ReviewerSamples};
 use serde_json::{Value, json};
 
 use crate::{
-    cli::local_runtime::{CallbackError, LocalRun},
+    cli::{
+        local_runtime::{CallbackError, LocalRun},
+        poll,
+    },
     output::protocol::{JsonEventSink, OutputPlan, ProtocolError, write_final_json},
 };
 
@@ -42,7 +45,7 @@ impl<'a, 'w> Events<'a, 'w> {
         warn: &'a dyn Fn(&str),
     ) -> Self {
         Self {
-            sink: run.event_sink(output, now as fn() -> String, stdout, warn),
+            sink: run.event_sink(output, poll::now as fn() -> String, stdout, warn),
             stdout,
             started: false,
             run_finalized: false,
@@ -281,9 +284,6 @@ pub(super) fn bounded(message: &str) -> String {
 
 pub(super) fn utc_now() -> chrono::DateTime<Utc> {
     std::time::SystemTime::now().into()
-}
-pub(super) fn now() -> String {
-    utc_now().to_rfc3339_opts(SecondsFormat::Millis, true)
 }
 
 pub(super) fn report_error(repo: &std::path::Path, error: io::Error) -> CallbackError {

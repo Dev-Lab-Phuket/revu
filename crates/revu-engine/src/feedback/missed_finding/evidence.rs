@@ -2,6 +2,7 @@ use rusqlite::params;
 
 use crate::cli::run_completion::get_run_input;
 use crate::input::{
+    git::is_git_sha1,
     recorded_input::RecordedRunInput,
     rerun::{RerunManifestV2, RerunManifestV3, reconstruct_inline_chunk, rerun_manifest_v3_digest},
 };
@@ -26,7 +27,7 @@ pub(super) fn facts(
     location: MissLocation<'_>,
 ) -> Result<Facts, LearningError> {
     location.validate()?;
-    if !valid_run_id(run_id) || !snapshot::sha(commit) {
+    if !valid_run_id(run_id) || !is_git_sha1(commit) {
         return Err(invalid("invalid run id or immutable head"));
     }
     let run = db

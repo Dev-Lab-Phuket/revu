@@ -1,6 +1,7 @@
 use clap::{ArgMatches, Args, Subcommand};
+use revu_engine::webhook::RetryCoordinates;
 
-use super::{Outcome, flag, js_number, positive_decimal, value};
+use super::{Outcome, flag, js_number, value};
 
 #[derive(Args)]
 #[command(about = "install or remove bundled CLI-only agent skills")]
@@ -199,31 +200,10 @@ pub(super) fn validate(path: &[&str], args: &ArgMatches) -> Option<Outcome> {
             let repository = value(args, "repo")?;
             let pr = value(args, "pr")?;
             let comment = value(args, "comment_id")?;
-            (!valid_repository(repository)
-                || !positive_decimal(pr)
-                || js_number(pr) > 9_007_199_254_740_991.0
-                || !positive_decimal(comment))
-            .then(|| Outcome::error("usage: revu webhook retry <owner/repo> <pr> <comment-id>"))
+            RetryCoordinates::parse(repository, pr, comment)
+                .is_none()
+                .then(|| Outcome::error("usage: revu webhook retry <owner/repo> <pr> <comment-id>"))
         }
         _ => None,
     }
-}
-
-fn valid_repository(repo: &str) -> bool {
-    let Some((owner, name)) = repo.split_once('/') else {
-        return false;
-    };
-    owner.len() <= 39
-        && owner
-            .as_bytes()
-            .first()
-            .is_some_and(u8::is_ascii_alphanumeric)
-        && owner
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'-')
-        && (1..=100).contains(&name.len())
-        && !matches!(name, "." | "..")
-        && name
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-'))
 }

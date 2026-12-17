@@ -12,6 +12,7 @@ use revu_core::{
 };
 
 use crate::{
+    cli::poll,
     feedback::command_host::CommandGuards,
     input::git::{Git, GitOptions},
     output::{
@@ -69,9 +70,10 @@ pub(super) async fn publish(
         owner: input.run_id,
         kind: LeaseKind::Review,
     };
-    let cutoff = (chrono::DateTime::<chrono::Utc>::from(std::time::SystemTime::now())
-        - chrono::Duration::minutes(10))
-    .to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+    let cutoff = poll::stamp(
+        chrono::DateTime::<chrono::Utc>::from(std::time::SystemTime::now())
+            - chrono::Duration::minutes(10),
+    );
     if !state.acquire_pull_lease(lease, None, &cutoff)? {
         return Err("PR publication deferred: review lease unavailable".into());
     }

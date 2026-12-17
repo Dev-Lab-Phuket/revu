@@ -39,6 +39,7 @@ use clap::{ArgAction, ArgMatches, CommandFactory, Parser, Subcommand};
 use maintenance::*;
 use review::*;
 use revu_core::control::js_whitespace;
+use revu_engine::cli::poll::now as utc_now;
 use setup::*;
 
 #[derive(Parser)]
@@ -257,9 +258,4 @@ fn js_number(text: &str) -> f64 {
         };
     }
     text.parse().unwrap_or(f64::NAN)
-}
-
-fn utc_now() -> String {
-    use chrono::{DateTime, SecondsFormat, Utc};
-    DateTime::<Utc>::from(std::time::SystemTime::now()).to_rfc3339_opts(SecondsFormat::Millis, true)
 }

@@ -2,8 +2,8 @@
 
 use super::{Git, GitError, GitOptions, check_cancelled, is_git_object_id};
 use crate::cli::local_repo::local_review_root;
-use crate::diff::parse::{DiffParseError, changed_paths, parse_unified_diff};
-use crate::input::reviewed_source::{BaseTreeReader, list_git_tree_blobs, safe_tree_path};
+use crate::diff::parse::{DiffParseError, changed_paths, parse_unified_diff, safe_tree_path};
+use crate::input::reviewed_source::{BaseTreeReader, list_git_tree_blobs};
 use crate::input::worktree::{Worktree, WorktreeError, WorktreeKind, add_worktree};
 use revu_core::input::repo_contracts::PreparedChange;
 use revu_core::input::{DiffHunk, ReviewInput, ReviewMode};

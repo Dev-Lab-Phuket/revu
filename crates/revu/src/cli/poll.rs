@@ -1596,10 +1596,7 @@ esac
                 .unwrap()
                 .commands_since_id
         };
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
+        let runtime = crate::cli::doctor::runtime().unwrap();
         let mut diagnostics = vec![];
         let repo = serde_json::json!({"post": true});
         let first = runtime

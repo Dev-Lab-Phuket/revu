@@ -3,14 +3,16 @@ use std::{
     fs::{self, Metadata, OpenOptions},
     io::{self, Read, Write},
     os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt},
-    path::{Component, Path, PathBuf},
+    path::{Path, PathBuf},
 };
 
+use revu_core::path::lexical_absolute;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use crate::state::codex_lock::{
-    inode, open_read, private_file, private_metadata, suffix, sync_directory,
+use crate::{
+    state::codex_lock::{inode, private_file, private_metadata, suffix, sync_directory},
+    tools::path::open_read_nofollow,
 };
 
 const MAX_BYTES: usize = 16_384;
@@ -168,12 +170,13 @@ impl CodexCredentialStore {
         if !path.is_absolute() {
             return Err(CredentialError::Path);
         }
-        let path = normalize(path);
+        let root = Path::new("/");
+        let path = lexical_absolute(path, root);
         if path.file_name().is_none() {
             return Err(CredentialError::Reserved);
         }
         let folded = fold(&path);
-        let home = fold(&normalize(home));
+        let home = fold(&lexical_absolute(home, root));
         if [
             ".codex",
             ".pi",
@@ -193,7 +196,7 @@ impl CodexCredentialStore {
             })
             || repositories
                 .iter()
-                .any(|root| folded.starts_with(fold(&normalize(root))))
+                .any(|repo| folded.starts_with(fold(&lexical_absolute(repo, root))))
         {
             return Err(CredentialError::Reserved);
         }
@@ -314,7 +317,7 @@ impl CodexCredentialStore {
         if !self.prepare(false)? || self.private_file(&self.path)?.is_none() {
             return Ok(None);
         }
-        let file = match open_read(&self.path) {
+        let file = match open_read_nofollow(&self.path) {
             Ok(file) => file,
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
             Err(_) => return Err(CredentialError::Storage),
@@ -438,19 +441,6 @@ impl CodexCredentialStore {
     }
 }
 
-fn normalize(path: &Path) -> PathBuf {
-    let mut out = PathBuf::from("/");
-    for part in path.components() {
-        match part {
-            Component::ParentDir => {
-                out.pop();
-            }
-            Component::Normal(part) => out.push(part),
-            _ => (),
-        }
-    }
-    out
-}
 fn fold(path: &Path) -> PathBuf {
     PathBuf::from(path.to_string_lossy().to_lowercase())
 }

@@ -1264,12 +1264,10 @@ pub fn whole_comparison_pack(input: &ReviewInput) -> WholeComparisonPack {
     }
 }
 
+pub(crate) fn longest_tick_run(text: &str) -> usize {
+    text.split(|c| c != '`').map(str::len).max().unwrap_or(0)
+}
+
 pub fn fence_for(text: &str) -> String {
-    let mut longest = 2;
-    let mut run = 0;
-    for byte in text.bytes() {
-        run = if byte == b'`' { run + 1 } else { 0 };
-        longest = longest.max(run);
-    }
-    "`".repeat(longest + 1)
+    "`".repeat(longest_tick_run(text).max(2) + 1)
 }

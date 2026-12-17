@@ -1,8 +1,9 @@
 //! Resolve model-supplied paths only within the host's canonical worktree.
 
 use std::{
-    fs::File,
+    fs::{File, OpenOptions},
     io,
+    os::unix::fs::OpenOptionsExt,
     path::{Component, Path, PathBuf},
 };
 
@@ -77,6 +78,14 @@ pub(super) fn resolve(
         path: path.to_owned(),
         real_path,
     })
+}
+
+/// Open for reading without following a symlink at the final component.
+pub(crate) fn open_read_nofollow(path: &Path) -> io::Result<File> {
+    OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
 }
 
 /// Open a validated absolute path without following a symlink in any component.

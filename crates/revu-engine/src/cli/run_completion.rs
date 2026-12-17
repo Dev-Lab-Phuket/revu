@@ -1,6 +1,5 @@
 //! Persist explicit stage accounting and immutable rerun input.
 
-use chrono::{SecondsFormat, Utc};
 use revu_core::{
     output::js_number::json_stringify,
     types::{ReviewerInstanceStats, TaskCounts},
@@ -8,6 +7,7 @@ use revu_core::{
 use rusqlite::{OptionalExtension, TransactionBehavior, params};
 
 use crate::{
+    cli::poll,
     input::{
         chunk::sha256,
         recorded_input::{
@@ -192,7 +192,7 @@ pub fn put_run_input(
         }
     } else {
         tx.execute("INSERT INTO run_inputs (run_id, repo, digest, payload_json, created_at) VALUES (?, ?, ?, ?, ?)",
-            params![run_id, input.repo, digest, payload, chrono::DateTime::<Utc>::from(std::time::SystemTime::now()).to_rfc3339_opts(SecondsFormat::Millis, true)])?;
+            params![run_id, input.repo, digest, payload, poll::now()])?;
     }
     tx.commit()?;
     Ok(digest)

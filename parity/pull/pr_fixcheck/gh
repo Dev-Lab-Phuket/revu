@@ -15,11 +15,9 @@ case "$payload" in
       /bin/mv "$PULL_FIXTURE/pr-later.json" "$PULL_FIXTURE/pr.json"
     fi
     if [ -f "$PULL_FIXTURE/pause-reply" ]; then
-      i=0
+      # The gh transport owns the subprocess deadline and cleanup.
       until [ -f "$PULL_FIXTURE/continue-reply" ]; do
-        [ "$i" -lt 150 ] || exit 126
         sleep 0.02
-        i=$((i + 1))
       done
     fi
     id=$(printf '%s' "$payload" | /usr/bin/sed -n 's/.*"clientMutationId":"\([^"]*\)".*/\1/p')

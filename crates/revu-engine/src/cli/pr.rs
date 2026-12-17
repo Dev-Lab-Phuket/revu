@@ -13,7 +13,7 @@ use std::{
     time::Duration,
 };
 
-use chrono::{SecondsFormat, Utc};
+use chrono::Utc;
 use revu_core::{
     child_env::ChildEnv,
     config::{Config, resolve_repo_runtime_config},
@@ -39,6 +39,7 @@ use crate::{
         },
         local_cache_fresh::BuildFreshCacheGroups,
         local_repo::local_review_root,
+        poll,
         review_history::median_task_cost,
         strings,
     },
@@ -263,7 +264,7 @@ async fn run_pr_inner(
     let mut events: Events<'_> = JsonEventSink::for_format(
         options.format,
         &id,
-        now as fn() -> String,
+        poll::now as fn() -> String,
         Box::new(stream),
         Box::new(warn),
     );
@@ -1731,7 +1732,7 @@ async fn review_pinned(
         && fix.completed == fix.successful
         && !matches!(&snapshot, Some(SnapshotPreparation::Ready(binding)) if !binding.is_usable())
     {
-        let stamp = now();
+        let stamp = poll::now();
         write_review_cache(
             &cache,
             &BuildFreshCacheGroups {
@@ -2550,10 +2551,6 @@ fn scope_name(scope: PrScope) -> &'static str {
     }
 }
 
-fn now() -> String {
-    chrono::DateTime::<Utc>::from(std::time::SystemTime::now())
-        .to_rfc3339_opts(SecondsFormat::Millis, true)
-}
 fn dry_run_text(findings: &[Finding], inline: usize, overflow: usize, verify: bool) -> String {
     let mut lines = vec![format!(
         "Dry run: {} findings ({inline} inline, {overflow} summary).",

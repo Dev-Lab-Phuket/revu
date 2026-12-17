@@ -103,7 +103,7 @@ pub fn stamp(time: DateTime<Utc>) -> String {
     time.to_rfc3339_opts(SecondsFormat::Millis, true)
 }
 
-pub(crate) fn now() -> String {
+pub fn now() -> String {
     stamp(Utc::now())
 }
 

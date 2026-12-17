@@ -17,10 +17,9 @@ use super::{
         RecordError, RecordedChunkSource, RecordedRunInput, recorded_run_input_digest,
         valid_chunk_meta,
     },
-    reviewed_source::safe_tree_path,
     worktree::{Worktree, WorktreeError, WorktreeKind, add_worktree},
 };
-use crate::diff::parse::changed_paths;
+use crate::diff::parse::{changed_paths, safe_tree_path};
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

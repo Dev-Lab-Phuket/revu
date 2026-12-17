@@ -4,16 +4,15 @@ use super::config::{
     CONFIG_BYTES, ConfigCache, PathGlob, js_sort, parse_yaml, read_base_file, read_checkout_config,
     shadowed,
 };
-use crate::input::git::Git;
+use crate::{input::git::Git, tools::path::open_read_nofollow};
 use regex::Regex;
 use revu_core::control::{js_whitespace, utf16_prefix};
-use revu_core::path::is_repo_relative_path;
+use revu_core::path::{is_repo_relative_path, lexical_absolute};
 pub use revu_core::rules::coderabbit::rule_id;
 use revu_core::types::{MatchedRule, RuleDoc};
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::fs::{self, OpenOptions};
+use std::fs;
 use std::io::{self, Read};
-use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Component, Path, PathBuf};
 use std::sync::LazyLock;
 use thiserror::Error;
@@ -223,17 +222,7 @@ fn safe_doc(root: &Path, base: &Path, raw: &str) -> Option<PathBuf> {
     if Path::new(raw).is_absolute() || !base.starts_with(root) {
         return None;
     }
-    let mut candidate = base.to_path_buf();
-    for c in Path::new(raw).components() {
-        match c {
-            Component::ParentDir => {
-                candidate.pop();
-            }
-            Component::Normal(p) => candidate.push(p),
-            Component::CurDir => {}
-            _ => return None,
-        }
-    }
+    let candidate = lexical_absolute(Path::new(raw), base);
     if !candidate.starts_with(base) || !fs::symlink_metadata(&candidate).ok()?.is_file() {
         return None;
     }
@@ -242,11 +231,7 @@ fn safe_doc(root: &Path, base: &Path, raw: &str) -> Option<PathBuf> {
 }
 
 fn read_doc(root: &Path, path: &Path, budget: usize) -> Option<RuleDoc> {
-    let reader = OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-        .open(path)
-        .ok()?;
+    let reader = open_read_nofollow(path).ok()?;
     let meta = reader.metadata().ok()?;
     if !meta.is_file() || meta.len() > CONFIG_BYTES as u64 {
         return None;

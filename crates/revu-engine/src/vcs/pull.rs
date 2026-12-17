@@ -2,7 +2,7 @@ use super::{
     Gh, GhError, PrInfo, PrRef, ProviderError, VcsProvider, json, pr_repo, repo_name, sha,
     transport::Request,
 };
-use crate::diff::parse::safe_source_path;
+use crate::diff::parse::safe_tree_path;
 use crate::input::git::{Git, GitOptions};
 use revu_core::path::parse_github_origin;
 use serde::Deserialize;
@@ -442,7 +442,7 @@ pub struct OriginalExcerpt {
 }
 
 pub(super) fn safe_path(path: &str) -> Result<(), GhError> {
-    if !safe_source_path(path) || revu_core::control::has_ascii_control(path) {
+    if !safe_tree_path(path) {
         return Err(GhError::Invalid("repository path"));
     }
     Ok(())

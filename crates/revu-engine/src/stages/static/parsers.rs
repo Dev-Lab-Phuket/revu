@@ -1,9 +1,10 @@
 //! Parse the four configured formats and the Actions annotation wire shape.
 
-use std::path::{Component, Path, PathBuf};
+use std::path::Path;
 
 use revu_core::{
     control::{has_ascii_control, js_whitespace},
+    path::lexical_absolute,
     types::{Finding, FindingKind, FindingSource, Severity, Verdict},
 };
 use serde_json::Value;
@@ -213,23 +214,9 @@ fn diagnostic(
     }
 }
 
-fn lexical_absolute(path: &Path) -> PathBuf {
-    let mut result = PathBuf::from("/");
-    for part in path.components() {
-        match part {
-            Component::ParentDir => {
-                result.pop();
-            }
-            Component::Normal(part) => result.push(part),
-            _ => (),
-        }
-    }
-    result
-}
-
 pub(super) fn relative_to_cwd(value: &str, cwd: &str) -> Option<String> {
-    let root = lexical_absolute(&std::env::current_dir().ok()?.join(cwd));
-    let full = lexical_absolute(&root.join(value));
+    let root = lexical_absolute(Path::new(cwd), &std::env::current_dir().ok()?);
+    let full = lexical_absolute(Path::new(value), &root);
     let path = full.strip_prefix(&root).ok()?.to_str()?;
     (!path.is_empty() && !path.starts_with("..") && !path.contains("../")).then(|| path.to_owned())
 }

@@ -12,6 +12,7 @@ use super::{
     StateDb,
     transactions::{TransactionError, provider_id, stamp},
 };
+use crate::input::git::is_git_object_id;
 use crate::stages::gate::{GateTreatment, GateVerdict};
 
 #[derive(Debug, Error)]
@@ -303,11 +304,7 @@ impl VerdictMemoKey {
 }
 
 fn digest(value: &str) -> Result<&str, StageStateError> {
-    if matches!(value.len(), 40 | 64)
-        && value
-            .bytes()
-            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-    {
+    if is_git_object_id(value) {
         Ok(value)
     } else {
         Err(StageStateError::Invalid("digest"))

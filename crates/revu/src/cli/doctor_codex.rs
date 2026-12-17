@@ -94,10 +94,7 @@ pub(super) fn run(args: &ArgMatches, loaded: &Configured) -> Outcome {
         .cwd
         .ancestors()
         .find(|path| path.join(".git").exists());
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build();
-    let Ok(runtime) = runtime else {
+    let Ok(runtime) = super::doctor::runtime() else {
         return render([check(
             "native:openai-codex",
             "fail",

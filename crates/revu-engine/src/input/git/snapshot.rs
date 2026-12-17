@@ -1,7 +1,8 @@
 //! Bounded recorded-input snapshots of the isolated reviewed index.
 
 use super::{Git, GitError, GitOptions, check_cancelled, is_git_object_id};
-use crate::input::{chunk::sha256, reviewed_source::safe_tree_path};
+use crate::diff::parse::safe_tree_path;
+use crate::input::chunk::sha256;
 use revu_core::input::{RecordedInputEntry, RecordedInputSnapshot};
 use serde::Serialize;
 use std::{path::Path, sync::Arc};

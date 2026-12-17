@@ -14,6 +14,7 @@ use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, params, 
 use serde::{Deserialize, Serialize};
 
 use super::StateDb;
+use crate::input::git::is_git_object_id;
 
 #[derive(Debug, thiserror::Error)]
 pub enum TransactionError {
@@ -839,11 +840,7 @@ pub(super) fn provider_id<'a>(value: &'a str, name: &str) -> Result<&'a str, Tra
 }
 
 pub(super) fn oid<'a>(value: &'a str, name: &str) -> Result<&'a str, TransactionError> {
-    if !matches!(value.len(), 40 | 64)
-        || !value
-            .bytes()
-            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-    {
+    if !is_git_object_id(value) {
         Err(invalid(format!("invalid {name}: {value}")))
     } else {
         Ok(value)

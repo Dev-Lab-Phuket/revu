@@ -78,10 +78,7 @@ fn run_record(settings: &Configured, target: &Target) -> Result<String, String> 
         Some(state),
     )
     .map_err(|e| e.to_string())?;
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .map_err(|e| e.to_string())?;
+    let runtime = super::doctor::runtime().map_err(|e| e.to_string())?;
     let (path, golden) = runtime
         .block_on(record(target, &provider))
         .map_err(|e| e.to_string())?;

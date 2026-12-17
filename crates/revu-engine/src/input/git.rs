@@ -368,6 +368,10 @@ pub fn is_git_object_id(oid: &str) -> bool {
     matches!(oid.len(), 40 | 64) && oid.bytes().all(|c| matches!(c, b'0'..=b'9' | b'a'..=b'f'))
 }
 
+pub(crate) fn is_git_sha1(oid: &str) -> bool {
+    oid.len() == 40 && is_git_object_id(oid)
+}
+
 pub(crate) fn matches_git_blob_id(bytes: &[u8], oid: &str) -> bool {
     fn digest<D: Digest>(header: &str, bytes: &[u8]) -> String {
         let mut hash = D::new();

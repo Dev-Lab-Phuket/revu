@@ -1,7 +1,7 @@
 use super::{
-    Gh, GhError, WriteOptions, json as parse, pull::safe_path, repo_name, sha, transport::Request,
+    Gh, GhError, WriteOptions, json as parse, pull::safe_path, repo_name, transport::Request,
 };
-use crate::input::git::matches_git_blob_id;
+use crate::input::git::{is_git_sha1, matches_git_blob_id};
 use chrono::DateTime;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -334,7 +334,7 @@ fn branch_name(value: &str) -> Result<(), GhError> {
     Ok(())
 }
 fn lowercase_sha(value: &str) -> Result<&str, GhError> {
-    if sha(value)? != value {
+    if !is_git_sha1(value) {
         return Err(GhError::Invalid("SHA"));
     }
     Ok(value)

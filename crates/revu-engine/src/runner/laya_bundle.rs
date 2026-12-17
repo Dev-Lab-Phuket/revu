@@ -2,12 +2,14 @@
 //! verification checks manifest identity and sizes before opening a native session.
 
 use std::collections::BTreeMap;
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+
+use crate::tools::path::open_read_nofollow;
 
 pub const DEFAULT_MODEL_DIR: &str = "~/.cache/revu/laya-onnx/typed-decisions";
 pub const ARTIFACTS: [&str; 5] = [
@@ -344,14 +346,7 @@ fn artifact_path(root: &Path, name: &str) -> io::Result<PathBuf> {
 
 fn open_artifact(root: &Path, name: &str) -> io::Result<File> {
     let path = artifact_path(root, name)?;
-    let mut options = OpenOptions::new();
-    options.read(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
-    }
-    let file = options.open(path)?;
+    let file = open_read_nofollow(&path)?;
     if !file.metadata()?.is_file() {
         return Err(invalid(format!(
             "Laya artifact is not a regular file: {name}"
