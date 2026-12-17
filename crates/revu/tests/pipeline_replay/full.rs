@@ -60,6 +60,15 @@ impl Normalizer<'_> {
         case: &Case,
         review_prompt: Option<&str>,
     ) -> Result<()> {
+        ensure!(
+            output.status.code() == Some(case.status),
+            "{}: exit status {} (expected {})\n{}\n{}",
+            case.name,
+            output.status,
+            case.status,
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr),
+        );
         ensure!(is_v4_uuid(self.run_id), "invalid run ID");
         let repo_key = actual[0]["repo"].as_str().context("missing repository")?;
         let mut stream = actual.to_vec();
@@ -254,21 +263,18 @@ fn diff(path: &str, actual: &Value, expected: &Value, differences: &mut Vec<Stri
     }
     match (actual, expected) {
         (Value::Object(actual), Value::Object(expected)) => {
-            for key in actual
-                .keys()
-                .chain(expected.keys().filter(|key| !actual.contains_key(*key)))
-            {
-                let path = format!("{path}.{key}");
-                match (actual.get(key), expected.get(key)) {
-                    (Some(actual), Some(expected)) => diff(&path, actual, expected, differences),
-                    (Some(actual), None) => {
-                        differences.push(format!("{path}: unexpected {actual}"))
-                    }
-                    (None, Some(expected)) => {
-                        differences.push(format!("{path}: missing {expected}"))
-                    }
-                    _ => unreachable!(),
+            for (key, value) in actual {
+                if let Some(other) = expected.get(key) {
+                    diff(&format!("{path}.{key}"), value, other, differences);
+                } else {
+                    differences.push(format!("{path}.{key}: unexpected {value}"));
                 }
+            }
+            for (key, value) in expected
+                .iter()
+                .filter(|(key, _)| !actual.contains_key(*key))
+            {
+                differences.push(format!("{path}.{key}: missing {value}"));
             }
         }
         (Value::Array(actual), Value::Array(expected)) if actual.len() == expected.len() => {

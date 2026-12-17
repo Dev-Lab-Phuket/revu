@@ -164,7 +164,19 @@ pub(crate) async fn dispatch(
     timeout: std::time::Duration,
     cancel: &tokio_util::sync::CancellationToken,
 ) -> GateExecution {
-    let (result, tokens) = execute(plan, options, runner, timeout, cancel).await;
+    let mut tokens = Vec::new();
+    let result = {
+        let run =
+            crate::stages::gate::execute_gate_with_tokens(plan, options, runner, timeout, |n| {
+                tokens.push(n)
+            });
+        tokio::pin!(run);
+        tokio::select! {
+            biased;
+            _ = cancel.cancelled() => { options.cancellation.cancel(); run.await },
+            result = &mut run => result,
+        }
+    };
     let (gate, stop) = match result {
         Ok(gate) => (gate, None),
         Err(stopped) => (*stopped.result, Some(stopped.cause)),
@@ -191,32 +203,6 @@ pub(crate) async fn plan_cancellable(
         },
         result = plan(files, options) => Ok(result),
     }
-}
-
-async fn execute(
-    plan: GatePlan,
-    options: &GateOptions<'_>,
-    runner: &mut dyn crate::runner::contracts::Runner,
-    timeout: std::time::Duration,
-    cancel: &tokio_util::sync::CancellationToken,
-) -> (
-    Result<GateResult, crate::stages::gate::GateStopped>,
-    Vec<u64>,
-) {
-    let mut tokens = Vec::new();
-    let result = {
-        let run =
-            crate::stages::gate::execute_gate_with_tokens(plan, options, runner, timeout, |n| {
-                tokens.push(n)
-            });
-        tokio::pin!(run);
-        tokio::select! {
-            biased;
-            _ = cancel.cancelled() => { options.cancellation.cancel(); run.await },
-            result = &mut run => result,
-        }
-    };
-    (result, tokens)
 }
 
 pub(crate) fn gate_mode(value: Option<&str>) -> GateMode {

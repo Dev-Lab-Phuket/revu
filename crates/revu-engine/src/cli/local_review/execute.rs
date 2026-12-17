@@ -18,7 +18,7 @@ use serde_json::{Value, json};
 
 use crate::{
     cli::{
-        local_cache::{CachedReviewError, PrepareLocalCache, run_cached_reviews},
+        local_cache::{self, CachedReviewError, PrepareLocalCache, run_cached_reviews},
         local_cache_fresh::BuildFreshCacheGroups,
         local_learnings::Projection,
         local_runtime::{CallbackError, LocalRun},
@@ -30,7 +30,7 @@ use crate::{
         git::local::PreparedInput,
         pack::InputPackContext,
         recorded_input::build_recorded_run_input,
-        rerun::{RerunManifestV3, rerun_manifest_v3_digest},
+        rerun::{recorded_rerun_manifests, rerun_manifest_digests},
         reviewed_source::{load_reviewed_sources, read_reviewed_source},
         scan::{ScanExclusion, ScanFile, scan_review_chunks},
         selection::{
@@ -565,20 +565,11 @@ pub(super) async fn review(
         })
     {
         let cache = revu_core::types::CacheAccounting {
-            cache: revu_core::types::CacheSummary {
-                status: revu_core::types::CacheStatus::Off,
-                reason: Some("pending gate guard".into()),
-                total: runnable
-                    .map(|task| &task.chunk.chunk.wire.id)
-                    .collect::<BTreeSet<_>>()
-                    .len() as u64,
-                reused: 0,
-                miss_components: None,
-                written: None,
-                rejected: None,
-                rejections: None,
-                failure: None,
-            },
+            cache: local_cache::summary(
+                revu_core::types::CacheStatus::Off,
+                Some("pending gate guard"),
+                local_cache::chunk_count(runnable),
+            ),
             tasks_reused: 0,
             tasks_total: review_runs as u64,
         };
@@ -685,17 +676,7 @@ pub(super) async fn review(
             {
                 match run.record_input(&recorded) {
                     Ok(Some(input_ref)) => {
-                        let manifests = recorded
-                            .chunks
-                            .iter()
-                            .map(|record| RerunManifestV3 {
-                                version: 3,
-                                digest: rerun_manifest_v3_digest(&input_ref, &record.chunk.id),
-                                input_ref: input_ref.clone(),
-                                chunk_id: record.chunk.id.clone(),
-                            })
-                            .collect::<Vec<_>>();
-                        json!({ "chunks": manifests })
+                        json!({ "chunks": recorded_rerun_manifests(&recorded, &input_ref) })
                     }
                     Err(CallbackError::Cancelled) => return Err(CallbackError::Cancelled),
                     Ok(None) | Err(_) => {
@@ -708,12 +689,7 @@ pub(super) async fn review(
     };
     events.start(json!({ "type": "run.started", "mode": opts.mode.as_str(), "repo": run.repo, "profile": profile.name,
         "reason": profile.reason, "plan": plan, "base_sha": input.base_sha, "head_sha": input.head_sha, "rerun": rerun }))?;
-    let manifest_digests: BTreeMap<_, _> = rerun["chunks"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(|manifest| Some((manifest["chunk_id"].as_str()?, &manifest["digest"])))
-        .collect();
+    let manifest_digests = rerun_manifest_digests(&rerun);
     for event in decisions::task_events(&gate_run.gate, &gate_run.tokens, gate_model, &prices) {
         events.emit(event)?;
     }
@@ -1086,7 +1062,7 @@ pub(super) async fn review(
             &result,
             scan.is_some(),
         );
-        require_fresh_docs = followups.requires_fresh_docs();
+        require_fresh_docs = !followups.contributors.is_empty();
         let after_review = followups.plan;
         chargeable = after_review.chargeable();
         let mut counts = result.task_counts.clone();
@@ -1134,15 +1110,20 @@ pub(super) async fn review(
                 (opts.format, &human),
             );
         }
-        if let Some(inventory) = followups
-            .inventory(&post_review, &runner, &doc_settings, prepared.cwd())
-            .await
-            .map_err(review_error)?
-        {
-            let attempted = inventory.measured();
+        if after_review.inventory_runs != Some(0) {
+            let (inventory, failures) = docs::inventory(
+                &mut runner.fork().map_err(review_error)?,
+                &doc_settings,
+                &followups.contributors,
+                prepared.cwd(),
+                &post_review,
+                "documentation",
+            )
+            .await;
+            let attempted = inventory.as_ref().unwrap_or_else(|error| &error.partial);
             for event in docs::task_events(
                 attempted,
-                &inventory.failures,
+                &failures,
                 verifier_model,
                 &prices,
                 "documentation",
@@ -1177,7 +1158,7 @@ pub(super) async fn review(
             );
             events.stats(&checkpoint);
             run.check_cancelled()?;
-            inventory_run = Some(inventory.result.map_err(review_error)?);
+            inventory_run = Some(inventory.map_err(review_error)?);
             if let Some(guard) =
                 observed_cost::guard(&accounting.totals, opts.force, max_cost, true)
             {

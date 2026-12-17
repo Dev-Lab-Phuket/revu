@@ -16,7 +16,8 @@ use crate::{
     stages::{
         documentation::{
             Context7Options, DocumentationProvider, InventoryBatchFailure, InventoryContributor,
-            InventoryRun, apply_verifier_documentation, qualify_documentation,
+            InventoryFailure, InventoryOptions, InventoryRun, apply_verifier_documentation,
+            qualify_documentation, run_documentation_inventory_with_failures,
         },
         verify::VerifyStageResult,
     },
@@ -49,8 +50,8 @@ pub(crate) fn chunks(
 
 pub(crate) struct Settings {
     pub enabled: bool,
-    pub provider: Option<DocumentationProvider>,
-    pub approved_packages: HashSet<String>,
+    provider: Option<DocumentationProvider>,
+    approved_packages: HashSet<String>,
 }
 
 impl Settings {
@@ -72,29 +73,6 @@ impl Settings {
                 .filter_map(Value::as_str)
                 .map(str::to_owned)
                 .collect(),
-        }
-    }
-    pub(crate) fn inventory_options<'a>(
-        &'a self,
-        contributors: &'a [InventoryContributor],
-        root: &'a std::path::Path,
-        pipeline: &super::execute::ReviewPipeline<'a>,
-        candidate_prefix: &'static str,
-    ) -> crate::stages::documentation::InventoryOptions<'a> {
-        crate::stages::documentation::InventoryOptions {
-            contributors,
-            root,
-            approved_packages: &self.approved_packages,
-            provider: self.provider.as_ref(),
-            model: pipeline.model,
-            candidate_prefix,
-            max_turns: None,
-            tool_budget: None,
-            timeout: pipeline.timeout,
-            transport_retries: true,
-            telemetry: None,
-            variant: None,
-            cancel: pipeline.cancel,
         }
     }
 }
@@ -137,19 +115,35 @@ pub(crate) fn task_events<'a>(
     })
 }
 
-/// Run inventory once, before verification. The caller retains the result and
-/// task events even when a cancelled or fatal attempt stops the review.
 pub(crate) async fn inventory(
     runner: &mut dyn crate::runner::contracts::Runner,
-    options: &crate::stages::documentation::InventoryOptions<'_>,
+    settings: &Settings,
+    contributors: &[InventoryContributor],
+    root: &std::path::Path,
+    pipeline: &super::execute::ReviewPipeline<'_>,
+    candidate_prefix: &'static str,
 ) -> (
-    Result<InventoryRun, crate::stages::documentation::InventoryFailure>,
+    Result<InventoryRun, InventoryFailure>,
     Vec<Option<InventoryBatchFailure>>,
 ) {
     let mut failures = Vec::new();
-    let result = crate::stages::documentation::run_documentation_inventory_with_failures(
+    let result = run_documentation_inventory_with_failures(
         runner,
-        options,
+        &InventoryOptions {
+            contributors,
+            root,
+            approved_packages: &settings.approved_packages,
+            provider: settings.provider.as_ref(),
+            model: pipeline.model,
+            candidate_prefix,
+            max_turns: None,
+            tool_budget: None,
+            timeout: pipeline.timeout,
+            transport_retries: true,
+            telemetry: None,
+            variant: None,
+            cancel: pipeline.cancel,
+        },
         |failure| failures.push(failure),
     )
     .await;

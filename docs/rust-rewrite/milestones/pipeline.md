@@ -141,3 +141,42 @@ Run in the milestone worktree with `RUST_TEST_THREADS=1`. Five failures in the u
 | `ci/accept.sh bench_offline -p revu --test golden` | 0 | 1 passed. |
 | `cargo test --locked -p revu --test pipeline_pr` | 0 | 5 passed; includes bounded pinned sessions, no live launcher, and cancellation before a fake publication write. |
 | `git diff --check` | 0 | No whitespace errors. |
+
+## Integration cutting pass (`78ab45a9` baseline)
+
+- Reused cache summaries and chunk counts, the prompt-template renderer, and v3 rerun manifest construction. PR records the canonical repository on the recorded input instead of cloning every chunk to rename it.
+- Removed the extra inventory dispatch/result wrapper and the separate gate dispatch wrapper. Retained current and historical inventory admission, cost checkpoints, event payloads, and qualification. Historical effects still require a matching qualified conclusion; the shared qualifier already checks the digests.
+- Removed redundant verifier event indices and unused interrupted-event rows; interruption still retains attempts and partial accounting. The replay worker returns the observed prompt with the request roster instead of sharing a mutex, and exit status is checked in the common full-field comparator.
+- GitNexus does not resolve the Rust worktree symbols in the primary index, so graph impact remains unknown. Source tracing confirmed local review and scan use the local adapter, PR uses `review_pinned`, and both use the shared gate, documentation, rerun and verifier paths. The Rust and fixture scope was checked against the worktree diff.
+
+Gross added lines from `78ab45a9205ecf83dcdf0077530c43e3424a8f1d` (not net):
+
+| Scope | Application Rust | Handwritten tests/fixtures | Generated fixtures |
+| --- | ---: | ---: | ---: |
+| `revu-core` | 0 | 0 | 0 |
+| `revu-engine` | 1,361 | 1 | 0 |
+| `revu` | 0 | 560 | 58 |
+| `revu-tui` | 0 | 0 | 0 |
+| `parity/pipeline` | 0 | 80 | 16 |
+| **Total** | **1,361** | **641** | **74** |
+| Budget | 800 | 1,200 | — |
+
+The capture program adds another 114 lines, counted separately. Application additions exceed budget by 561 lines. The local and PR adapters account for 636 gross additions, chiefly mode-specific gate ordering and admission, pinned rerun context, and measured stage events; shared historical qualification and verifier progress account for most of the remainder. Application changes total 685 net lines against the same base.
+
+Verification with `RUST_TEST_THREADS=1`: formatting and Clippy passed (only existing manifest warnings), and protected TypeScript paths matched `9edfdfb`. The acceptance filters passed with the following counts; all inventories and full-field fixtures were retained.
+
+| Acceptance filter | Passed |
+| --- | ---: |
+| `pipeline_local -p revu --test golden` | 16 |
+| `pipeline_pr -p revu --test golden` | 5 |
+| `pr_fixcheck` | 3 |
+| `local_review -p revu --test golden` | 7 |
+| `local_state_cache` | 15 |
+| `local_scan` | 23 |
+| `pr_review -p revu --test golden` | 8 |
+| `ask_offline -p revu --test golden` | 11 |
+| `cache_cross_runtime` | 3 |
+| `cache_failures` | 8 |
+| `bench_offline -p revu --test golden` | 1 |
+
+Two final-tree workspace attempts hit failures in unchanged code: the ambient Git override probe exceeded its child deadline, and the admin-state golden reported zero cleared cache rows in its scoped-clear case. Both passed unchanged on focused reruns; neither test's deadline nor assertions changed. The final `cargo test --workspace --locked --no-fail-fast` completed with 636 passed, 13 ignored, and 0 failed.

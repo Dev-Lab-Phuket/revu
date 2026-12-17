@@ -449,14 +449,16 @@ fn count(values: impl IntoIterator<Item = String>) -> BTreeMap<String, u64> {
     counts
 }
 
-fn chunk_count<'p, 'a: 'p>(tasks: impl Iterator<Item = &'p PlannedReviewTask<'a>>) -> u64 {
+pub(super) fn chunk_count<'p, 'a: 'p>(
+    tasks: impl Iterator<Item = &'p PlannedReviewTask<'a>>,
+) -> u64 {
     tasks
         .map(|t| &t.chunk.chunk.wire.id)
         .collect::<BTreeSet<_>>()
         .len() as u64
 }
 
-fn summary(status: CacheStatus, reason: Option<&str>, total: u64) -> CacheSummary {
+pub(super) fn summary(status: CacheStatus, reason: Option<&str>, total: u64) -> CacheSummary {
     CacheSummary {
         status,
         reason: reason.map(str::to_owned),

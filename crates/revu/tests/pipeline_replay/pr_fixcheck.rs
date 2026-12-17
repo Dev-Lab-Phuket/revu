@@ -54,14 +54,8 @@ pub(crate) fn run() -> Result<()> {
     seed(&root, old)?;
     fs::write(root.join("seeded"), "")?;
     let output = child.wait_output()?;
-    assert_eq!(server.finish()?, case.requests);
-    assert_eq!(
-        output.status.code(),
-        Some(case.status),
-        "{}\n{}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
+    let replay = server.finish()?;
+    assert_eq!(replay.requests, case.requests);
     assert!(!root.join("unexpected").exists());
     assert!(!root.join("writes").exists());
     let actual = events(std::str::from_utf8(&output.stdout)?)?;
@@ -70,12 +64,7 @@ pub(crate) fn run() -> Result<()> {
         repo: &ctx.repo,
         run_id: actual[0]["run_id"].as_str().context("missing run id")?,
     }
-    .compare(
-        &actual,
-        &output,
-        &case,
-        server.review_prompt.lock().unwrap().as_deref(),
-    )?;
+    .compare(&actual, &output, &case, replay.review_prompt.as_deref())?;
     let metrics = stored_run(&child, &actual)?.metrics;
     assert_eq!(metrics.completed, Some(3));
     assert_eq!(metrics.fix_checks, Some(1));

@@ -2,7 +2,6 @@
 
 use std::{
     collections::{BTreeSet, HashMap, HashSet},
-    path::Path,
     time::Duration,
 };
 
@@ -22,14 +21,10 @@ use crate::{
         admission::AdmittedRunner,
         contracts::{RunFailure, Runner},
         direct::DirectRunner,
-        routing::RouteError,
     },
     stages::{
         decision_coordinator::DecisionCoordinator,
-        documentation::{
-            InventoryBatchFailure, InventoryContributor, InventoryFailure, InventoryRun,
-            documentation_inventory_task_count,
-        },
+        documentation::{InventoryContributor, InventoryRun, documentation_inventory_task_count},
         equivalence::EquivalenceRunOptions,
         filter::FilterInput,
         finding_equivalence::{
@@ -77,7 +72,7 @@ pub(crate) fn write_review_cache(
 /// refuse the reservation or stop after inventory before dispatching verification.
 pub(crate) struct ReviewFollowups {
     pub plan: ReviewPlan,
-    contributors: Vec<InventoryContributor>,
+    pub contributors: Vec<InventoryContributor>,
 }
 
 impl ReviewFollowups {
@@ -90,42 +85,6 @@ impl ReviewFollowups {
         plan.findings = review.findings.len();
         plan.inventory_runs = Some(documentation_inventory_task_count(&contributors));
         Self { plan, contributors }
-    }
-
-    pub(crate) fn requires_fresh_docs(&self) -> bool {
-        !self.contributors.is_empty()
-    }
-
-    pub(crate) async fn inventory(
-        &self,
-        pipeline: &ReviewPipeline<'_>,
-        runner: &AdmittedRunner<'_, DirectRunner>,
-        settings: &documentation::Settings,
-        root: &Path,
-    ) -> Result<Option<InventoryAttempt>, RouteError> {
-        if self.plan.inventory_runs == Some(0) {
-            return Ok(None);
-        }
-        let (result, failures) = documentation::inventory(
-            &mut runner.fork()?,
-            &settings.inventory_options(&self.contributors, root, pipeline, "documentation"),
-        )
-        .await;
-        Ok(Some(InventoryAttempt { result, failures }))
-    }
-}
-
-pub(crate) struct InventoryAttempt {
-    pub result: Result<InventoryRun, InventoryFailure>,
-    pub failures: Vec<Option<InventoryBatchFailure>>,
-}
-
-impl InventoryAttempt {
-    pub(crate) fn measured(&self) -> &InventoryRun {
-        match &self.result {
-            Ok(run) => run,
-            Err(error) => &error.partial,
-        }
     }
 }
 

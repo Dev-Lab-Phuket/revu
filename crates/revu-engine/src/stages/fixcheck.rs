@@ -22,13 +22,11 @@ use crate::{
     feedback::finding::{FeedbackState, finding_from_thread},
     input::{
         git::{Git, GitOptions, is_git_object_id},
+        pack::fill_input_pack_template,
         reviewed_source::list_git_tree_blobs,
     },
     output::{
-        documentation::{
-            DocumentationInventoryResult, documentation_candidate_digest,
-            documentation_receipt_digest,
-        },
+        documentation::DocumentationInventoryResult,
         github::{ACK_MARKER, strip_agent_prompt},
     },
     runner::contracts::{RunError, RunMeta, RunOptions, Runner},
@@ -491,7 +489,17 @@ pub async fn execute(
         let docs = verify::documentation_prompt(documentation.as_ref(), |id| {
             batch.iter().any(|candidate| candidate.finding.id == id)
         });
-        let prompt = fill_prompt(input, &evidence, &docs);
+        let prompt = fill_input_pack_template(
+            PROMPT,
+            &[
+                ("repo", &input.reference.repo),
+                ("old_sha", input.old),
+                ("new_sha", input.head),
+                ("candidates_json", &evidence),
+                ("documentation_json", &docs),
+            ],
+        )
+        .expect("bundled fix-verifier prompt placeholders");
         let verdicts = match verify_batch(
             input,
             runner,
@@ -549,19 +557,12 @@ pub async fn execute(
         let qualification = qualify_documentation(inventory);
         let qualified: BTreeMap<_, _> = qualification.findings.iter().map(|f| (&f.id, f)).collect();
         for decision in &mut result.decisions {
+            // Qualification returns the finding already bound to its candidate and receipt.
             if let Some(conclusion) = verified
                 .findings
                 .iter()
                 .find(|f| f.id == decision.fingerprint)
-                && !qualified.get(&decision.fingerprint).is_some_and(|finding| {
-                    finding.file == conclusion.file
-                        && finding.line == conclusion.line
-                        && finding.fingerprint == conclusion.fingerprint
-                        && documentation_candidate_digest(finding)
-                            == documentation_candidate_digest(conclusion)
-                        && documentation_receipt_digest(finding)
-                            == documentation_receipt_digest(conclusion)
-                })
+                && qualified.get(&decision.fingerprint).copied() != Some(conclusion)
             {
                 decision.set(Status::Unsure, "documentation qualification unavailable");
             }
@@ -581,7 +582,8 @@ async fn verify_batch(
     documentation: Option<&DocumentationInventoryResult>,
     attempts: &mut Vec<RunMeta>,
 ) -> Result<Option<BTreeMap<String, Verdict>>, RunError> {
-    for ordinal in 0..2 {
+    let mut retry = documentation.is_some();
+    loop {
         check_cancel(input)?;
         match runner
             .run(RunOptions {
@@ -604,9 +606,10 @@ async fn verify_batch(
             Ok(run) => {
                 attempts.push(run.meta);
                 let verdicts = parse_verdicts(&run.text, batch, documentation);
-                if verdicts.is_some() || documentation.is_none() || ordinal == 1 {
+                if verdicts.is_some() || !retry {
                     return Ok(verdicts);
                 }
+                retry = false;
                 use std::fmt::Write as _;
                 write!(
                     prompt,
@@ -625,7 +628,6 @@ async fn verify_batch(
             }
         }
     }
-    unreachable!("at most one fix verifier retry")
 }
 
 fn record_conclusion(
@@ -661,21 +663,6 @@ fn record_conclusion(
         },
     );
     verified.findings.push(assessed);
-}
-
-fn fill_prompt(input: &FixCheckInput<'_>, candidates: &str, documentation: &str) -> String {
-    static PLACEHOLDER: LazyLock<regex::Regex> =
-        LazyLock::new(|| regex::Regex::new(r"\{\{([a-z_]+)\}\}").unwrap());
-    PLACEHOLDER
-        .replace_all(PROMPT, |m: &regex::Captures<'_>| match &m[1] {
-            "repo" => input.reference.repo.as_str(),
-            "old_sha" => input.old,
-            "new_sha" => input.head,
-            "candidates_json" => candidates,
-            "documentation_json" => documentation,
-            _ => "",
-        })
-        .into_owned()
 }
 
 #[derive(Deserialize)]

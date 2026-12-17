@@ -248,7 +248,6 @@ pub struct VerificationDocumentation {
 #[doc(hidden)]
 #[derive(Debug)]
 pub struct VerifyBatchProgress {
-    pub(crate) index: usize,
     pub(crate) attempts: std::ops::Range<usize>,
     pub(crate) findings: usize,
     pub(crate) failed: bool,
@@ -1260,7 +1259,7 @@ pub async fn run_verify_stage(
         });
     }
     let cancel = options.cancel.child_token();
-    for (group_index, group) in batches.chunks(parallel.max(1)).enumerate() {
+    for group in batches.chunks(parallel.max(1)) {
         if cancel.is_cancelled() {
             result.complete = false;
             return Err(VerifyStopped {
@@ -1296,8 +1295,7 @@ pub async fn run_verify_stage(
         .await;
         drop(jobs);
         let mut terminal = None;
-        for (index, (batch, row)) in group.iter().zip(rows.into_iter().flatten()).enumerate() {
-            let index = group_index * parallel + index + 1;
+        for (batch, row) in group.iter().zip(rows.into_iter().flatten()) {
             let first_attempt = result.attempts.len();
             let first_finding = result.findings.len();
             let own_terminal = row
@@ -1323,12 +1321,6 @@ pub async fn run_verify_stage(
                     result.task_counts.completed += 1;
                     result.task_counts.failed += 1;
                 }
-                result.batches.push(VerifyBatchProgress {
-                    index,
-                    attempts: first_attempt..result.attempts.len(),
-                    findings: 0,
-                    failed: true,
-                });
                 let message = if own_terminal {
                     "verifier terminal failure"
                 } else {
@@ -1425,7 +1417,6 @@ pub async fn run_verify_stage(
             }
             let failed = result.failures.len() != before;
             result.batches.push(VerifyBatchProgress {
-                index,
                 attempts: first_attempt..result.attempts.len(),
                 findings: result.findings.len() - first_finding,
                 failed,
@@ -1461,7 +1452,7 @@ pub(crate) fn task_events<'a>(
         let mut accounting = super::accounting::StageAccounting::default();
         for attempt in attempts { accounting.record(&attempt.meta, attempt.interrupted); }
         accounting.usage.first_turn_cache_read = attempts.first().and_then(|attempt| attempt.meta.usage.first_turn_cache_read);
-        let mut event = json!({"type":"task.completed","reviewer":"verifier","chunk":batch.index,"sample":1,
+        let mut event = json!({"type":"task.completed","reviewer":"verifier","chunk":index+1,"sample":1,
             "duration_ms":0,"findings_n":batch.findings,"completed":index+1,"total":result.task_counts.planned,
             "usage":accounting.usage,"tokens_est":accounting.tokens_est,"remaining_est_ms":0});
         if attempts.iter().all(|attempt| attempt.meta.cache_read_complete != Some(false)) {

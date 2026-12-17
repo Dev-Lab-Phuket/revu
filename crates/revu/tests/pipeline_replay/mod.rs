@@ -62,8 +62,13 @@ struct Server {
     walkthrough_turn: mpsc::Receiver<()>,
     port: u16,
     stop: Arc<AtomicBool>,
-    worker: Option<thread::JoinHandle<Result<Vec<&'static str>>>>,
-    review_prompt: Arc<std::sync::Mutex<Option<String>>>,
+    worker: Option<thread::JoinHandle<Result<Replay>>>,
+}
+
+#[derive(Default)]
+struct Replay {
+    requests: Vec<&'static str>,
+    review_prompt: Option<String>,
 }
 
 impl Server {
@@ -74,33 +79,34 @@ impl Server {
         let stop = Arc::new(AtomicBool::new(false));
         let cancelled = stop.clone();
         let (turn, walkthrough_turn) = mpsc::channel();
-        let review_prompt = Arc::new(std::sync::Mutex::new(None));
-        let observed_prompt = review_prompt.clone();
         let worker = thread::spawn(move || {
-            let mut requests = Vec::new();
+            let mut replay = Replay::default();
             while !cancelled.load(Ordering::Acquire) {
                 match listener.accept() {
-                    Ok((socket, _)) => {
-                        requests.extend(respond(socket, pr, reply, &turn, &observed_prompt)?);
-                    }
+                    Ok((socket, _)) => replay.requests.extend(respond(
+                        socket,
+                        pr,
+                        reply,
+                        &turn,
+                        &mut replay.review_prompt,
+                    )?),
                     Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
                         thread::sleep(Duration::from_millis(2));
                     }
                     Err(error) => return Err(error.into()),
                 }
             }
-            Ok(requests)
+            Ok(replay)
         });
         Ok(Self {
             walkthrough_turn,
             port,
             stop,
             worker: Some(worker),
-            review_prompt,
         })
     }
 
-    fn finish(&mut self) -> Result<Vec<&'static str>> {
+    fn finish(&mut self) -> Result<Replay> {
         self.stop.store(true, Ordering::Release);
         self.worker
             .take()
@@ -123,7 +129,7 @@ fn respond(
     pr: bool,
     reply: Reply,
     turn: &mpsc::Sender<()>,
-    review_prompt: &std::sync::Mutex<Option<String>>,
+    review_prompt: &mut Option<String>,
 ) -> Result<Option<&'static str>> {
     // macOS may inherit nonblocking mode from the listener.
     socket.set_nonblocking(false)?;
@@ -346,7 +352,7 @@ fn respond(
                 .to_string(),
         )
     } else {
-        *review_prompt.lock().unwrap() = Some(prompt.to_owned());
+        *review_prompt = Some(prompt.to_owned());
         if pr && matches!(reply, Reply::Enabled) {
             ensure!(
                 prompt.contains("GitNexus coverage:") && prompt.contains("linked-consumer.ts"),
@@ -575,15 +581,9 @@ pub(super) fn run(name: &str, pr: bool) -> Result<()> {
         &ctx.repo,
     )?;
     let output = child.wait_output();
-    let requests = server.finish()?;
+    let replay = server.finish()?;
     let output = output?;
-    ensure!(
-        output.status.code() == Some(case.status),
-        "{name}: {}\n{}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
-    assert_eq!(requests, case.requests);
+    assert_eq!(replay.requests, case.requests);
     let actual = events(std::str::from_utf8(&output.stdout)?)?;
     let expected = events(&case.stdout)?;
     full::Normalizer {
@@ -591,12 +591,7 @@ pub(super) fn run(name: &str, pr: bool) -> Result<()> {
         repo: &ctx.repo,
         run_id: actual[0]["run_id"].as_str().context("missing run id")?,
     }
-    .compare(
-        &actual,
-        &output,
-        &case,
-        server.review_prompt.lock().unwrap().as_deref(),
-    )?;
+    .compare(&actual, &output, &case, replay.review_prompt.as_deref())?;
     if case.status != 0 {
         return Ok(());
     }
@@ -711,6 +706,7 @@ pub(super) fn pr_context(graph: bool) -> Result<()> {
     assert_eq!(
         server
             .finish()?
+            .requests
             .into_iter()
             .filter(|&kind| kind != "recall")
             .collect::<Vec<_>>(),
@@ -937,6 +933,6 @@ pub(super) fn local_post_review(case: &str) -> Result<()> {
     if case == "equivalence" {
         all_requests.extend(expected_requests);
     }
-    assert_eq!(server.finish()?, all_requests);
+    assert_eq!(server.finish()?.requests, all_requests);
     Ok(())
 }

@@ -1027,49 +1027,29 @@ async fn review_pinned(
         .filter(|task| task.skip_reason.is_none())
         .collect();
     plan.review_runs = runnable.len() as u64 + gate.planned as u64;
-    let mut rerun = json!({"chunks":[{"unavailable":"not-recorded"}]});
-    let mut manifests = BTreeMap::new();
-    if skipped.is_none() && !options.cancel.is_cancelled() {
-        let recorded_chunks: Vec<_> = chunks
-            .iter()
-            .cloned()
-            .map(|mut chunk| {
-                chunk.input.repo = repo.to_owned();
-                chunk
-            })
-            .collect();
-        match crate::input::recorded_input::build_recorded_run_input(&recorded_chunks)
+    let rerun = if skipped.is_some() || options.cancel.is_cancelled() {
+        json!({"chunks":[{"unavailable":"not-recorded"}]})
+    } else {
+        crate::input::recorded_input::build_recorded_run_input(chunks)
             .ok()
-            .and_then(|recorded| {
-                crate::cli::run_completion::put_run_input(state, id, &recorded)
-                    .ok()
-                    .map(|input_ref| (recorded, input_ref))
-            }) {
-            Some((recorded, input_ref)) => {
-                let chunks: Vec<_> = recorded
-                    .chunks
-                    .iter()
-                    .map(|entry| {
-                        let chunk_id = &entry.chunk.id;
-                        let digest =
-                            crate::input::rerun::rerun_manifest_v3_digest(&input_ref, chunk_id);
-                        manifests.insert(chunk_id.clone(), digest.clone());
-                        crate::input::rerun::RerunManifestV3 {
-                            version: 3,
-                            input_ref: input_ref.clone(),
-                            chunk_id: chunk_id.clone(),
-                            digest,
-                        }
-                    })
-                    .collect();
-                rerun = json!({"chunks": chunks});
-            }
-            None => rerun = json!({"chunks":[{"unavailable":"storage-unavailable"}]}),
-        }
-    }
-    if !start(events, started, pinned, &profile, &plan, &rerun)? {
-        manifests.clear();
-    }
+            .and_then(|mut recorded| {
+                recorded.repo.clone_from(repo);
+                let input_ref =
+                    crate::cli::run_completion::put_run_input(state, id, &recorded).ok()?;
+                Some(crate::input::rerun::recorded_rerun_manifests(
+                    &recorded, &input_ref,
+                ))
+            })
+            .map_or_else(
+                || json!({"chunks":[{"unavailable":"storage-unavailable"}]}),
+                |chunks| json!({"chunks":chunks}),
+            )
+    };
+    let manifests = if start(events, started, pinned, &profile, &plan, &rerun)? {
+        crate::input::rerun::rerun_manifest_digests(&rerun)
+    } else {
+        BTreeMap::new()
+    };
     measured.cache(&cache.accounting);
     let doc_settings = docs::Settings::new(options.config, std::env::var("CONTEXT7_API_KEY").ok());
     let documentation = documentation_output(doc_settings.enabled, &[]);
@@ -1207,29 +1187,23 @@ async fn review_pinned(
         !options.dry_run && (options.post || repo_cfg["post"].as_bool().unwrap_or(false));
     let mut fix = fixcheck::FixCheckResult::default();
     let fix_inventory = if fix_inventory_runs > 0 {
-        let mut session = runner.fork()?;
         let (inventory, failures) = docs::inventory(
-            &mut session,
-            &doc_settings.inventory_options(
-                &fix_contributors,
-                pinned.prepared.cwd(),
-                &post_review,
-                "fix-documentation",
-            ),
+            &mut runner.fork()?,
+            &doc_settings,
+            &fix_contributors,
+            pinned.prepared.cwd(),
+            &post_review,
+            "fix-documentation",
         )
         .await;
-        let attempted = match &inventory {
-            Ok(run) => run,
-            Err(error) => &error.partial,
-        };
+        let attempted = inventory.as_ref().unwrap_or_else(|error| &error.partial);
         measured.stage(&attempted.accounting, &attempted.inventory.task_counts);
-        let stages = [
-            gate_stages.as_slice(),
-            &[attempted
+        let mut stages = gate_stages.clone();
+        stages.push(
+            attempted
                 .accounting
-                .cost_input("fix-documentation", verifier)],
-        ]
-        .concat();
+                .cost_input("fix-documentation", verifier),
+        );
         measured.cost = Some(aggregate_run_costs(&[], &models, &prices, &stages));
         for event in docs::task_events(attempted, &failures, verifier, &prices, "fix-documentation")
         {
@@ -1499,19 +1473,18 @@ async fn review_pinned(
             warn,
         );
     }
-    let mut inventory_run = None;
-    if let Some(inventory) = followups
-        .inventory(&post_review, &runner, &doc_settings, pinned.prepared.cwd())
-        .await?
-    {
-        let attempted = inventory.measured();
-        for event in docs::task_events(
-            attempted,
-            &inventory.failures,
-            verifier,
-            &prices,
+    let inventory_run = if after_review.inventory_runs != Some(0) {
+        let (inventory, failures) = docs::inventory(
+            &mut runner.fork()?,
+            &doc_settings,
+            &followups.contributors,
+            pinned.prepared.cwd(),
+            &post_review,
             "documentation",
-        ) {
+        )
+        .await;
+        let attempted = inventory.as_ref().unwrap_or_else(|error| &error.partial);
+        for event in docs::task_events(attempted, &failures, verifier, &prices, "documentation") {
             events.emit(&event)?;
         }
         measured.stage(&attempted.accounting, &attempted.inventory.task_counts);
@@ -1529,7 +1502,7 @@ async fn review_pinned(
         if options.cancel.is_cancelled() {
             return Err(ABORTED.into());
         }
-        let inventory = inventory.result?;
+        let inventory = inventory?;
         if let Some(guard) = measured.observed(guard_input, true) {
             measured.counts.planned = measured.counts.planned.max(after_review.logical() as u64);
             return finish_refusal(
@@ -1547,8 +1520,10 @@ async fn review_pinned(
                 warn,
             );
         }
-        inventory_run = Some(inventory);
-    }
+        Some(inventory)
+    } else {
+        None
+    };
     if let Some(inventory) = &inventory_run {
         review_costs.push(inventory.accounting.cost_input("documentation", verifier));
     }
@@ -1594,17 +1569,13 @@ async fn review_pinned(
         events.emit(&event)?;
     }
     measured.verify(&verified);
-    let base_verify_cost = StageAccounting::from_verified(&verified);
-    measured.cost = Some(aggregate_run_costs(
-        &review.reviewer_instances,
-        &models,
-        &prices,
-        &[
-            review_costs.as_slice(),
-            &[base_verify_cost.cost_input("verifier", verifier)],
-        ]
-        .concat(),
-    ));
+    let baseline = StageAccounting::from_verified(&verified);
+    let review_cost = |verify: &StageAccounting| {
+        let mut stages = review_costs.clone();
+        stages.push(verify.cost_input("verifier", verifier));
+        aggregate_run_costs(&review.reviewer_instances, &models, &prices, &stages)
+    };
+    measured.cost = Some(review_cost(&baseline));
     if options.format == OutputFormat::Text {
         for warning in &verified.warnings {
             warn(warning);
@@ -1641,7 +1612,7 @@ async fn review_pinned(
         &review,
         &mut verified,
         inventory_run.as_ref().map(|run| run.inventory.clone()),
-        followups.requires_fresh_docs(),
+        !followups.contributors.is_empty(),
     );
     let accounting = if cache.active
         && review.complete
@@ -1720,23 +1691,10 @@ async fn review_pinned(
         learnings: &[],
         in_diff: Some(&in_diff),
     };
-    let baseline = base_verify_cost;
     let mut verifier_accounting = baseline.clone();
     let mut verifier_tasks = verified.task_counts.clone();
     let mut all_tasks = measured.counts.clone();
-    let observe = |usage: &StageAccounting| {
-        aggregate_run_costs(
-            &review.reviewer_instances,
-            &models,
-            &prices,
-            &[
-                review_costs.as_slice(),
-                &[usage.cost_input("verifier", verifier)],
-            ]
-            .concat(),
-        )
-        .totals
-    };
+    let observe = |usage: &StageAccounting| review_cost(usage).totals;
     let mut event_error = None;
     let result = post_review
         .filter(
@@ -1782,18 +1740,15 @@ async fn review_pinned(
     // then the historical lanes. Dispatch order remains inventory before verification.
     let mut final_costs = review_costs.clone();
     if profile.verify {
+        let after_gate = usize::from(gate.planned > 0);
+        if inventory_run.is_some() {
+            let inventory = final_costs.pop().expect("current inventory cost");
+            final_costs.insert(after_gate, inventory);
+        }
         final_costs.insert(
-            usize::from(gate.planned > 0),
+            after_gate,
             verifier_accounting.cost_input("verifier", verifier),
         );
-        if let Some(inventory) = &inventory_run {
-            let inventory = &inventory.accounting;
-            final_costs.retain(|stage| stage.name != "documentation");
-            final_costs.insert(
-                usize::from(gate.planned > 0) + 1,
-                inventory.cost_input("documentation", verifier),
-            );
-        }
     }
     measured.cost = Some(aggregate_run_costs(
         &review.reviewer_instances,
@@ -2223,10 +2178,10 @@ async fn review_pinned(
     for finding in &filtered.findings {
         let mut event = json!({"type":"finding.added","finding":finding});
         if let Some(chunk) = merged.attributions.get(&finding.id)
-            && let Some(digest) = manifests.get(chunk)
+            && let Some(digest) = manifests.get(chunk.as_str())
         {
             event["chunk_id"] = json!(chunk);
-            event["manifest_digest"] = json!(digest);
+            event["manifest_digest"] = (*digest).clone();
         }
         if let Some(run_id) = merged.cache_runs.get(&finding.id) {
             event["cache_run_id"] = json!(run_id);
