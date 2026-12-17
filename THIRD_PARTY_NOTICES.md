@@ -10,14 +10,14 @@ Bundled theme palette sources, attribution, and adaptations are documented
 in [themes/NOTICE.md](themes/NOTICE.md). Retain those notices when
 redistributing the themes.
 
-## Dependencies installed by Bun
+## Rust build dependencies
 
-Dependencies installed by Bun carry their own licenses and notices in their
-installed packages. Preserve the applicable upstream materials when
-redistributing those packages or incorporating their code into a bundle.
-This file is not a complete dependency license inventory.
+Use the locked Cargo dependency graph for the target and feature set being
+redistributed to identify the applicable upstream notices. Bundled syntax assets
+include the [C# highlight query notice](crates/revu-tui/assets/syntax/c-sharp.LICENSE).
+This file is not a complete inventory for any release target.
 
-## Collected OpenTUI notices
+## Archived OpenTUI notices
 
 The following files were retained verbatim from the locally installed
 `@opentui/core@0.8.0` and `@opentui/core-darwin-arm64@0.8.0` packages:
@@ -37,13 +37,8 @@ The following files were retained verbatim from the locally installed
 
 Compiled releases must be accompanied by all applicable licenses and notices
 for the components actually included, including target-specific native
-libraries and the bundled runtime. Audit the actual release artifacts and
-retain their required materials; linking to this source file alone does not
-replace accompanying notices.
-
-The native notices collected here cover only the installed Darwin ARM64
-OpenTUI package. They do not establish cross-platform clearance or complete
-coverage of any compiled release. Other targets and dependency versions must
-be inspected separately. Missing local license materials for
-`@mariozechner/pi-ai` and ONNX-related dependencies remain unresolved by this
-collection; do not treat their absence as permission or release clearance.
+libraries. Audit the actual release artifacts and retain their required
+materials; linking to this source file alone does not replace accompanying
+notices. The archived OpenTUI notices describe the retired TypeScript package,
+not the Rust binary. Audit optional ONNX dependencies separately before
+redistributing a feature-enabled build.

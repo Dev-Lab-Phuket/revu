@@ -1,5 +1,3 @@
-node_modules/
-dist/
 .revu/
 engine/opencode/.xdg-data/
 *.log

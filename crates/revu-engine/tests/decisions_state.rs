@@ -98,36 +98,50 @@ fn decisions_state_opens_ts_seed_and_updates_accounting_without_a_migration() {
     );
 }
 
-// An opt-in local interoperability check, not needed by the offline Cargo suite.
 #[test]
-#[ignore = "requires the Bun executable and the TypeScript reference dependencies"]
-fn decisions_state_typescript_reopens_rust_write() {
-    use revu_core::test_support::ChildLimits;
-    use std::{ffi::OsStr, path::Path};
+fn decisions_state_rust_write_preserves_the_typescript_storage_contract() {
     let context = TestContext::new().unwrap();
     std::fs::write(&context.state, SEED).unwrap();
     let state = StateDb::open(&context.state).unwrap();
     let id = insert_and_check(&state);
     drop(state);
-    let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../parity/decisions/reverse.ts");
-    let bun = std::env::var_os("REVU_PARITY_BUN")
-        .expect("set REVU_PARITY_BUN to the absolute Bun executable");
-    let output = context
-        .spawn(
-            bun,
-            &[
-                script.as_os_str(),
-                context.state.as_os_str(),
-                OsStr::new(&id),
-            ],
-            ChildLimits::default(),
+
+    // Read the same persisted fields as the archived TypeScript reverse check,
+    // independently of Revu's Rust decoding and without migrating the file.
+    let db = rusqlite::Connection::open_with_flags(
+        &context.state,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .unwrap();
+    let found: (String, String, String, i64, i64) = db
+        .query_row(
+            "SELECT state_json, label, label_source, used, latency_ms FROM decisions WHERE id = ?1",
+            [&id],
+            |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                ))
+            },
         )
-        .unwrap()
-        .wait_output()
         .unwrap();
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
+    assert_eq!(
+        found,
+        (
+            r#"{"from":"rust"}"#.into(),
+            "true".into(),
+            "teacher".into(),
+            1,
+            9
+        )
     );
+    let original: String = db
+        .query_row("SELECT label FROM decisions WHERE id = 'at'", [], |row| {
+            row.get(0)
+        })
+        .unwrap();
+    assert_eq!(original, "light");
 }

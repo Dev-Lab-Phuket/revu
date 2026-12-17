@@ -4,8 +4,8 @@ Branch `rust-rewrite`, TypeScript reference commit `9edfdfb` (origin/main when t
 
 ## Sources of truth
 
-- The TypeScript implementation on this branch (`src/`, `test/`, `agents/`, `prompts/`, `themes/`, `skills/`, `scripts/`) is the reference behaviour and the differential oracle. Where any document disagrees with the TypeScript source, the source wins.
-- `AGENTS.md` hard constraints, and `openai-subscription.md` except the pi-ai requirements replaced under "Codex transport" below.
+- The TypeScript implementation at `9edfdfb73dab85e739a73b6014fbc1b9e6d36574` is the archived reference behaviour and differential oracle. Where any document disagrees with the TypeScript source, the source wins.
+- `AGENTS.md` hard constraints and the native transport contract in `openai-subscription.md`.
 - `docs/rust-rewrite/PLAN-PROPOSAL.md` defines the milestones, crates and source mapping. The acceptance criteria recorded on the roadmap and passed to each milestone run are authoritative where they differ from the proposal.
 - This brief. Files in `docs/rust-rewrite/survey/` are research notes, not requirements.
 
@@ -21,7 +21,7 @@ A full feature-parity Rust re-implementation that builds one `revu` binary and i
 
 ## Workspace layout
 
-- Root Cargo workspace beside the TypeScript sources: `crates/revu-core`, `crates/revu-engine`, `crates/revu-tui` and `crates/revu` (the binary). Crate purposes and mapping as in the plan proposal.
+- Root Cargo workspace: `crates/revu-core`, `crates/revu-engine`, `crates/revu-tui` and `crates/revu` (the binary). Crate purposes and source mapping are in the plan proposal.
 - Rust edition 2024. `rust-toolchain.toml` pins the stable toolchain chosen in the base milestone. `Cargo.lock` is committed. `/target` is git-ignored.
 - Rust modules mirror the TypeScript layout: `src/runner/direct.ts` becomes `crates/revu-engine/src/runner/direct.rs`, and so on. One Rust module per TypeScript module unless two are trivially small.
 - Until the cut milestone, never modify the TypeScript implementation or its tooling: `src/`, `test/`, `package.json`, `bun.lock`, `bunfig.toml`, `tsconfig.json`, `biome.json`, `.github/workflows/lint.yml`, `scripts/`, `agents/`, `prompts/`, `themes/`, `skills/`. New scripts that only generate parity vectors and golden outputs from the TypeScript code go under `parity/`. Their outputs are committed as fixtures, so `cargo test` never needs Bun.
@@ -35,13 +35,12 @@ A full feature-parity Rust re-implementation that builds one `revu` binary and i
 - Port behaviour, not JavaScript idioms. Where JavaScript semantics leak into a contract (UTF-16 length versus code points versus UTF-8 bytes, JSON number formatting, object key order, sort stability, picomatch glob semantics, ISO date formatting), reproduce them exactly and pin them with vectors captured from the TypeScript code.
 - Port existing safety behaviour exactly: path guards, symlink and no-follow checks, sandboxed read tools, immutable fixer write scope, bounded subprocess output with kill and reap, timeouts, cancellation, exactly one terminal event, partial usage accounting, and fail-open optional providers with a visible degraded state.
 
-## Codex subscription transport (replaces pi-ai)
+## Native Codex subscription transport
 
-- No pi-ai and no exact-version pin. Implement owner-local OpenAI Codex OAuth (PKCE loopback login, token exchange and refresh) and the Codex Responses SSE transport natively in revu-engine on reqwest, inside DirectRunner, following `docs/rust-rewrite/survey/codex-transport.md`.
+- Owner-local OpenAI Codex OAuth (PKCE loopback login, token exchange and refresh) and Responses SSE use native Rust HTTP in `revu-engine` inside DirectRunner, without an external transport SDK.
 - Keep every trust boundary in `openai-subscription.md` and `AGENTS.md`: credentials only from the host-trusted auth_file (same JSON format and file permissions, so both implementations can share it), SQLite coordination of refresh and admission, no redirects or hidden retries, no implicit paid fallback, configured fallback only and visibly labelled, no agent harness, and no secrets or account ids in logs or signatures.
-- Codex route signatures use a revu-owned compatibility revision string in place of the pi-ai version. This causes one accepted cache miss for Codex routes only. OpenAI-compatible and Anthropic signatures stay byte-identical.
+- Codex route signatures use a revu-owned compatibility revision. This causes one accepted cache miss for Codex routes only. OpenAI-compatible and Anthropic signatures stay byte-identical.
 - The Bun worker processes are an implementation detail. Reproduce the isolation the spec requires (credentials never exposed to tools or logs, cancellation, cleanup), not the worker IPC protocol.
-- The cut milestone updates `openai-subscription.md`, `docs/openai-subscription-setup.md` and `AGENTS.md` to describe the native transport.
 
 ## Optional components
 
@@ -61,7 +60,8 @@ A full feature-parity Rust re-implementation that builds one `revu` binary and i
 
 - Rust tests pin the behaviour the TypeScript tests pin. They are not line-for-line ports. Name test functions or modules so the milestone acceptance filters (for example `base_identity`, `repo_git`) select them.
 - Hermetic: no test reads or writes the real HOME, XDG directories, `~/.config/revu` or the user's state database. Pass config and state paths explicitly through a test context backed by tempfile. When a subprocess needs HOME, XDG_CONFIG_HOME, XDG_DATA_HOME or REVU_STATE_PATH, set them on the child command, never on the test process. No network, no live inference, no OAuth. Git tests use real repositories created in temporary directories.
-- Golden parity: scripts under `parity/` run the TypeScript CLI (`bun run src/cli/index.ts`) on deterministic fixtures and write expected stdout, stderr, exit status, event order and written files into `crates/revu/tests/golden/`. The `golden` integration test runs the Rust binary on the same fixtures and compares against the committed expectations, normalizing only declared nondeterminism (timestamps, durations, temporary paths, run ids). Cross-runtime state and cache checks in the Rust-to-TypeScript direction are parity scripts that milestone verification runs while TypeScript exists.
+- Golden parity: the `golden` integration test runs the Rust binary against checked-in stdout, stderr, status, event and file expectations, normalizing only declared nondeterminism (timestamps, durations, temporary paths, run IDs). Cargo uses the committed fixtures and SQLite seeds under `parity/` and `crates/*/tests/`, not the TypeScript capture tools.
+- Regenerating a fixture requires checking out `9edfdfb73dab85e739a73b6014fbc1b9e6d36574` in a separate worktree as the TypeScript oracle. The rewrite-specific capture and reverse-check harnesses were added after that ref; recover them from the pre-removal checkpoint `aaeffdb` and run them against the pinned oracle, not the current Rust checkout. See [cut step 1](milestones/cut.md#step-1-final-parity-with-the-typescript-oracle) for capture lanes and normalization decisions.
 - Test code at most about 1.5 times application code.
 
 ## Size budget
@@ -73,7 +73,7 @@ Per milestone, the estimated code and test lines in the plan proposal (about 92,
 1. `cargo fmt --all -- --check`
 2. `cargo clippy --workspace --all-targets --locked -- -D warnings`
 3. `cargo test --workspace --locked`
-4. Before the cut milestone: `git diff --quiet 9edfdfb HEAD -- src test package.json bun.lock bunfig.toml tsconfig.json biome.json .github/workflows/lint.yml scripts agents prompts themes skills` (the TypeScript reference is untouched).
+4. `git diff --quiet 9edfdfb HEAD -- agents prompts themes skills` (the shipped data is untouched). Before the cut milestone, the same check also covered the TypeScript source and tooling.
 5. The milestone's own acceptance commands.
 
 Shell tools used by agents have short default timeouts. Pass an explicit long timeout (for example 3600000 milliseconds) for cargo builds, test runs and Revu reviews.

@@ -6,28 +6,27 @@ Revu runs as a local CLI; inference runs at the endpoints you configure. DirectR
 
 ## Get started
 
-You need Git, Bun 1.4.4, and a configured model endpoint. GitHub pull-request workflows also need the GitHub CLI (`gh`) authenticated to the repository.
+Revu is a standalone Rust binary for macOS and Linux. Use Git and a configured model endpoint for reviews. Install the GitHub CLI (`gh`) for the `revu init` auth check, and authenticate it for pull-request workflows. To build from source, install Rust through rustup and use the toolchain pinned in `rust-toolchain.toml`:
 
 ```sh
 git clone https://github.com/Dev-Lab-Phuket/revu.git
 cd revu
-bun install --frozen-lockfile
-bun run dev -- init
+cargo build --release --locked -p revu
+./target/release/revu init
 ```
 
 Edit the generated host config at `~/.config/revu/config.toml` (or under `XDG_CONFIG_HOME`). Configure endpoints, exact model mappings, and selected review models using [config.example.toml](config.example.toml). Keep API keys outside the file in the named environment variables. For owner-local subscription authentication, follow the [Codex setup guide](docs/openai-subscription-setup.md).
 
 ```sh
-bun run dev -- doctor
-bun run build
-./dist/revu --help
+./target/release/revu doctor
+./target/release/revu --help
 ```
 
-Use the resulting binary from the repository you want to review:
+Copy the binary onto your `PATH` or run it by absolute path from the repository you want to review:
 
 ```sh
-/path/to/revu/dist/revu branch
-/path/to/revu/dist/revu pr 123 --dry-run
+revu branch
+revu pr 123 --dry-run
 ```
 
 **A dry run prevents posting, not inference or charges.** Selected source context is sent to your configured providers. Obtain permission before reviewing private code, set run/cost limits, and inspect the review before enabling posting. Doctor does not perform model inference unless you explicitly request a probe.
@@ -100,16 +99,9 @@ use `revu pr <n> --fresh --dry-run` (or your normal authorized posting mode).
 reuse; it is **not fix-check-only** and can incur full-review model cost. Existing
 run/cost guards and human-thread decisions still apply.
 
-Build a current-platform binary:
+The default release binary needs no ONNX Runtime library. The `off` and `laya-http` decision modes are always available. To opt in to `laya-onnx`, build with `cargo build --release --locked -p revu --features onnx` and configure a compatible local ONNX Runtime library and model bundle. CI checks the default build.
 
-```sh
-bun run build
-./dist/revu --help
-```
-
-`laya-onnx` requires the Bun source/npm CLI and is unavailable in the standalone compiled binary; the default `off` backend is unaffected.
-
-The binary above is a local build, not a claim of cross-platform release readiness.
+The commands above build for your current platform.
 If you redistribute it, include the applicable dependency licenses and notices for
 that target; see [third-party notices](THIRD_PARTY_NOTICES.md). Theme attribution
 is retained in [themes/NOTICE.md](themes/NOTICE.md).
@@ -178,8 +170,8 @@ does not prove entitlement, non-streaming tool round-trips, or quota availabilit
 
 ## OpenAI Codex subscription transport
 
-Optional owner-local Codex authentication and transport run inside DirectRunner,
-using exactly pinned pi-ai 0.73.1 as an OAuth/transport library, not a harness.
+Optional owner-local Codex authentication and transport run natively inside
+DirectRunner, without an external SDK or agent harness.
 Revu retains its registry prompts/tools, sandbox, budgets, evidence and stable-tool
 finalization with execution disabled. Backend instruction acceptance, account
 entitlement, cache effectiveness and benchmark parity are not established by
@@ -189,7 +181,7 @@ Owner-local setup (never through an agent, CI, hosted/multi-user/on-behalf servi
 
 1. Add the commented Codex block from [config.example.toml](config.example.toml) to
    trusted host config, explicitly setting `auth_file`, `model_map` and routes for
-   **every** selected reviewer/verifier/gate/classifier/fixer model. Exact pinned catalog
+   **every** selected reviewer/verifier/gate/classifier/fixer model. Built-in catalog
    membership does not establish account entitlement; aliases are never guessed.
 2. Run `revu auth login openai-codex --endpoint chatgpt` yourself in an interactive terminal.
    Login uses browser consent/hidden code input. Use a separate session: using the same
@@ -211,7 +203,7 @@ account-wide quota coordination. `max_concurrency` defaults to 2 (1–32), chang
 quiescence; request deadlines default to 300 s. Refresh occurs within five minutes of
 expiry and once after auth rejection. Known exhaustion stops active work; unknown quota
 fails closed; absent a valid reset, cooldown is 30 minutes. Only revu retries transient
-review failures; hidden SDK retries are blocked.
+review failures; the native transport makes no hidden retries.
 
 Fallback is empty by default. An explicit trusted `[engine.direct.fallback]` is one-hop,
 **admission-only**, for positively known pre-existing exhaustion before a new review.
@@ -222,7 +214,7 @@ Configured prices produce **notional** subscription cost, not an API invoice; ex
 max-cost/daily-cost guards still apply. Missing usage/prices remain incomplete/unknown.
 
 Normal doctor/status never refresh or infer. Doctor inspects configured expiry,
-permissions, SDK OAuth/transport imports, concurrency, registry-exact instruction policy
+permissions, native OAuth/transport availability, concurrency, registry-exact instruction policy
 (backend acceptance unverified) and cooldown. A separately authorized owner can run
 `REVU_LIVE_OPENAI_CODEX=1 revu doctor --deep --endpoint chatgpt` outside CI: one short
 no-tool request per selected endpoint, 60 s deadline, latency/usage only, no inference
@@ -231,7 +223,7 @@ can explicitly choose another mapped model with the same deep/endpoint guards.
 SIGINT/SIGTERM cancels the whole probe operation (exit 130/143) after draining the active
 worker and releasing admission; no remaining endpoints or later diagnostics run. Measured
 failure usage survives auth refresh failure or the no-inference-retry fuse without double-counting.
-Agents/tests never perform this live check; offline tests use fake credentials/SDKs.
+Agents/tests never perform this live check; offline tests use fake credentials and transports.
 
 **unofficial subscription access; may change or stop working**.
 See [the staged spec](openai-subscription.md).
@@ -394,7 +386,7 @@ revu skills install --to claude --force
 revu skills uninstall --to claude
 ```
 
-From this checkout use `bun run dev skills install --to claude`; compiled binaries include the assets too. Revu reviews still require normal CLI configuration.
+From this checkout use `cargo run --locked -p revu -- skills install --to claude`. The standalone release binary also embeds the skills. Reviews still require normal CLI configuration.
 
 | Target | Home-wide directory |
 | --- | --- |

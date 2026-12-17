@@ -19,6 +19,8 @@ struct Case {
     #[serde(default)]
     state_fixture: Option<String>,
     #[serde(default)]
+    empty_path: bool,
+    #[serde(default)]
     groups: Vec<String>,
     #[serde(default)]
     normalize: Vec<Normalization>,
@@ -201,6 +203,21 @@ fn run_case_with_pull_fixture(dir: &Path, spec: &Case, pull: bool) -> Result<()>
             OsStr::new("cp \"$1\" \"$REVU_STATE_PATH\" || exit; shift; exec \"$@\""),
             OsStr::new("golden-state"),
             db.as_os_str(),
+            OsStr::new(env!("CARGO_BIN_EXE_revu")),
+        ];
+        child_args.extend(args);
+        fixture.spawn_in(
+            "/bin/sh",
+            &child_args,
+            ChildLimits::default(),
+            &fixture.repo,
+        )
+    } else if spec.empty_path {
+        // The missing-gh cases must not see a real gh from a CI image.
+        let mut child_args = vec![
+            OsStr::new("-c"),
+            OsStr::new("export PATH=$HOME; exec \"$@\""),
+            OsStr::new("golden-empty-path"),
             OsStr::new(env!("CARGO_BIN_EXE_revu")),
         ];
         child_args.extend(args);

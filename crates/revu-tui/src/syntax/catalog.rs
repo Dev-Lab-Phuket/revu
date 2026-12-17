@@ -3,7 +3,7 @@ use std::sync::LazyLock;
 use tree_sitter::Language;
 
 pub const FILENAMES: &str = include_str!("../../assets/syntax/filenames.tsv");
-pub(super) const REFERENCE_JSON: &str = include_str!("../../../../src/tui/parser-catalog.json");
+pub(super) const REFERENCE_JSON: &str = include_str!("../../assets/syntax/parser-catalog.json");
 static REFERENCE: LazyLock<Value> =
     LazyLock::new(|| serde_json::from_str(REFERENCE_JSON).expect("checked-in reference catalog"));
 

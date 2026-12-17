@@ -599,7 +599,7 @@ pool check.
 ### 9.3 Historical rules for both harness spikes
 
 - The proposed adapters used the harness's own login, not Revu OAuth. The
-  shipped OpenAI transport instead uses isolated pi-ai OAuth and Revu-owned
+  shipped OpenAI transport instead uses native loopback OAuth and Revu-owned
   private credentials under [openai-subscription.md](openai-subscription.md) §5.
 - Adapters are refused in any mode that serves someone other than the
   logged-in user. There's no such mode today; this is a guard for a future

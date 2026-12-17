@@ -1,6 +1,0 @@
-1: async function runJob(child, signal) {
-2:   signal.addEventListener("abort", () => {
-3:     child.kill("SIGTERM");
-4:   });
-5:   return Promise.all([child.exited, child.stdout.text()]);
-6: }

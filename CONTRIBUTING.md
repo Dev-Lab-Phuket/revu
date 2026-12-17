@@ -1,21 +1,20 @@
 # Contributing to Revu
 
-Revu is a Bun and TypeScript CLI. Start with the README for setup and `docs/DESIGN.md` for the architecture and behavioral contracts. Keep changes small enough to review and include regression tests for changed behavior.
+Revu is a Rust CLI. Start with the [README](README.md) for setup and the [engineering brief](docs/rust-rewrite/BRIEF.md) for the workspace and compatibility rules. Keep changes small enough to review and include regression tests for changed behavior.
 
 ## Development
 
-Use the Bun version pinned in `.github/workflows/` and install dependencies with the lockfile:
+Use the pinned `rust-toolchain.toml` and checked-in `Cargo.lock`:
 
 ```sh
-bun install --frozen-lockfile
-bun run dev -- --help
-bun run typecheck
-bun run lint
-bun run test
-bun run build
+cargo run --locked -p revu -- --help
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets --locked -- -D warnings
+cargo test --workspace --locked
+cargo build --release --locked -p revu
 ```
 
-Use `bun run test test/example.test.ts` for focused checks. The supported test script uses file isolation and a single worker because integration tests manipulate process state. Plain `bun test` is not the acceptance command. Tests must use the preload's isolated `HOME`, configuration, temporary directory, and `REVU_STATE_PATH`; never read or modify a contributor's real state or credentials. Mock provider, GitHub, OAuth, and model boundaries. CI must not run live inference or authentication.
+Use `ci/accept.sh FILTER` for a focused check that fails if no test matches. Tests use owned temporary state and sandbox `HOME`, XDG paths and `REVU_STATE_PATH` on child processes. Never read or modify a contributor's real state or credentials. Mock provider, GitHub, OAuth, and model boundaries. CI must not run live inference or authentication.
 
 See [Development checks](docs/development.md) for the optional local lint hook. Installing it is explicit; dependency installation must not change Git hooks.
 

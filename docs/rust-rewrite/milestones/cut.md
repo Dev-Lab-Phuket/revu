@@ -58,3 +58,42 @@ Each run used `cargo test --workspace --locked` from the worktree, with no `RUST
 | 3 | 0 | 745 | 0 | 13 | 127/127 | 191 s |
 
 Also passed `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets --locked -- -D warnings`, `sh -n parity/pipeline/pr-fixcheck.sh`, `git diff --check`, and the shipped-data diff against `9edfdfb73dab85e739a73b6014fbc1b9e6d36574`.
+
+## Step 3: remove TypeScript and switch build tooling
+
+- Starting HEAD: `aaeffdb` on `rust-cut`, clean. Removed the legacy runtime, tests and build inputs, plus 65 TypeScript parity scripts and eight shell/Python launchers that called them. Retained all committed Rust-use fixture files, SQLite seeds, inventories, fakes and replay launchers. Expected outputs are unchanged; two `init` case descriptors now explicitly isolate PATH to enforce their missing-`gh` precondition even on CI images with `gh` installed. Moved the syntax catalog unchanged from `src/tui/` to `crates/revu-tui/assets/syntax/`, alongside the existing query and filename assets. The output and config schemas stay in place.
+- `parity/` is no longer a TypeScript capture entry point. [The brief](../BRIEF.md#tests) explains archival reproduction using `9edfdfb` and the capture harness from `aaeffdb`. The manual decisions reverse test is now an always-run, read-only SQL check of the same persisted fields; actual cross-runtime readback evidence remains in step 1.
+- `release_smoke` copies the actual Cargo binary out of the checkout, supplies an isolated HOME/XDG/state and a fake non-authenticated `gh`, and checks help, version, init and installed skills. It checks the executable itself for all 52 byte-exact shipped assets, including the prompt README, theme notice and docs-contract prompt previously omitted by the CLI link. The initial smoke run confirmed that missing `gh` reproduces the archived init error; the fixture now supplies only a local fake, without changing CLI behavior or goldens.
+- `cutover_inventory` checks tracked paths, all four shipped data directories, 711 retained fixture/schema/asset paths (including dynamically discovered golden cases), CI commands, active build docs and the installer's refusal/linked-worktree behavior. `ci/accept.sh` already uses Bash, Cargo and standard utilities only. CI checks default Cargo features on Ubuntu and macOS with Cargo caching; Dependabot now follows Cargo. ONNX remains opt-in and is not needed by the release smoke.
+- GitNexus classified the intentionally removed TypeScript graph as critical (including the old CLI, checker, learning and auth flows); its report caps the symbol list. The primary index did not resolve changed Rust-only symbols. Checked their actual uses and build inputs in this worktree instead; the Rust runtime edits are limited to the catalog path and retaining shipped bytes. The standalone smoke and workspace suite exercise the replacement paths.
+
+### Tooling inventory
+
+| Removed or replaced | Rust cutover decision |
+| --- | --- |
+| `package.json` `dev` | `cargo run --locked -p revu -- <args>` for development. |
+| `package.json` `build` | `cargo build --release --locked -p revu`; one binary, no separate workers or JavaScript packages. |
+| `package.json` `smoke:binary`, `smoke:init` | `release_smoke` checks the isolated binary and init; also checks version and shipped bytes. |
+| `package.json` `test` | `cargo test --workspace --locked`; `ci/accept.sh` checks focused filters without serializing the suite. |
+| `package.json` `typecheck`, `lint` | Rust builds check types; CI and the installed hook run `cargo fmt --all -- --check` and `cargo clippy --workspace --all-targets --locked -- -D warnings`. |
+| `scripts/capture-laya-fixtures.ts` | Retired as a manual TypeScript-era fixture producer. Rust checks committed decision vectors and a fake loopback sidecar; do not regenerate fixtures as a build or acceptance step. |
+| `scripts/check-openai-codex.ts`, `scripts/check-openai-codex/` | Retired the preparatory G1 SDK checker. Native `revu auth` and guarded `revu doctor` cover ongoing owner duties; offline transport and OAuth contract tests replace SDK checks. No live backend acceptance inferred. |
+| `scripts/install-lint-hook.mjs`, `scripts/pre-commit` | Shell installer copies the Rust hook into Git's common hooks directory, atomically refusing unknown hooks and preserving configuration and other hooks. Installation remains explicit. |
+| `scripts/lint-hook.test.mjs` | Shell fixture invoked by the Rust inventory test checks refusal, idempotency, shared worktrees, exact Cargo commands and error propagation. |
+
+Rust additions for this step, excluding moved/generated assets and deleted lines: `revu` 7 application / 317 test lines, `revu-engine` 0 / 37, `revu-tui` 1 / 0, `revu-core` 0 / 0 (proposal total 500 application / 650 test lines).
+
+### Required checks
+
+Run locally on macOS arm64 using the pinned Rust toolchain (`1.100.0`) and default features. Each long command recorded stdout, stderr and exit status separately. Hosted CI, ONNX and live provider probes were not run. Revu self-review was skipped for the rewrite by owner decision; the policy remains in `AGENTS.md` for future PRs. The existing shared hook still contains the archived Bun command. Git ran that hook in the primary checkout and accepted the local commit. The replacement hook's Cargo checks were run separately in `rust-cut`; no installed hook or Git configuration was changed.
+
+| Command | Exit | Result |
+| --- | ---: | --- |
+| `cargo fmt --all -- --check` | 0 | Clean. |
+| `cargo clippy --workspace --all-targets --locked -- -D warnings` | 0 | No warnings. |
+| `cargo test --workspace --locked` | 0 | 752 passed, 0 failed, 12 pre-existing ignores remain; all 127 goldens passed. |
+| `cargo build --release --locked -p revu` | 0 | Built the standalone macOS arm64 binary. |
+| `ci/accept.sh release_smoke -p revu --test release_smoke` | 0 | 2 passed. |
+| `git diff --quiet 9edfdfb HEAD -- agents prompts themes skills` | 0 | All 52 protected assets unchanged. |
+
+`ci/accept.sh release_smoke -p revu --release --test release_smoke` also passed both tests against the optimized executable. `git diff --check`, the shell syntax checks, and the disposable hook fixture passed.

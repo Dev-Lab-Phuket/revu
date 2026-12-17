@@ -1,8 +1,0 @@
-1: function store(db, key, archived, report) {
-2:   const sql = "insert into ledger values (?, ?, ?)";
-3:   return db.query(sql).run(
-4:     key,
-5:     report,
-6:     archived,
-7:   );
-8: }

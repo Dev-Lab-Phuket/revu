@@ -1,6 +1,0 @@
-{
-  "id": 3102,
-  "original_commit_id": "8888888888888888888888888888888888888888",
-  "original_line": 4,
-  "body": "Stopping only the immediate process leaves its child writer alive, so waiting for output EOF can stall. Stop the process group and bound output drainage."
-}
