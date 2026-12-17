@@ -17,6 +17,7 @@ use revu_core::test_support::{ChildLimits, TestContext};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
+mod full;
 mod pr_fixcheck;
 pub(super) use pr_fixcheck::run as pr_fixcheck;
 
@@ -32,6 +33,8 @@ struct Case {
     args: Vec<String>,
     status: i32,
     stdout: String,
+    stderr: String,
+    report: String,
     requests: Vec<String>,
     review: String,
     sticky: String,
@@ -60,6 +63,7 @@ struct Server {
     port: u16,
     stop: Arc<AtomicBool>,
     worker: Option<thread::JoinHandle<Result<Vec<&'static str>>>>,
+    review_prompt: Arc<std::sync::Mutex<Option<String>>>,
 }
 
 impl Server {
@@ -70,12 +74,14 @@ impl Server {
         let stop = Arc::new(AtomicBool::new(false));
         let cancelled = stop.clone();
         let (turn, walkthrough_turn) = mpsc::channel();
+        let review_prompt = Arc::new(std::sync::Mutex::new(None));
+        let observed_prompt = review_prompt.clone();
         let worker = thread::spawn(move || {
             let mut requests = Vec::new();
             while !cancelled.load(Ordering::Acquire) {
                 match listener.accept() {
                     Ok((socket, _)) => {
-                        requests.extend(respond(socket, pr, reply, &turn)?);
+                        requests.extend(respond(socket, pr, reply, &turn, &observed_prompt)?);
                     }
                     Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
                         thread::sleep(Duration::from_millis(2));
@@ -90,6 +96,7 @@ impl Server {
             port,
             stop,
             worker: Some(worker),
+            review_prompt,
         })
     }
 
@@ -116,6 +123,7 @@ fn respond(
     pr: bool,
     reply: Reply,
     turn: &mpsc::Sender<()>,
+    review_prompt: &std::sync::Mutex<Option<String>>,
 ) -> Result<Option<&'static str>> {
     // macOS may inherit nonblocking mode from the listener.
     socket.set_nonblocking(false)?;
@@ -338,6 +346,7 @@ fn respond(
                 .to_string(),
         )
     } else {
+        *review_prompt.lock().unwrap() = Some(prompt.to_owned());
         if pr && matches!(reply, Reply::Enabled) {
             ensure!(
                 prompt.contains("GitNexus coverage:") && prompt.contains("linked-consumer.ts"),
@@ -452,22 +461,11 @@ fn stored_run(
         .context("missing stored run")
 }
 
-fn stage_trace(events: &[Value]) -> Vec<(&str, Option<&str>)> {
-    events
-        .iter()
-        .filter_map(|event| {
-            let kind = event["type"].as_str()?;
-            if kind.starts_with("stage.") || kind.starts_with("run.") {
-                Some((kind, event["stage"].as_str()))
-            } else {
-                None
-            }
-        })
-        .collect()
-}
-
 pub(super) fn run(name: &str, pr: bool) -> Result<()> {
-    let enabled = name.ends_with("-stages");
+    let enabled = matches!(
+        name,
+        "local-stages" | "pr-stages" | "local-shadow-gate" | "local-pre-gate-no-cache"
+    );
     let cases: Vec<Case> = serde_json::from_str(if enabled {
         include_str!("../golden/pipeline-enabled.json")
     } else if pr {
@@ -523,6 +521,7 @@ pub(super) fn run(name: &str, pr: bool) -> Result<()> {
                 .join("parity/local/shared/base.toml")
                 .into_os_string(),
             server.port.to_string().into(),
+            name.into(),
             env!("CARGO_BIN_EXE_revu").into(),
         ]
     } else if pr {
@@ -584,58 +583,24 @@ pub(super) fn run(name: &str, pr: bool) -> Result<()> {
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)
     );
-    assert_eq!(
-        requests
-            .iter()
-            .copied()
-            .filter(|&stage| stage != "recall")
-            .collect::<Vec<_>>(),
-        case.requests
-            .iter()
-            .filter(|&stage| stage != "recall")
-            .map(String::as_str)
-            .collect::<Vec<_>>()
-    );
+    assert_eq!(requests, case.requests);
     let actual = events(std::str::from_utf8(&output.stdout)?)?;
     let expected = events(&case.stdout)?;
-    assert_eq!(stage_trace(&actual), stage_trace(&expected), "{name}");
-    let findings = |events: &[Value]| {
-        events
-            .iter()
-            .filter_map(|event| {
-                if event["type"] != "finding.added" {
-                    return None;
-                }
-                let mut finding = event["finding"].clone();
-                if let Some(id) = finding.get_mut("id")
-                    && id
-                        .as_str()
-                        .is_some_and(|value| value == "<run-id>" || is_v4_uuid(value))
-                {
-                    *id = json!("<run-id>");
-                }
-                Some(finding)
-            })
-            .collect::<Vec<_>>()
-    };
-    assert_eq!(findings(&actual), findings(&expected), "{name}");
-    let terminal = |events: &[Value]| events.last().unwrap()["exit_code"].clone();
-    assert_eq!(terminal(&actual), terminal(&expected));
+    full::Normalizer {
+        home: child.root(),
+        repo: &ctx.repo,
+        run_id: actual[0]["run_id"].as_str().context("missing run id")?,
+    }
+    .compare(
+        &actual,
+        &output,
+        &case,
+        server.review_prompt.lock().unwrap().as_deref(),
+    )?;
+    if case.status != 0 {
+        return Ok(());
+    }
     if enabled {
-        super::pipeline_local::assert_documentation_and_walkthrough(&actual, &expected);
-        let stages = |events: &[Value]| {
-            events
-                .iter()
-                .filter(|e| e["type"] == "task.completed")
-                .filter_map(|e| {
-                    e["classification"]
-                        .as_str()
-                        .filter(|s| matches!(*s, "gate" | "documentation"))
-                        .map(|s| (s.to_owned(), e["usage"]["input"].clone()))
-                })
-                .collect::<Vec<_>>()
-        };
-        assert_eq!(stages(&actual), stages(&expected));
         let run_id = actual[0]["run_id"].as_str().context("missing run id")?;
         let db = revu_engine::state::StateDb::open(child.root().join("state.db"))?;
         let decision: (String, String, String) = db.connection().query_row(
@@ -651,53 +616,17 @@ pub(super) fn run(name: &str, pr: bool) -> Result<()> {
                 "model".into()
             )
         );
-        for field in ["tokens_input", "tokens_output", "findings_n"] {
-            assert_eq!(
-                actual.last().unwrap()["stats"][field],
-                expected.last().unwrap()["stats"][field],
-                "{field}"
-            );
-        }
     }
     if pr {
-        let posted = |events: &[Value]| {
-            events
+        assert_eq!(
+            expected
                 .iter()
                 .find(|event| event["type"] == "stage.completed" && event["stage"] == "post")
-                .and_then(|event| event["counts"]["posted"].as_u64())
-        };
-        assert_eq!(
-            posted(&expected),
+                .and_then(|event| event["counts"]["posted"].as_u64()),
             Some(1),
             "capture must contain a nonzero posted count"
         );
-        assert_eq!(posted(&actual), posted(&expected));
-        let run_id = actual[0]["run_id"].as_str().context("missing run id")?;
-        for (file, expected) in [
-            ("review-request", case.review),
-            ("sticky-request", case.sticky),
-        ] {
-            let actual = fs::read_to_string(child.root().join(file))?
-                .replace(run_id, "<run-id>")
-                .replace(&format!(" · run {}", &run_id[..8]), " · run <short-run-id>");
-            assert_eq!(actual, expected, "{file}");
-        }
     } else {
-        let walkthrough = |events: &[Value]| {
-            events
-                .iter()
-                .find(|event| event["type"] == "stage.completed" && event["stage"] == "walkthrough")
-                .map(|event| event["counts"].clone())
-        };
-        assert_eq!(walkthrough(&actual), walkthrough(&expected));
-        let reports = ctx.repo.join(".revu/reports");
-        let mut paths = fs::read_dir(reports)?;
-        let report = fs::read_to_string(paths.next().context("missing report")??.path())?;
-        let has_rows = walkthrough(&expected).is_some_and(|counts| counts["rows"] == 1);
-        assert_eq!(
-            report.contains("Updates value") && report.contains("Fixture change"),
-            has_rows
-        );
         if walkthrough_enabled && name != "scan" {
             let stats = &actual.last().context("missing terminal event")?["stats"];
             let counts = &stats["task_counts"];
@@ -706,15 +635,6 @@ pub(super) fn run(name: &str, pr: bool) -> Result<()> {
             assert_eq!(metrics.completed, counts["completed"].as_i64());
             assert_eq!(metrics.successful, counts["successful"].as_i64());
             assert_eq!(metrics.failed, counts["failed"].as_i64());
-            if !enabled {
-                assert_eq!(metrics.completed, Some(2));
-            }
-        }
-        if name == "walkthrough-malformed" {
-            let stats = &actual.last().context("missing terminal event")?["stats"];
-            assert_eq!(stats["task_counts"]["failed"], 1);
-            assert_eq!(stats["tokens_input"], 20);
-            assert_eq!(stats["tokens_output"], 8);
         }
         if name == "scan" {
             assert!(
@@ -722,7 +642,6 @@ pub(super) fn run(name: &str, pr: bool) -> Result<()> {
                 "stateless scan opened a database"
             );
         }
-        assert!(paths.next().is_none(), "expected a single local report");
     }
     Ok(())
 }

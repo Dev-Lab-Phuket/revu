@@ -23,11 +23,11 @@ TypeScript oracle: `9edfdfb73dab85e739a73b6014fbc1b9e6d36574`. Rust integration 
 
 ## Remaining limits
 
-- Fixture projection is not a byte-for-byte assertion over all NDJSON fields. It checks ordered stages, selected event payloads, finding and output contracts and exact posted bodies. Repeated captures differed only in gate task identities and a PR application-prompt digest; the ephemeral endpoint affects route signatures and the linked checkout path enters the prompt. Live inference quality, provider acceptance, cross-repository coverage completeness, and production performance are not established.
+- Offline replay does not establish live inference quality, provider acceptance, cross-repository coverage completeness, or production performance.
 - PR head refresh is not atomic with publication; a remote write already in flight cannot be recalled. A stale head suppresses suggestions, while publication still targets the original pin. Linked text evidence is advisory and lower-bound. No rollback or additional recovery mechanism was added.
 - The legacy docs-contract reviewer lane remains distinct from repository documentation inventory and verifier qualification and is not exercised by these CLI goldens.
 - The TypeScript suite from the implementation run had five failures which passed on targeted reruns. No protected TypeScript code changed in this integration, and this baseline load sensitivity is not a Rust test result.
-- Gate and second-sample orchestration, cache admission, and output callbacks still have mode-specific sequencing; `ReviewPipeline` shares dispatch and the verified-evidence handoff, but is not a single end-to-end state machine. In local mode the active gate runs before static/recall; shadow gate and the pre-gate no-cache roster still need a dedicated TypeScript-ordering parity case.
+- Gate and second-sample orchestration, cache admission, and output callbacks still have mode-specific sequencing; `ReviewPipeline` shares dispatch and the verified-evidence handoff, but is not a single end-to-end state machine.
 
 ## Integration step 1: historical fix-check inventory
 
@@ -49,6 +49,36 @@ Step 1 verification in this worktree (`RUST_TEST_THREADS=1`):
 | `cargo test --workspace --locked` | 0 | 634 passed, 13 ignored, 0 failed. |
 | Protected TypeScript diff against `9edfdfb`; `git diff --check` | 0 | Protected paths unchanged; no whitespace errors. |
 
+## Integration step 2: full-field replay
+
+- Replay compares every field of every NDJSON event in sequence, exact report and fake GitHub review/sticky request bodies, stderr, exit status, and the full ordered fake request roster (including recall). Object member order and equivalent JSON number spelling are not semantic NDJSON differences; event and nested array order are asserted. The five capture modes (`local`, `local-variants`, `pr`, `enabled`, `pr-fixcheck`) use the untouched TypeScript CLI. The Rust-only guard, cancellation, context and settings tests remain separate.
+- `local-shadow-gate` requires gate completion after static, risk and recall and before review, without applying model gate treatments. `local-pre-gate-no-cache` puts one reviewer task and one pending gate batch under a cap of one; only typed-decision setup runs, with no gate model, review, or report. The exact refusal stream asserts the roster, cache reason, and zero accounting.
+- Rust fixes found by replay: active/shadow gate ordering and pre-dispatch admission; measured reviewer heartbeat budgets; verification batch events; per-stage attempt/prefix-cache accounting and walkthrough task-count semantics; final post-equivalence finding counts; pinned PR rerun manifests, finding attribution and tool hints; exact `rg` path spelling in linked evidence; and bounded successful snapshot diagnostics. The primary-checkout GitNexus index does not resolve these worktree Rust symbols; impact is unknown there. Source tracing confirmed local and PR as consumers of the shared review, verifier and stage accounting code, and linked evidence and caller evidence as the two `rg` row consumers.
+
+Normalization is limited to these nondeterministic values:
+
+| Field or bytes | Rule |
+| --- | --- |
+| Event `run_id` and matching run ID in report/posted text | Replace the validated run UUID and its eight-character footer form; assert that every event belongs to the same run. |
+| `finding.added.finding.id`, reviewer `provenance.attempts[].session_id` | Validate generated UUIDv4 and replace it; stable fingerprints and reviewer/chunk identities are unchanged. |
+| `ts`, `generated_at`, ISO-millisecond report filename stamps | Replace the timestamp only; preserve presence and display format checks. |
+| `duration_ms`, `elapsed_ms`, `remaining_est_ms`, `durationMs`, snapshot `elapsedMs` and `totalMs` | Set numeric timing values to zero, preserving field presence. |
+| Exact child repository and HOME path prefixes | Replace with `<repo>` and `<home>`. For `provenance.attempts[].application_prompt`, independently check the reported byte count and digest against the dispatched prompt, substitute only those path prefixes, and recompute both fields. |
+| Gate `task.completed.task_id` | Check the recorded prompt hash against the configured runner signature and the task ID against the persisted batch key; recompute the full ID using the same endpoint with port `1` instead of the ephemeral port. The model, repository, prompt and gate diff/blob identities remain checked. |
+
+All five TypeScript capture modes reproduced the committed expectations byte-for-byte on a second capture. Integration step 2 receipts (`RUST_TEST_THREADS=1`):
+
+| Check | Exit | Evidence |
+| --- | ---: | --- |
+| `cargo check --workspace --all-targets --locked` | 0 | All workspace targets checked. |
+| `ci/accept.sh pipeline_local -p revu --test golden` | 0 | 16 passed; inventory confirmed, including both new gate cases. |
+| `ci/accept.sh pipeline_pr -p revu --test golden` | 0 | 5 passed; inventory confirmed, including full-field historical inventory and both posting replays. |
+| `ci/accept.sh local_review -p revu --test golden` | 0 | 7 passed; inventory confirmed. |
+| `ci/accept.sh pr_review -p revu --test golden` | 0 | 8 passed; inventory confirmed. |
+| `cargo fmt --all -- --check`; `cargo clippy --workspace --all-targets --locked -- -D warnings` | 0 | Clean format; no Clippy errors. Existing unused manifest dependency warnings remain. |
+| `cargo test --workspace --locked` | 0 | 636 passed, 13 ignored, 0 failed. |
+| Protected TypeScript diff against `9edfdfb`; `git diff --check` | 0 | Reference unchanged; no whitespace errors. |
+
 ## Cutting pass
 
 - Reuse the existing bounded snapshot session for each reviewer tool call, as TypeScript does. Remove the long-lived reviewer process, thread and channels, TTL/restart logic, and stat-based validation cache. Per-call pinned source and inventory validation, authorization, cancellation, and process cleanup remain.
@@ -57,7 +87,7 @@ Step 1 verification in this worktree (`RUST_TEST_THREADS=1`):
 
 ## Size
 
-Added lines versus `43601e2`, not net lines. Inline Rust test modules and handwritten fixtures are counted as tests; generated replay data and the capture program are separate.
+The implementation/cutting-pass figures below are gross additions versus `43601e2`, not net lines. Inline Rust test modules and handwritten fixtures are counted as tests; generated replay data and the capture program are separate. Integration step 2 adds 715 application lines in `revu-engine` (443 net), mainly for pre-dispatch gating, complete progress events and pinned PR rerun evidence. It adds no application lines to the other crates.
 
 | Scope | Application Rust | Handwritten tests/fixtures | Generated fixtures |
 | --- | ---: | ---: | ---: |

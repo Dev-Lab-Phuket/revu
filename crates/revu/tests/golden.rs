@@ -1,5 +1,4 @@
 mod golden_harness;
-mod pipeline_local;
 mod pipeline_replay;
 mod pull_golden;
 
@@ -29,6 +28,12 @@ pipeline_case!(
 );
 pipeline_case!(pipeline_pr_post, "post", true);
 pipeline_case!(pipeline_local_enabled_stages, "local-stages", false);
+pipeline_case!(pipeline_local_shadow_gate, "local-shadow-gate", false);
+pipeline_case!(
+    pipeline_local_pre_gate_no_cache,
+    "local-pre-gate-no-cache",
+    false
+);
 pipeline_case!(pipeline_pr_enabled_stages, "pr-stages", true);
 
 #[test]

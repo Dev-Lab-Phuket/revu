@@ -154,20 +154,30 @@ pub(crate) async fn run_gate(
             refusal,
         });
     }
+    Ok(dispatch(plan, options, runner, timeout, cancel).await)
+}
+
+pub(crate) async fn dispatch(
+    plan: GatePlan,
+    options: &GateOptions<'_>,
+    runner: &mut dyn crate::runner::contracts::Runner,
+    timeout: std::time::Duration,
+    cancel: &tokio_util::sync::CancellationToken,
+) -> GateExecution {
     let (result, tokens) = execute(plan, options, runner, timeout, cancel).await;
     let (gate, stop) = match result {
         Ok(gate) => (gate, None),
         Err(stopped) => (*stopped.result, Some(stopped.cause)),
     };
-    Ok(GateExecution {
+    GateExecution {
         gate,
         stop,
         tokens,
         refusal: None,
-    })
+    }
 }
 
-async fn plan_cancellable(
+pub(crate) async fn plan_cancellable(
     files: &GateFilesInput<'_>,
     options: &GateOptions<'_>,
     cancel: &tokio_util::sync::CancellationToken,

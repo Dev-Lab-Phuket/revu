@@ -65,41 +65,17 @@ pub(crate) fn run() -> Result<()> {
     assert!(!root.join("unexpected").exists());
     assert!(!root.join("writes").exists());
     let actual = events(std::str::from_utf8(&output.stdout)?)?;
-    let expected = events(&case.stdout)?;
-    let project = |events: &[Value]| -> Vec<Value> {
-        events
-            .iter()
-            .filter_map(|event| {
-                let kind = event["type"].as_str()?;
-                if kind == "documentation.updated" {
-                    Some(json!([kind, event["documentation"]]))
-                } else if kind == "task.completed" && event["classification"] == "documentation" {
-                    Some(json!([
-                        kind,
-                        event["task_id"],
-                        event["usage"],
-                        event["stage_attempts"][0]["stage"]
-                    ]))
-                } else if kind == "stage.started" && event["stage"] == "review" {
-                    Some(json!([kind, "review"]))
-                } else if kind == "run.completed" {
-                    let stats = &event["stats"];
-                    Some(json!([
-                        kind,
-                        event["exit_code"],
-                        stats["fix_checks"],
-                        stats["attempts"],
-                        stats["task_counts"],
-                        stats["tokens_input"],
-                        stats["tokens_output"]
-                    ]))
-                } else {
-                    None
-                }
-            })
-            .collect()
-    };
-    assert_eq!(project(&actual), project(&expected));
+    super::full::Normalizer {
+        home: &root,
+        repo: &ctx.repo,
+        run_id: actual[0]["run_id"].as_str().context("missing run id")?,
+    }
+    .compare(
+        &actual,
+        &output,
+        &case,
+        server.review_prompt.lock().unwrap().as_deref(),
+    )?;
     let metrics = stored_run(&child, &actual)?.metrics;
     assert_eq!(metrics.completed, Some(3));
     assert_eq!(metrics.fix_checks, Some(1));

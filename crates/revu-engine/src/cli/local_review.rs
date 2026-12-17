@@ -3,6 +3,7 @@
 mod evidence;
 mod execute;
 mod outcome;
+pub(super) use outcome::{review_task_events, verifier_locations};
 mod wire;
 
 use std::{

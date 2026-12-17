@@ -930,7 +930,7 @@ pub(crate) async fn execute_gate_with_tokens(
         }
         result.attempts.push(GateAttempt {
             task_id: batch.task_id,
-            usage: meta.usage.clone(),
+            usage: attempt_cost.usage.clone(),
             usage_complete: attempt_cost.usage_complete.unwrap_or(false),
             cost_reported: meta.cost_reported,
             attempt_cost,

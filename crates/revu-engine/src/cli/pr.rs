@@ -403,7 +403,14 @@ async fn review_pinned(
     let profile = profile_for(options, repository, (!no_op).then_some((raw, input)), None)?;
     if no_op {
         let plan = empty_plan();
-        start(events, started, pinned, &profile, &plan)?;
+        start(
+            events,
+            started,
+            pinned,
+            &profile,
+            &plan,
+            &json!({"chunks":[]}),
+        )?;
         let reason = if pinned.scope_reason == "unchanged rewrite"
             || prior.and_then(|p| p.last_reviewed_sha.as_deref()) == Some(&input.head_sha)
         {
@@ -492,6 +499,12 @@ async fn review_pinned(
     let snapshot = pinned
         .prepare_context_snapshot(input, &snapshot_options)
         .await?;
+    if let Some(SnapshotPreparation::Ready(binding)) = &snapshot {
+        warn(&format!(
+            "GitNexus snapshot preparation: {}",
+            binding.preparation_diagnostics()
+        ));
+    }
     let risk = pinned
         .context_risk(&selected, snapshot.as_ref(), &snapshot_options)
         .await?;
@@ -940,7 +953,14 @@ async fn review_pinned(
         .iter()
         .filter(|task| task.skip_reason.is_none())
         .collect();
+    use crate::context::{ContextProvider, GitContextProvider, LEAN_CTX_HINTS};
+    let tool_hints = if options.config["context"]["provider"] == "gitnexus" {
+        LEAN_CTX_HINTS
+    } else {
+        GitContextProvider::new(env).tool_hints()
+    };
     let pack = InputPackContext {
+        tool_hints: Some(tool_hints),
         classifications: Some(&classifications),
         full_hunks: Some(&selected.full_hunks),
         author_instructions: options.prompt,
@@ -1009,8 +1029,50 @@ async fn review_pinned(
         .iter()
         .filter(|task| task.skip_reason.is_none())
         .collect();
-    plan.review_runs = runnable.len().saturating_sub(cache.reused_tasks.len()) as u64;
-    start(events, started, pinned, &profile, &plan)?;
+    plan.review_runs = runnable.len() as u64 + gate.planned as u64;
+    let mut rerun = json!({"chunks":[{"unavailable":"not-recorded"}]});
+    let mut manifests = BTreeMap::new();
+    if skipped.is_none() && !options.cancel.is_cancelled() {
+        let recorded_chunks: Vec<_> = chunks
+            .iter()
+            .cloned()
+            .map(|mut chunk| {
+                chunk.input.repo = repo.to_owned();
+                chunk
+            })
+            .collect();
+        match crate::input::recorded_input::build_recorded_run_input(&recorded_chunks)
+            .ok()
+            .and_then(|recorded| {
+                crate::cli::run_completion::put_run_input(state, id, &recorded)
+                    .ok()
+                    .map(|input_ref| (recorded, input_ref))
+            }) {
+            Some((recorded, input_ref)) => {
+                let chunks: Vec<_> = recorded
+                    .chunks
+                    .iter()
+                    .map(|entry| {
+                        let chunk_id = &entry.chunk.id;
+                        let digest =
+                            crate::input::rerun::rerun_manifest_v3_digest(&input_ref, chunk_id);
+                        manifests.insert(chunk_id.clone(), digest.clone());
+                        crate::input::rerun::RerunManifestV3 {
+                            version: 3,
+                            input_ref: input_ref.clone(),
+                            chunk_id: chunk_id.clone(),
+                            digest,
+                        }
+                    })
+                    .collect();
+                rerun = json!({"chunks": chunks});
+            }
+            None => rerun = json!({"chunks":[{"unavailable":"storage-unavailable"}]}),
+        }
+    }
+    if !start(events, started, pinned, &profile, &plan, &rerun)? {
+        manifests.clear();
+    }
     measured.cache(&cache.accounting);
     let doc_settings = docs::Settings::new(options.config, std::env::var("CONTEXT7_API_KEY").ok());
     let documentation = documentation_output(doc_settings.enabled, &[]);
@@ -1215,7 +1277,6 @@ async fn review_pinned(
     let mut failed_fix_effect = false;
     let open = if let Some((context, prepared)) = fix_context.as_ref().zip(planned_fix) {
         let mut fix_runner = runner.fork()?;
-        events.emit(&json!({"type":"stage.started","stage":"fix-check"}))?;
         fix = fixcheck::execute(context, prepared, &mut fix_runner, verifier, fix_inventory).await;
         measured.fix(&fix);
         for attempt in &fix.attempts {
@@ -1267,7 +1328,7 @@ async fn review_pinned(
                 warn,
             );
         }
-        events.emit(&json!({"type":"stage.completed","stage":"fix-check","counts":{"checked":fix.completed}}))?;
+
         state.list_open_findings(repo, number)?
     } else {
         Vec::new()
@@ -1351,23 +1412,19 @@ async fn review_pinned(
             "task_id":task.task_id,"duration_ms":0,"findings_n":0,"tokens_est":0,"remaining_est_ms":0,
             "completed":completed,"total":runnable.len(),"usage":RunUsage::default(),"cost_usd":0,"cached_input_tokens":0,"reused":true}))?;
     }
-    let review = run_cached_reviews(
-        &cache,
-        &runner,
-        &ReviewRunOptions {
-            input,
-            rules: &rules.rules,
-            profile: &profile,
-            pack,
-            run_id: Some(id),
-            cancel: options.cancel,
-            timeout: task_timeout,
-            max_parallel: None,
-            reused: None,
-            build_pack: options.debug_artifacts.then_some(&render),
-        },
-    )
-    .await;
+    let review_options = ReviewRunOptions {
+        input,
+        rules: &rules.rules,
+        profile: &profile,
+        pack,
+        run_id: Some(id),
+        cancel: options.cancel,
+        timeout: task_timeout,
+        max_parallel: None,
+        reused: None,
+        build_pack: options.debug_artifacts.then_some(&render),
+    };
+    let review = run_cached_reviews(&cache, &runner, &review_options).await;
     let review = match review {
         Ok(review) => review,
         Err(CachedReviewError::Stopped(error)) => {
@@ -1381,36 +1438,14 @@ async fn review_pinned(
         Err(error) => return Err(error.into()),
     };
     measured.review(&review);
-    for observation in review
-        .observations
-        .iter()
-        .filter(|observation| observation.attempted)
-    {
-        completed += 1;
-        let instance = review
-            .reviewer_instances
-            .iter()
-            .find(|instance| instance.task_id.as_deref() == Some(&observation.task_id));
-        let mut event = json!({"type":"task.completed","stage":"review","reviewer":observation.reviewer,
-            "chunk":observation.chunk,"sample":observation.sample,"task_id":observation.task_id,"model":observation.model,
-            "duration_ms":0,"findings_n":observation.raw_findings.len(),"tokens_est":instance.map_or(0, |instance| instance.tokens_est),
-            "remaining_est_ms":0,"completed":completed,"total":runnable.len(),"failed":!observation.successful});
-        if let Some(instance) = instance {
-            if let Some(id) = &instance.chunk_id {
-                event["chunk_id"] = json!(id);
-            }
-            if let Some(usage) = &instance.usage {
-                event["usage"] = json!(usage);
-            }
-            if let Some(cost) = &instance.cost_reported {
-                event["cost_usd"] = json!(cost);
-            }
-            if let Some(complete) = instance.usage_detail_complete {
-                event["usage_detail_complete"] = json!(complete);
-            }
-        }
-        events.emit(&event)?;
-    }
+    super::local_review::review_task_events(
+        &review,
+        &cache,
+        &planned,
+        &review_options,
+        false,
+        |event| events.emit(&event),
+    )?;
     review_costs.push(fix_accounting.cost_input("fix-check", verifier));
     measured.cost = Some(aggregate_run_costs(
         &review.reviewer_instances,
@@ -1551,7 +1586,7 @@ async fn review_pinned(
             max_parallel: None,
             cancel: options.cancel,
             learnings: &[],
-            tool_hints: None,
+            tool_hints: Some(tool_hints),
             documentation: inventory_run.as_ref().map(|run| &run.inventory),
             memo: signature.as_deref().map(|model| VerifyMemoContext {
                 store: state,
@@ -1582,6 +1617,9 @@ async fn review_pinned(
         }
         Err(error) => return Err(error.into()),
     };
+    for event in crate::stages::verify::task_events(&verified, verifier, &prices) {
+        events.emit(&event)?;
+    }
     measured.verify(&verified);
     let base_verify_cost = StageAccounting::from_verified(&verified);
     measured.cost = Some(aggregate_run_costs(
@@ -1783,15 +1821,28 @@ async fn review_pinned(
         );
     }
     measured.counts = all_tasks;
+    // Match the final accounting ledger: gate, verification, current inventory,
+    // then the historical lanes. Dispatch order remains inventory before verification.
+    let mut final_costs = review_costs.clone();
+    if profile.verify {
+        final_costs.insert(
+            usize::from(gate.planned > 0),
+            verifier_accounting.cost_input("verifier", verifier),
+        );
+        if let Some(inventory) = &inventory_run {
+            let inventory = &inventory.accounting;
+            final_costs.retain(|stage| stage.name != "documentation");
+            final_costs.insert(
+                usize::from(gate.planned > 0) + 1,
+                inventory.cost_input("documentation", verifier),
+            );
+        }
+    }
     measured.cost = Some(aggregate_run_costs(
         &review.reviewer_instances,
         &models,
         &prices,
-        &[
-            review_costs.as_slice(),
-            &[verifier_accounting.cost_input("verifier", verifier)],
-        ]
-        .concat(),
+        &final_costs,
     ));
     if let Some(error) = event_error {
         return Err(error.into());
@@ -1845,20 +1896,14 @@ async fn review_pinned(
         let mut session = runner.fork()?;
         match post_review.walkthrough(&mut session).await {
             Ok(walkthrough) => {
-                measured.stage(
-                    &walkthrough.accounting,
-                    &walkthrough_output::counts(Some(&walkthrough)),
-                );
+                measured.stage(&walkthrough.accounting, &TaskCounts::default());
                 measured.cost = Some(aggregate_run_costs(
                     &review.reviewer_instances,
                     &models,
                     &prices,
                     &[
-                        review_costs.as_slice(),
-                        &[
-                            verifier_accounting.cost_input("verifier", verifier),
-                            walkthrough.accounting.cost_input("walkthrough", verifier),
-                        ],
+                        final_costs.as_slice(),
+                        &[walkthrough.accounting.cost_input("walkthrough", verifier)],
                     ]
                     .concat(),
                 ));
@@ -1950,7 +1995,28 @@ async fn review_pinned(
     stats["dropped_low"] = json!(filtered.dropped_low);
     stats["inline_overflow"] = json!(filtered.inline_overflow.len());
     stats["verifier_reused"] = json!(verified.reused);
-    stats["instances"] = json!(review.reviewer_instances);
+    stats["invalid_verifier_locations"] = super::local_review::verifier_locations(&verified);
+    if profile.verify {
+        stats["unsure_downgraded"] = json!(
+            filtered
+                .findings
+                .iter()
+                .filter(
+                    |finding| finding.verdict == revu_core::types::Verdict::Unsure
+                        && finding.severity == revu_core::types::Severity::Low
+                )
+                .count()
+        );
+    }
+    for field in [
+        "bench_recall",
+        "bench_precision",
+        "bench_coverage",
+        "bench_golden_digest",
+        "bench_status",
+    ] {
+        stats[field] = Value::Null;
+    }
     stats["attempts"] = json!(measured.attempts);
     stats["steps"] = json!(measured.usage.turns);
     stats["models"] = json!(models);
@@ -2198,7 +2264,17 @@ async fn review_pinned(
         Some(&documentation),
     )?;
     for finding in &filtered.findings {
-        events.emit(&json!({"type":"finding.added","finding":finding}))?;
+        let mut event = json!({"type":"finding.added","finding":finding});
+        if let Some(chunk) = merged.attributions.get(&finding.id)
+            && let Some(digest) = manifests.get(chunk)
+        {
+            event["chunk_id"] = json!(chunk);
+            event["manifest_digest"] = json!(digest);
+        }
+        if let Some(run_id) = merged.cache_runs.get(&finding.id) {
+            event["cache_run_id"] = json!(run_id);
+        }
+        events.emit(&event)?;
     }
     if let Some(reason) = skipped {
         events.emit(&json!({"type":"run.skipped","reason":reason}))?;
@@ -2299,13 +2375,23 @@ fn start(
     pinned: &PreparedPrInput,
     profile: &EffectiveProfile,
     plan: &OutputPlan,
-) -> Result<()> {
+    rerun: &Value,
+) -> Result<bool> {
     let input = &pinned.prepared.input;
-    events.emit(&json!({"type":"run.started","mode":"pr","repo":pinned.reference.repo,"profile":profile.name,"reason":profile.reason,
+    let mut event = json!({"type":"run.started","mode":"pr","repo":pinned.reference.repo,"profile":profile.name,"reason":profile.reason,
         "plan":plan,"base_sha":input.base_sha,"head_sha":input.head_sha,
-        "scope":match pinned.scope {PrScope::Full=>"full",PrScope::Incremental=>"incremental"},"scope_reason":pinned.scope_reason}))?;
+        "scope":match pinned.scope {PrScope::Full=>"full",PrScope::Incremental=>"incremental"},"scope_reason":pinned.scope_reason,"rerun":rerun});
+    // The sink attaches an ISO millisecond timestamp and a UUID.
+    let envelope =
+        r#","ts":"0000-00-00T00:00:00.000Z","run_id":"00000000-0000-4000-8000-000000000000""#;
+    let fits =
+        event.to_string().len() + envelope.len() <= crate::output::protocol::MAX_OUTPUT_EVENT_BYTES;
+    if !fits {
+        event["rerun"] = json!({"chunks":[{"unavailable":"too-large"}]});
+    }
+    events.emit(&event)?;
     *started = true;
-    Ok(())
+    Ok(fits)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2523,26 +2609,7 @@ impl Accounting {
         }
     }
     fn review(&mut self, stage: &crate::stages::review::ReviewStageResult) {
-        let measured: BTreeMap<_, _> = stage
-            .reviewer_instances
-            .iter()
-            .filter_map(|instance| {
-                let value = instance.usage.as_ref()?.first_turn_cache_read?;
-                Some((
-                    (
-                        instance.reviewer,
-                        instance.model.as_deref(),
-                        instance.chunk,
-                        instance.sample,
-                    ),
-                    value,
-                ))
-            })
-            .collect();
-        self.prefix = Some((
-            measured.values().filter(|&&read| read > 0).count() as u64,
-            measured.len() as u64,
-        ));
+        self.prefix = crate::stages::review::prefix_cache_measurement(&stage.reviewer_instances);
         self.add(
             &stage.usage,
             &stage.task_counts,
@@ -2603,7 +2670,15 @@ impl Accounting {
             "cost_usd":self.known_cost,"cost_complete":!self.incomplete_cost,"cost_components":{}});
         if let Some(cost) = &self.cost {
             let total = &cost.totals;
-            stats["cost_usd"] = json!(total.cost.cost_usd);
+            stats["cost_usd"] = json!(
+                total
+                    .unpriced_models
+                    .is_empty()
+                    .then_some(total.cost.cost_usd)
+            );
+            if total.cache_detail_complete != Some(false) {
+                stats["cached_input_tokens"] = json!(total.tokens_cache_read);
+            }
             stats["cost_complete"] = json!(total.cost.cost_complete);
             stats["unpriced_models"] = json!(total.unpriced_models);
             if let Some(components) = &total.cost_components {

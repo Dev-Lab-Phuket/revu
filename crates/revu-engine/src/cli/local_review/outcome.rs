@@ -56,6 +56,9 @@ pub(super) fn stats(
     if let Some(components) = &a.cost_components {
         stats["cost_components"] = json!(components);
     }
+    if let Some(attempts) = &accounting.stage_attempts {
+        stats["stage_attempts"] = json!(attempts);
+    }
     if a.cache_detail_complete != Some(false) {
         stats["cached_input_tokens"] = json!(a.tokens_cache_read);
     }
@@ -86,7 +89,7 @@ pub(super) fn stats(
     stats
 }
 
-pub(super) fn verifier_locations(result: &VerifyStageResult) -> Value {
+pub(crate) fn verifier_locations(result: &VerifyStageResult) -> Value {
     let mut line = 0;
     let mut end_line = 0;
     for disposition in result.dispositions.values() {
@@ -252,6 +255,9 @@ pub(super) fn metrics(stats: &Value, profile: &EffectiveProfile, plan: &OutputPl
         cost_usd: stats["cost_usd"].as_f64(),
         cost_complete: stats["cost_complete"].as_bool(),
         cost_components_json: stats.get("cost_components").map(Value::to_string),
+        stage_attempts_json: stats.get("stage_attempts").map(Value::to_string),
+        prefix_cache_hits: stats["prefix_cache_hits"].as_i64(),
+        prefix_cache_measured: stats["prefix_cache_measured"].as_i64(),
         verifier_reused: stats["verifier_reused"].as_i64(),
         dropped_low: stats["dropped_low"].as_i64(),
         inline_overflow: stats["inline_overflow"].as_i64(),
@@ -384,13 +390,14 @@ pub(super) fn review_failure(stopped: &crate::stages::review::ReviewStopped) -> 
     Some(failure)
 }
 
-pub(super) fn task_events(
-    events: &mut Events<'_, '_>,
+pub(crate) fn review_task_events(
     review: &ReviewStageResult,
     cache: &LocalCachePlan<'_, '_>,
     planned: &PlannedReviews<'_>,
-    profile: &EffectiveProfile,
-) -> Result<(), CallbackError> {
+    options: &crate::stages::review::ReviewRunOptions<'_>,
+    include_cache_hits: bool,
+    mut emit: impl FnMut(Value) -> Result<(), crate::output::protocol::ProtocolError>,
+) -> Result<(), crate::output::protocol::ProtocolError> {
     let total = cache.accounting.tasks_total;
     for (index, instance) in review.reviewer_instances.iter().enumerate() {
         let task = planned
@@ -404,8 +411,19 @@ pub(super) fn task_events(
         if let Some(usage) = &instance.usage
             && usage.turns > 0
         {
-            events.emit(json!({ "type": "heartbeat", "stage": "review", "reviewer": instance.reviewer,
-                "turns": 1, "max_turns": task.and_then(|t| t.config.max_turns).unwrap_or(profile.max_tool_reads as usize + 5), "task_id": instance.task_id }))?;
+            let max_turns = task.map_or(options.profile.max_tool_reads as usize + 5, |task| {
+                let (_, budget) = crate::stages::review::review_pack_context(
+                    task,
+                    options.input,
+                    options.profile,
+                    options.pack,
+                );
+                crate::stages::review::review_max_turns(task, options.profile, budget)
+            });
+            emit(
+                json!({ "type": "heartbeat", "stage": "review", "reviewer": instance.reviewer,
+                "turns": 1, "max_turns": max_turns, "task_id": instance.task_id }),
+            )?;
         }
         let mut event = json!({ "type": "task.completed", "reviewer": instance.reviewer, "chunk": instance.chunk + 1, "sample": instance.sample + 1 });
         let instance_fields = json!(instance);
@@ -450,12 +468,14 @@ pub(super) fn task_events(
         event["remaining_est_ms"] = json!(0);
         event["reused"] = json!(false);
         copy(&mut event, &["timed_out", "finalized_after_cap"]);
-        events.emit(event)?;
+        emit(event)?;
     }
-    for hit in &cache.hits {
+    for hit in cache.hits.iter().filter(|_| include_cache_hits) {
         if let Some(task) = planned.tasks.iter().find(|t| t.task_id == hit.task_id) {
-            events.emit(json!({ "type": "task.reused", "reviewer": task.config.reviewer,
-                "chunk": task.chunk_index + 1, "sample": task.sample_index + 1, "chunk_id": task.chunk.chunk.wire.id, "task_id": hit.task_id }))?;
+            emit(
+                json!({ "type": "task.reused", "reviewer": task.config.reviewer,
+                "chunk": task.chunk_index + 1, "sample": task.sample_index + 1, "chunk_id": task.chunk.chunk.wire.id, "task_id": hit.task_id }),
+            )?;
         }
     }
     Ok(())

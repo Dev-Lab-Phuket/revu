@@ -245,11 +245,22 @@ pub struct VerificationDocumentation {
     pub assessments: Vec<DocumentationAssessment>,
 }
 
+#[doc(hidden)]
+#[derive(Debug)]
+pub struct VerifyBatchProgress {
+    pub(crate) index: usize,
+    pub(crate) attempts: std::ops::Range<usize>,
+    pub(crate) findings: usize,
+    pub(crate) failed: bool,
+}
+
 #[derive(Debug)]
 pub struct VerifyStageResult {
     pub findings: Vec<Finding>,
     pub dispositions: BTreeMap<String, VerifyDisposition>,
     pub attempts: Vec<VerifyAttempt>,
+    #[doc(hidden)]
+    pub batches: Vec<VerifyBatchProgress>,
     pub failures: Vec<VerifyFailure>,
     pub warnings: Vec<String>,
     pub reused: usize,
@@ -269,6 +280,7 @@ impl Default for VerifyStageResult {
             findings: Vec::new(),
             dispositions: BTreeMap::new(),
             attempts: Vec::new(),
+            batches: Vec::new(),
             failures: Vec::new(),
             warnings: Vec::new(),
             reused: 0,
@@ -1248,7 +1260,7 @@ pub async fn run_verify_stage(
         });
     }
     let cancel = options.cancel.child_token();
-    for group in batches.chunks(parallel.max(1)) {
+    for (group_index, group) in batches.chunks(parallel.max(1)).enumerate() {
         if cancel.is_cancelled() {
             result.complete = false;
             return Err(VerifyStopped {
@@ -1284,7 +1296,10 @@ pub async fn run_verify_stage(
         .await;
         drop(jobs);
         let mut terminal = None;
-        for (batch, row) in group.iter().zip(rows.into_iter().flatten()) {
+        for (index, (batch, row)) in group.iter().zip(rows.into_iter().flatten()).enumerate() {
+            let index = group_index * parallel + index + 1;
+            let first_attempt = result.attempts.len();
+            let first_finding = result.findings.len();
             let own_terminal = row
                 .terminal
                 .as_ref()
@@ -1308,6 +1323,12 @@ pub async fn run_verify_stage(
                     result.task_counts.completed += 1;
                     result.task_counts.failed += 1;
                 }
+                result.batches.push(VerifyBatchProgress {
+                    index,
+                    attempts: first_attempt..result.attempts.len(),
+                    findings: 0,
+                    failed: true,
+                });
                 let message = if own_terminal {
                     "verifier terminal failure"
                 } else {
@@ -1402,7 +1423,14 @@ pub async fn run_verify_stage(
                     }
                 }
             }
-            if result.failures.len() == before {
+            let failed = result.failures.len() != before;
+            result.batches.push(VerifyBatchProgress {
+                index,
+                attempts: first_attempt..result.attempts.len(),
+                findings: result.findings.len() - first_finding,
+                failed,
+            });
+            if !failed {
                 result.task_counts.successful += 1;
             } else {
                 result.task_counts.failed += 1;
@@ -1421,6 +1449,34 @@ pub async fn run_verify_stage(
     }
     result.complete &= result.failures.is_empty();
     Ok(result)
+}
+
+pub(crate) fn task_events<'a>(
+    result: &'a VerifyStageResult,
+    model: &'a str,
+    prices: &'a revu_core::cost::Prices,
+) -> impl Iterator<Item = Value> + 'a {
+    result.batches.iter().enumerate().map(move |(index, batch)| {
+        let attempts = &result.attempts[batch.attempts.clone()];
+        let mut accounting = super::accounting::StageAccounting::default();
+        for attempt in attempts { accounting.record(&attempt.meta, attempt.interrupted); }
+        accounting.usage.first_turn_cache_read = attempts.first().and_then(|attempt| attempt.meta.usage.first_turn_cache_read);
+        let mut event = json!({"type":"task.completed","reviewer":"verifier","chunk":batch.index,"sample":1,
+            "duration_ms":0,"findings_n":batch.findings,"completed":index+1,"total":result.task_counts.planned,
+            "usage":accounting.usage,"tokens_est":accounting.tokens_est,"remaining_est_ms":0});
+        if attempts.iter().all(|attempt| attempt.meta.cache_read_complete != Some(false)) {
+            event["cached_input_tokens"] = json!(accounting.usage.cache_read);
+        }
+        if batch.failed && let Some(attempt) = attempts.last() {
+            event["task_id"] = json!(attempt.task_id);
+            event["model"] = json!(model);
+            event["failed"] = json!(true);
+            event["failure"] = json!({"stage":"verify","task_id":attempt.task_id,"model":model,
+                "reason_code":if attempt.interrupted { "runner_error" } else { "invalid_assessment" }});
+        }
+        crate::pipeline::observed_cost::stage_cost(event.as_object_mut().unwrap(), accounting.cost_input("verifier", model), prices);
+        event
+    })
 }
 
 fn account_attempt(result: &mut VerifyStageResult, attempt: VerifyAttempt) {

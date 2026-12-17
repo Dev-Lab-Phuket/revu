@@ -352,6 +352,7 @@ impl ContextProvider for GitContextProvider {
             let mut rows: Vec<_> = raw
                 .lines()
                 .filter_map(search_row)
+                .map(|(path, line, text)| (path.strip_prefix("./").unwrap_or(path), line, text))
                 .filter(|(path, line, _)| {
                     safe_source_path(path)
                         && (*path != file || (declaration != 0 && *line != declaration))
@@ -515,11 +516,10 @@ pub(super) fn search_row(row: &str) -> Option<(&str, u64, &str)> {
         let Some((line, text)) = row[i + 1..].split_once(':') else {
             break;
         };
-        if let Ok(line) = line.parse::<u64>() {
-            let path = row[..i].strip_prefix("./").unwrap_or(&row[..i]);
-            if line > 0 {
-                return Some((path, line, text));
-            }
+        if let Ok(line) = line.parse::<u64>()
+            && line > 0
+        {
+            return Some((&row[..i], line, text));
         }
     }
     None

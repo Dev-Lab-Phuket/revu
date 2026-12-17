@@ -183,6 +183,7 @@ pub struct SnapshotBinding {
     env: ChildEnv,
     leaves: Vec<Leaf>,
     metadata: Value,
+    preparation_diagnostics: Value,
     ingestion: Option<BTreeSet<String>>,
     oversized: BTreeSet<String>,
     live: AtomicBool,
@@ -218,6 +219,14 @@ fn prepare(
     input: &ReviewInput,
     options: &SnapshotOptions<'_>,
 ) -> Result<SnapshotBinding, &'static str> {
+    let start = Instant::now();
+    let mut last = start;
+    let mut phases = Vec::with_capacity(9);
+    let mut phase = |name| {
+        let now = Instant::now();
+        phases.push(json!({"phase": name, "elapsedMs": now.duration_since(last).as_millis()}));
+        last = now;
+    };
     if !is_git_object_id(&input.base_sha) || !is_git_object_id(&input.head_sha) {
         return Err("invalid pinned object identity");
     }
@@ -239,6 +248,7 @@ fn prepare(
             .ok_or("trusted PATH unavailable")?,
         [&source, &repo],
     )?;
+    phase("resolve");
     let owned = tempfile::Builder::new()
         .prefix("revu-gitnexus-snapshot-")
         .tempdir_in(options.tmp)
@@ -255,6 +265,7 @@ fn prepare(
     let mut budget = Budget::new(options.cancelled);
     let run =
         |budget: &mut Budget<'_>, cwd: &Path, args: &[&str]| budget.git(&git, cwd, args, None);
+    phase("setup");
     let source_type = run(&mut budget, &source, &["rev-parse", "--show-toplevel"])?;
     if Path::new(source_type.trim()) != source {
         return Err("snapshot source worktree mismatch");
@@ -309,6 +320,7 @@ fn prepare(
             path_text(&graph)?,
         ],
     )?;
+    phase("clone");
     for dir in [
         graph.clone(),
         graph.join(".git"),
@@ -341,6 +353,7 @@ fn prepare(
             return Err(label);
         }
     }
+    phase("preflight");
     run(
         &mut budget,
         &graph,
@@ -361,6 +374,7 @@ fn prepare(
         )?;
     }
     run(&mut budget, &graph, &["checkout-index", "-a", "-f", "-u"])?;
+    phase("checkout");
     let mut binding = SnapshotBinding {
         identity: SnapshotIdentity {
             version: 1,
@@ -387,11 +401,13 @@ fn prepare(
             .collect(),
         leaves,
         metadata: Value::Null,
+        preparation_diagnostics: Value::Null,
         ingestion: None,
         live: AtomicBool::new(true),
         owned: Mutex::new(Some(owned)),
     };
     binding.verify_source(&git, &mut budget)?;
+    phase("pre_validation");
     let mut command = binding.command("analyze");
     let (status, output, stderr_bytes, truncated) = capture_streams(
         command.arg(&binding.graph).args([
@@ -417,18 +433,34 @@ fn prepare(
     if !status.success() {
         return Err("snapshot analyzer command failed");
     }
+    phase("analysis");
     budget.deadline = Instant::now() + SNAPSHOT_PREPARE_TIMEOUT;
     budget.output -= output.len() + stderr_bytes;
     binding.verify_source(&git, &mut budget)?;
+    phase("post_validation");
     let metadata = binding.read_metadata()?;
     binding.identity.analyzer_identity =
         compatibility(&binding.analyzer, &metadata, &input.head_sha)?;
     binding.ingestion = ingestion(&metadata["fileHashes"]);
     binding.metadata = metadata;
+    phase("metadata");
+    binding.preparation_diagnostics = json!({
+        "leafCount": binding.leaves.len(),
+        "blobBytes": binding.leaves.iter().map(|leaf| leaf.size).sum::<usize>(),
+        "analyzerOutputBytes": output.len() + stderr_bytes,
+        "processCleanup": "settled",
+        "artifacts": "owned",
+        "phases": phases,
+        "totalMs": start.elapsed().as_millis(),
+    });
     Ok(binding)
 }
 
 impl SnapshotBinding {
+    pub(crate) fn preparation_diagnostics(&self) -> &Value {
+        &self.preparation_diagnostics
+    }
+
     pub fn identity(&self) -> &SnapshotIdentity {
         &self.identity
     }

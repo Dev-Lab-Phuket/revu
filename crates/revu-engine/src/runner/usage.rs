@@ -69,8 +69,10 @@ impl Default for UsageAccumulator {
 
 impl UsageAccumulator {
     pub fn add(&mut self, turn: &TurnAccounting) {
-        self.first_step_usage
-            .get_or_insert_with(|| turn.usage.clone());
+        self.first_step_usage.get_or_insert_with(|| RunUsage {
+            first_turn_cache_read: None,
+            ..turn.usage.clone()
+        });
         add_turn(&mut self.usage, &turn.usage);
         self.usage_complete &= turn.usage_complete;
         if let Some(complete) = turn.usage_details_complete {

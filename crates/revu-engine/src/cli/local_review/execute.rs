@@ -431,76 +431,72 @@ pub(super) async fn review(
             .freeze_routes(&routes.into_iter().collect::<Vec<_>>())
             .map_err(review_error)?;
     }
-    let gate_signature = runner.signature(gate_model, "gate");
+    use crate::stages::gate::{GateMode, GateOptions, GateResult, GateStore};
+
+    let gate_signature = (gate_mode != GateMode::Off && run.state().is_some())
+        .then(|| runner.signature(gate_model, "gate"))
+        .flatten();
     let gate_files =
         decisions::gate_files_input(input, prepared, &selected.classifications, &routing);
-    let decisions::GateExecution {
-        gate,
-        stop: gate_stop,
-        tokens: gate_tokens,
-        refusal: gate_refusal,
-    } = if skip.is_none() {
-        let state = run.state();
-        let gate_options = crate::stages::gate::GateOptions {
-            mode: gate_mode,
-            profile: &profile.name,
-            force: opts.force,
-            repo: run.repo,
-            model: gate_model,
-            signature: gate_signature.as_deref(),
-            available: gate_signature.is_some(),
-            decision: planning_decision.as_ref(),
-            store: state
-                .as_deref()
-                .map(|store| store as &dyn crate::stages::gate::GateStore),
-            cancellation: &decision_cancel,
-        };
-        decisions::run_gate(
-            &gate_files,
-            &gate_options,
-            &mut runner,
-            timeout,
-            run.cancel,
-            CostGuardInput {
-                force: opts.force,
-                max_planned_runs: max_planned,
-                max_cost,
-                ..Default::default()
-            },
-        )
-        .await
-        .map_err(|_| CallbackError::Cancelled)?
-    } else {
-        Default::default()
+    let gate_options = GateOptions {
+        mode: gate_mode,
+        profile: &profile.name,
+        force: opts.force,
+        repo: run.repo,
+        model: gate_model,
+        signature: gate_signature.as_deref(),
+        available: gate_signature.is_some(),
+        decision: planning_decision.as_ref(),
+        store: None,
+        cancellation: &decision_cancel,
     };
-    if !run.cancel.is_cancelled()
-        && let Some(state) = run.state().filter(|_| !gate.verdicts.is_empty())
-    {
-        state
-            .replace_gate_run_decisions(run.id, &gate.verdicts)
-            .map_err(review_error)?;
-    }
-    let gate_cost = GateCost::new(&gate);
-    let gate_stages: Vec<_> = (gate.planned > 0)
-        .then(|| gate_cost.input(gate_model))
-        .into_iter()
-        .collect();
-    let treatment = GateChunkTreatments::new(input, &gate, gate_mode, None);
-    let chunks = if skip.is_some() {
-        vec![]
-    } else if let Some((files, _)) = scan {
-        scan_review_chunks(input, files, limits, treatment.files())
-    } else {
-        chunk_review_input(
-            input,
-            &rules,
-            limits,
-            treatment.apply(ChunkOptions {
-                sources: sources.as_ref(),
-                ..Default::default()
-            }),
-        )
+    let gate_state = run.state();
+    let active_options = GateOptions {
+        store: gate_state.as_deref().map(|state| state as &dyn GateStore),
+        ..gate_options
     };
+    let gate_plan = if skip.is_none() {
+        Some(
+            decisions::plan_cancellable(&gate_files, &active_options, run.cancel)
+                .await
+                .map_err(|_| CallbackError::Cancelled)?,
+        )
+    } else {
+        None
+    };
+    let empty_gate = GateResult::default();
+    let initial_gate = gate_plan.as_ref().map_or(&empty_gate, |plan| &plan.result);
+    let persist_gate = |gate: &GateResult| -> Result<(), CallbackError> {
+        if !run.cancel.is_cancelled()
+            && !gate.verdicts.is_empty()
+            && let Some(state) = run.state()
+        {
+            state
+                .replace_gate_run_decisions(run.id, &gate.verdicts)
+                .map_err(review_error)?;
+        }
+        Ok(())
+    };
+    persist_gate(initial_gate)?;
+    let make_chunks = |treatment: &GateChunkTreatments| {
+        if skip.is_some() {
+            vec![]
+        } else if let Some((files, _)) = scan {
+            scan_review_chunks(input, files, limits, treatment.files())
+        } else {
+            chunk_review_input(
+                input,
+                &rules,
+                limits,
+                treatment.apply(ChunkOptions {
+                    sources: sources.as_ref(),
+                    ..Default::default()
+                }),
+            )
+        }
+    };
+    let treatment = GateChunkTreatments::new(input, initial_gate, gate_mode, None);
+    let chunks = make_chunks(&treatment);
     let chunk_docs = docs::chunks(
         profile.reviewers.contains(&Reviewer::Guidelines),
         opts.git,
@@ -509,8 +505,8 @@ pub(super) async fn review(
         run.cancel,
     )
     .map_err(review_error)?;
-    let plan_input = ReviewPlanInput {
-        chunks: &chunks,
+    let make_plan = |chunks, documentation| ReviewPlanInput {
+        chunks,
         reviewers: &reviewers,
         profile: &profile,
         routing: &routing,
@@ -520,36 +516,172 @@ pub(super) async fn review(
         correctness_tests_model: tests_model,
         security_lens: config["review"]["security_mode"] == "lens",
         learnings: &learnings,
-        documentation: chunk_docs.as_ref(),
+        documentation,
         docs_contract: None,
         custom_agents: &[],
         custom_reviewer: None,
         decisions: planning_decision.as_ref(),
         cancellation: &decision_cancel,
     };
-    let mut planned = decisions::baseline(&plan_input).await;
+    let pre_gate = decisions::baseline(&make_plan(&chunks, chunk_docs.as_ref())).await;
+    let gate_runs = initial_gate.planned;
+    let runnable = pre_gate
+        .tasks
+        .iter()
+        .filter(|task| task.skip_reason.is_none());
+    let review_runs = runnable.clone().count();
+    let pre_gate_runs = gate_runs
+        + if opts.no_cache || opts.fresh {
+            review_runs
+        } else {
+            0
+        };
     let mut plan = OutputPlan {
         chunks: chunks.len() as u64,
         reviewers: profile.reviewers.clone(),
         samples: profile.samples.clone(),
-        review_runs: planned
-            .tasks
-            .iter()
-            .filter(|task| task.skip_reason.is_none())
-            .count() as u64,
+        review_runs: (review_runs + gate_runs) as u64,
     };
     if skip.is_some() {
         plan.reviewers.clear();
         plan.samples = super::wire::zero_samples();
     }
-    let rerun = if scan.is_some() {
+    let doc_settings = docs::Settings::new(
+        config,
+        opts.env
+            .get(std::ffi::OsStr::new("CONTEXT7_API_KEY"))
+            .and_then(|key| key.to_str())
+            .map(str::to_owned),
+    );
+    let documentation = DocumentationOutput::empty(doc_settings.enabled);
+    if gate_mode == GateMode::On
+        && skip.is_none()
+        && let Some(guard) = revu_core::cost_guard::select_cost_guard(CostGuardInput {
+            force: opts.force,
+            planned: pre_gate_runs,
+            max_planned_runs: max_planned,
+            max_cost,
+            estimated_cost: Some(evidence::estimate_gate_cost(
+                run, &runner, &prices, gate_model, gate_runs,
+            )),
+            ..Default::default()
+        })
+    {
+        let cache = revu_core::types::CacheAccounting {
+            cache: revu_core::types::CacheSummary {
+                status: revu_core::types::CacheStatus::Off,
+                reason: Some("pending gate guard".into()),
+                total: runnable
+                    .map(|task| &task.chunk.chunk.wire.id)
+                    .collect::<BTreeSet<_>>()
+                    .len() as u64,
+                reused: 0,
+                miss_components: None,
+                written: None,
+                rejected: None,
+                rejections: None,
+                failure: None,
+            },
+            tasks_reused: 0,
+            tasks_total: review_runs as u64,
+        };
+        events.start(json!({ "type": "run.started", "mode": opts.mode.as_str(), "repo": run.repo, "profile": profile.name,
+            "reason": profile.reason, "plan": plan, "base_sha": input.base_sha, "head_sha": input.head_sha,
+            "rerun": {"chunks":[{"unavailable":"not-recorded"}]} }))?;
+        let costs = aggregate_run_costs(&[], &models, &prices, &[]);
+        let mut stats = outcome::stats(
+            &costs,
+            &cache,
+            &models,
+            &[],
+            TaskCounts {
+                planned: pre_gate_runs as u64,
+                ..Default::default()
+            },
+            (0, 0),
+            0,
+        );
+        if let Some(fields) = stats.as_object_mut() {
+            for key in ["attempts", "steps", "failures", "cached_input_tokens"] {
+                fields.remove(key);
+            }
+        }
+        drop(gate_state);
+        return outcome::OutputContext {
+            mode: opts.mode,
+            run,
+            input,
+            profile: &profile,
+            plan: &plan,
+            documentation: &documentation,
+        }
+        .write_refusal(
+            events,
+            stats,
+            guard,
+            (&cache, pre_gate_runs, max_planned),
+            (opts.format, &human),
+        );
+    }
+    let (active_gate, shadow_gate) = if gate_mode == GateMode::On {
+        (gate_plan, None)
+    } else {
+        (None, gate_plan)
+    };
+    let gate_run = if let Some(plan) = active_gate {
+        decisions::dispatch(plan, &active_options, &mut runner, timeout, run.cancel).await
+    } else {
+        Default::default()
+    };
+    drop(gate_state);
+    let treated = (gate_mode == GateMode::On)
+        .then(|| GateChunkTreatments::new(input, &gate_run.gate, gate_mode, None));
+    if gate_mode == GateMode::On {
+        persist_gate(&gate_run.gate)?;
+    }
+    let treated_chunks = treated.as_ref().filter(|t| !t.is_empty()).map(make_chunks);
+    let treated_docs = if let Some(chunks) = &treated_chunks {
+        docs::chunks(
+            profile.reviewers.contains(&Reviewer::Guidelines),
+            opts.git,
+            prepared,
+            chunks,
+            run.cancel,
+        )
+        .map_err(review_error)?
+    } else {
+        None
+    };
+    let chunks = treated_chunks.as_deref().unwrap_or(&chunks);
+    let plan_input = make_plan(
+        chunks,
+        if treated_chunks.is_some() {
+            treated_docs.as_ref()
+        } else {
+            chunk_docs.as_ref()
+        },
+    );
+    let mut planned = if treated_chunks.is_some() {
+        decisions::baseline(&plan_input).await
+    } else {
+        pre_gate
+    };
+    plan.chunks = chunks.len() as u64;
+    plan.review_runs = planned
+        .tasks
+        .iter()
+        .filter(|t| t.skip_reason.is_none())
+        .count() as u64
+        + gate_runs as u64;
+    let treatment = treated.unwrap_or(treatment);
+    let rerun = if scan.is_some() && run.state().is_some() {
         json!({ "chunks": [{"unavailable":"not-recorded"}] })
     } else if skip.is_some() {
         json!({ "chunks": [] })
     } else if run.state().is_none() {
         json!({ "chunks": [{"unavailable":"storage-unavailable"}] })
     } else {
-        match build_recorded_run_input(&chunks) {
+        match build_recorded_run_input(chunks) {
             Ok(recorded)
                 if original.mode != revu_core::types::ReviewMode::Staged
                     || original.source_snapshot.is_some() =>
@@ -585,15 +717,7 @@ pub(super) async fn review(
         .flatten()
         .filter_map(|manifest| Some((manifest["chunk_id"].as_str()?, &manifest["digest"])))
         .collect();
-    let doc_settings = docs::Settings::new(
-        config,
-        opts.env
-            .get(std::ffi::OsStr::new("CONTEXT7_API_KEY"))
-            .and_then(|key| key.to_str())
-            .map(str::to_owned),
-    );
-    let documentation = DocumentationOutput::empty(doc_settings.enabled);
-    for event in decisions::task_events(&gate, &gate_tokens, gate_model, &prices) {
+    for event in decisions::task_events(&gate_run.gate, &gate_run.tokens, gate_model, &prices) {
         events.emit(event)?;
     }
     events.emit(docs::updated(&documentation))?;
@@ -719,7 +843,7 @@ pub(super) async fn review(
         &cache.reused_tasks,
         run.cancel,
         ReviewPlan {
-            gate: gate.planned,
+            gate: gate_runs,
             verify: profile.verify,
             walkthrough,
             ..Default::default()
@@ -739,14 +863,16 @@ pub(super) async fn review(
         apply_second_samples(&mut planned, routed);
         evidence::prepare_cache(run, &planned, &cache_args, &runner, &human)?
     };
-    plan.review_runs = cache.accounting.tasks_total;
+    let mut cache = cache;
+    if scan.is_some() {
+        cache.accounting.cache.reason = Some("scan mode".into());
+    }
     let fresh = cache
         .accounting
         .tasks_total
         .saturating_sub(cache.accounting.tasks_reused) as usize;
-    let accounting = aggregate_run_costs(&[], &models, &prices, &gate_stages);
     let initial_plan = ReviewPlan {
-        gate: gate.planned,
+        gate: gate_runs,
         fresh,
         logical_review: cache.accounting.tasks_total as usize,
         fix_check: 0,
@@ -755,6 +881,16 @@ pub(super) async fn review(
         findings: 0,
         inventory_runs: None,
     };
+    if skip.is_none() {
+        events.stage("risk", "completed", None)?;
+        events.stage("recall", "completed", None)?;
+    }
+    let active_cost = GateCost::new(&gate_run.gate);
+    let active_stages: Vec<_> = (!gate_run.gate.attempts.is_empty())
+        .then(|| active_cost.input(gate_model))
+        .into_iter()
+        .collect();
+    let accounting = aggregate_run_costs(&[], &models, &prices, &active_stages);
     let mut chargeable = initial_plan.chargeable();
     let mut stats = outcome::stats(
         &accounting,
@@ -790,8 +926,6 @@ pub(super) async fn review(
         documentation: &documentation,
     };
     if skip.is_none() {
-        events.stage("risk", "completed", None)?;
-        events.stage("recall", "completed", None)?;
         if let Some(recall) = &recall
             && !matches!(recall.status, crate::memory::hindsight::HindsightStatus::Ok)
         {
@@ -816,28 +950,26 @@ pub(super) async fn review(
             &diagnostics,
         ));
         run.check_cancelled()?;
-        if let Some(cause) = gate_stop {
+        if let Some(cause) = &gate_run.stop {
             return Err(review_error(format!("gate stopped: {cause:?}")));
         }
-        if let Some(guard) = gate_refusal
-            .or_else(|| {
-                initial_plan.guard(CostGuardInput {
-                    force: opts.force,
-                    max_planned_runs: max_planned,
-                    max_cost,
-                    estimated_cost: max_cost.and_then(|_| {
-                        evidence::estimate_cost(
-                            run,
-                            &planned,
-                            &cache,
-                            &runner,
-                            &prices,
-                            (verifier_model, chargeable - fresh),
-                            &human,
-                        )
-                    }),
-                    ..Default::default()
-                })
+        if let Some(guard) = initial_plan
+            .guard(CostGuardInput {
+                force: opts.force,
+                max_planned_runs: max_planned,
+                max_cost,
+                estimated_cost: max_cost.and_then(|_| {
+                    evidence::estimate_cost(
+                        run,
+                        &planned,
+                        &cache,
+                        &runner,
+                        &prices,
+                        (verifier_model, chargeable - fresh),
+                        &human,
+                    )
+                }),
+                ..Default::default()
             })
             .or_else(|| observed_cost::guard(&accounting.totals, opts.force, max_cost, false))
         {
@@ -848,6 +980,61 @@ pub(super) async fn review(
                 (&cache.accounting, chargeable, max_planned),
                 (opts.format, &human),
             );
+        }
+    }
+    let gate_run = if let Some(plan) = shadow_gate {
+        let gate_state = run.state();
+        let gate_options = GateOptions {
+            store: gate_state.as_deref().map(|state| state as &dyn GateStore),
+            ..gate_options
+        };
+        let result =
+            decisions::dispatch(plan, &gate_options, &mut runner, timeout, run.cancel).await;
+        persist_gate(&result.gate)?;
+        for event in decisions::task_events(&result.gate, &result.tokens, gate_model, &prices) {
+            events.emit(event)?;
+        }
+        result
+    } else {
+        gate_run
+    };
+    let gate = gate_run.gate;
+    let gate_cost = GateCost::new(&gate);
+    let gate_stages: Vec<_> = (!gate.attempts.is_empty())
+        .then(|| gate_cost.input(gate_model))
+        .into_iter()
+        .collect();
+    if skip.is_none() {
+        run.check_cancelled()?;
+        if let Some(cause) = gate_run.stop {
+            return Err(review_error(format!("gate stopped: {cause:?}")));
+        }
+        if gate_mode == GateMode::Shadow && !gate.attempts.is_empty() {
+            let accounting = aggregate_run_costs(&[], &models, &prices, &gate_stages);
+            let checkpoint = outcome::stats(
+                &accounting,
+                &cache.accounting,
+                &models,
+                &static_checks,
+                TaskCounts {
+                    planned: initial_plan.logical() as u64,
+                    ..gate.task_counts()
+                },
+                (gate.attempts.len(), gate.usage.turns),
+                0,
+            );
+            events.stats(&checkpoint);
+            if let Some(guard) =
+                observed_cost::guard(&accounting.totals, opts.force, max_cost, false)
+            {
+                return output.write_refusal(
+                    events,
+                    checkpoint,
+                    guard,
+                    (&cache.accounting, chargeable, max_planned),
+                    (opts.format, &human),
+                );
+            }
         }
         progress("review", "start");
         events.stage("review", "started", None)?;
@@ -874,13 +1061,22 @@ pub(super) async fn review(
                 );
                 outcome::completion_fields(&mut stats, Some(result), &verified, profile.verify);
                 events.stats(&stats);
-                outcome::task_events(events, result, &cache, &planned, &profile)?;
+                outcome::review_task_events(
+                    result,
+                    &cache,
+                    &planned,
+                    &run_options,
+                    true,
+                    |event| events.emit(event),
+                )?;
                 events.failure(outcome::review_failure(&stopped));
                 return Err(CachedReviewError::Stopped(stopped).into());
             }
             Err(error) => return Err(error.into()),
         };
-        outcome::task_events(events, &result, &cache, &planned, &profile)?;
+        outcome::review_task_events(&result, &cache, &planned, &run_options, true, |event| {
+            events.emit(event)
+        })?;
         progress("review", "end");
         events.stage("review", "completed", Some(result.findings.len()))?;
         let accounting =
@@ -1086,6 +1282,9 @@ pub(super) async fn review(
             }
             Err(error) => return Err(error.into()),
         };
+        for event in crate::stages::verify::task_events(&verified, verifier_model, &prices) {
+            events.emit(event)?;
+        }
         let verify_accounting = StageAccounting::from_verified(&verified);
         let mut stages = gate_stages.clone();
         let mut counts = outcome::task_counts(Some(&result), &verified);
@@ -1218,11 +1417,11 @@ pub(super) async fn review(
                        cache: &_,
                        findings| {
         let mut stages = gate_stages.clone();
-        if inventory_counts.planned > 0 {
-            stages.push(inventory_accounting.cost_input("documentation", verifier_model));
-        }
         if profile.verify {
             stages.push(verifier.cost_input("verifier", verifier_model));
+        }
+        if inventory_counts.planned > 0 {
+            stages.push(inventory_accounting.cost_input("documentation", verifier_model));
         }
         stages.extend(walkthrough.map(|stage| stage.cost_input("walkthrough", verifier_model)));
         let accounting = aggregate_run_costs(instances, &models, &prices, &stages);
@@ -1299,17 +1498,7 @@ pub(super) async fn review(
     };
     if skip.is_none() {
         progress("filter", "end");
-        events.stage(
-            "filter",
-            "completed",
-            Some(
-                filtered.findings.len()
-                    + duplicate_stats
-                        .as_ref()
-                        .and_then(|stats| stats["merged"].as_u64())
-                        .unwrap_or(0) as usize,
-            ),
-        )?;
+        events.stage("filter", "completed", Some(filtered.findings.len()))?;
     }
     let measured_guard = |accounting: &revu_core::cost::UsageCostTotals| {
         observed_cost::guard(&accounting.totals, opts.force, max_cost, true)
@@ -1372,12 +1561,11 @@ pub(super) async fn review(
         )
         .map_err(|_| CallbackError::Cancelled)?;
     }
-    let mut walkthrough_counts = TaskCounts::default();
     let walkthrough_result = if walkthrough {
         events.emit(walkthrough_output::started())?;
         let mut session = runner.fork().map_err(review_error)?;
         let result = post_review.walkthrough(&mut session).await;
-        walkthrough_counts = walkthrough_output::counts(result.as_ref().ok());
+        let walkthrough_counts = walkthrough_output::counts(result.as_ref().ok());
         let mut partial_accounting = StageAccounting::default();
         let walkthrough_accounting = match &result {
             Ok(result) => &result.accounting,
@@ -1386,10 +1574,9 @@ pub(super) async fn review(
                 &partial_accounting
             }
         };
-        counts.planned += walkthrough_counts.planned;
-        counts.completed += walkthrough_counts.completed;
-        counts.successful += walkthrough_counts.successful;
-        counts.failed += walkthrough_counts.failed;
+        if result.is_err() {
+            observed_cost::add_counts(&mut counts, &walkthrough_counts);
+        }
         events.stats(
             &usage_stats(
                 &verifier_accounting,
@@ -1452,10 +1639,10 @@ pub(super) async fn review(
     if let Some(duplicate_stats) = duplicate_stats {
         stats["duplicate_check"] = duplicate_stats;
     }
-    if let Some(note) = walkthrough_result.as_ref().and_then(|r| r.note.as_ref())
-        && let Some(failures) = stats["failures"].as_array_mut()
-    {
-        failures.push(json!({"stage":"walkthrough","message":note}));
+    let prefix = crate::stages::review::prefix_cache_measurement(instances);
+    if let Some((hits, measured)) = prefix {
+        stats["prefix_cache_hits"] = json!(hits);
+        stats["prefix_cache_measured"] = json!(measured);
     }
     if let Some(skip) = skip {
         stats["skipped_reason"] = json!(skip);
@@ -1484,7 +1671,9 @@ pub(super) async fn review(
             &human,
         );
     }
-    let gate_summary = treatment.summary(&gate);
+    let gate_summary = (gate_mode == GateMode::On)
+        .then(|| treatment.summary(&gate))
+        .flatten();
     let footer = FooterOptions {
         enabled: config["output"]["footer"].as_bool().unwrap_or(true),
         url: config["output"]["footer_url"]
@@ -1521,6 +1710,8 @@ pub(super) async fn review(
             cache: Some(&cache_accounting.cache),
             tasks_reused: Some(cache_accounting.tasks_reused),
             tasks_total: Some(cache_accounting.tasks_total),
+            prefix_cache_hits: prefix.map(|(hits, _)| hits),
+            prefix_cache_measured: prefix.map(|(_, measured)| measured),
             gate: gate_summary.as_ref(),
             ..Default::default()
         },
@@ -1611,7 +1802,6 @@ pub(super) async fn review(
             Stage::OptionalPostReview(&gate_counts),
             Stage::OptionalPostReview(&inventory_counts),
             Stage::OptionalPostReview(&equivalent),
-            Stage::OptionalPostReview(&walkthrough_counts),
         ])
         .collect();
     events.finalize_run(

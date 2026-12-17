@@ -455,7 +455,7 @@ async fn pipeline_pr_pinned_context_uses_incremental_hunks_without_tool_grant() 
     assert_eq!(linked.status, LinkedStatus::Partial);
     assert!(!linked.exact);
     assert_eq!(linked.symbols, ["prSymbol"]);
-    assert_eq!(linked.consumers[0].file, "consumer.ts");
+    assert_eq!(linked.consumers[0].file, "./consumer.ts");
     assert_eq!(linked.provenance.len(), 1);
     assert!(
         linked

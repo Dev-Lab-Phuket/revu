@@ -52,6 +52,26 @@ pub(super) fn rejected_fingerprints(
     Ok(Some(rows.collect::<Result<_, _>>().map_err(review_error)?))
 }
 
+pub(super) fn estimate_gate_cost(
+    run: &LocalRun<'_>,
+    runner: &dyn Runner,
+    prices: &Prices,
+    model: &str,
+    runs: usize,
+) -> f64 {
+    if runs == 0 || runner.billing_for_model(model) == Some(Billing::Subscription) {
+        return 0.0;
+    }
+    run.state()
+        .and_then(|state| {
+            median_task_cost(&state, run.repo, "gate", model, prices)
+                .ok()
+                .flatten()
+        })
+        .unwrap_or_default()
+        * runs as f64
+}
+
 pub(super) fn estimate_cost(
     run: &LocalRun<'_>,
     planned: &PlannedReviews<'_>,
