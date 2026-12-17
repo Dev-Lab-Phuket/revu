@@ -213,16 +213,13 @@ fn run_case_with_pull_fixture(dir: &Path, spec: &Case, pull: bool) -> Result<()>
             &fixture.repo,
         )
     } else if spec.empty_path {
-        // The missing-gh cases must not see a real gh from a CI image.
-        let mut child_args = vec![
-            OsStr::new("-c"),
-            OsStr::new("export PATH=$HOME; exec \"$@\""),
-            OsStr::new("golden-empty-path"),
-            OsStr::new(env!("CARGO_BIN_EXE_revu")),
-        ];
+        // Use an empty fixture directory, never the CI image's gh.
+        let mut path = std::ffi::OsString::from("PATH=");
+        path.push(&fixture.home);
+        let mut child_args = vec![path.as_os_str(), OsStr::new(env!("CARGO_BIN_EXE_revu"))];
         child_args.extend(args);
         fixture.spawn_in(
-            "/bin/sh",
+            "/usr/bin/env",
             &child_args,
             ChildLimits::default(),
             &fixture.repo,

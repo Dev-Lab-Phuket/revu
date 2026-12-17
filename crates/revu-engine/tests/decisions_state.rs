@@ -25,7 +25,16 @@ fn new_row() -> DecisionInput {
     }
 }
 
-fn insert_and_check(state: &StateDb) -> String {
+#[test]
+fn decisions_state_opens_ts_seed_and_updates_accounting_without_a_migration() {
+    let context = TestContext::new().unwrap();
+    std::fs::write(&context.state, SEED).unwrap();
+    let state = StateDb::open(&context.state).unwrap();
+    assert_eq!(
+        state.get_decision("at").unwrap().unwrap().label.as_deref(),
+        Some("light")
+    );
+
     let mut input = new_row();
     assert!(state.get_decision("no-such-decision").unwrap().is_none());
     assert!(!state.mark_decision_used("no-such-decision").unwrap());
@@ -62,19 +71,7 @@ fn insert_and_check(state: &StateDb) -> String {
             .unwrap()
     );
     assert!(state.mark_decision_used(&id).unwrap());
-    id
-}
 
-#[test]
-fn decisions_state_opens_ts_seed_and_updates_accounting_without_a_migration() {
-    let context = TestContext::new().unwrap();
-    std::fs::write(&context.state, SEED).unwrap();
-    let state = StateDb::open(&context.state).unwrap();
-    assert_eq!(
-        state.get_decision("at").unwrap().unwrap().label.as_deref(),
-        Some("light")
-    );
-    let id = insert_and_check(&state);
     let mut second = new_row();
     second.latency_ms = Some(12.4);
     state.insert_decision(&second).unwrap();
@@ -96,14 +93,6 @@ fn decisions_state_opens_ts_seed_and_updates_accounting_without_a_migration() {
             .unwrap(),
         SCHEMA_VERSION
     );
-}
-
-#[test]
-fn decisions_state_rust_write_preserves_the_typescript_storage_contract() {
-    let context = TestContext::new().unwrap();
-    std::fs::write(&context.state, SEED).unwrap();
-    let state = StateDb::open(&context.state).unwrap();
-    let id = insert_and_check(&state);
     drop(state);
 
     // Read the same persisted fields as the archived TypeScript reverse check,

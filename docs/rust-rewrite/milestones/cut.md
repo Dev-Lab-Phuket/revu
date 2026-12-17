@@ -119,3 +119,48 @@ Run locally on macOS arm64 using the pinned Rust toolchain (`1.100.0`) and defau
 Cargo checks used pinned Rust `1.100.0`. No hosted CI, optional ONNX build,
 provider inference, or OAuth was exercised here. The owner waived this
 rewrite's self-review only. The checkpoint stayed local.
+
+## Cutting pass
+
+- Reused the engine’s existing docs-contract prompt constant in the binary and
+  the bounded `TestContext::git` helper in the cutover inventory. Both asset
+  embedding and inventory assertions are unchanged.
+- Folded decision storage readback into the seeded accounting test, removing
+  a second database setup and duplicate writes while keeping the independent
+  read-only SQLite assertions. The archival TypeScript readback and successful
+  skills-install rerun are recorded in step 1; neither requires Bun in Cargo.
+- Replaced the missing-`gh` golden shell wrapper with a direct environment
+  launch. The same two cases still use an empty fixture PATH and compare the
+  committed expectations unchanged.
+- GitNexus did not resolve the Rust-only symbols. Worktree searches confirmed
+  that only the binary entry point and the named test harnesses use the edited
+  paths; there are no changed review-stage or provider execution paths.
+
+Added lines from `5b5cc79c57e7fabcc8feec80a0f42eaa2447aad0` (not net lines):
+
+| Scope | Application | Tests |
+| --- | ---: | ---: |
+| `revu-core` | 0 | 7 |
+| `revu-engine` | 0 | 66 |
+| `revu-tui` | 1 | 0 |
+| `revu` | 7 | 367 |
+| Shared shell test fixtures | 0 | 80 |
+| **Total** | **8 / 500** | **520 / 650** |
+
+Test-only Rust support and handwritten golden descriptors and shell fixtures
+count as tests. Excluded generated fixture data: `revu` has 711 inventory lines
+and 8 PR golden lines; shared `parity/` has 7 captured LaunchAgent lines and one
+refreshed binary SQLite seed. The parser catalog was moved byte-for-byte (zero
+added lines with rename detection).
+
+| Check (default features, pinned toolchain) | Result |
+| --- | --- |
+| `cargo fmt --all` and `cargo fmt --all -- --check` | Passed. |
+| `cargo test -p revu-engine --locked --test decisions_state` | 1 passed; includes the prior readback assertions. |
+| `cargo clippy --workspace --all-targets --locked -- -D warnings` | Passed. |
+| `cargo test -p revu --locked --test golden` | 127 passed. |
+| `cargo test --workspace --locked` | 751 passed; 0 failed; 12 pre-existing ignores. One fewer test because the two decisions checks now share a case. |
+| `cargo build --release --locked -p revu` | Passed. |
+| `ci/accept.sh release_smoke -p revu --test release_smoke` | 2 passed; also 2 passed with `--release`. |
+| `ci/accept.sh cutover_inventory -p revu --test cutover` | 4 passed. |
+| `git diff --check` and protected-data diff against `9edfdfb` | Passed. |

@@ -8,20 +8,9 @@ fn root() -> &'static Path {
 
 fn tracked_files() -> BTreeSet<String> {
     let sandbox = TestContext::new().unwrap();
-    let args: Vec<_> = ["-C", root().to_str().unwrap(), "ls-files", "-z"]
-        .into_iter()
-        .map(OsStr::new)
-        .collect();
     let output = sandbox
-        .spawn("git", &args, ChildLimits::default())
-        .unwrap()
-        .output()
+        .git(&["-C", root().to_str().unwrap(), "ls-files", "-z"])
         .unwrap();
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
     String::from_utf8(output.stdout)
         .unwrap()
         .split_terminator('\0')
