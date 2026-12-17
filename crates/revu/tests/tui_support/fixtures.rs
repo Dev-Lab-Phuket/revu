@@ -65,7 +65,7 @@ fn pty_when(
 
 // Flatten cursor-addressed test output into searchable screen fragments. Ratatui
 // does not retransmit unchanged interior cells, including spaces.
-pub(super) fn screen_text(bytes: &[u8]) -> String {
+pub(crate) fn screen_text(bytes: &[u8]) -> String {
     use std::sync::LazyLock;
     static CSI: LazyLock<regex::Regex> =
         LazyLock::new(|| regex::Regex::new(r"\x1b\[([0-9;?]*)([A-Za-z])").unwrap());
@@ -116,9 +116,9 @@ pub(super) fn screen_text(bytes: &[u8]) -> String {
     result
 }
 
-pub(super) type PtyStep<'a> = (&'a [u8], &'a dyn Fn(&[u8]) -> Result<bool>);
+pub(crate) type PtyStep<'a> = (&'a [u8], &'a dyn Fn(&[u8]) -> Result<bool>);
 
-pub(super) fn pty_steps(
+pub(crate) fn pty_steps(
     context: &TestContext,
     args: &[&str],
     size: PtySize,
@@ -256,8 +256,19 @@ fn tui_render_headless_dimensions_and_pty_access() -> Result<()> {
     assert_eq!(terminal.backend().buffer()[(0, 0)].symbol(), "t");
     let context = TestContext::new()?;
     let denied = pipe(&context, &["tui"])?;
-    assert_eq!(denied.status.code(), Some(1));
-    assert_eq!(denied.stderr, b"revu tui requires a TTY\n");
+    let expected = crate::tui_reference::vectors()?["cli"].clone();
+    assert_eq!(
+        denied.status.code(),
+        expected["exit"].as_i64().map(|code| code as i32)
+    );
+    assert_eq!(
+        denied.stdout,
+        expected["stdout"].as_str().unwrap().as_bytes()
+    );
+    assert_eq!(
+        denied.stderr,
+        expected["stderr"].as_str().unwrap().as_bytes()
+    );
     let config = context.root().join("fixture.toml");
     fs::write(
         &config,
@@ -413,10 +424,20 @@ fn tui_replay_tui_actions_tui_render_stored_excerpt_editor_clipboard_and_error_r
         "fixture-editor",
         "printf '%s\\n' \"$1\" \"$2\" > \"$PULL_FIXTURE/edited\"; /bin/cat \"$2\" > \"$PULL_FIXTURE/editor-content\"",
     )?;
-    // Clipboard writes stay inside the fixture; prove the actual shortcut calls the adapter.
-    for clipboard in ["pbcopy", "xclip"] {
-        tool(&context, clipboard, "cat > \"$PULL_FIXTURE/copied\"")?;
-    }
+    // Clipboard writes stay inside the fixture; prove the actual shortcut uses the fallback tool.
+    tool(&context, "pbcopy", "exit 1")?;
+    tool(
+        &context,
+        "xclip",
+        "[ \"$*\" = '-selection clipboard' ] || exit 1; cat > \"$PULL_FIXTURE/copied\"",
+    )?;
+    let expected = crate::tui_reference::vectors()?;
+    // The PTY gives XDG_CACHE_HOME the fixture HOME. Leave an opaque legacy
+    // cache for the native highlighter to ignore, not repair or replace.
+    let legacy_cache = context.home.join(expected["cache"].as_str().unwrap());
+    fs::create_dir_all(&legacy_cache)?;
+    let legacy_parser = legacy_cache.join("tree-sitter-typescript.wasm");
+    fs::write(&legacy_parser, b"opaque TypeScript parser cache fixture")?;
     let args = ["--config", config, "tui", "--run", id];
     let size = PtySize {
         rows: 35,
@@ -447,10 +468,17 @@ fn tui_replay_tui_actions_tui_render_stored_excerpt_editor_clipboard_and_error_r
         screen_text(&output).contains("Actual finding body"),
         "{text}"
     );
+    assert_eq!(
+        fs::read(&legacy_parser)?,
+        b"opaque TypeScript parser cache fixture"
+    );
+    assert_eq!(fs::read_dir(&legacy_cache)?.count(), 1);
     let argv = fs::read_to_string(context.root().join("edited"))?;
-    let (line, file) = argv.split_once('\n').unwrap();
-    assert_eq!(line, "+1");
-    assert!(file.trim_end().ends_with("/sample.ts"));
+    let (_, file) = argv.split_once('\n').unwrap();
+    let recorded = std::path::Path::new(file.trim_end());
+    assert_eq!(recorded.file_name().unwrap(), "sample.ts");
+    let normalized_argv = argv.replace(recorded.parent().unwrap().to_str().unwrap(), "<repo>");
+    assert_eq!(normalized_argv, expected["editor"]["args"]);
     assert_ne!(
         std::path::Path::new(file.trim_end()),
         context.repo.join("sample.ts")
@@ -458,11 +486,12 @@ fn tui_replay_tui_actions_tui_render_stored_excerpt_editor_clipboard_and_error_r
     assert!(!std::path::Path::new(file.trim_end()).exists());
     assert_eq!(
         fs::read_to_string(context.root().join("editor-content"))?,
-        "export const excerptMarker = 2;\n"
+        expected["editor"]["content"]
     );
-    assert!(
-        fs::read_to_string(context.root().join("copied"))?.contains("Fixture selected finding")
-    );
+    let prompt = fs::read_to_string(context.root().join("copied"))?
+        .replace(context.repo.canonicalize()?.to_str().unwrap(), "<repo>")
+        .replace(head, &"b".repeat(40));
+    assert_eq!(prompt, expected["clipboard"]["prompt"]);
     assert!(text.contains("excerptMarker"), "{text}");
     assert_eq!(
         db.connection().execute(

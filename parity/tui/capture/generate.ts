@@ -43,6 +43,7 @@ try {
   await mkdir(output);
   created = true;
   await bun([join(import.meta.dir, "reference.ts"), output], 30_000);
+  await bun([join(import.meta.dir, "terminal.ts"), output], 30_000);
 } catch (error) {
   if (created) await rm(output, { recursive: true, force: true });
   throw error;

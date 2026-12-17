@@ -76,10 +76,10 @@ fn tui_actions_selected_ask_uses_the_stored_pr_and_finding() -> anyhow::Result<(
         )?;
     }
     drop(db);
-    let mut model = model::FakeModel::with_response(json!({
-        "choices":[{"message":{"content":"{\"answer\":\"Pinned answer\"}"},"finish_reason":"stop"}],
-        "usage":{"prompt_tokens":1,"completion_tokens":1},
-    }).to_string())?;
+    let reference = crate::tui_reference::vectors()?;
+    let expected = &reference["ask"];
+    let answer = expected["result"]["answer"].as_str().unwrap();
+    let mut model = model::FakeModel::with_response(expected["response"].to_string())?;
     let config_path = context.root().join("config.toml");
     fs::write(
         &config_path,
@@ -107,15 +107,33 @@ fn tui_actions_selected_ask_uses_the_stored_pr_and_finding() -> anyhow::Result<(
             (b"What changed?\r", &|out| {
                 Ok(String::from_utf8_lossy(out).contains("Ask about the selected finding"))
             }),
-            (b"\rqq", &|out| {
-                Ok(screen_text(out).contains("Pinned answer"))
-            }),
+            (b"\rqq", &|out| Ok(screen_text(out).contains(answer))),
         ],
     )?;
     assert_eq!(code, 0, "{}", String::from_utf8_lossy(&output));
-    assert!(screen_text(&output).contains("Pinned answer"));
+    assert!(screen_text(&output).contains(answer));
     let requests = model.finish()?;
-    assert_eq!(requests.len(), 1);
+    assert_eq!(
+        requests.len() as u64,
+        expected["requests"].as_u64().unwrap()
+    );
+    assert_eq!(requests[0]["model"], expected["model"]);
+    let state = StateDb::open(&context.state)?;
+    let ask = state
+        .admin_runs("", None)?
+        .into_iter()
+        .find(|row| row.summary["mode"] == "ask")
+        .expect("Ask persisted an authoritative run receipt");
+    let id = ask.summary["id"].as_str().unwrap();
+    let receipt = serde_json::to_value(state.get_run(id)?.expect("stored Ask receipt"))?;
+    assert_eq!(receipt["status"], expected["result"]["status"]);
+    for field in ["input", "cache_read", "cache_write", "output", "reasoning"] {
+        assert_eq!(
+            receipt[format!("tokens_{field}")],
+            expected["result"]["usage"][field],
+            "{field}"
+        );
+    }
     let prompt = requests[0]["messages"].to_string();
     assert!(prompt.contains("Selected finding title"));
     assert!(!prompt.contains("Wrong finding"));

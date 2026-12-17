@@ -265,11 +265,3 @@ fn valid_commands_report_deferred_dispatch_without_side_effects() {
         );
     }
 }
-
-#[test]
-fn tui_requires_a_tty() {
-    let output = invoke(&["tui"]);
-    assert_eq!(output.status.code(), Some(1));
-    assert!(output.stdout.is_empty());
-    assert_eq!(output.stderr, b"revu tui requires a TTY\n");
-}

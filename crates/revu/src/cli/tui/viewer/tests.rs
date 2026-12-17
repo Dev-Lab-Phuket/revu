@@ -601,12 +601,33 @@ fn tui_replay_normalizes_legacy_abort_and_preserves_typescript_totals() {
         reduce(&mut live, &OutputEvent::from_json(line).unwrap()).unwrap();
     }
     assert_eq!(stored, live);
-    assert_eq!(
-        stored.review.completed,
-        expected["reducer"]["review"]["completed"].as_u64().unwrap()
-    );
+    let reducer = &expected["reducer"];
+    let stages: serde_json::Map<_, _> = stored
+        .stages
+        .iter()
+        .map(|(name, stage)| {
+            (
+                name.clone(),
+                json!({
+                    "state": if stage.done { "completed" } else { "running" },
+                    "duration_ms": stage.duration_ms,
+                }),
+            )
+        })
+        .collect();
+    assert_eq!(json!(stages), reducer["stages"]);
+    for (name, progress) in [("review", &stored.review), ("verifier", &stored.verifier)] {
+        assert_eq!(
+            json!({"completed": progress.completed, "total": progress.planned}),
+            reducer[name]
+        );
+    }
+    assert_eq!(json!(stored.tasks.len()), reducer["tasks"]);
     assert_eq!(stored.totals().tokens, 0, "task envelopes omit tokens");
     let terminal = stored.terminal.unwrap();
     assert_eq!(terminal.tokens, expected["run"]["tokens_est"].as_u64());
-    assert_eq!(terminal.exit_code(), 0);
+    assert_eq!(
+        json!(terminal.exit_code()),
+        reducer["terminal"]["exit_code"]
+    );
 }

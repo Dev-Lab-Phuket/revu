@@ -1,7 +1,7 @@
 //! Hermetic support for binary terminal parity tests.
 
 mod admin;
-mod fixtures;
+pub(super) mod fixtures;
 mod model;
 mod pr_rerun;
 mod replay;

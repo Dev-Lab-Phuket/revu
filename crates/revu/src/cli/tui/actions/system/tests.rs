@@ -28,10 +28,28 @@ fn tui_actions_editor_uses_one_executable_fixed_argv_and_boundary() {
         format!("+17\n{}\nunset\nunset\nunset\n", source.display())
     );
     fs::remove_file(&capture).unwrap();
-    assert!(editor(&root, "a file.rs", 0, &env).is_err());
-    assert!(editor(&root, "../a file.rs", 1, &env).is_err());
+    let reference: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../../../tests/golden/tui/terminal.json"
+    ))
+    .unwrap();
+    let messages = reference["editor"]["failures"].as_array().unwrap();
+    let outside = tempfile::NamedTempFile::new().unwrap();
+    symlink(outside.path(), root.join("outside.rs")).unwrap();
+    for (index, file, line) in [
+        (0, "../a file.rs", 1),
+        (1, "outside.rs", 1),
+        (3, "a file.rs", 0),
+    ] {
+        assert_eq!(
+            editor(&root, file, line, &env).unwrap_err(),
+            messages[index]["message"]
+        );
+    }
     env.insert("EDITOR".into(), format!("{} --flag", bin.display()).into());
-    assert!(editor(&root, "a file.rs", 1, &env).is_err());
+    assert_eq!(
+        editor(&root, "a file.rs", 1, &env).unwrap_err(),
+        messages[2]["message"]
+    );
     env.insert("EDITOR".into(), "./editor".into());
     assert!(editor(&root, "a file.rs", 1, &env).is_err());
     env.insert("EDITOR".into(), "editor".into());
@@ -97,6 +115,17 @@ fn tui_actions_atomic_fallback_preserves_previous_and_rejects_symlinks() {
     assert!(publish(repo.path(), b"new", |file, bytes| file.write_all(bytes)).is_err());
     fs::remove_file(&dir).unwrap();
     let target = publish(repo.path(), b"old", |file, bytes| file.write_all(bytes)).unwrap();
+    let reference: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../../../tests/golden/tui/terminal.json"
+    ))
+    .unwrap();
+    assert_eq!(
+        target,
+        repo.path()
+            .canonicalize()
+            .unwrap()
+            .join(reference["clipboard"]["fallback"].as_str().unwrap())
+    );
     let error = publish(repo.path(), b"new", |file, bytes| {
         file.write_all(&bytes[..1])?;
         Err(io::Error::new(

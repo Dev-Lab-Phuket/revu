@@ -1,5 +1,6 @@
 mod golden_harness;
 mod pull_golden;
+mod tui_reference;
 mod tui_support;
 mod tui_viewer;
 
