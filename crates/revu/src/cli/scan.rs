@@ -5,7 +5,10 @@ mod persistence;
 use std::{env, io::Write, path::Path, time::Duration};
 
 use clap::ArgMatches;
-use revu_core::{model_overrides::parse_model_overrides, path::canonical_path};
+use revu_core::{
+    model_overrides::parse_model_overrides, output::wire::OutputFormat, path::canonical_path,
+    types::ModelStats,
+};
 use revu_engine::{
     cli::{
         local_repo::{local_review_root, safe_repo_key},
@@ -33,13 +36,34 @@ pub(super) fn dispatch(args: &ArgMatches) -> Outcome {
         Err(error) => return Outcome::error(error),
     };
     local::drive(args, async |cancel, stdout, diagnostic| {
-        run(args, &loaded, cancel, stdout, diagnostic, None).await
+        run(Some(args), &loaded, None, cancel, stdout, diagnostic, None).await
     })
 }
 
-async fn run(
-    args: &ArgMatches,
+pub(super) async fn run_scheduled(
     settings: &Configured,
+    checkout: &Path,
+    overrides: &ModelStats,
+    cancel: &CancellationToken,
+    stdout: &mut dyn Write,
+    diagnostic: &dyn Fn(&str),
+) -> Result<u8, CallbackError> {
+    run(
+        None,
+        settings,
+        Some((checkout, overrides)),
+        cancel,
+        stdout,
+        diagnostic,
+        None,
+    )
+    .await
+}
+
+async fn run(
+    args: Option<&ArgMatches>,
+    settings: &Configured,
+    scheduled: Option<(&Path, &ModelStats)>,
     cancel: &CancellationToken,
     stdout: &mut dyn Write,
     diagnostic: &dyn Fn(&str),
@@ -47,10 +71,16 @@ async fn run(
 ) -> Result<u8, CallbackError> {
     let env = env::vars_os().collect();
     let git = Git::new(&env);
-    let path = value(args, "repo").map_or_else(
-        || settings.cwd.clone(),
-        |path| canonical_path(path, settings.home.as_deref(), &settings.cwd),
-    );
+    let value = |name| args.and_then(|args| value(args, name));
+    let flag = |name| args.is_some_and(|args| flag(args, name));
+    let path = if let Some((checkout, _)) = scheduled {
+        checkout.to_owned()
+    } else {
+        value("repo").map_or_else(
+            || settings.cwd.clone(),
+            |path| canonical_path(path, settings.home.as_deref(), &settings.cwd),
+        )
+    };
     let cancelled = || cancel.is_cancelled();
     let git_options = GitOptions {
         timeout: Some(Duration::from_secs(10)),
@@ -59,8 +89,8 @@ async fn run(
         ..GitOptions::default()
     };
     let root = local_review_root(&git, &path, git_options).unwrap_or(path);
-    let format = local::output_format(args);
-    let overrides = value(args, "model")
+    let format = args.map_or(OutputFormat::Text, local::output_format);
+    let overrides = value("model")
         .filter(|s| !s.is_empty())
         .map(parse_model_overrides)
         .transpose()
@@ -75,16 +105,16 @@ async fn run(
         env: &env,
         config: &settings.config,
         config_home: &settings.config_dir,
-        profile: Some(value(args, "profile").unwrap_or("scan")),
-        prompt: value(args, "prompt"),
-        model_overrides: &overrides,
+        profile: Some(value("profile").unwrap_or("scan")),
+        prompt: value("prompt"),
+        model_overrides: scheduled.map_or(&overrides, |(_, overrides)| overrides),
         format,
         fail_on: None,
-        force: flag(args, "force"),
-        fresh: flag(args, "fresh"),
+        force: flag("force"),
+        fresh: flag("fresh"),
         no_cache: true,
         fix_prompt: false,
-        quiet: flag(args, "quiet"),
+        quiet: flag("quiet"),
     };
     let run_id = new_run_id();
     let prepare = || {
@@ -97,7 +127,7 @@ async fn run(
             |context| prepare_scan_input(context, &root),
         )
     };
-    if !flag(args, "persist") {
+    if scheduled.is_none() && !flag("persist") {
         return Ok(review::run_scan_input(
             &options,
             CallbackInput {

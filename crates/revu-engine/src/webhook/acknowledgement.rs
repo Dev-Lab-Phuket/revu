@@ -1,24 +1,16 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
 use rusqlite::{OptionalExtension, params};
 
-use super::{
-    types::now,
-    worker::{Context, Work},
-};
+use super::worker::{Context, Work, WorkerPolicy};
 use crate::{
+    cli::poll::now,
     feedback::{
         commands::parse_command,
         trust::{CommandActor, PermissionInput, authorize_command, is_revu_authored},
     },
     vcs::{Gh, IssueComment, PullRequest, WriteOptions},
 };
-
-pub(super) struct Policy {
-    pub expected_bot_login: String,
-    pub teachers: HashSet<String>,
-    pub max_age_hours: u32,
-}
 
 pub(super) enum Live {
     Eligible(IssueComment, Box<PullRequest>),
@@ -29,7 +21,12 @@ pub(super) enum Live {
     Stopped,
 }
 
-pub(super) async fn revalidate(vcs: &Gh, policy: &Policy, ctx: &Context<'_>, work: &Work) -> Live {
+pub(super) async fn revalidate(
+    vcs: &Gh,
+    policy: &WorkerPolicy,
+    ctx: &Context<'_>,
+    work: &Work,
+) -> Live {
     let reference = work.reference();
     let comment = match vcs.get_issue_comment(&reference, &work.comment).await {
         Ok(Some(comment)) => comment,
@@ -130,7 +127,7 @@ fn sql_error(_: impl std::fmt::Display) -> rusqlite::Error {
 
 pub(super) async fn acknowledge(
     vcs: &Gh,
-    policy: &Policy,
+    policy: &WorkerPolicy,
     ctx: &Context<'_>,
     work: &Work,
 ) -> rusqlite::Result<()> {
@@ -168,7 +165,7 @@ pub(super) async fn acknowledge(
 
 async fn add_eyes(
     vcs: &Gh,
-    policy: &Policy,
+    policy: &WorkerPolicy,
     ctx: &Context<'_>,
     work: &Work,
 ) -> rusqlite::Result<()> {

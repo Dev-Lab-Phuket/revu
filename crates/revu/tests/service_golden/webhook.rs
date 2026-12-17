@@ -712,7 +712,7 @@ fn service_webhook_ack_worker_revalidates_and_recovers_ambiguous_eyes() {
 
 #[cfg(unix)]
 async fn ack_worker_recovers_ambiguous_eyes() {
-    use revu_engine::webhook::{SERVICE_LEASE, WorkerPolicy, run_worker};
+    use revu_engine::webhook::{SERVICE_LEASE, WorkerPolicy, run_command_worker};
     use std::{collections::HashSet, fs, os::unix::fs::PermissionsExt, sync::Arc};
     use tokio_util::sync::CancellationToken;
 
@@ -818,14 +818,15 @@ esac
     };
     let (result, ()) = tokio::time::timeout(Duration::from_secs(6), async {
         tokio::join!(
-            Box::pin(run_worker(
+            Box::pin(run_command_worker(
                 &handler,
                 &state,
                 &vcs,
                 owner,
                 &policies,
                 &stop,
-                WebhookMode::AckOnly
+                WebhookMode::AckOnly,
+                &|_| None,
             )),
             finished
         )
@@ -893,7 +894,7 @@ fn service_webhook_ack_worker_restart_reconciles_reply_or_reports_expiry() {
 
 #[cfg(unix)]
 async fn ack_worker_recovers_reply() {
-    use revu_engine::webhook::{SERVICE_LEASE, WorkerPolicy, run_worker};
+    use revu_engine::webhook::{SERVICE_LEASE, WorkerPolicy, run_command_worker};
     use std::{fs, os::unix::fs::PermissionsExt};
     use tokio_util::sync::CancellationToken;
 
@@ -993,14 +994,15 @@ esac
         };
         let (result, ()) = tokio::time::timeout(Duration::from_secs(6), async {
             tokio::join!(
-                Box::pin(run_worker(
+                Box::pin(run_command_worker(
                     &handler,
                     &state,
                     &vcs,
                     owner,
                     &policies,
                     &stop,
-                    WebhookMode::AckOnly
+                    WebhookMode::AckOnly,
+                    &|_| None,
                 )),
                 settled
             )

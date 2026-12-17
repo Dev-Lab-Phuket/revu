@@ -7,7 +7,7 @@ use std::{
     time::Duration,
 };
 
-use chrono::{DateTime, SecondsFormat, Utc};
+use chrono::{DateTime, Utc};
 use revu_core::{
     child_env::ChildEnv,
     config::Config,
@@ -18,11 +18,10 @@ use revu_core::{
         Outcome,
     },
 };
-use rusqlite::TransactionBehavior;
 use tokio_util::sync::CancellationToken;
 
 use crate::{
-    cli::local_review::new_run_id,
+    cli::{local_review::new_run_id, poll::stamp},
     input::{
         git::{Git, GitOptions, local::PrepareContext},
         pr::{PrRequest, with_pinned_pr},
@@ -30,7 +29,7 @@ use crate::{
     },
     memory::{
         file::FileMemory,
-        learnings::{EnsureResult, LearningError, LearningStore, parse_strict_learning_text},
+        learnings::{AddLearning, LearningStore},
     },
     providers::build_memory_provider,
     runner::{
@@ -129,12 +128,6 @@ pub struct FeedbackOptions<'a> {
     pub cancel: &'a CancellationToken,
 }
 
-fn stamp(time: DateTime<Utc>) -> String {
-    time.to_rfc3339_opts(SecondsFormat::Millis, true)
-}
-fn now() -> String {
-    stamp(Utc::now())
-}
 fn time(comment: &ThreadComment) -> Option<DateTime<chrono::FixedOffset>> {
     DateTime::parse_from_rfc3339(comment.created_at.as_deref()?).ok()
 }
@@ -390,7 +383,7 @@ impl Context<'_> {
             )
             .await
             {
-                trusted.push(copy_comment(comment));
+                trusted.push(comment.clone());
             } else {
                 result.ignored += 1;
             }
@@ -499,43 +492,36 @@ impl Context<'_> {
                 Outcome::Rejected | Outcome::Instruction
             )
         {
-            let before = self.opts.store.read_strict_snapshot()?;
-            learning = if let Some(existing) =
-                before.1.iter().find(|row| row.source.thread == thread.id)
-            {
-                Some(existing.clone())
-            } else {
-                let candidate = self
+            learning = self
+                .opts
+                .store
+                .load()
+                .learnings
+                .into_iter()
+                .find(|row| row.source.thread == thread.id);
+            if learning.is_none()
+                && let Some(mut candidate) = self
                     .learning(thread, &input, &finding, cursor, model, permissions, result)
-                    .await?;
-                if !self.renew(result)? {
+                    .await?
+            {
+                if !self.renew(result)?
+                    || !self.opts.state.owns_feedback_revision(
+                        self.lease,
+                        fingerprint,
+                        revision + 1,
+                    )?
+                {
+                    result.partial("feedback outcome update conflicted");
                     return Ok(());
                 }
-                if let Some(mut candidate) = candidate {
-                    if classification.outcome == Outcome::Rejected
-                        && candidate.scope != LearningScope::Repo
-                    {
-                        candidate.kind = LearningKind::Exception;
-                    }
-                    match self.add_learning(candidate, before, fingerprint, revision + 1)? {
-                        LearningWrite::Written(learning) => {
-                            result.learned += 1;
-                            Some(learning)
-                        }
-                        LearningWrite::Present(learning) => Some(learning),
-                        LearningWrite::Conflict => {
-                            result.partial("learning store changed concurrently");
-                            None
-                        }
-                        LearningWrite::OwnershipLost => {
-                            result.partial("feedback outcome update conflicted");
-                            return Ok(());
-                        }
-                    }
-                } else {
-                    None
+                if classification.outcome == Outcome::Rejected
+                    && candidate.scope != LearningScope::Repo
+                {
+                    candidate.kind = LearningKind::Exception;
                 }
-            };
+                learning = Some(self.opts.store.add(candidate)?);
+                result.learned += 1;
+            }
         }
         if let Some(learning) = &learning
             && !self.outcome(
@@ -711,7 +697,7 @@ impl Context<'_> {
         model: Option<&str>,
         permissions: &mut HashMap<String, bool>,
         result: &mut FeedbackResult,
-    ) -> Result<Option<AddCandidate>, ProviderError> {
+    ) -> Result<Option<AddLearning>, ProviderError> {
         let Some((sha, path, line, _)) = original(thread) else {
             result.partial("original context unavailable");
             return Ok(None);
@@ -792,7 +778,8 @@ impl Context<'_> {
                 pattern.into()
             }
         };
-        Ok(Some(AddCandidate {
+        Ok(Some(AddLearning {
+            aliases: None,
             kind: candidate.kind,
             scope,
             pattern,
@@ -805,81 +792,6 @@ impl Context<'_> {
                 origin: None,
             },
         }))
-    }
-
-    fn add_learning(
-        &self,
-        candidate: AddCandidate,
-        (before, records): (Option<String>, Vec<Learning>),
-        fp: &str,
-        revision: i64,
-    ) -> Result<LearningWrite, ProviderError> {
-        let added = self.opts.store.with_lock(|lock| {
-            // Match triage's acquisition order: the store lock precedes SQLite.
-            let tx = rusqlite::Transaction::new_unchecked(
-                self.opts.state.connection(),
-                TransactionBehavior::Immediate,
-            )?;
-            let eligible = self
-                .opts
-                .state
-                .owns_feedback_revision(self.lease, fp, revision)
-                .map_err(|error| LearningError::Invalid(error.to_string()))?;
-            if !eligible || self.opts.cancel.is_cancelled() {
-                return Ok(LearningWrite::OwnershipLost);
-            }
-            let (actual, _) = self.opts.store.read_strict_snapshot_locked(lock)?;
-            if actual != before {
-                return Ok(LearningWrite::Conflict);
-            }
-            let next = records
-                .iter()
-                .filter_map(|row| row.id.strip_prefix("L-")?.parse::<u32>().ok())
-                .max()
-                .unwrap_or(0)
-                + 1;
-            let intent = self.opts.store.plan_locked(
-                lock,
-                Learning {
-                    id: format!("L-{next:04}"),
-                    kind: candidate.kind,
-                    scope: candidate.scope,
-                    pattern: candidate.pattern,
-                    rule_id: candidate.rule_id,
-                    aliases: None,
-                    statement: candidate.statement,
-                    source: candidate.source,
-                    hits: 0,
-                    last_hit: None,
-                    created: now(),
-                },
-            )?;
-            let mut rows = records;
-            rows.push(intent.learning.clone());
-            rows.sort_by(|a, b| a.id.cmp(&b.id));
-            let text = serde_yaml_ng::to_string(&rows)
-                .map_err(|error| LearningError::Invalid(error.to_string()))?;
-            parse_strict_learning_text(&text)?;
-            let wrote = self.opts.store.replace_text_if_unchanged_locked(
-                lock,
-                before.as_deref(),
-                &text,
-                || {
-                    if self.opts.cancel.is_cancelled() {
-                        Err(std::io::Error::other("feedback aborted"))
-                    } else {
-                        Ok(())
-                    }
-                },
-            )?;
-            tx.commit()?;
-            Ok(match wrote {
-                EnsureResult::Written => LearningWrite::Written(intent.learning),
-                EnsureResult::Present => LearningWrite::Present(intent.learning),
-                EnsureResult::Conflict => LearningWrite::Conflict,
-            })
-        })?;
-        Ok(added)
     }
 
     fn outcome(
@@ -939,41 +851,11 @@ impl Context<'_> {
     }
 }
 
-enum LearningWrite {
-    Written(Learning),
-    Present(Learning),
-    Conflict,
-    OwnershipLost,
-}
-
-struct AddCandidate {
-    kind: LearningKind,
-    scope: LearningScope,
-    pattern: String,
-    rule_id: Option<String>,
-    statement: String,
-    source: LearningSource,
-}
-
 fn reply_classification(value: super::classify::Classification) -> ReplyClassification {
     ReplyClassification {
         outcome: value.outcome,
         confidence: value.confidence,
         note: value.note.unwrap_or_default(),
-    }
-}
-
-fn copy_comment(c: &ThreadComment) -> ThreadComment {
-    ThreadComment {
-        id: c.id.clone(),
-        body: c.body.clone(),
-        author: c.author.clone(),
-        author_type: c.author_type.clone(),
-        created_at: c.created_at.clone(),
-        path: c.path.clone(),
-        original_line: c.original_line,
-        original_start_line: c.original_start_line,
-        original_commit_id: c.original_commit_id.clone(),
     }
 }
 

@@ -4,8 +4,9 @@ use chrono::{DateTime, SecondsFormat, Utc};
 use rusqlite::{OptionalExtension, TransactionBehavior, params};
 use tokio_util::sync::CancellationToken;
 
-use super::{lifecycle::SERVICE_LEASE, types::now};
+use super::lifecycle::SERVICE_LEASE;
 use crate::{
+    cli::poll::now,
     feedback::command_host::CommandHost,
     state::{
         StateDb,
@@ -214,18 +215,6 @@ pub struct WorkerPolicy {
     pub max_age_hours: u32,
 }
 
-pub async fn run_worker(
-    handler: &super::WebhookHandler,
-    state: &Mutex<StateDb>,
-    vcs: &crate::vcs::Gh,
-    owner: &str,
-    policies: &[WorkerPolicy],
-    stop: &CancellationToken,
-    mode: super::WebhookMode,
-) -> rusqlite::Result<()> {
-    run_command_worker(handler, state, vcs, owner, policies, stop, mode, &|_| None).await
-}
-
 #[allow(clippy::too_many_arguments)]
 pub async fn run_command_worker<'a>(
     handler: &super::WebhookHandler,
@@ -264,7 +253,7 @@ async fn worker_loop<'a>(
     ctx: &Context<'_>,
 ) -> rusqlite::Result<()> {
     use super::{
-        acknowledgement::{Policy, acknowledge},
+        acknowledgement::acknowledge,
         execution::{deliver, process_command},
     };
     let stop = ctx.stop;
@@ -286,11 +275,6 @@ async fn worker_loop<'a>(
                 ctx.transition(&work, "cancelled", None, None)?;
                 continue;
             };
-            let policy = Policy {
-                expected_bot_login: policy.expected_bot_login.clone(),
-                teachers: policy.teachers.clone(),
-                max_age_hours: policy.max_age_hours,
-            };
             let result = tokio::select! {
                 biased;
                 () = stop.cancelled() => {
@@ -298,8 +282,8 @@ async fn worker_loop<'a>(
                 }
                 result = async {
                     match lane {
-                        Lane::Ack => acknowledge(vcs, &policy, ctx, &work).await,
-                        Lane::Execute => process_command(vcs, &policy, ctx, &work, mode, host(&work.repo).as_ref()).await,
+                        Lane::Ack => acknowledge(vcs, policy, ctx, &work).await,
+                        Lane::Execute => process_command(vcs, policy, ctx, &work, mode, host(&work.repo).as_ref()).await,
                     }
                 } => result,
             };
@@ -322,13 +306,18 @@ async fn worker_loop<'a>(
                     let key = CommandKey { repo: &repo, pr, comment_id: &comment };
                     tokio::select! { () = stop.cancelled() => return Ok(()), _ = super::retirement::silent_cleanup(vcs, ctx, key, &policy.expected_bot_login) => {} }
                 }
-                let rows = maintenance_keys(ctx)?;
-                for (repo, pr, comment) in rows {
-                    if stop.is_cancelled() { return Ok(()); }
+                let sql_error = |_| rusqlite::Error::InvalidQuery;
+                let at = now();
+                let prs = ctx.state.lock().map_err(sql_error)?
+                    .due_terminal_command_prs(&at).map_err(|_| rusqlite::Error::InvalidQuery)?;
+                for (repo, pr) in prs {
                     let Some(policy) = policies.iter().find(|p| p.repo.eq_ignore_ascii_case(&repo)) else { continue; };
-                    let policy = Policy { expected_bot_login: policy.expected_bot_login.clone(), teachers: policy.teachers.clone(), max_age_hours: policy.max_age_hours };
-                    let key = CommandKey { repo: &repo, pr, comment_id: &comment };
-                    tokio::select! { () = stop.cancelled() => return Ok(()), _ = deliver(vcs, &policy, ctx, key) => {} }
+                    let commands = ctx.state.lock().map_err(sql_error)?
+                        .due_terminal_commands(&repo, pr, &at).map_err(|_| rusqlite::Error::InvalidQuery)?;
+                    for command in commands {
+                        let key = CommandKey { repo: &repo, pr, comment_id: &command.id };
+                        tokio::select! { biased; () = stop.cancelled() => return Ok(()), _ = deliver(vcs, policy, ctx, key) => {} }
+                    }
                 }
             },
             () = tokio::task::yield_now(), if did_work => {},
@@ -336,19 +325,4 @@ async fn worker_loop<'a>(
             _ = tokio::time::sleep(Duration::from_secs(1)), if !did_work => {},
         }
     }
-}
-
-fn maintenance_keys(ctx: &Context<'_>) -> rusqlite::Result<Vec<(String, i64, String)>> {
-    let state = ctx
-        .state
-        .lock()
-        .map_err(|_| rusqlite::Error::InvalidQuery)?;
-    let mut query = state.connection().prepare("SELECT repo,pr,comment_id FROM pr_commands c WHERE status IN ('completed','refused','failed') AND retirement_reason IS NULL AND acked_at IS NULL
-        AND ((stuck_at IS NULL AND (next_delivery_at IS NULL OR next_delivery_at<=?1)) OR EXISTS(SELECT 1 FROM pr_command_reactions r WHERE r.repo=c.repo AND r.pr=c.pr AND r.comment_id=c.comment_id AND r.content='eyes' AND r.removed_at IS NULL))
-        AND EXISTS(SELECT 1 FROM service_leases WHERE name='webhook-worker' AND owner=?2) ORDER BY updated_at LIMIT 100")?;
-    query
-        .query_map(params![now(), ctx.owner], |r| {
-            Ok((r.get(0)?, r.get(1)?, r.get(2)?))
-        })?
-        .collect()
 }

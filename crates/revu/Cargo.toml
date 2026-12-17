@@ -25,3 +25,4 @@ anyhow.workspace = true
 regex.workspace = true
 serde.workspace = true
 revu-core = { workspace = true, features = ["test-support"] }
+tokio = { workspace = true, features = ["test-util"] }

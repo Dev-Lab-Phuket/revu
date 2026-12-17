@@ -3,6 +3,7 @@ use std::{path::Path, time::Duration};
 use revu_core::{
     config::Config,
     cost::{Prices, calculate_cost},
+    output::js_number::MAX_SAFE_INTEGER,
     types::{Billing, Finding},
 };
 use tokio_util::sync::CancellationToken;
@@ -22,10 +23,10 @@ use crate::{
 };
 
 use super::{
-    agent::{FixRunnerFactory, FixTools, compose_fix_prompt, run_fixer, valid_fixer_input},
+    agent::{BindFixRunner, FixTools, compose_fix_prompt, run_fixer, valid_fixer_input},
     diff::{FixDiff, FixFile, inspect_fix_diff, prepare_write_scope},
     identity::{DEFAULT_BRANCH_PREFIX, fix_branch_name, fix_commit_message},
-    plan::{FixPlan, Limits, MAX_SAFE_INTEGER, build_fix_plan},
+    plan::{FixPlan, Limits, build_fix_plan},
     publish::{Publication, PublicationError, PublicationHost, PublishInput, publish_prepared_fix},
     verify::{FixVerifyResult, VerifyStatus, run_fix_verify},
 };
@@ -83,11 +84,10 @@ pub struct FixCommandInput<'a> {
     pub context: PrepareContext<'a>,
     pub repo_path: &'a Path,
     pub snapshot: &'a PullRequest,
-    pub findings: &'a [Finding],
     pub comment_id: &'a str,
     pub created_at: &'a str,
     pub settings: &'a FixSettings<'a>,
-    pub runner: &'a dyn FixRunnerFactory,
+    pub bind_runner: &'a BindFixRunner<'a>,
     pub tool_policy: ToolPolicy,
     /// Read live admission for the frozen route immediately before dispatch.
     pub live_budget_open: &'a dyn Fn(Option<Billing>) -> bool,
@@ -169,7 +169,10 @@ impl FixCommandResult {
     }
 }
 
-pub async fn run_fix_command(mut input: FixCommandInput<'_>) -> FixCommandResult {
+pub async fn run_fix_command(
+    mut input: FixCommandInput<'_>,
+    findings: &[Finding],
+) -> FixCommandResult {
     use FixStatus::Refused;
     let snapshot = input.snapshot;
     let info = &snapshot.info;
@@ -178,7 +181,7 @@ pub async fn run_fix_command(mut input: FixCommandInput<'_>) -> FixCommandResult
         repo: &info.repo,
         base: &info.base_sha,
         head: &info.head_sha,
-        findings: input.findings,
+        findings,
         outcomes: None,
     }) else {
         return invalid();
@@ -299,7 +302,7 @@ async fn execute(
     ) else {
         return result;
     };
-    let Ok(mut runner) = input.runner.bind(worktree, policy, Box::new(tools)) else {
+    let Ok(mut runner) = (input.bind_runner)(worktree, policy, Box::new(tools)) else {
         return result;
     };
     if runner.freeze_routes(&[input.settings.model]).is_err() {

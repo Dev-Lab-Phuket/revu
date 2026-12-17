@@ -2,12 +2,12 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use super::{
     WebhookMode,
-    acknowledgement::{Live, Policy, retire_or_defer, revalidate},
+    acknowledgement::{Live, retire_or_defer, revalidate},
     lifecycle::SERVICE_LEASE,
-    types::now,
-    worker::{Context, Work},
+    worker::{Context, Work, WorkerPolicy},
 };
 use crate::{
+    cli::poll::now,
     feedback::{
         command_executor::command_intent,
         command_host::{Admission, CommandGuards, CommandHost, CommandResult},
@@ -26,7 +26,7 @@ fn sql_error(_: impl std::fmt::Display) -> rusqlite::Error {
 // Ack-only uses no execution host. Both modes share the fenced receipt and delivery journal.
 pub(super) async fn process_command(
     vcs: &Gh,
-    policy: &Policy,
+    policy: &WorkerPolicy,
     ctx: &Context<'_>,
     work: &Work,
     mode: WebhookMode,
@@ -299,7 +299,7 @@ impl Drop for Reservation<'_, '_> {
 
 pub(super) async fn deliver(
     vcs: &Gh,
-    policy: &Policy,
+    policy: &WorkerPolicy,
     ctx: &Context<'_>,
     key: CommandKey<'_>,
 ) -> rusqlite::Result<()> {

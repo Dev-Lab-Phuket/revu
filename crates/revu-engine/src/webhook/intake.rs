@@ -1,4 +1,5 @@
-use chrono::{DateTime, SecondsFormat, Utc};
+use chrono::{DateTime, Utc};
+use revu_core::output::js_number::MAX_SAFE_INTEGER;
 use rusqlite::{TransactionBehavior, params};
 use serde_json::Value;
 
@@ -7,9 +8,7 @@ use crate::{
     state::{StateDb, db::valid_provider_id},
 };
 
-use super::types::{
-    Coordinates, JS_MAX_INTEGER, NONTERMINAL, Observation, RepositoryIdentity, WebhookMode,
-};
+use super::types::{Coordinates, NONTERMINAL, Observation, RepositoryIdentity, WebhookMode};
 
 pub(crate) enum Decision<'a> {
     Ping,
@@ -31,7 +30,7 @@ fn positive_id(value: &Value) -> Option<String> {
 
 fn positive_number(value: &Value) -> Option<i64> {
     let number = value.as_f64()?;
-    (number >= 1.0 && number <= JS_MAX_INTEGER as f64 && number.fract() == 0.0)
+    (number >= 1.0 && number <= MAX_SAFE_INTEGER as f64 && number.fract() == 0.0)
         .then_some(number as i64)
 }
 
@@ -120,10 +119,9 @@ fn truthy(value: &Value) -> bool {
 }
 
 fn timestamp(value: &str) -> Option<String> {
-    DateTime::parse_from_rfc3339(value).ok().map(|time| {
-        time.with_timezone(&Utc)
-            .to_rfc3339_opts(SecondsFormat::Millis, true)
-    })
+    DateTime::parse_from_rfc3339(value)
+        .ok()
+        .map(|time| crate::cli::poll::stamp(time.with_timezone(&Utc)))
 }
 
 pub(crate) enum Admission {

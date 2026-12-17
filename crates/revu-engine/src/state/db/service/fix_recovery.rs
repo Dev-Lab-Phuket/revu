@@ -12,7 +12,6 @@ use crate::{
 pub struct PreparedFix {
     pub comment_id: String,
     pub token: String,
-    pub head: String,
     pub claimed_at: String,
     pub publication: FixReceipt,
 }
@@ -35,7 +34,7 @@ impl StateDb {
         let repo = repo(repository)?;
         let pr = pr_number(pr)?;
         let cutoff = earlier(&stamp(Some(at))?, LEASE_STALE)?;
-        let mut query = self.conn.prepare("SELECT comment_id,claim_token,target_head,claimed_at,fix_branch,fix_commit FROM pr_commands
+        let mut query = self.conn.prepare("SELECT comment_id,claim_token,claimed_at,fix_branch,fix_commit FROM pr_commands
             WHERE repo=?1 AND pr=?2 AND status='claimed' AND execution_lane='poll' AND command='fix'
             AND dispatched_at IS NOT NULL AND claimed_at<?3 AND retirement_reason IS NULL AND fix_branch IS NOT NULL AND fix_commit IS NOT NULL
             ORDER BY claimed_at LIMIT 100")?;
@@ -44,11 +43,10 @@ impl StateDb {
                 Ok(PreparedFix {
                     comment_id: r.get(0)?,
                     token: r.get(1)?,
-                    head: r.get(2)?,
-                    claimed_at: r.get(3)?,
+                    claimed_at: r.get(2)?,
                     publication: FixReceipt {
-                        branch: r.get(4)?,
-                        commit_sha: r.get(5)?,
+                        branch: r.get(3)?,
+                        commit_sha: r.get(4)?,
                     },
                 })
             })?

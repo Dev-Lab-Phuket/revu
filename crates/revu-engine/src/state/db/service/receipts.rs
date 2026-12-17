@@ -249,19 +249,8 @@ impl StateDb {
         Ok(true)
     }
 
-    pub fn finish_poll_command(
-        &self,
-        key: CommandKey<'_>,
-        token: &str,
-        status: TerminalCommandStatus,
-        reply: &str,
-        at: &str,
-    ) -> Result<bool, TransactionError> {
-        self.finish_poll_command_with_review(key, token, status, reply, None, false, at)
-    }
-
     #[allow(clippy::too_many_arguments)]
-    pub fn finish_poll_command_with_review(
+    pub fn finish_poll_command(
         &self,
         key: CommandKey<'_>,
         token: &str,
@@ -367,14 +356,5 @@ impl StateDb {
             SELECT ?1,?2,?3,?4 WHERE EXISTS (SELECT 1 FROM service_leases WHERE name=?5 AND owner=?6 AND renewed_at>?7)
             ON CONFLICT(repo,number) DO UPDATE SET last_attempted_sha=excluded.last_attempted_sha,updated_at=excluded.updated_at
             WHERE prs.last_attempted_sha IS NOT excluded.last_attempted_sha",params![repo,pr,head,at,lease_name,owner,cutoff])?==1)
-    }
-
-    pub fn list_command_prs(&self) -> Result<Vec<(String, i64)>, TransactionError> {
-        let mut query = self
-            .conn
-            .prepare("SELECT DISTINCT repo,pr FROM pr_commands ORDER BY repo,pr")?;
-        Ok(query
-            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
-            .collect::<Result<_, _>>()?)
     }
 }

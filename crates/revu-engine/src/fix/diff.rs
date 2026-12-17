@@ -1,7 +1,8 @@
 use std::{io::Read, path::Path};
 
 use crate::{
-    input::git::{Git, git_options, is_git_object_id, matches_git_blob_id},
+    diff::parse::hunk_geometry,
+    input::git::{Git, git_options, matches_git_blob_id, tree_fields},
     tools::{
         edit::MAX_FIX_FILE_BYTES,
         path::open_absolute_nofollow,
@@ -86,24 +87,14 @@ fn tracked_entry(git: &Git, cwd: &Path, tree: &str, path: &str) -> Option<(&'sta
             git_options(1024),
         )
         .ok()??;
-    let record = |bytes: Vec<u8>| -> Option<(String, String)> {
-        let record = std::str::from_utf8(&bytes).ok()?.strip_suffix('\0')?;
-        let (meta, actual) = record.split_once('\t')?;
-        (actual == path && !record.contains('\0')).then(|| (meta.into(), actual.into()))
-    };
-    let (parent, _) = record(parent)?;
-    let (index, _) = record(index)?;
-    let mut fields = parent.split(' ');
-    let mode = match fields.next()? {
-        "100644" => "100644",
-        "100755" => "100755",
+    let parent = std::str::from_utf8(&parent).ok()?.strip_suffix('\0')?;
+    let (mode, kind, oid, actual) = tree_fields(parent)?;
+    let mode = match (mode, kind) {
+        ("100644", "blob") => "100644",
+        ("100755", "blob") => "100755",
         _ => return None,
     };
-    if fields.next()? != "blob" {
-        return None;
-    }
-    let oid = fields.next()?;
-    (is_git_object_id(oid) && fields.next().is_none() && index == format!("{mode} {oid} 0"))
+    (actual == path && index == format!("{mode} {oid} 0\t{path}\0").as_bytes())
         .then(|| (mode, oid.to_owned()))
 }
 
@@ -293,14 +284,11 @@ pub fn inspect_fix_diff(
         let mut chunks = 0;
         for hunk in patch.lines().filter(|line| line.starts_with("@@ -")) {
             chunks += 1;
-            let old = hunk[4..].split_once(' ').ok_or("invalid worktree diff")?.0;
-            let (start, count) = old.split_once(',').unwrap_or((old, "1"));
-            let start: u64 = start.parse().map_err(|_| "invalid worktree diff")?;
-            let count: u64 = count.parse().map_err(|_| "invalid worktree diff")?;
-            let end = start
-                .checked_add(count.saturating_sub(1))
+            let hunk = hunk_geometry(hunk, true)
+                .map_err(|_| "invalid worktree diff")?
                 .ok_or("invalid worktree diff")?;
-            if start == 0 || !allows_lines(plan, path, start, end) {
+            let end = hunk.old_start + hunk.old_count.saturating_sub(1);
+            if !allows_lines(plan, path, hunk.old_start, end) {
                 return Err("line outside fix scope");
             }
         }

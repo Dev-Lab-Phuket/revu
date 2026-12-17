@@ -1,10 +1,7 @@
 //! Shared fix handler for an authorized, owned PR comment receipt.
 
 use crate::{
-    feedback::{
-        command_delivery::marked_command_reply,
-        finding::{FeedbackState, select_open_thread_findings},
-    },
+    feedback::finding::{FeedbackState, select_open_thread_findings},
     output::{
         fix_prompt::{FixPromptInput, compare_findings, render_fix_prompt},
         github::GITHUB_COMMENT_BODY_LIMIT,
@@ -24,18 +21,13 @@ pub enum FixMode<'a> {
     Automated(Box<FixCommandInput<'a>>),
 }
 
-pub struct FixCommentResult {
-    pub result: FixCommandResult,
-    pub marked_reply: String,
-}
-
 pub async fn handle_fix_comment(
     info: &PrInfo,
     comment_id: &str,
     open: &[FeedbackState],
     threads: &[ReviewThread],
     mode: FixMode<'_>,
-) -> Result<FixCommentResult, crate::feedback::command_delivery::InvalidCommandId> {
+) -> Result<FixCommandResult, crate::feedback::command_delivery::InvalidCommandId> {
     // Validate the terminal marker before any automated effects.
     crate::feedback::command_delivery::command_reply_marker(comment_id)?;
     let mut findings = select_open_thread_findings(open, threads);
@@ -52,11 +44,7 @@ pub async fn handle_fix_comment(
                 if input.snapshot.info != *info || input.comment_id != comment_id {
                     FixCommandResult::new(FixStatus::Refused, "preparation failed")
                 } else {
-                    run_fix_command(FixCommandInput {
-                        findings: &findings,
-                        ..*input
-                    })
-                    .await
+                    run_fix_command(*input, &findings).await
                 }
             }
         }
@@ -64,10 +52,7 @@ pub async fn handle_fix_comment(
     if result.status == FixStatus::Completed && result.reply == NO_FINDINGS {
         result.cost_complete = true;
     }
-    Ok(FixCommentResult {
-        marked_reply: marked_command_reply(&render_fix_result(&result), comment_id)?,
-        result,
-    })
+    Ok(result)
 }
 
 fn render_prompt_reply(info: &PrInfo, findings: &[revu_core::types::Finding]) -> String {

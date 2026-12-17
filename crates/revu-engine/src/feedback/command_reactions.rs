@@ -2,6 +2,7 @@
 
 use super::command_delivery::{command_reply_marker, marked_command_reply, matches_command_reply};
 use crate::{
+    cli::poll::now,
     state::{StateDb, db::service::CommandKey},
     vcs::{Gh, GhError, IssueComment, PrRef, WriteOptions, service::command_write_fence},
 };
@@ -13,9 +14,6 @@ pub struct DeliveryContext<'a> {
     pub state: &'a Mutex<StateDb>,
     pub cancel: &'a CancellationToken,
     pub ownership: Option<&'a (dyn Fn() -> bool + Sync)>,
-}
-fn now() -> String {
-    crate::cli::poll::stamp(chrono::Utc::now())
 }
 fn sql_error(_: impl std::fmt::Display) -> rusqlite::Error {
     rusqlite::Error::InvalidQuery

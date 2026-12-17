@@ -303,50 +303,27 @@ fn poll_offline_scheduler_and_watermark_decisions() {
     assert_eq!(COMMENT_LIMIT, 100);
 }
 
-#[test]
-fn poll_offline_repeat_waits_after_work_and_stops_on_cancellation() {
-    use revu_engine::cli::poll::repeat_with_sleep;
-    use std::{cell::Cell, future, time::Duration};
+#[tokio::test(start_paused = true)]
+async fn poll_offline_repeat_waits_after_work_and_stops_on_cancellation() {
+    use revu_engine::cli::poll::repeat;
+    use std::{cell::RefCell, time::Duration};
+    use tokio::time::{Instant, sleep};
     use tokio_util::sync::CancellationToken;
 
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .build()
-        .unwrap();
-    runtime.block_on(async {
-        let cancel = CancellationToken::new();
-        let passes = Cell::new(0);
-        let waits = Cell::new(0);
-        repeat_with_sleep(
-            &cancel,
-            async || {
-                assert_eq!(passes.get(), waits.get());
-                passes.set(passes.get() + 1);
-                if passes.get() == 2 {
-                    cancel.cancel();
-                }
-            },
-            |duration| {
-                assert_eq!(duration, Duration::from_secs(600));
-                assert_eq!(passes.get(), 1);
-                waits.set(waits.get() + 1);
-                future::ready(())
-            },
-        )
-        .await;
-        assert_eq!((passes.get(), waits.get()), (2, 1));
-
-        let cancel = CancellationToken::new();
-        let passes = Cell::new(0);
-        repeat_with_sleep(
-            &cancel,
-            async || passes.set(passes.get() + 1),
-            |duration| {
-                assert_eq!(duration, Duration::from_secs(600));
-                cancel.cancel();
-                future::pending()
-            },
-        )
-        .await;
-        assert_eq!(passes.get(), 1);
-    });
+    let cancel = CancellationToken::new();
+    let start = Instant::now();
+    let starts = RefCell::new(Vec::new());
+    tokio::join!(
+        repeat(&cancel, async || {
+            starts.borrow_mut().push(start.elapsed());
+            sleep(Duration::from_secs(5)).await;
+        }),
+        async {
+            sleep(Duration::from_secs(605)).await;
+            sleep(Duration::from_secs(10)).await;
+            cancel.cancel();
+        }
+    );
+    assert_eq!(*starts.borrow(), [Duration::ZERO, Duration::from_secs(605)]);
+    assert_eq!(start.elapsed(), Duration::from_secs(615));
 }

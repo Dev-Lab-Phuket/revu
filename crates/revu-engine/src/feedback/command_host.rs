@@ -245,7 +245,7 @@ impl CommandHost<'_> {
         set_ignored: impl FnOnce(bool) -> Result<bool, ProviderError>,
         automated_fix: Option<AutomatedFix<'_>>,
     ) -> Result<Option<CommandResult>, ProviderError> {
-        use TerminalCommandStatus::{Completed, Failed, Refused};
+        use TerminalCommandStatus::Refused;
         if self.cancel.is_cancelled() || guards.check().is_err() {
             return Ok(None);
         }
@@ -276,18 +276,7 @@ impl CommandHost<'_> {
                 },
                 guards,
             )
-            .await
-            .map(|result| CommandResult {
-                run_id: result.run_id,
-                ..CommandResult::text(
-                    match result.status {
-                        "completed" => Completed,
-                        "refused" => Refused,
-                        _ => Failed,
-                    },
-                    result.reply,
-                )
-            })),
+            .await),
             AdmittedCommand::Fix => {
                 self.fix(pr, &reference, comment_id, guards, automated_fix)
                     .await
@@ -353,6 +342,7 @@ impl CommandHost<'_> {
             model: settings.model,
             guards: runner_guards(&ownership, &begin, guards.budget(&spend)),
         };
+        let bind_runner = |worktree, policy, tools| runner.bind(worktree, policy, tools);
         let git = Git::new(self.env);
         let mode = automated.as_ref().map_or(FixMode::PromptOnly, |auto| {
             FixMode::Automated(Box::new(FixCommandInput {
@@ -364,11 +354,10 @@ impl CommandHost<'_> {
                 },
                 repo_path: self.checkout,
                 snapshot: pr,
-                findings: &[],
                 comment_id,
                 created_at: auto.created_at,
                 settings: &settings,
-                runner: &runner,
+                bind_runner: &bind_runner,
                 tool_policy: ToolPolicy::from_config(self.config),
                 live_budget_open: &budget,
                 process: &SystemProcess,
@@ -378,9 +367,8 @@ impl CommandHost<'_> {
                 cancel: self.cancel,
             }))
         });
-        let result = handle_fix_comment(&pr.info, comment_id, &findings, &threads.threads, mode)
-            .await?
-            .result;
+        let result =
+            handle_fix_comment(&pr.info, comment_id, &findings, &threads.threads, mode).await?;
         if let Some(auto) = automated.as_ref()
             && let Some(cost) = result.cost_usd
         {

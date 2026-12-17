@@ -11,7 +11,7 @@ use crate::state::StateDb;
 use super::{
     RepositoryIdentity, WebhookMode, WebhookRequest, WebhookResponse, WebhookSecret,
     intake::{self, Admission, Decision, StoreOptions},
-    types, verify_signature,
+    verify_signature,
 };
 
 const HANDLING_DEADLINE: Duration = Duration::from_secs(5);
@@ -201,7 +201,7 @@ impl WebhookHandler {
         else {
             return answer(400, "invalid JSON");
         };
-        let at = types::now();
+        let at = crate::cli::poll::now();
         let response = match intake::decide(event, &payload, &self.repositories) {
             Decision::Ping => return answer(200, "ping"),
             Decision::Ignore => return answer(200, "ignored"),

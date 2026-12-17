@@ -21,7 +21,8 @@ pub use status::{
 };
 
 use super::transactions::TransactionError;
-use chrono::{DateTime, Duration, SecondsFormat, Utc};
+use crate::cli::poll::stamp;
+use chrono::{DateTime, Duration, Utc};
 
 const LEASE_STALE: Duration = Duration::minutes(10);
 
@@ -45,9 +46,6 @@ fn earlier(at: &str, delta: Duration) -> Result<String, TransactionError> {
     DateTime::parse_from_rfc3339(at)
         .ok()
         .and_then(|time| time.checked_sub_signed(delta))
-        .map(|time| {
-            time.with_timezone(&Utc)
-                .to_rfc3339_opts(SecondsFormat::Millis, true)
-        })
+        .map(|time| stamp(time.with_timezone(&Utc)))
         .ok_or_else(|| TransactionError::Invalid("invalid service clock".into()))
 }

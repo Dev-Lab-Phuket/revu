@@ -4,24 +4,18 @@ use revu_core::output::wire::AskStatus;
 
 use crate::{
     ask::service::{AskOptions, ask_guarded},
-    feedback::command_host::CommandGuards,
+    feedback::command_host::{CommandGuards, CommandResult},
     output::question::render_question_answer,
+    state::db::service::TerminalCommandStatus::{Completed, Failed, Refused},
     vcs::{Gh, PrRef},
 };
 
-#[derive(Debug, Eq, PartialEq)]
-pub struct QuestionReply {
-    pub status: &'static str,
-    pub reply: String,
-    pub run_id: Option<String>,
-}
-
-pub async fn execute_question(
+pub(super) async fn execute_question(
     provider: &Gh,
     reference: &PrRef,
     options: AskOptions<'_>,
     guards: CommandGuards<'_>,
-) -> Option<QuestionReply> {
+) -> Option<CommandResult> {
     let owns = || guards.check().is_ok();
     if !owns() || options.cancel.is_cancelled() || options.number != reference.number {
         return None;
@@ -33,15 +27,14 @@ pub async fn execute_question(
                 && pr.info.number == reference.number
         })
     };
-    let reply = |status, reply: &str, run_id| QuestionReply {
-        status,
-        reply: reply.into(),
+    let reply = |status, reply: &str, run_id| CommandResult {
         run_id,
+        ..CommandResult::text(status, reply)
     };
     if open().await.is_none() {
         return owns().then(|| {
             reply(
-                "refused",
+                Refused,
                 "PR is no longer open or its state is unavailable; not run.",
                 None,
             )
@@ -58,14 +51,14 @@ pub async fn execute_question(
         AskStatus::Completed => {}
         AskStatus::Refused => {
             return Some(reply(
-                "refused",
+                Refused,
                 "Question refused by Ask; check the configured run, cost and quota limits.",
                 result.run_id,
             ));
         }
         _ => {
             return Some(reply(
-                "failed",
+                Failed,
                 "Question failed or was cancelled; ask again in a new comment.",
                 result.run_id,
             ));
@@ -77,20 +70,19 @@ pub async fn execute_question(
     }
     let Some(current) = current else {
         return Some(reply(
-            "refused",
+            Refused,
             "PR is no longer open or its state is unavailable; answer not delivered.",
             result.run_id,
         ));
     };
     let stale = result.result.head_sha.as_deref() != Some(current.info.head_sha.as_str());
     match render_question_answer(&result.result, &reference.repo, stale) {
-        Ok(reply) => Some(QuestionReply {
-            status: "completed",
-            reply,
+        Ok(reply) => Some(CommandResult {
             run_id: result.run_id,
+            ..CommandResult::text(Completed, reply)
         }),
         Err(_) => Some(reply(
-            "failed",
+            Failed,
             "Question failed; ask again in a new comment.",
             result.run_id,
         )),

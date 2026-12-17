@@ -39,28 +39,8 @@ pub fn compose_fix_prompt(plan: &FixPlan) -> String {
     )
 }
 
-pub trait FixRunnerFactory {
-    fn bind(
-        &self,
-        worktree: Worktree,
-        policy: ToolPolicy,
-        tools: Box<dyn ToolHandler>,
-    ) -> Result<Box<dyn Runner + '_>, &'static str>;
-}
-
-impl<F> FixRunnerFactory for F
-where
-    F: Fn(Worktree, ToolPolicy, Box<dyn ToolHandler>) -> Result<Box<dyn Runner>, &'static str>,
-{
-    fn bind(
-        &self,
-        worktree: Worktree,
-        policy: ToolPolicy,
-        tools: Box<dyn ToolHandler>,
-    ) -> Result<Box<dyn Runner + '_>, &'static str> {
-        self(worktree, policy, tools)
-    }
-}
+pub type BindFixRunner<'a> = dyn Fn(Worktree, ToolPolicy, Box<dyn ToolHandler>) -> Result<Box<dyn Runner + 'a>, &'static str>
+    + 'a;
 
 pub struct DirectFixRunner<'a> {
     pub config: &'a Config,
@@ -69,8 +49,8 @@ pub struct DirectFixRunner<'a> {
     pub guards: crate::runner::admission::AdmissionGuards<'a>,
 }
 
-impl FixRunnerFactory for DirectFixRunner<'_> {
-    fn bind(
+impl DirectFixRunner<'_> {
+    pub(crate) fn bind(
         &self,
         worktree: Worktree,
         policy: ToolPolicy,

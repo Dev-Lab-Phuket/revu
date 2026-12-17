@@ -1,6 +1,8 @@
 use sha2::{Digest, Sha256};
 
-use super::plan::{MAX_SAFE_INTEGER, lowercase_sha};
+use revu_core::output::js_number::MAX_SAFE_INTEGER;
+
+use super::plan::lowercase_sha;
 
 pub const DEFAULT_BRANCH_PREFIX: &str = "revu/fix";
 

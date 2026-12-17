@@ -103,6 +103,10 @@ pub fn stamp(time: DateTime<Utc>) -> String {
     time.to_rfc3339_opts(SecondsFormat::Millis, true)
 }
 
+pub(crate) fn now() -> String {
+    stamp(Utc::now())
+}
+
 #[derive(Debug, Eq, PartialEq)]
 pub struct Cursor {
     pub at: String,
@@ -152,20 +156,12 @@ pub fn compare_ids(a: &str, b: &str) -> Ordering {
 }
 
 /// Wait only after the completed pass. The caller decides how to report failures.
-pub async fn repeat(cancel: &CancellationToken, pass: impl AsyncFnMut()) {
-    repeat_with_sleep(cancel, pass, tokio::time::sleep).await;
-}
-
-pub async fn repeat_with_sleep<F: std::future::Future<Output = ()>>(
-    cancel: &CancellationToken,
-    mut pass: impl AsyncFnMut(),
-    mut sleep: impl FnMut(Duration) -> F,
-) {
+pub async fn repeat(cancel: &CancellationToken, mut pass: impl AsyncFnMut()) {
     while !cancel.is_cancelled() {
         pass().await;
         if cancel.is_cancelled() {
             break;
         }
-        tokio::select! { biased; _ = cancel.cancelled() => break, _ = sleep(INTERVAL) => {} }
+        tokio::select! { biased; _ = cancel.cancelled() => break, _ = tokio::time::sleep(INTERVAL) => {} }
     }
 }

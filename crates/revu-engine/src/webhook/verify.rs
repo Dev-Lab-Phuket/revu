@@ -1,6 +1,6 @@
-use std::path::Path;
 #[cfg(unix)]
-use std::{fs, io::Read};
+use std::io::Read;
+use std::path::Path;
 
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use jsonwebtoken::{Algorithm, DecodingKey, crypto};
@@ -21,20 +21,12 @@ impl WebhookSecret {
 pub fn load_webhook_secret(path: &Path) -> Result<WebhookSecret, WebhookSecretError> {
     #[cfg(unix)]
     {
-        use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+        use std::os::unix::fs::MetadataExt;
 
-        let before = fs::symlink_metadata(path).map_err(|_| WebhookSecretError)?;
-        if !before.is_file() {
-            return Err(WebhookSecretError);
-        }
-        let mut file = fs::OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-            .open(path)
-            .map_err(|_| WebhookSecretError)?;
+        let before = path.symlink_metadata().map_err(|_| WebhookSecretError)?;
+        let mut file = crate::tools::read::open_regular(path).map_err(|_| WebhookSecretError)?;
         let opened = file.metadata().map_err(|_| WebhookSecretError)?;
-        if !opened.is_file()
-            || (opened.dev(), opened.ino()) != (before.dev(), before.ino())
+        if (opened.dev(), opened.ino()) != (before.dev(), before.ino())
             || opened.mode() & 0o077 != 0
             || opened.mode() & 0o400 == 0
         {

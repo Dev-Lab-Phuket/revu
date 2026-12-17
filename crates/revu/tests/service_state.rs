@@ -555,11 +555,12 @@ fn service_webhook_poll_receipt_dispatch_and_delivery_backoff() {
             "claim",
             TerminalCommandStatus::Failed,
             "bounded result",
+            None,
+            false,
             AT
         )
         .unwrap()
     );
-    assert_eq!(db.list_command_prs().unwrap(), vec![("o/r".to_owned(), 7)]);
     assert!(db.claim_command_delivery(key, "delivery", AT).unwrap());
     assert!(db.begin_command_reply(key, "delivery", AT).unwrap());
     assert!(db.due_terminal_command_prs(AT).unwrap().is_empty());
@@ -647,7 +648,7 @@ fn service_webhook_late_intake_preserves_dispatched_poll_ownership() {
         assert!(!poll.renew_poll_command(key, "wrong-owner", later).unwrap());
         assert!(
             !poll
-                .finish_poll_command(key, "wrong-owner", Completed, "wrong", later)
+                .finish_poll_command(key, "wrong-owner", Completed, "wrong", None, false, later)
                 .unwrap()
         );
         assert_eq!(
@@ -655,7 +656,7 @@ fn service_webhook_late_intake_preserves_dispatched_poll_ownership() {
             dispatched
         );
         assert_eq!(
-            poll.finish_poll_command(key, "poll-owner", Completed, "result", later)
+            poll.finish_poll_command(key, "poll-owner", Completed, "result", None, false, later)
                 .unwrap(),
             dispatched
         );

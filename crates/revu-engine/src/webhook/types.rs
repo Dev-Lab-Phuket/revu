@@ -67,9 +67,3 @@ pub(crate) struct Observation<'a> {
 }
 
 pub(crate) const NONTERMINAL: &str = "('pending_ack','queued','running','deferred')";
-pub(crate) const JS_MAX_INTEGER: u64 = 9_007_199_254_740_991;
-
-pub(crate) fn now() -> String {
-    chrono::DateTime::<chrono::Utc>::from(std::time::SystemTime::now())
-        .to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
-}

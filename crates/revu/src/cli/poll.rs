@@ -13,7 +13,7 @@ use std::{
 use chrono::Utc;
 use clap::ArgMatches;
 use revu_core::{
-    child_env::{ChildEnv, sanitized_child_env},
+    child_env::ChildEnv,
     config::resolve_repo_runtime_config,
     model_overrides::parse_model_overrides,
     path::{canonical_path, expand_path},
@@ -28,6 +28,7 @@ use revu_engine::{
             COMMENT_LIMIT, Cursor, Diagnostic, canonical_id, compare_ids, repeat, scan_due,
             should_review, stamp,
         },
+        static_resync::{StaticResync, resync_static_summary},
     },
     feedback::{
         command_host::{
@@ -38,14 +39,11 @@ use revu_engine::{
         review_commands::ReviewIntent,
         trust::{CommandActor, PermissionInput, is_revu_authored, normalize_login},
     },
-    fix::{
-        identity::fix_branch_name,
-        publish::{GithubPublication, PublicationError, recover_fix_ref},
-        run::FixSettings,
-    },
-    input::git::{Git, GitError, GitOptions},
+    fix::publish::{GithubPublication, PublicationError, recover_fix_ref},
+    input::git::{Git, GitOptions},
     output::github::GithubReviewPlan,
     runner::admission::{AdmissionError, daily_spend},
+    stages::r#static::StaticToolConfig,
     state::{
         StateDb,
         db::{
@@ -67,7 +65,7 @@ use super::{
     database_maintenance::{configured_state_path, start_database_maintenance},
     doctor::{Configured, configured},
     feedback::{SyncFeedback, provider, remote_repo, sync_feedback},
-    flag, launchd, local, static_resync, value,
+    flag, launchd, local, scan, value,
 };
 use revu_engine::cli::local_runtime::CallbackError;
 
@@ -140,13 +138,6 @@ pub(super) fn run(args: &ArgMatches) -> Outcome {
             cancel,
             state: RefCell::new(state),
             warnings: RefCell::new(HashSet::new()),
-            selected_config: config_arg(args).map(|p| {
-                expanded_config(
-                    p,
-                    settings.home.as_deref().unwrap_or(Path::new("/")),
-                    &settings.cwd,
-                )
-            }),
         };
         if once {
             let (lines, diagnostics) = poll.pass(repos).await;
@@ -214,7 +205,6 @@ struct Poll<'a> {
     cancel: &'a CancellationToken,
     state: RefCell<StateDb>,
     warnings: RefCell<HashSet<(String, chrono::NaiveDate)>>,
-    selected_config: Option<PathBuf>,
 }
 
 impl Poll<'_> {
@@ -338,80 +328,27 @@ impl Poll<'_> {
         )? {
             return Ok(());
         }
-        let head = self
-            .git
-            .text(checkout, &["rev-parse", "HEAD"], options)
-            .map_err(|error| match error {
-                GitError::Exit { stderr, .. } if !stderr.trim().is_empty() => {
-                    ProviderError::from(stderr.trim().to_owned())
-                }
-                _ => ProviderError::from("committed HEAD unavailable"),
-            })?
-            .ok_or("committed HEAD unavailable")?;
-        let head = head.trim();
-        if head.len() != 40 || !head.bytes().all(|b| b.is_ascii_hexdigit()) {
-            return Err("invalid committed HEAD".into());
-        }
         if self.cancel.is_cancelled() {
             return Ok(());
         }
-        // Use the existing persisted scan path, which re-pins committed HEAD and
-        // owns the scan lease and issue synchronization through completion.
-        let mut child = tokio::process::Command::new(env::current_exe()?);
-        child
-            .args(["scan", "--persist", "--repo"])
-            .arg(checkout)
-            .env_clear()
-            .envs(sanitized_child_env(self.env))
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped())
-            .kill_on_drop(true);
-        if let Some(path) = &self.selected_config {
-            child.arg("--config").arg(path);
-        }
-        if !self.overrides.is_empty() {
-            let bindings = self
-                .overrides
-                .iter()
-                .map(|(stage, model)| {
-                    format!(
-                        "{}={model}",
-                        serde_json::to_value(stage)
-                            .expect("known stage")
-                            .as_str()
-                            .expect("stage name")
-                    )
-                })
-                .collect::<Vec<_>>();
-            child.arg("--model").arg(bindings.join(","));
-        }
-        let process = child.spawn()?;
-        let pid = process.id();
-        let output = process.wait_with_output();
-        tokio::pin!(output);
-        let output = tokio::select! {
-            biased;
-            _ = self.cancel.cancelled() => {
-                // Let the persisted scan unwind its run and lease before poll exits.
-                if let Some(pid) = pid {
-                    let _ = std::process::Command::new("/bin/kill").args(["-TERM", &pid.to_string()]).status();
-                }
-                let _ = tokio::time::timeout(Duration::from_secs(5), &mut output).await;
-                return Ok(());
-            }
-            output = &mut output => output?,
-        };
-        out.extend(
-            String::from_utf8_lossy(&output.stdout)
-                .lines()
-                .map(str::to_owned),
-        );
-        if !output.status.success() {
-            let err = String::from_utf8_lossy(&output.stderr);
-            return Err(if err.trim().is_empty() {
-                format!("scan exited {}", output.status.code().unwrap_or(1))
+        let mut stdout = Vec::new();
+        let diagnostics = RefCell::new(Vec::new());
+        let code = scan::run_scheduled(
+            self.settings,
+            checkout,
+            self.overrides,
+            self.cancel,
+            &mut stdout,
+            &|message| diagnostics.borrow_mut().push(message.to_owned()),
+        )
+        .await?;
+        out.extend(String::from_utf8_lossy(&stdout).lines().map(str::to_owned));
+        let diagnostics = diagnostics.into_inner();
+        if code != 0 && !self.cancel.is_cancelled() {
+            return Err(if diagnostics.is_empty() {
+                format!("scan exited {code}")
             } else {
-                err.trim().to_owned()
+                diagnostics.join("; ")
             }
             .into());
         }
@@ -493,17 +430,29 @@ impl Poll<'_> {
         if !reviewed && !self.cancel.is_cancelled() {
             let static_result = async {
                 let state = StateDb::open(self.path)?;
-                let latest = state.get_pr_state(repo_key, pr_number)?;
-                static_resync::pending(
-                    repo,
+                let Some(latest) = state
+                    .get_pr_state(repo_key, pr_number)?
+                    .filter(|row| row.static_pending)
+                else {
+                    return Ok(false);
+                };
+                let (Some(summary), Some(summary_id)) =
+                    (&latest.summary_markdown, &latest.summary_comment_id)
+                else {
+                    return Ok(false);
+                };
+                let tools: Vec<StaticToolConfig> = serde_json::from_value(repo["static"].clone())?;
+                resync_static_summary(StaticResync {
                     checkout,
-                    &pr.info,
+                    pr: &pr.info,
                     provider,
-                    &state,
-                    self.path,
-                    latest.as_ref(),
-                    self.cancel,
-                )
+                    state: &state,
+                    tools: &tools,
+                    summary,
+                    summary_id,
+                    tmp: &env::temp_dir(),
+                    cancel: self.cancel,
+                })
                 .await
             }
             .await;
@@ -842,7 +791,7 @@ impl Poll<'_> {
         let login = provider.current_user().await?;
         let app = Some(login.as_str());
         let automated_fix = enabled(repo, "fix_agent") && enabled(repo, "post");
-        self.recover_fixes(repo, provider, pr, reference).await?;
+        self.recover_fixes(provider, reference).await?;
         self.reconcile_poll_claims(reference, number, Utc::now())?;
         if let Err(error) = self.recover_replies(provider, reference, &login).await {
             log(
@@ -1189,7 +1138,7 @@ impl Poll<'_> {
                 return Ok((Some(parsed.command), false));
             }
             if !owns()
-                || !self.state.borrow().finish_poll_command_with_review(
+                || !self.state.borrow().finish_poll_command(
                     key,
                     &token,
                     status,
@@ -1254,20 +1203,13 @@ impl Poll<'_> {
             .is_some_and(|receipt| terminal_command(&receipt.status)))
     }
 
-    async fn recover_fixes(
-        &self,
-        repo: &Value,
-        provider: &Gh,
-        pr: &PullRequest,
-        reference: &PrRef,
-    ) -> Result<(), ProviderError> {
+    async fn recover_fixes(&self, provider: &Gh, reference: &PrRef) -> Result<(), ProviderError> {
         let db = Mutex::new(StateDb::open(self.path)?);
         let number = i64::try_from(reference.number)?;
         let fixes = db
             .lock()
             .map_err(|_| "fix recovery state unavailable")?
             .stale_prepared_fixes(&reference.repo, number, &stamp(Utc::now()))?;
-        let settings = FixSettings::from_host(&self.settings.config, repo);
         for fix in fixes {
             if self.cancel.is_cancelled() {
                 break;
@@ -1307,23 +1249,13 @@ impl Poll<'_> {
             use revu_engine::state::db::service::TerminalCommandStatus::{Completed, Failed};
             let (status, reply) = if !prepared {
                 (Failed, "Fix publication could not be completed.".into())
-            } else if pr.info.head_sha != fix.head
-                || !enabled(repo, "post")
-                || !enabled(repo, "fix_agent")
-            {
-                (Failed, "Fix publication recovery is unavailable in this lifecycle phase; inspect the recorded branch/commit and retry with a new command.".into())
-            } else if let Ok(branch) = fix_branch_name(
-                settings.branch_prefix,
-                reference.number,
-                &fix.head,
-                key.comment_id,
-            ) {
+            } else {
                 let host = GithubPublication {
                     gh: provider,
                     owns: &owns,
                     record: &|_| false,
                 };
-                match recover_fix_ref(&host, pr, &branch, &fix.publication, self.cancel).await {
+                match recover_fix_ref(&host, key.repo, &fix.publication, self.cancel).await {
                     Ok(_) => (
                         Completed,
                         format!(
@@ -1331,9 +1263,12 @@ impl Poll<'_> {
                             fix.publication.branch, fix.publication.commit_sha
                         ),
                     ),
-                    Err(PublicationError::Refused(_)) => {
-                        (Failed, "Fix publication ref conflict.".into())
-                    }
+                    Err(
+                        PublicationError::Refused(_)
+                        | PublicationError::Provider(revu_engine::vcs::GhError::Failed(
+                            "branch ref conflict",
+                        )),
+                    ) => (Failed, "Fix publication ref conflict.".into()),
                     Err(_) => {
                         if owns() {
                             db.lock()
@@ -1343,8 +1278,6 @@ impl Poll<'_> {
                         continue;
                     }
                 }
-            } else {
-                (Failed, "Fix publication ref conflict.".into())
             };
             if owns() {
                 db.lock()
@@ -1629,7 +1562,6 @@ esac
             cancel: &cancel,
             state: RefCell::new(db),
             warnings: RefCell::new(HashSet::new()),
-            selected_config: None,
         };
         let reference = PrRef {
             repo: REPO.into(),

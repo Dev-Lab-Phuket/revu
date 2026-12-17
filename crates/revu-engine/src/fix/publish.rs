@@ -1,4 +1,5 @@
 use chrono::{DateTime, SecondsFormat};
+use revu_core::output::js_number::MAX_SAFE_INTEGER;
 use tokio_util::sync::CancellationToken;
 
 use crate::vcs::{
@@ -168,7 +169,7 @@ fn validate(input: &PublishInput<'_>) -> bool {
     info.repo
         .split_once('/')
         .is_some_and(|(owner, name)| safe_chars(owner, false) && safe_chars(name, false))
-        && (1..=super::plan::MAX_SAFE_INTEGER).contains(&info.number)
+        && (1..=MAX_SAFE_INTEGER).contains(&info.number)
         && lowercase_sha(&info.head_sha)
         && lowercase_sha(&info.base_sha)
         && safe_ref(&info.base_ref)
@@ -355,32 +356,12 @@ async fn guarded_ref(
 /// successor never runs the fixer again or replaces an existing branch.
 pub async fn recover_fix_ref(
     host: &dyn PublicationHost,
-    snapshot: &PullRequest,
-    expected_branch: &str,
+    repo: &str,
     receipt: &FixReceipt,
     cancel: &CancellationToken,
 ) -> Result<RefStatus, PublicationError> {
-    if expected_branch != receipt.branch
-        || !safe_git_branch(expected_branch, 120)
-        || !lowercase_sha(&receipt.commit_sha)
-        || snapshot.head_repo.as_deref() != Some(snapshot.info.repo.as_str())
-        || snapshot.is_cross_repository != Some(false)
-    {
+    if !safe_git_branch(&receipt.branch, 120) || !lowercase_sha(&receipt.commit_sha) {
         return Err(PublicationError::Refused("invalid fix publication receipt"));
     }
-    fence(host, cancel)?;
-    let info = &snapshot.info;
-    checkpoint(host, snapshot).await?;
-    let comparison = host
-        .compare(&info.repo, &info.head_sha, &receipt.commit_sha)
-        .await?;
-    let mut paths = comparison_paths(&comparison, &info.head_sha, &receipt.commit_sha)?;
-    paths.sort_unstable();
-    if paths.windows(2).any(|pair| pair[0] == pair[1]) {
-        return Err(PublicationError::Refused(
-            "prepared fix comparison mismatch",
-        ));
-    }
-    checkpoint(host, snapshot).await?;
-    guarded_ref(host, &info.repo, receipt, cancel).await
+    guarded_ref(host, repo, receipt, cancel).await
 }

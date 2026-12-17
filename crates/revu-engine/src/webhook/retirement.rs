@@ -1,7 +1,8 @@
 use rusqlite::{OptionalExtension, TransactionBehavior, params};
 
+use super::worker::Context;
 use super::{RepositoryIdentity, lifecycle::SERVICE_LEASE};
-use super::{types::now, worker::Context};
+use crate::cli::poll::now;
 use crate::{
     state::{StateDb, db::service::CommandKey},
     vcs::{Gh, PrRef, WriteOptions},

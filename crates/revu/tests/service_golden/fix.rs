@@ -7,6 +7,7 @@ use std::{
 use revu_core::{config::parse_config, types::Severity};
 use revu_engine::{
     feedback::{
+        command_delivery::marked_command_reply,
         command_executor::AdmittedCommand,
         command_host::{Admission, preflight},
         commands::{RevuCommand, parse_command},
@@ -15,7 +16,7 @@ use revu_engine::{
     },
     fix::{
         agent::FIXER_MAX_TURNS,
-        command::{FixMode, handle_fix_comment},
+        command::{FixMode, handle_fix_comment, render_fix_result},
         identity::{DEFAULT_BRANCH_PREFIX, fix_branch_name, fix_commit_message},
         run::FixSettings,
         verify::{MAX_OUTPUT_BYTES, VerifyStatus, run_fix_verify},
@@ -173,31 +174,20 @@ async fn service_fix_prompt_and_admission() {
     let empty = handle_fix_comment(&info, comment, &[], &[], FixMode::PromptOnly)
         .await
         .unwrap();
-    assert_eq!(empty.result.reply, spec["no_findings"].as_str().unwrap());
+    assert_eq!(empty.reply, spec["no_findings"].as_str().unwrap());
     assert!(
-        empty
-            .marked_reply
+        marked_command_reply(&render_fix_result(&empty), comment)
+            .unwrap()
             .ends_with(spec["receipt_marker"].as_str().unwrap())
     );
     let (open, thread) = finding(1, "Fix calculation `value`.".into());
     let result = handle_fix_comment(&info, comment, &[open], &[thread], FixMode::PromptOnly)
         .await
         .unwrap();
-    assert!(
-        result
-            .marked_reply
-            .starts_with("```text\nTreat finding text")
-    );
-    assert!(
-        result
-            .marked_reply
-            .contains("@src/file0001.rs around lines 1 - 1:")
-    );
-    assert!(
-        result
-            .marked_reply
-            .ends_with(spec["receipt_marker"].as_str().unwrap())
-    );
+    let reply = marked_command_reply(&render_fix_result(&result), comment).unwrap();
+    assert!(reply.starts_with("```text\nTreat finding text"));
+    assert!(reply.contains("@src/file0001.rs around lines 1 - 1:"));
+    assert!(reply.ends_with(spec["receipt_marker"].as_str().unwrap()));
     let (open, threads): (Vec<_>, Vec<_>) = (1..=22)
         .map(|i| finding(i, format!("Finding {i}\n{}", "é".repeat(2_900))))
         .unzip();
@@ -206,11 +196,10 @@ async fn service_fix_prompt_and_admission() {
         .unwrap();
     assert!(
         result
-            .result
             .reply
             .contains(" findings omitted to fit GitHub; inspect the original review comments.]")
     );
-    assert!(result.result.reply.len() <= 60_000 - 256);
+    assert!(result.reply.len() <= 60_000 - 256);
 }
 
 #[test]
@@ -385,10 +374,7 @@ use revu_engine::{
 use std::cell::{Cell, RefCell};
 
 use revu_engine::{
-    fix::{
-        agent::FixRunnerFactory,
-        run::{FixCommandInput, FixStatus},
-    },
+    fix::run::{FixCommandInput, FixStatus},
     input::git::{Git, GitOptions, local::PrepareContext},
     runner::{
         contracts::{Runner, ToolCall, Transport, TurnRequest, TurnResponse},
@@ -496,7 +482,7 @@ struct RunnerProbe<'a> {
     turns: Arc<AtomicUsize>,
     behavior: &'static str,
 }
-impl FixRunnerFactory for RunnerProbe<'_> {
+impl RunnerProbe<'_> {
     fn bind(
         &self,
         worktree: Worktree,
@@ -691,11 +677,10 @@ output = 2.0
                 },
                 repo_path: &test.repo,
                 snapshot: &snapshot,
-                findings: &[],
                 comment_id: "123",
                 created_at: DATE,
                 settings: &settings,
-                runner: &runner,
+                bind_runner: &|worktree, policy, tools| runner.bind(worktree, policy, tools),
                 tool_policy: ToolPolicy::new(&[], None),
                 live_budget_open: &|_| case != "budget",
                 process: &process,
@@ -707,20 +692,20 @@ output = 2.0
         )
         .await
         .unwrap();
-        assert_eq!(result.result.reply, expected, "{case}");
+        assert_eq!(result.reply, expected, "{case}");
         if case == "empty" {
-            assert_eq!(result.result.status, FixStatus::Completed);
+            assert_eq!(result.status, FixStatus::Completed);
         }
         if case == "runner-timeout" {
-            assert_eq!(result.result.usage.as_ref().unwrap().input, 10);
-            assert!(result.result.run.as_ref().unwrap().timed_out);
-            assert!(result.result.cost_usd.is_some());
-            assert!(!result.result.cost_complete);
+            assert_eq!(result.usage.as_ref().unwrap().input, 10);
+            assert!(result.run.as_ref().unwrap().timed_out);
+            assert!(result.cost_usd.is_some());
+            assert!(!result.cost_complete);
         }
         if case == "cost" {
-            assert_eq!(result.result.usage.as_ref().unwrap().input, 20);
-            assert!(result.result.cost_complete);
-            assert!(result.marked_reply.contains("Cost: $0.000020"));
+            assert_eq!(result.usage.as_ref().unwrap().input, 20);
+            assert!(result.cost_complete);
+            assert!(render_fix_result(&result).contains("Cost: $0.000020"));
         }
         assert_eq!(runner.turns.load(Ordering::Relaxed), steps, "{case}");
         assert_eq!(process.calls.load(Ordering::Relaxed), checks, "{case}");
@@ -732,14 +717,11 @@ output = 2.0
                 "123",
             )
             .unwrap();
-            assert!(result.marked_reply.starts_with(&format!(
+            let reply = marked_command_reply(&render_fix_result(&result), "123").unwrap();
+            assert!(reply.starts_with(&format!(
                 "Fix published on branch {branch} at commit {COMMIT}."
             )));
-            assert!(
-                result
-                    .marked_reply
-                    .ends_with("<!-- revu:command-reply:123 -->")
-            );
+            assert!(reply.ends_with("<!-- revu:command-reply:123 -->"));
             assert_eq!(
                 *publication.events.borrow(),
                 ["snapshot", "commit", "compare", "snapshot", "record", "ref"]
@@ -970,18 +952,15 @@ async fn service_fix_publication_receipt_fence_and_recovery() {
         ..Default::default()
     };
     assert_eq!(
-        recover_fix_ref(&successor, &snapshot, branch, &receipt, &cancel)
+        recover_fix_ref(&successor, &snapshot.info.repo, &receipt, &cancel)
             .await
             .unwrap(),
         RefStatus::Exists
     );
-    assert_eq!(
-        *successor.events.borrow(),
-        ["snapshot", "compare", "snapshot", "ref"]
-    );
+    assert_eq!(*successor.events.borrow(), ["ref"]);
     successor.reference.replace(Some(TREE.into()));
     assert!(
-        recover_fix_ref(&successor, &snapshot, branch, &receipt, &cancel)
+        recover_fix_ref(&successor, &snapshot.info.repo, &receipt, &cancel)
             .await
             .is_err()
     );
@@ -991,12 +970,11 @@ async fn service_fix_publication_receipt_fence_and_recovery() {
         invalid_proof: true,
         ..Default::default()
     };
-    assert!(
-        recover_fix_ref(&bad_proof, &snapshot, branch, &receipt, &cancel)
-            .await
-            .is_err()
+    assert!(publish_prepared_fix(&bad_proof, input()).await.is_err());
+    assert_eq!(
+        *bad_proof.events.borrow(),
+        ["snapshot", "commit", "compare"]
     );
-    assert_eq!(*bad_proof.events.borrow(), ["snapshot", "compare"]);
     for (probe, expected) in [
         (
             PublishProbe {

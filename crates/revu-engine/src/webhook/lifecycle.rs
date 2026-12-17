@@ -1,12 +1,10 @@
-use chrono::{DateTime, Duration, SecondsFormat, Utc};
+use chrono::{Duration, Utc};
+use revu_core::output::js_number::MAX_SAFE_INTEGER;
 use rusqlite::{OptionalExtension, TransactionBehavior, params};
 
-use crate::state::StateDb;
+use crate::{cli::poll::stamp, state::StateDb};
 
-use super::{
-    intake::positive_decimal,
-    types::{JS_MAX_INTEGER, now},
-};
+use super::intake::positive_decimal;
 
 pub const SERVICE_LEASE: &str = "webhook-worker";
 pub const HEARTBEAT: std::time::Duration = std::time::Duration::from_secs(60);
@@ -40,7 +38,10 @@ impl<'a> RetryCoordinates<'a> {
         {
             return None;
         }
-        let pr = pr.parse::<u64>().ok().filter(|pr| *pr <= JS_MAX_INTEGER)?;
+        let pr = pr
+            .parse::<u64>()
+            .ok()
+            .filter(|pr| *pr <= MAX_SAFE_INTEGER)?;
         Some(Self {
             repo,
             pr: pr as i64,
@@ -60,12 +61,9 @@ pub fn retry_delivery(
     state: &mut StateDb,
     key: RetryCoordinates<'_>,
 ) -> rusqlite::Result<RetryResult> {
-    let at = now();
-    let stale = DateTime::parse_from_rfc3339(&at).map_err(|_| rusqlite::Error::InvalidQuery)?
-        - Duration::minutes(10);
-    let stale = stale
-        .with_timezone(&Utc)
-        .to_rfc3339_opts(SecondsFormat::Millis, true);
+    let now = Utc::now();
+    let at = stamp(now);
+    let stale = stamp(now - Duration::minutes(10));
     let repo = key.repo.to_ascii_lowercase();
     let key = params![repo, key.pr, key.comment_id];
     let tx = state

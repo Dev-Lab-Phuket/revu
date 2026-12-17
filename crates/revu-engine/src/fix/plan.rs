@@ -1,8 +1,11 @@
 use std::collections::BTreeMap;
 
-use crate::output::fix_prompt::{FixPromptInput, render_fix_prompt};
+use revu_core::{control::has_ascii_control, output::js_number::MAX_SAFE_INTEGER};
 
-pub(crate) const MAX_SAFE_INTEGER: u64 = (1 << 53) - 1;
+use crate::{
+    diff::parse::safe_source_path,
+    output::fix_prompt::{FixPromptInput, render_fix_prompt},
+};
 
 #[derive(Debug, Clone, Copy)]
 pub struct Limits {
@@ -34,19 +37,13 @@ pub struct FixPlan {
 }
 
 pub(crate) fn lowercase_sha(value: &str) -> bool {
-    value.len() == 40
-        && value
-            .bytes()
-            .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+    value.len() == 40 && crate::input::git::is_git_object_id(value)
 }
 
 pub(crate) fn safe_path(path: &str) -> bool {
     let root = path.split('/').next().unwrap_or_default();
-    !path.contains('\\')
-        && !path.bytes().any(|b| b.is_ascii_control())
-        && !path.starts_with('~')
-        && !matches!(path.as_bytes(), [drive, b':', ..] if drive.is_ascii_alphabetic())
-        && !path.split('/').any(|part| matches!(part, "" | "." | ".."))
+    safe_source_path(path)
+        && !has_ascii_control(path)
         && ![
             ".git",
             ".github",

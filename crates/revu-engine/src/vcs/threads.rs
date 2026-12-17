@@ -28,7 +28,7 @@ const ALL_QUERY: &str = r#"query RevuAllReviewThreads($owner: String!, $name: St
   } }
 }"#;
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ThreadComment {
     pub id: String,
     pub body: String,

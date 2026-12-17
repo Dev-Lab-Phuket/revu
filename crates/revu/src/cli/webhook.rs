@@ -11,6 +11,7 @@ use revu_core::{
     types::ModelStats,
 };
 use revu_engine::{
+    cli::local_review::new_run_id,
     feedback::command_host::CommandHost,
     github_app::AppAuth,
     input::git::{Git, GitOptions},
@@ -18,8 +19,7 @@ use revu_engine::{
     vcs::GhError,
     webhook::{
         HEARTBEAT, RepositoryIdentity, SERVICE_LEASE, WebhookHandler, WebhookMode, WebhookOptions,
-        WorkerPolicy, load_webhook_secret, new_service_owner, retire_unconfigured,
-        run_command_worker, serve_listener,
+        WorkerPolicy, load_webhook_secret, retire_unconfigured, run_command_worker, serve_listener,
     },
 };
 use tokio_util::sync::CancellationToken;
@@ -148,7 +148,7 @@ fn serve(args: &ArgMatches) -> Outcome {
         Ok(state) => Arc::new(Mutex::new(state)),
         Err(error) => return Outcome::error(error),
     };
-    let owner = new_service_owner();
+    let owner = new_run_id();
     match state.lock().expect("startup state").acquire_service_lease(
         SERVICE_LEASE,
         &owner,
