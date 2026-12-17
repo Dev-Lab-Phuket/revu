@@ -180,3 +180,20 @@ Verification with `RUST_TEST_THREADS=1`: formatting and Clippy passed (only exis
 | `bench_offline -p revu --test golden` | 1 |
 
 Two final-tree workspace attempts hit failures in unchanged code: the ambient Git override probe exceeded its child deadline, and the admin-state golden reported zero cleared cache rows in its scoped-clear case. Both passed unchanged on focused reruns; neither test's deadline nor assertions changed. The final `cargo test --workspace --locked --no-fail-fast` completed with 636 passed, 13 ignored, and 0 failed.
+
+## Round 1 acceptance rerun
+
+The failed receipts showed Cargo lock contention before the tests started. The affected goldens run the already-built binary, not Cargo; their deadlines cover the child processes, not the build wait. A rerun with the default test concurrency showed no Cargo lock wait but still hit the preflight child deadline (`local_review`: 6 passed, 1 failed). Cancellation passed on that run, as did all 15 `local_state_cache` cases. The reproduced failure was a child-process timeout under load, not a Cargo lock wait or an output mismatch against the TypeScript fixture.
+
+Running one Cargo command at a time with `RUST_TEST_THREADS=1` passed both unchanged acceptance commands, including their inventory checks. No assertions, fixtures, deadlines, or acceptance commands changed. Use serial test execution for these checks on a busy host.
+
+| Check | Exit | Evidence |
+| --- | ---: | --- |
+| `ci/accept.sh local_review -p revu --test golden` | 0 | 7 passed, including preflight and signal cancellation. |
+| `ci/accept.sh local_state_cache` | 0 | 15 passed, including the cold/warm/fresh/disabled TypeScript replay. |
+| `ci/accept.sh pipeline_local -p revu --test golden` | 0 | 16 passed. |
+| `ci/accept.sh pipeline_pr -p revu --test golden` | 0 | 5 passed. |
+| `cargo fmt --all`; `cargo fmt --all -- --check` | 0 | No formatting changes. |
+| `cargo clippy --workspace --all-targets --locked -- -D warnings` | 0 | No Clippy errors; existing manifest warnings. |
+| `cargo test --workspace --locked` | 0 | 636 passed, 13 ignored, 0 failed. |
+| Protected TypeScript diff against `9edfdfb`; `git diff --check` | 0 | Reference unchanged; no whitespace errors. |
