@@ -9,6 +9,9 @@ use std::thread;
 use std::time::{Duration, Instant};
 use tempfile::TempDir;
 
+/// A hang guard for fixture I/O and subprocesses, not an operation timeout.
+pub const TEST_WATCHDOG: Duration = Duration::from_secs(60);
+
 #[derive(Debug, Clone, Copy)]
 pub struct ChildLimits {
     pub timeout: Duration,
@@ -18,7 +21,7 @@ pub struct ChildLimits {
 impl Default for ChildLimits {
     fn default() -> Self {
         Self {
-            timeout: Duration::from_secs(5),
+            timeout: TEST_WATCHDOG,
             output_bytes: 1024 * 1024,
         }
     }
@@ -87,6 +90,8 @@ impl TestContext {
             .env("GIT_CONFIG_SYSTEM", "/dev/null")
             .env("GIT_TERMINAL_PROMPT", "0")
             .env("GIT_ALLOW_PROTOCOL", "")
+            // Each parallel CLI fixture needs its own runtime, not a pool per host core.
+            .env("TOKIO_WORKER_THREADS", "2")
             .process_group(0)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())

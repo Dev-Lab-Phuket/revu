@@ -12,7 +12,7 @@ use std::{
     time::Duration,
 };
 
-use revu_core::test_support::{ChildLimits, TestContext};
+use revu_core::test_support::{ChildLimits, TEST_WATCHDOG, TestContext};
 use revu_engine::state::{StateDb, db::scan::ScanFindingStatus};
 use serde_json::{Value, json};
 
@@ -75,15 +75,7 @@ fn cli(ctx: &TestContext, shell: &str, args: &[&str]) -> Output {
     .map(OsStr::new)
     .collect();
     let mut child = ctx
-        .spawn_in(
-            "/bin/sh",
-            &argv,
-            ChildLimits {
-                timeout: Duration::from_secs(30),
-                ..ChildLimits::default()
-            },
-            &ctx.repo,
-        )
+        .spawn_in("/bin/sh", &argv, ChildLimits::default(), &ctx.repo)
         .unwrap();
     child.wait_output().unwrap()
 }
@@ -109,9 +101,7 @@ fn offline_server<T>(reply: &str, run: impl FnOnce(&str) -> T) -> (T, Vec<String
             match listener.accept() {
                 Ok((mut socket, _)) => {
                     socket.set_nonblocking(false).unwrap();
-                    socket
-                        .set_read_timeout(Some(Duration::from_secs(2)))
-                        .unwrap();
+                    socket.set_read_timeout(Some(TEST_WATCHDOG)).unwrap();
                     let mut request = BufReader::new(&mut socket);
                     let mut line = String::new();
                     match request.read_line(&mut line) {

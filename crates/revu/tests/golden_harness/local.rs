@@ -2,7 +2,7 @@
 
 use anyhow::{Context, Result, ensure};
 use regex::Regex;
-use revu_core::test_support::{ChildLimits, TestContext};
+use revu_core::test_support::{ChildLimits, TEST_WATCHDOG, TestContext};
 use serde::Deserialize;
 use std::{
     collections::BTreeMap,
@@ -83,15 +83,7 @@ pub fn run(name: &str) -> Result<()> {
         config.as_os_str(),
     ];
     command.extend(args.iter().map(OsStr::new));
-    let mut child = context.spawn_in(
-        "/bin/sh",
-        &command,
-        ChildLimits {
-            timeout: Duration::from_secs(30),
-            ..ChildLimits::default()
-        },
-        &context.repo,
-    )?;
+    let mut child = context.spawn_in("/bin/sh", &command, ChildLimits::default(), &context.repo)?;
     let child_root = child.root().to_owned();
     let actual = child.wait_output()?;
     let calls = fake.finish()?;
@@ -172,18 +164,8 @@ pub fn run_state_cache() -> Result<()> {
             )
             .collect();
         let before = fake.calls.load(Ordering::Relaxed);
-        // A review's own task deadline is 10s. Keep the outer fixture watchdog
-        // above it, as in the other local review cases, even under suite load.
         let output = context
-            .spawn_in(
-                "/bin/sh",
-                &command,
-                ChildLimits {
-                    timeout: Duration::from_secs(30),
-                    ..ChildLimits::default()
-                },
-                &context.repo,
-            )?
+            .spawn_in("/bin/sh", &command, ChildLimits::default(), &context.repo)?
             .output()
             .with_context(|| format!("state cache sample {} ({extra:?})", samples.len() + 1))?;
         let stderr = String::from_utf8(output.stderr)?;
@@ -239,28 +221,32 @@ pub fn assert_cancellation(args: &[&str], persistent: bool) -> Result<()> {
     let mut child = context.spawn_in(
         env!("CARGO_BIN_EXE_revu"),
         &command,
-        ChildLimits {
-            timeout: Duration::from_secs(20),
-            ..ChildLimits::default()
-        },
+        ChildLimits::default(),
         &context.repo,
     )?;
-    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    let deadline = std::time::Instant::now() + TEST_WATCHDOG;
     let mut model = loop {
-        ensure!(
-            std::time::Instant::now() < deadline,
-            "review did not dispatch before deadline"
-        );
         match listener.accept() {
             Ok((socket, _)) => break socket,
             Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                thread::sleep(Duration::from_millis(5))
+                if child.try_wait()?.is_some() {
+                    let output = child.wait_output()?;
+                    anyhow::bail!(
+                        "review exited before dispatch: {}",
+                        String::from_utf8_lossy(&output.stderr)
+                    );
+                }
+                ensure!(
+                    std::time::Instant::now() < deadline,
+                    "review did not dispatch before deadline"
+                );
+                thread::sleep(Duration::from_millis(5));
             }
             Err(error) => return Err(error.into()),
         }
     };
     model.set_nonblocking(false)?;
-    model.set_read_timeout(Some(Duration::from_secs(3)))?;
+    model.set_read_timeout(Some(TEST_WATCHDOG))?;
     let mut prefix = [0; 5];
     model.read_exact(&mut prefix)?;
     assert_eq!(&prefix, b"POST ");
@@ -374,9 +360,7 @@ impl Fake {
             loop {
                 match listener.accept() {
                     Ok((stream, _)) => {
-                        if respond(stream)? {
-                            count.fetch_add(1, Ordering::Relaxed);
-                        }
+                        respond(stream, &count)?;
                     }
                     Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {}
                     Err(err) => return Err(err.into()),
@@ -418,17 +402,17 @@ impl Drop for Fake {
     }
 }
 
-fn respond(stream: TcpStream) -> Result<bool> {
+fn respond(stream: TcpStream, calls: &AtomicUsize) -> Result<()> {
     stream.set_nonblocking(false)?;
-    stream.set_read_timeout(Some(Duration::from_secs(3)))?;
-    stream.set_write_timeout(Some(Duration::from_secs(3)))?;
+    stream.set_read_timeout(Some(TEST_WATCHDOG))?;
+    stream.set_write_timeout(Some(TEST_WATCHDOG))?;
     let mut reader = BufReader::new(stream);
     let mut headers = Vec::new();
     while !headers.ends_with(b"\r\n\r\n") {
         ensure!(headers.len() < 16 * 1024, "fake request headers too large");
         let mut byte = [0];
         match reader.read(&mut byte) {
-            Ok(0) if headers.is_empty() => return Ok(false),
+            Ok(0) if headers.is_empty() => return Ok(()),
             Err(error)
                 if headers.is_empty()
                     && matches!(
@@ -436,7 +420,7 @@ fn respond(stream: TcpStream) -> Result<bool> {
                         std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
                     ) =>
             {
-                return Ok(false);
+                return Ok(());
             }
             Ok(0) => anyhow::bail!("truncated fake request headers"),
             result => {
@@ -466,13 +450,15 @@ fn respond(stream: TcpStream) -> Result<bool> {
         &mut std::io::sink(),
     )?;
     ensure!(received == length as u64, "truncated fake request");
+    // Publish the request before the child can finish on the response.
+    calls.fetch_add(1, Ordering::Relaxed);
     write!(
         reader.get_mut(),
         "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
         RESPONSE.len(),
         RESPONSE
     )?;
-    Ok(true)
+    Ok(())
 }
 
 #[test]
@@ -482,9 +468,7 @@ fn harness_local_fake_responds_on_separate_loopback_ports() {
     assert_ne!(first.port, second.port);
     for fake in [first, second] {
         let mut socket = TcpStream::connect((Ipv4Addr::LOCALHOST, fake.port)).unwrap();
-        socket
-            .set_read_timeout(Some(Duration::from_secs(3)))
-            .unwrap();
+        socket.set_read_timeout(Some(TEST_WATCHDOG)).unwrap();
         socket
             .write_all(b"POST /v1/chat/completions HTTP/1.1\r\nContent-Length: 2\r\n\r\n{}")
             .unwrap();

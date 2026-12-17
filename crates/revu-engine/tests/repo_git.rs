@@ -1,6 +1,6 @@
 use revu_core::child_env::ChildEnv;
 use revu_core::input::{ReviewMode, repo_contracts::ChangeStatus};
-use revu_core::test_support::TestContext;
+use revu_core::test_support::{TEST_WATCHDOG, TestContext};
 use revu_engine::cli::local_repo::{legacy_review_directories, local_review_root, safe_repo_key};
 use revu_engine::input::git::local::{
     PrepareContext, PreparedInput, prepare_all_changes_input, prepare_branch_input,
@@ -55,7 +55,7 @@ impl Fixture {
             git: &self.git,
             tmp: self.test.root(),
             options: GitOptions {
-                timeout: Some(Duration::from_secs(5)),
+                timeout: Some(TEST_WATCHDOG),
                 ..GitOptions::default()
             },
             diagnostic: &|msg| panic!("{msg}"),

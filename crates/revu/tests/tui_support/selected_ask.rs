@@ -3,14 +3,14 @@ use std::{ffi::OsStr, fs};
 use serde_json::json;
 
 use super::{
-    fixtures::{fixture_limits, pty_steps, screen_text},
+    fixtures::{pty_steps, screen_text},
     model,
 };
 use revu_engine::state::StateDb;
 
 #[test]
 fn tui_actions_selected_ask_uses_the_stored_pr_and_finding() -> anyhow::Result<()> {
-    use revu_core::test_support::TestContext;
+    use revu_core::test_support::{ChildLimits, TestContext};
     use revu_engine::{
         output::protocol::OutputEvent,
         state::db::transactions::{FinishRun, RunStatus, StartRun},
@@ -28,7 +28,7 @@ fn tui_actions_selected_ask_uses_the_stored_pr_and_finding() -> anyhow::Result<(
                 context.root().as_os_str(),
                 OsStr::new("normal"),
             ],
-            fixture_limits(),
+            ChildLimits::default(),
             &context.repo,
         )?
         .output()?;

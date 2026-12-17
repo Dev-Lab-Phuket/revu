@@ -6,7 +6,7 @@ use std::{
 };
 
 use anyhow::{Context, Result, ensure};
-use revu_core::test_support::{ChildLimits, TestContext};
+use revu_core::test_support::{ChildLimits, TEST_WATCHDOG, TestContext};
 use revu_engine::state::{
     StateDb,
     db::transactions::{FinishRun, PostedFinding, RunStatus, StartRun, SuccessfulPost},
@@ -34,14 +34,11 @@ pub(crate) fn run() -> Result<()> {
             port.as_ref(),
             env!("CARGO_BIN_EXE_revu").as_ref(),
         ],
-        ChildLimits {
-            timeout: Duration::from_secs(35),
-            ..Default::default()
-        },
+        ChildLimits::default(),
         &ctx.repo,
     )?;
     let root = child.root().to_owned();
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = Instant::now() + TEST_WATCHDOG;
     while !root.join("needs-seed").exists() {
         ensure!(
             Instant::now() < deadline && child.try_wait()?.is_none(),

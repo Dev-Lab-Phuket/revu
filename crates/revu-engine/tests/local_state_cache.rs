@@ -14,7 +14,7 @@ use revu_core::{
     config::{Config, parse_config},
     input::repo_identity::repo_key,
     output::wire::OutputFormat,
-    test_support::{ChildLimits, TestContext},
+    test_support::{ChildLimits, TEST_WATCHDOG, TestContext},
     types::{ModelStats, ReviewMode},
 };
 use revu_engine::{
@@ -57,10 +57,7 @@ impl Fixture {
             .spawn_in(
                 "/bin/sh",
                 &[OsStr::new("-c"), OsStr::new(SETUP)],
-                ChildLimits {
-                    timeout: Duration::from_secs(30),
-                    ..ChildLimits::default()
-                },
+                ChildLimits::default(),
                 &context.repo,
             )
             .unwrap()
@@ -164,9 +161,7 @@ impl Fixture {
 
 fn request(stream: &mut TcpStream) -> String {
     stream.set_nonblocking(false).unwrap();
-    stream
-        .set_read_timeout(Some(Duration::from_secs(5)))
-        .unwrap();
+    stream.set_read_timeout(Some(TEST_WATCHDOG)).unwrap();
     let mut reader = BufReader::new(stream);
     let mut length = 0;
     loop {
@@ -188,7 +183,7 @@ fn request(stream: &mut TcpStream) -> String {
 
 struct Endpoint {
     port: u16,
-    requests: mpsc::Receiver<String>,
+    requests: tokio::sync::mpsc::UnboundedReceiver<String>,
     stop: mpsc::Sender<()>,
     worker: thread::JoinHandle<()>,
 }
@@ -202,19 +197,20 @@ impl Endpoint {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
         listener.set_nonblocking(true).unwrap();
-        let (send, requests) = mpsc::channel();
+        let (send, requests) = tokio::sync::mpsc::unbounded_channel();
         let (stop, done) = mpsc::channel();
         let worker = thread::spawn(move || {
             let mut index = 0;
             loop {
-                if done.try_recv().is_ok() {
+                if !matches!(done.try_recv(), Err(mpsc::TryRecvError::Empty)) {
                     return;
                 }
                 match listener.accept() {
                     Ok((mut stream, _)) => {
                         send.send(request(&mut stream)).unwrap();
                         if blocking {
-                            let _ = done.recv_timeout(Duration::from_secs(10));
+                            // Hold the request until explicit fixture shutdown.
+                            let _ = done.recv();
                             return;
                         }
                         let body = response(index);
@@ -240,10 +236,10 @@ impl Endpoint {
         }
     }
 
-    fn finish(self) -> Vec<String> {
+    fn finish(mut self) -> Vec<String> {
         let _ = self.stop.send(());
         self.worker.join().unwrap();
-        self.requests.try_iter().collect()
+        std::iter::from_fn(|| self.requests.try_recv().ok()).collect()
     }
 }
 
@@ -390,7 +386,7 @@ async fn local_state_cache_report_and_event_replay() {
 #[tokio::test]
 async fn local_state_cache_empty_selection_and_force_are_distinct_from_input_failure() {
     let f = Fixture::new();
-    let endpoint = Endpoint::start(false);
+    let mut endpoint = Endpoint::start(false);
     let base = CONFIG.replace(
         "@ENDPOINT@",
         &format!("http://127.0.0.1:{}/v1", endpoint.port),
@@ -531,7 +527,7 @@ async fn local_state_cache_replays_finding_and_origin() {
     };
 
     let f = Fixture::new();
-    let endpoint = Endpoint::start(false);
+    let mut endpoint = Endpoint::start(false);
     let config = f.config(endpoint.port);
     let models = ModelStats::new();
     let mut opts = f.options(&config, &models, Mode::Branch(Some("main")));
@@ -852,7 +848,7 @@ async fn local_state_cache_history_refuses_before_dispatch() {
 #[tokio::test]
 async fn local_state_cache_review_guards_and_threshold_use_real_work() {
     let fixture = Fixture::new();
-    let endpoint = Endpoint::start_with(false, |index| {
+    let mut endpoint = Endpoint::start_with(false, |index| {
         if index == 0 {
             return RESPONSE.to_owned();
         }
@@ -1005,7 +1001,7 @@ async fn local_state_cache_partial_takes_precedence_over_fail_on() {
 #[tokio::test]
 async fn local_state_cache_abort_cleanup() {
     let f = Fixture::new();
-    let endpoint = Endpoint::start(true);
+    let mut endpoint = Endpoint::start(true);
     let config = f.config(endpoint.port);
     let overrides = ModelStats::new();
     let opts = f.options(&config, &overrides, Mode::Staged);
@@ -1023,16 +1019,10 @@ async fn local_state_cache_abort_cleanup() {
         &|m| panic!("{m}"),
     );
     let cancel_after_dispatch = async {
-        tokio::time::timeout(Duration::from_secs(5), async {
-            loop {
-                if endpoint.requests.try_recv().is_ok() {
-                    break;
-                }
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-        })
-        .await
-        .expect("review model started");
+        tokio::time::timeout(TEST_WATCHDOG, endpoint.requests.recv())
+            .await
+            .expect("review model did not dispatch before the fixture deadline")
+            .expect("fixture endpoint closed before review dispatch");
         cancel.cancel();
     };
     let (result, _) = tokio::join!(review, cancel_after_dispatch);

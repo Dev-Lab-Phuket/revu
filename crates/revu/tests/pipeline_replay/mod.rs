@@ -13,7 +13,7 @@ use std::{
 };
 
 use anyhow::{Context, Result, ensure};
-use revu_core::test_support::{ChildLimits, TestContext};
+use revu_core::test_support::{ChildLimits, TEST_WATCHDOG, TestContext};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -133,8 +133,8 @@ fn respond(
 ) -> Result<Option<&'static str>> {
     // macOS may inherit nonblocking mode from the listener.
     socket.set_nonblocking(false)?;
-    socket.set_read_timeout(Some(Duration::from_secs(3)))?;
-    socket.set_write_timeout(Some(Duration::from_secs(3)))?;
+    socket.set_read_timeout(Some(TEST_WATCHDOG))?;
+    socket.set_write_timeout(Some(TEST_WATCHDOG))?;
     let mut reader = BufReader::new(socket);
     let mut request = String::new();
     match reader.read_line(&mut request) {
@@ -574,10 +574,7 @@ pub(super) fn run(name: &str, pr: bool) -> Result<()> {
     let mut child = ctx.spawn_in(
         "/bin/sh",
         &args.iter().map(|arg| arg.as_os_str()).collect::<Vec<_>>(),
-        ChildLimits {
-            timeout: Duration::from_secs(35),
-            ..Default::default()
-        },
+        ChildLimits::default(),
         &ctx.repo,
     )?;
     let output = child.wait_output();
@@ -671,10 +668,7 @@ pub(super) fn pr_context(graph: bool) -> Result<()> {
             if graph { "graph" } else { "calibration" }.as_ref(),
             analyzer.as_os_str(),
         ],
-        ChildLimits {
-            timeout: Duration::from_secs(20),
-            ..Default::default()
-        },
+        ChildLimits::default(),
         &ctx.repo,
     )?;
     let output = child.wait_output()?;
@@ -822,10 +816,7 @@ pub(super) fn local_post_review(case: &str) -> Result<()> {
                 "--output-format".as_ref(),
                 format.as_ref(),
             ],
-            ChildLimits {
-                timeout: Duration::from_secs(15),
-                ..Default::default()
-            },
+            ChildLimits::default(),
             &ctx.repo,
         )
     };
@@ -833,7 +824,8 @@ pub(super) fn local_post_review(case: &str) -> Result<()> {
     if case == "abort-walkthrough" {
         server
             .walkthrough_turn
-            .recv_timeout(Duration::from_secs(8))?;
+            .recv_timeout(TEST_WATCHDOG)
+            .context("review did not dispatch the walkthrough continuation")?;
         let output = std::process::Command::new("/bin/kill")
             .args(["-TERM", &child.id().to_string()])
             .output()?;

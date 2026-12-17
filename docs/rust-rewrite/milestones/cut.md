@@ -39,3 +39,22 @@
 | `cargo fmt --all -- --check`, protected-path check against `9edfdfb`, and `git diff --check` | Exit 0. |
 
 The first Rust golden run, overlapped with TypeScript captures, ended with six child-deadline failures (121 passed); an isolated rerun passed 127/127 without changing any tests or deadlines. Revu self-review was skipped for the rewrite by owner decision. TypeScript removal, CI and release integration are later cut steps.
+
+## Step 2: keep the default-parallel Rust suite reliable
+
+- Starting HEAD: `a790fd09b58eafb88a18caa36cd4e1c99109479a` on `rust-cut`, clean. The pre-change workspace run passed on this machine; step 1's failures occurred under concurrent workload, not on every run.
+- Replaced short fixture deadlines with a shared 60-second hang guard in piped CLI, local/pipeline replay, scan, test Git and PTY harnesses. Production operation deadlines and the assertions that exercise them are unchanged. The piped and PTY fixtures use two runtime workers per child to avoid multiplying thread pools during parallel runs; the test runner's thread count is unchanged. Repositories, state, loopback sockets and PTYs are fixture-owned, so no cross-test lock was added.
+- Cancellation waits for model dispatch; held fake responses stay open until cancellation or fixture teardown. State-cache request counts are recorded before the fake replies, so a fast child cannot exit before the request is counted. The historical PR seed handshake uses the owning harness's watchdog rather than an independent shell retry count.
+- Scope: test support and one parity shell launcher only; no production code, test assertions, ignore annotations, recorded outputs or shipped assets changed.
+
+### Workspace test receipts
+
+Each run used `cargo test --workspace --locked` from the worktree, with no `RUST_TEST_THREADS` override or `--test-threads` argument. The three runs were consecutive, and stdout, stderr and exit status were captured separately. The 13 existing manual or child-only ignores matched the pre-change run exactly.
+
+| Run | Exit | Passed | Failed | Existing ignores | Golden | Wall time |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | 0 | 745 | 0 | 13 | 127/127 | 299 s |
+| 2 | 0 | 745 | 0 | 13 | 127/127 | 180 s |
+| 3 | 0 | 745 | 0 | 13 | 127/127 | 191 s |
+
+Also passed `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets --locked -- -D warnings`, `sh -n parity/pipeline/pr-fixcheck.sh`, `git diff --check`, and the shipped-data diff against `9edfdfb73dab85e739a73b6014fbc1b9e6d36574`.

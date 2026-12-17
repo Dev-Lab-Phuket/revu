@@ -51,10 +51,8 @@ base_url = "http://127.0.0.1:$port/v1"
 "fixture/reviewer" = "fixture"
 EOF
 : > "$HOME/needs-seed"
-i=0
+# Both replay harnesses own and reap this process under an outer watchdog.
 until [ -f "$HOME/seeded" ]; do
-  [ "$i" -lt 300 ] || exit 126
   sleep 0.05
-  i=$((i + 1))
 done
 exec "$@" --config "$HOME/config.toml" pr 7 --dry-run --quiet --output-format stream-json

@@ -1,7 +1,7 @@
 //! Owned fixtures; available only to tests and explicit test-support consumers.
 
 mod child;
-pub use child::{ChildLimits, TestChild};
+pub use child::{ChildLimits, TEST_WATCHDOG, TestChild};
 
 use std::fs;
 use std::io;

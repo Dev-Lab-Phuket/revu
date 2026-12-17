@@ -14,7 +14,7 @@ use std::{
 use anyhow::{Context, Result, ensure};
 use portable_pty::{CommandBuilder, PtySize, native_pty_system};
 use ratatui::{Terminal, backend::TestBackend};
-use revu_core::test_support::{ChildLimits, TestContext};
+use revu_core::test_support::{ChildLimits, TEST_WATCHDOG, TestContext};
 
 use super::model::FakeModel;
 
@@ -33,13 +33,6 @@ pub(super) fn tool(context: &TestContext, name: &str, script: &str) -> Result<()
     fs::write(&file, format!("#!/bin/sh\n{script}\n"))?;
     fs::set_permissions(file, fs::Permissions::from_mode(0o700))?;
     Ok(())
-}
-
-pub(super) fn fixture_limits() -> ChildLimits {
-    ChildLimits {
-        timeout: Duration::from_secs(30),
-        ..ChildLimits::default()
-    }
 }
 
 pub(super) fn pipe(context: &TestContext, args: &[&str]) -> Result<std::process::Output> {
@@ -188,6 +181,8 @@ pub(crate) fn pty_steps(
     command.env("GIT_CONFIG_GLOBAL", "/dev/null");
     command.env("GIT_TERMINAL_PROMPT", "0");
     command.env("GIT_ALLOW_PROTOCOL", "");
+    // Match piped fixtures: avoid one worker per core for every parallel CLI.
+    command.env("TOKIO_WORKER_THREADS", "2");
     let mut child = pair.slave.spawn_command(command)?;
     drop(pair.slave);
     let output = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
@@ -209,7 +204,7 @@ pub(crate) fn pty_steps(
             steps.iter().map(|(keys, _)| keys.len()).sum::<usize>() <= 128,
             "PTY input exceeds fixture bound"
         );
-        let deadline = Instant::now() + fixture_limits().timeout;
+        let deadline = Instant::now() + TEST_WATCHDOG;
         let mut sent = 0;
         loop {
             if let Some((keys, ready_to_send)) = steps.get(sent) {
@@ -574,7 +569,7 @@ fn tui_replay_tty_branch_runs_through_local_dispatch() -> Result<()> {
         .spawn_in(
             "/bin/sh",
             &[OsStr::new("-c"), OsStr::new(SETUP)],
-            fixture_limits(),
+            ChildLimits::default(),
             &context.repo,
         )?
         .output()?;
@@ -672,7 +667,7 @@ fn tui_replay_owned_pr_dry_run_never_posts_and_ctrl_c_drains() -> Result<()> {
                     OsStr::new("/usr/bin/true"),
                     OsStr::new("rust"),
                 ],
-                fixture_limits(),
+                ChildLimits::default(),
                 &context.repo,
             )?
             .output()?;
@@ -786,7 +781,7 @@ async fn tui_actions_exact_rerun_guard_refuses_then_admits_to_local_model() -> R
         .spawn_in(
             "/bin/sh",
             &[OsStr::new("-c"), OsStr::new(SETUP)],
-            fixture_limits(),
+            ChildLimits::default(),
             &context.repo,
         )?
         .output()?;
@@ -964,7 +959,7 @@ async fn tui_actions_ask_finding_uses_bounded_context_and_local_model() -> Resul
                 context.root().as_os_str(),
                 OsStr::new("normal"),
             ],
-            fixture_limits(),
+            ChildLimits::default(),
             &context.repo,
         )?
         .output()?;

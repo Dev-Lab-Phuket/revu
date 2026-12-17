@@ -9,6 +9,7 @@ use std::{
 };
 
 use anyhow::{Result, ensure};
+use revu_core::test_support::TEST_WATCHDOG;
 use serde_json::Value;
 
 pub(super) struct FakeModel {
@@ -55,7 +56,8 @@ impl FakeModel {
                             )?;
                         } else {
                             request.as_ref().expect("held model receiver").send(())?;
-                            stopped.recv_timeout(Duration::from_secs(10))?;
+                            // Hold the request until the PTY fixture finishes or unwinds.
+                            stopped.recv()?;
                             return Ok(requests);
                         }
                     }
@@ -97,8 +99,8 @@ impl Drop for FakeModel {
 
 fn read_model_request(socket: TcpStream) -> Result<(Value, TcpStream)> {
     socket.set_nonblocking(false)?;
-    socket.set_read_timeout(Some(Duration::from_secs(2)))?;
-    socket.set_write_timeout(Some(Duration::from_secs(2)))?;
+    socket.set_read_timeout(Some(TEST_WATCHDOG))?;
+    socket.set_write_timeout(Some(TEST_WATCHDOG))?;
     let mut reader = BufReader::new(socket);
     let mut head = Vec::new();
     while !head.ends_with(b"\r\n\r\n") {
