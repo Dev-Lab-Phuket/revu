@@ -179,10 +179,8 @@ fn providers_memory_docs_no_request_without_qualified_package_and_api() {
 #[test]
 fn providers_memory_docs_transport_degradation_and_selection() {
     let runtime = runtime();
-    let unavailable = Server::bind();
-    let origin = unavailable.origin();
-    drop(unavailable);
-    let p = DocumentationProvider::with_loopback(options(), &origin, TIMEOUT).unwrap();
+    // Port zero cannot be a listening TCP port: binding it allocates a real port.
+    let p = DocumentationProvider::with_loopback(options(), "http://127.0.0.1:0", TIMEOUT).unwrap();
     let offline = runtime.block_on(probe_context7(&p));
     assert_eq!(offline.status, LookupStatus::Unavailable);
     assert_eq!(offline.requests.attempted, 1);
@@ -398,9 +396,6 @@ fn providers_memory_docs_dedup_diagnostics_and_renderer() {
     assert_eq!(output.evidence, inventory.evidence);
     assert_eq!(output.citations[0].claims.len(), 2);
 
-    let degraded = Server::bind();
-    let unavailable = degraded.origin();
-    drop(degraded);
     let oversized = " ".repeat(DOCUMENTATION_BODY_MAX_BYTES + 1);
     let mut inventory = original.clone();
     std::thread::scope(|scope| {
@@ -417,7 +412,7 @@ fn providers_memory_docs_dedup_diagnostics_and_renderer() {
     });
     assert_http_failures(&inventory, "oversized");
     let mut inventory = original;
-    let p = DocumentationProvider::with_loopback(options(), &unavailable, TIMEOUT).unwrap();
+    let p = DocumentationProvider::with_loopback(options(), "http://127.0.0.1:0", TIMEOUT).unwrap();
     runtime().block_on(retrieve_documentation(
         &mut inventory,
         Some(&p),

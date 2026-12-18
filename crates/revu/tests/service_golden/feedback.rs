@@ -289,8 +289,8 @@ fn service_feedback_cli_classifies_resolves_and_does_not_replay() {
     assert_eq!(result.outcome.as_deref(), Some("accepted"));
     assert_eq!(result.last_seen_comment_id.as_deref(), Some("human"));
     assert!(result.learning_id.is_none());
+    // Keep the classifier port reserved during replay; no request should reach it.
     let tcp = worker.join().unwrap();
-    drop(tcp);
     fs::remove_file(root.join("reply-request.json")).unwrap();
     fs::remove_file(root.join("resolved")).unwrap();
     write_graph(&comments, true);
@@ -302,6 +302,10 @@ fn service_feedback_cli_classifies_resolves_and_does_not_replay() {
     );
     assert!(!root.join("reply-request.json").exists());
     assert!(!root.join("resolved").exists());
+    assert_eq!(
+        tcp.accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
 }
 
 #[test]
