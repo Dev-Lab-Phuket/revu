@@ -6,6 +6,7 @@ use std::{fs, sync::Mutex, time::Duration};
 use fixture::{
     MODEL, accept, frame, http, message, options, reply_sse, runner, seed_runner_credentials,
 };
+use revu_core::test_support::TEST_WATCHDOG;
 use revu_engine::{
     runner::{
         codex_admission::{ProviderFailure, classify_failure},
@@ -154,6 +155,7 @@ async fn codex_admission_direct_retry_after_then_success_sends_two_requests() {
             runner.run(RunOptions {
                 transport_retries: true,
                 telemetry: Some(&telemetry),
+                timeout: TEST_WATCHDOG,
                 ..options(&cancel)
             }),
             serve
@@ -196,15 +198,21 @@ async fn codex_admission_direct_exhaustion_falls_back_only_on_fresh_admission() 
     let (result, ()) = tokio::join!(
         primary.run(RunOptions {
             transport_retries: true,
+            // This exercises quota classification, not a task deadline.
+            timeout: TEST_WATCHDOG,
             ..options(&cancel)
         }),
         serve
     );
     let failure = result.unwrap_err();
-    assert!(matches!(
-        failure.kind,
-        RunError::CodexExhausted(Classification::Known)
-    ));
+    assert!(
+        matches!(
+            failure.kind,
+            RunError::CodexExhausted(Classification::Known)
+        ),
+        "unexpected primary failure: {:?}",
+        failure.kind
+    );
     assert_eq!(failure.kind.fatal_code(), Some("exhausted"));
     assert_eq!(failure.meta.endpoint.as_deref(), Some("codex"));
     assert_eq!(failure.meta.fallback_from, None);
@@ -244,7 +252,14 @@ async fn codex_admission_direct_exhaustion_falls_back_only_on_fresh_admission() 
         http::reply(&mut socket, "200 OK", "", br#"{"choices":[{"finish_reason":"stop","message":{"content":"fallback response"}}],"usage":{"prompt_tokens":5,"completion_tokens":2}}"#).await.unwrap();
         Ok(())
     };
-    let (result, ()) = tokio::try_join!(fresh.run(options(&cancel)), serve).unwrap();
+    let (result, ()) = tokio::try_join!(
+        fresh.run(RunOptions {
+            timeout: TEST_WATCHDOG,
+            ..options(&cancel)
+        }),
+        serve
+    )
+    .unwrap();
     assert_eq!(result.text, "fallback response");
     assert_eq!(result.meta.endpoint.as_deref(), Some("gateway"));
     assert_eq!(result.meta.fallback_from.as_deref(), Some("codex"));

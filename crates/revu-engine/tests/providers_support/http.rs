@@ -2,8 +2,12 @@ use std::io::{self, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::time::{Duration, Instant};
 
+use revu_core::test_support::TEST_WATCHDOG;
+
 const MAX_REQUEST: usize = 64 * 1024;
-const DEADLINE: Duration = Duration::from_secs(3);
+// A scripted exchange is not a request-timeout test. In particular, the
+// next request can follow local Git, signing, or SQLite work on a loaded host.
+const DEADLINE: Duration = TEST_WATCHDOG;
 
 #[derive(Debug)]
 pub struct Request {
@@ -45,7 +49,15 @@ impl Server {
         &self,
         response: impl FnOnce(&Request) -> (u16, &'a str),
     ) -> io::Result<Request> {
-        let deadline = Instant::now() + DEADLINE;
+        self.reply_with_timeout(DEADLINE, response)
+    }
+
+    pub fn reply_with_timeout<'a>(
+        &self,
+        timeout: Duration,
+        response: impl FnOnce(&Request) -> (u16, &'a str),
+    ) -> io::Result<Request> {
+        let deadline = Instant::now() + timeout;
         let mut stream = loop {
             match self.0.accept() {
                 Ok((stream, _)) => break stream,

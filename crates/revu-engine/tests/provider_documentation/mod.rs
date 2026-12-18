@@ -57,7 +57,10 @@ fn serve(server: &Server, replies: &[(u16, &str)]) -> Vec<super::providers_suppo
 fn assert_no_requests(server: &Server) {
     // A responder would observe a delayed dispatch too; no request reaches the loopback port.
     assert_eq!(
-        server.reply(200, LIB).unwrap_err().kind(),
+        server
+            .reply_with_timeout(Duration::from_secs(3), |_| (200, LIB))
+            .unwrap_err()
+            .kind(),
         std::io::ErrorKind::WouldBlock
     );
 }
