@@ -437,6 +437,7 @@ impl Transport for EditTransport {
     ) -> BoxFuture<'a, Result<TurnResponse, TransportError>> {
         use serde_json::json;
         Box::pin(async move {
+            assert_eq!(req.route.model(), "backend-fixer");
             let turn = self.turns.fetch_add(1, Ordering::Relaxed);
             if self.behavior == "runner-timeout" {
                 if turn == 0 {
@@ -591,12 +592,14 @@ async fn service_fix_scoped_execution_and_cleanup() {
     let cfg = parse_config(
         r#"
 [models]
-correctness = "provider/model"
+correctness = "provider/reviewer"
+fixer = "provider/model"
 [engine.direct]
 models = { "provider/model" = "local" }
 [engine.direct.endpoints.local]
 transport = "openai-compatible"
 base_url = "http://127.0.0.1:9161/v1"
+model_map = { "provider/model" = "backend-fixer" }
 [prices."provider/model"]
 input = 1.0
 output = 2.0

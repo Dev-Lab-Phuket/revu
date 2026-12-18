@@ -2,6 +2,7 @@ use revu_core::child_env::ChildEnv;
 use revu_core::input::repo_contracts::ChangeStatus;
 use revu_core::input::{DiffHunk, ReviewInput, ReviewMode};
 use revu_core::test_support::TestContext;
+use revu_core::test_support::shell_fixture;
 use revu_engine::diff::map::{
     DiffSide, LineMapStatus, MapStatus, MappedLine, map_blob_to_blob, map_old_to_new,
 };
@@ -18,7 +19,7 @@ use revu_engine::rules::custom_agents::{
     CustomAgent, CustomAgentDiagnosticCode, matching_paths, resolve_custom_agents,
 };
 use std::fs;
-use std::os::unix::fs::{PermissionsExt, symlink};
+use std::os::unix::fs::symlink;
 use std::path::Path;
 use std::time::Duration;
 
@@ -820,8 +821,7 @@ fn repo_rules_diff_rename_delete_binary_and_blobs() {
 fn repo_rules_nonmissing_git_read_does_not_hide_fallback() {
     let (context, git) = setup();
     let script = context.root().join("controlled-git");
-    fs::write(&script, "#!/bin/sh\nshift 6\ncase \"$2\" in\n  *:app/.revu.yaml) echo 'transient failure' >&2; exit 2;;\n  *:.revu.yaml) printf 'reviews: {path_filters: [\"!app/skip.ts\"]}';;\n  *) echo 'does not exist' >&2; exit 128;;\nesac\n").unwrap();
-    fs::set_permissions(&script, fs::Permissions::from_mode(0o700)).unwrap();
+    shell_fixture(&script, "#!/bin/sh\nshift 6\ncase \"$2\" in\n  *:app/.revu.yaml) echo 'transient failure' >&2; exit 2;;\n  *:.revu.yaml) printf 'reviews: {path_filters: [\"!app/skip.ts\"]}';;\n  *) echo 'does not exist' >&2; exit 128;;\nesac\n").unwrap();
     let git = git.with_executable(script);
     let input = input(
         &context.repo,

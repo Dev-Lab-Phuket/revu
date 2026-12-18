@@ -39,17 +39,16 @@ fn bench(ctx: &TestContext, args: &[&str]) -> Output {
 }
 
 fn fixture_gh(ctx: &TestContext) {
-    use std::os::unix::fs::PermissionsExt;
     let bin = ctx.root().join("bin");
     let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../parity/bench");
     fs::create_dir(&bin).unwrap();
     let file = bin.join("gh");
-    fs::write(&file, "#!/bin/sh\nif [ \"$1:$2\" = api:graphql ]; then printf '%s\\n' called >> \"${0%/*}/calls\"; fi\n").unwrap();
-    let mut script = fs::read(&file).unwrap();
+    let mut script =
+        b"if [ \"$1:$2\" = api:graphql ]; then printf '%s\\n' called >> \"${0%/*}/calls\"; fi\n"
+            .to_vec();
     let fixture = fs::read(fixtures.join("fake-gh.sh")).unwrap();
     script.extend(&fixture[fixture.iter().position(|b| *b == b'\n').unwrap() + 1..]);
-    fs::write(&file, script).unwrap();
-    fs::set_permissions(&file, fs::Permissions::from_mode(0o700)).unwrap();
+    revu_core::test_support::shell_fixture(&file, script).unwrap();
     fs::copy(fixtures.join("threads.json"), bin.join("threads.json")).unwrap();
 }
 

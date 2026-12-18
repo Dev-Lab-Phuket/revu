@@ -5,7 +5,7 @@ mod edges;
 
 use std::{
     fs,
-    os::unix::fs::{PermissionsExt, symlink},
+    os::unix::fs::symlink,
     path::{Path, PathBuf},
     time::Duration,
 };
@@ -195,8 +195,7 @@ impl Fixture {
     }
 
     fn script(&self, path: &Path, body: &str) {
-        fs::write(path, format!("#!/bin/sh\nset -eu\n{body}\n")).unwrap();
-        fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
+        revu_core::test_support::shell_fixture(path, format!("set -eu\n{body}\n")).unwrap();
     }
 
     fn install_analyzer(&self, wrong: bool) {
@@ -387,10 +386,16 @@ async fn pipeline_pr_pinned_context_uses_incremental_hunks_without_tool_grant() 
     assert!(GitNexusBinding::from_trusted_repo(&fixture.ctx.repo).is_none());
     let marker = fixture.ctx.root().join("live-launcher-ran");
     fs::create_dir(fixture.ctx.repo.join(".gitnexus")).unwrap();
-    fixture.script(
-        &fixture.ctx.repo.join(".gitnexus/run.cjs"),
-        &format!("touch '{}'", marker.display()),
-    );
+    // The live launcher is a Node input, not an executable; the binding
+    // deliberately requires a regular file rather than a symlink.
+    fs::write(
+        fixture.ctx.repo.join(".gitnexus/run.cjs"),
+        format!(
+            "require('fs').writeFileSync({:?}, 'ran')",
+            marker.to_str().unwrap()
+        ),
+    )
+    .unwrap();
     let host = GitNexusBinding::from_trusted_repo(&fixture.ctx.repo).unwrap();
     let denied_handler = pinned.snapshot_reviewer_tools(&snapshot, &host).unwrap();
     let denied = run_reviewer(

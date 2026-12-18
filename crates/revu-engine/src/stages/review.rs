@@ -2249,7 +2249,7 @@ pub async fn review_task_sample_count(
         .map(|hunk| (&hunk.file, &hunk.text))
         .collect::<Vec<_>>();
     let identity = json!([chunk.semantic_id.unwrap_or(chunk.id), chunk.files, hunks]);
-    let subject = format!("{:x}", Sha256::digest(identity.to_string()));
+    let subject = revu_core::digest::lower_hex(&Sha256::digest(identity.to_string()));
     let state = json!({
         "path": chunk.files.iter().min_by(|a,b| a.encode_utf16().cmp(b.encode_utf16())).map_or("", String::as_str),
         "classification": chunk.classification.unwrap_or("source"), "rule": rule, "baseline_samples": baseline,

@@ -45,13 +45,26 @@ pub fn safe_repo_key(git: &Git, root: &Path, options: GitOptions<'_>) -> Result<
 }
 
 pub fn legacy_review_directories(git: &Git, root: &Path) -> Vec<PathBuf> {
+    legacy_review_directories_with_budget(git, root, PROBE_TIMEOUT)
+}
+
+#[cfg(feature = "test-support")]
+pub fn legacy_review_directories_for_test(
+    git: &Git,
+    root: &Path,
+    budget: Duration,
+) -> Vec<PathBuf> {
+    legacy_review_directories_with_budget(git, root, budget)
+}
+
+fn legacy_review_directories_with_budget(git: &Git, root: &Path, budget: Duration) -> Vec<PathBuf> {
     let start = Instant::now();
     let Ok(Some(bytes)) = git.bytes(
         root,
         &["ls-tree", "-r", "-d", "-z", "HEAD"],
         GitOptions {
             stdout_limit: Some(262_144),
-            timeout: Some(PROBE_TIMEOUT),
+            timeout: Some(budget),
             ..GitOptions::default()
         },
     ) else {
@@ -62,7 +75,7 @@ pub fn legacy_review_directories(git: &Git, root: &Path) -> Vec<PathBuf> {
     };
     let mut directories = Vec::new();
     for entry in text.split('\0').take(64) {
-        if start.elapsed() >= PROBE_TIMEOUT {
+        if start.elapsed() >= budget {
             break;
         }
         let Some((_, name)) = entry
@@ -85,7 +98,7 @@ pub fn legacy_review_directories(git: &Git, root: &Path) -> Vec<PathBuf> {
         {
             continue;
         }
-        let remaining = PROBE_TIMEOUT.saturating_sub(start.elapsed());
+        let remaining = budget.saturating_sub(start.elapsed());
         if remaining.is_zero() {
             break;
         }

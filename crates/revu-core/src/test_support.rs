@@ -3,6 +3,28 @@
 mod child;
 pub use child::{ChildLimits, TEST_WATCHDOG, TestChild};
 
+/// Install a fake executable without ever writing to the inode that exec opens.
+/// Linux can reject exec with ETXTBSY if a sibling test forks while a script
+/// is open for writing, even with close-on-exec descriptors. The checked-in
+/// launcher reads the generated body as data and preserves the invocation name.
+pub fn shell_fixture(path: &Path, body: impl AsRef<[u8]>) -> io::Result<()> {
+    let launcher = Path::new(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/fixtures/shell-fixture-launcher.sh"
+    ));
+    match fs::read_link(path) {
+        Ok(target) if target == launcher => (),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            std::os::unix::fs::symlink(launcher, path)?;
+        }
+        Ok(_) => return Err(io::Error::other("not a shell fixture launcher")),
+        Err(error) => return Err(error),
+    }
+    let mut data = path.as_os_str().to_owned();
+    data.push(".body");
+    fs::write(PathBuf::from(data), body)
+}
+
 use std::fs;
 use std::io;
 use std::os::unix::fs::PermissionsExt;

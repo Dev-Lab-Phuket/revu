@@ -104,7 +104,7 @@ fn handler(mode: WebhookMode, cap: usize, queue: u32, per_pr: u32) -> WebhookHan
             max_queue_per_pr: per_pr,
             ..Default::default()
         },
-        WebhookSecret::from_bytes(SECRET),
+        WebhookSecret::from_bytes(SECRET).unwrap(),
         vec![RepositoryIdentity {
             repo: "Owner/Repo".into(),
             installation_id: "7".into(),
@@ -538,13 +538,14 @@ fn service_webhook_execute_fix_is_prompt_only_and_replay_safe() {
 
 #[cfg(unix)]
 async fn execute_fix_is_prompt_only_and_replay_safe() {
+    use revu_core::test_support::shell_fixture;
     use revu_core::{config::load_config, types::ModelStats};
     use revu_engine::{
         feedback::{command_host::CommandHost, commands::parse_command},
         state::db::service::{CommandKey, PollClaim},
         webhook::{SERVICE_LEASE, WorkerPolicy, run_command_worker},
     };
-    use std::{fs, os::unix::fs::PermissionsExt};
+    use std::fs;
     use tokio_util::sync::CancellationToken;
     let fixture = TestContext::new().unwrap();
     let vcs_script = fixture.root().join("gh");
@@ -563,7 +564,7 @@ async fn execute_fix_is_prompt_only_and_replay_safe() {
     let live = json!({"id":2,"body":"@revu fix","user":{"login":"author","type":"User"},"author_association":"OWNER","created_at":at,"updated_at":at});
     let posted = json!({"id":5,"body":"fixture","user":{"login":"revu[bot]","type":"Bot"},"author_association":"NONE","created_at":at,"updated_at":at});
     let listing = json!({"data":{"repository":{"pullRequest":{"reviewThreads":{"pageInfo":{"hasNextPage":false},"nodes":[]}}}}});
-    fs::write(&vcs_script,format!(r#"#!/bin/sh
+    shell_fixture(&vcs_script,format!(r#"#!/bin/sh
 set -eu
 root=${{0%/*}}
 printf '%s\n' "$*" >> "$root/calls"
@@ -577,7 +578,6 @@ case "$*" in
 *) exit 97;;
 esac
 "#)).unwrap();
-    fs::set_permissions(&vcs_script, fs::Permissions::from_mode(0o700)).unwrap();
     let env = Default::default();
     let vcs = revu_engine::vcs::Gh::new(vcs_script.as_os_str(), &env);
     let mut db = StateDb::open(&fixture.state).unwrap();
@@ -622,7 +622,7 @@ esac
         repo: "owner/repo".into(),
         expected_bot_login: "revu[bot]".into(),
         teachers: Default::default(),
-        max_age_hours: 24,
+        max_age_hours: 24.0,
     }];
     let handler = handler(WebhookMode::Execute, 4096, 100, 10);
     let stop = CancellationToken::new();
@@ -707,14 +707,96 @@ esac
 
 #[cfg(unix)]
 #[test]
+fn service_webhook_fractional_config_age_expires_before_remote_lookup() {
+    run_worker_case(|| async {
+        use revu_core::config::parse_config;
+        use revu_engine::webhook::{SERVICE_LEASE, WorkerPolicy, run_command_worker};
+        use tokio_util::sync::CancellationToken;
+        let case = TestContext::new().unwrap();
+        let config = parse_config(
+            "[webhook]\nmax_command_age_hours=0.5",
+            Some(&case.home),
+            &case.repo,
+        )
+        .unwrap();
+        let no_gh = case.root().join("missing-gh");
+        let vcs = revu_engine::vcs::Gh::new(no_gh.as_os_str(), &Default::default());
+        let state = Mutex::new(StateDb::open(&case.state).unwrap());
+        let handler = handler(WebhookMode::AckOnly, 4096, 100, 10);
+        let owner = "fractional-age-worker";
+        let now = chrono::Utc::now();
+        let stamp = |t: chrono::DateTime<chrono::Utc>| {
+            t.to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
+        };
+        assert!(
+            state
+                .lock()
+                .unwrap()
+                .acquire_service_lease(SERVICE_LEASE, owner, &stamp(now))
+                .unwrap()
+        );
+        outcome(
+            send(&handler, &state, "fractional", event(1, 2)).await,
+            202,
+            "observed",
+        );
+        state
+            .lock()
+            .unwrap()
+            .connection()
+            .execute(
+                "UPDATE webhook_deliveries SET created_at=?1",
+                [stamp(now - chrono::Duration::minutes(45))],
+            )
+            .unwrap();
+        let policies = [WorkerPolicy {
+            repo: "owner/repo".into(),
+            expected_bot_login: "revu[bot]".into(),
+            teachers: Default::default(),
+            max_age_hours: config["webhook"]["max_command_age_hours"].as_f64().unwrap(),
+        }];
+        let stop = CancellationToken::new();
+        let settled = async {
+            loop {
+                if state.lock().unwrap().webhook_status().unwrap().counts["expired"] == 1 {
+                    stop.cancel();
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        };
+        let (result, ()) = tokio::time::timeout(revu_core::test_support::TEST_WATCHDOG, async {
+            tokio::join!(
+                Box::pin(run_command_worker(
+                    &handler,
+                    &state,
+                    &vcs,
+                    owner,
+                    &policies,
+                    &stop,
+                    WebhookMode::AckOnly,
+                    &|_| None
+                )),
+                settled
+            )
+        })
+        .await
+        .unwrap();
+        result.unwrap();
+    });
+}
+
+#[cfg(unix)]
+#[test]
 fn service_webhook_ack_worker_revalidates_and_recovers_ambiguous_eyes() {
     run_worker_case(ack_worker_recovers_ambiguous_eyes);
 }
 
 #[cfg(unix)]
 async fn ack_worker_recovers_ambiguous_eyes() {
+    use revu_core::test_support::shell_fixture;
     use revu_engine::webhook::{SERVICE_LEASE, WorkerPolicy, run_command_worker};
-    use std::{collections::HashSet, fs, os::unix::fs::PermissionsExt, sync::Arc};
+    use std::{collections::HashSet, fs, sync::Arc};
     use tokio_util::sync::CancellationToken;
 
     let case = TestContext::new().unwrap();
@@ -726,7 +808,7 @@ async fn ack_worker_recovers_ambiguous_eyes() {
         json!({"id":id,"body":body,"user":{"login":author,"type":"User"},"author_association":"OWNER","created_at":at,"updated_at":at}).to_string()
     };
     let pull = json!({"number":1,"baseRefName":"main","baseRefOid":"a".repeat(40),"headRefName":"branch","headRefOid":"b".repeat(40),"author":{"login":"author"},"state":"OPEN"});
-    fs::write(
+    shell_fixture(
         &script,
         format!(
             r#"#!/bin/sh
@@ -763,7 +845,6 @@ esac
         ),
     )
     .unwrap();
-    fs::set_permissions(&script, fs::Permissions::from_mode(0o700)).unwrap();
     let vcs = revu_engine::vcs::Gh::new(script.as_os_str(), &Default::default());
     let state = Arc::new(Mutex::new(StateDb::open(&case.state).unwrap()));
     let handler = handler(WebhookMode::AckOnly, 4096, 100, 10);
@@ -790,7 +871,7 @@ esac
         repo: "owner/repo".into(),
         expected_bot_login: "revu[bot]".into(),
         teachers: HashSet::new(),
-        max_age_hours: 24,
+        max_age_hours: 24.0,
     }];
     let stop = CancellationToken::new();
     let finished = async {
@@ -895,8 +976,9 @@ fn service_webhook_ack_worker_restart_reconciles_reply_or_reports_expiry() {
 
 #[cfg(unix)]
 async fn ack_worker_recovers_reply() {
+    use revu_core::test_support::shell_fixture;
     use revu_engine::webhook::{SERVICE_LEASE, WorkerPolicy, run_command_worker};
-    use std::{fs, os::unix::fs::PermissionsExt};
+    use std::fs;
     use tokio_util::sync::CancellationToken;
 
     for (remotely_posted, window_expired, permanent) in [
@@ -918,7 +1000,7 @@ async fn ack_worker_recovers_reply() {
             "user": {"login": "revu[bot]", "type": "Bot"}, "author_association": "NONE",
             "created_at": at, "updated_at": at,
         }]]);
-        fs::write(
+        shell_fixture(
             &script,
             format!(
                 r#"#!/bin/sh
@@ -941,7 +1023,6 @@ esac
             ),
         )
         .unwrap();
-        fs::set_permissions(&script, fs::Permissions::from_mode(0o700)).unwrap();
         let vcs = revu_engine::vcs::Gh::new(script.as_os_str(), &Default::default());
         // Durable snapshot after the POST was dispatched but before its result was saved.
         {
@@ -971,7 +1052,7 @@ esac
             repo: "owner/repo".into(),
             expected_bot_login: "revu[bot]".into(),
             teachers: Default::default(),
-            max_age_hours: 24,
+            max_age_hours: 24.0,
         }];
         let stop = CancellationToken::new();
         let settled = async {
@@ -1065,6 +1146,11 @@ esac
             );
         }
     }
+}
+
+#[test]
+fn service_webhook_secret_rejects_empty_bytes() {
+    assert!(WebhookSecret::from_bytes(b"").is_err());
 }
 
 #[cfg(unix)]

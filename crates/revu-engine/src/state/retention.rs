@@ -236,9 +236,9 @@ impl StateDb {
                     Ok(text) => text,
                     Err(error) if clipped && error.error_len().is_none() => {
                         std::str::from_utf8(&bytes[..error.valid_up_to()])
-                            .map_err(rusqlite::Error::Utf8Error)?
+                            .map_err(|error| rusqlite::Error::Utf8Error(1, error))?
                     }
-                    Err(error) => return Err(rusqlite::Error::Utf8Error(error)),
+                    Err(error) => return Err(rusqlite::Error::Utf8Error(1, error)),
                 };
                 let mut text = redact_secrets(stored);
                 let truncated = clipped || r.get::<_, bool>(4)? || text.len() > 16384;

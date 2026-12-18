@@ -1,6 +1,6 @@
 //! Historical fix-check evidence and write fencing against a recording fake.
 
-use std::{fs, os::unix::fs::PermissionsExt, path::Path};
+use std::fs;
 
 use revu_core::test_support::{ChildLimits, TEST_WATCHDOG, TestContext};
 use revu_engine::{
@@ -115,12 +115,11 @@ async fn run(case: &str) {
     commit(&fixture, "after");
     let head = git(&fixture, &["rev-parse", "HEAD"]);
     let fake = fixture.root().join("gh");
-    fs::copy(
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../parity/pull/pr_fixcheck/gh"),
+    revu_core::test_support::shell_fixture(
         &fake,
+        include_bytes!("../../../../parity/pull/pr_fixcheck/gh"),
     )
     .unwrap();
-    fs::set_permissions(&fake, fs::Permissions::from_mode(0o700)).unwrap();
     let env = [
         ("PULL_FIXTURE".into(), fixture.root().as_os_str().to_owned()),
         ("PATH".into(), "/usr/bin:/bin".into()),

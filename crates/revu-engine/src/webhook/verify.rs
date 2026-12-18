@@ -13,8 +13,10 @@ pub struct WebhookSecretError;
 pub struct WebhookSecret(DecodingKey);
 
 impl WebhookSecret {
-    pub fn from_bytes(bytes: &[u8]) -> Self {
-        Self(DecodingKey::from_secret(bytes))
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self, WebhookSecretError> {
+        DecodingKey::from_secret(bytes)
+            .map(Self)
+            .map_err(|_| WebhookSecretError)
     }
 }
 
@@ -43,7 +45,7 @@ pub fn load_webhook_secret(path: &Path) -> Result<WebhookSecret, WebhookSecretEr
         {
             return Err(WebhookSecretError);
         }
-        Ok(WebhookSecret::from_bytes(text.as_bytes()))
+        WebhookSecret::from_bytes(text.as_bytes())
     }
     #[cfg(not(unix))]
     {

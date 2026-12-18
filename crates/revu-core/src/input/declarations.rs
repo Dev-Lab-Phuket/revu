@@ -68,7 +68,7 @@ fn trim(s: &str) -> &str {
 pub fn declaration_id(path: &str, kind: DeclarationKind, name: &str) -> String {
     let identity =
         serde_json::to_vec(&("revu-declaration/v1", path, kind, name)).expect("string tuple");
-    format!("{:x}", Sha256::digest(identity))
+    crate::digest::lower_hex(&Sha256::digest(identity))
 }
 
 pub fn parse_declarations(path: &str, source: &str) -> DeclarationParse {

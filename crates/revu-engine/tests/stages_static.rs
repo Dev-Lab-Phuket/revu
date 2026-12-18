@@ -1,11 +1,12 @@
 use std::{
     cell::RefCell,
     fs,
-    os::unix::fs::{PermissionsExt, symlink},
+    os::unix::fs::symlink,
     path::{Path, PathBuf},
     time::Duration,
 };
 
+use revu_core::test_support::shell_fixture;
 use revu_core::types::{DiffHunk, ReviewInput, ReviewMode, StaticResult, StaticStatus};
 use revu_engine::{
     stages::r#static::{process::ProcessSettings, *},
@@ -469,7 +470,7 @@ esac"#,
     );
     assert_eq!(rows[0].findings.len(), 1);
     assert_eq!(rows[0].findings[0].file, "hit.ts");
-    assert_eq!(fs::read_dir(temp.path()).unwrap().count(), 3);
+    assert_eq!(fs::read_dir(temp.path()).unwrap().count(), 4);
 }
 
 #[test]
@@ -499,8 +500,7 @@ fn stages_static_zero_start_lines_are_normalized_before_assembling_findings() {
 }
 
 fn fake(path: &Path, script: &str) {
-    fs::write(path, format!("#!/bin/sh\n{script}\n")).unwrap();
-    fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
+    shell_fixture(path, script).unwrap();
 }
 
 #[tokio::test]

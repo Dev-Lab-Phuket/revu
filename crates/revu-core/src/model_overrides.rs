@@ -32,6 +32,9 @@ pub fn validate_model_route(model: &str) -> Result<(), ModelOverrideError> {
 }
 
 pub fn validate_model_overrides(overrides: &ModelStats) -> Result<(), ModelOverrideError> {
+    if overrides.contains_key(&ModelStage::Fixer) {
+        return Err(ModelOverrideError::UnknownStage("fixer".into()));
+    }
     overrides
         .values()
         .try_for_each(|model| validate_model_route(model))
@@ -79,6 +82,9 @@ pub fn parse_model_overrides(value: &str) -> Result<ModelStats, ModelOverrideErr
 }
 
 fn parse_stage(name: &str) -> Result<ModelStage, ModelOverrideError> {
+    if name == "fixer" {
+        return Err(ModelOverrideError::UnknownStage(name.into()));
+    }
     serde_json::from_value(serde_json::Value::String(name.into()))
         .map_err(|_| ModelOverrideError::UnknownStage(name.into()))
 }

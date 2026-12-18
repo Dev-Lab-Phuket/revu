@@ -14,6 +14,16 @@ pub trait ContextProvider: Send + Sync {
     fn name(&self) -> &'static str;
     fn tool_hints(&self) -> &'static str;
     fn risk_report(&self, input: &ReviewInput) -> Result<RiskReport, ProviderError>;
+    fn risk_report_cancelled(
+        &self,
+        input: &ReviewInput,
+        cancelled: Option<&dyn Fn() -> bool>,
+    ) -> Result<RiskReport, ProviderError> {
+        super::process::check(cancelled)?;
+        let report = self.risk_report(input)?;
+        super::process::check(cancelled)?;
+        Ok(report)
+    }
     fn caller_evidence(
         &self,
         request: EvidenceRequest<'_>,

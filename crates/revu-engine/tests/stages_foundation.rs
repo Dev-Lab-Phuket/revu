@@ -34,7 +34,7 @@ fn stages_pack_review_reference_prompts_and_pack_bytes() {
     ];
     for (name, contents) in assets {
         assert_eq!(
-            format!("{:x}", Sha256::digest(contents)),
+            revu_core::digest::lower_hex(&Sha256::digest(contents)),
             fixture["prompts"][name],
             "{name}"
         );

@@ -24,7 +24,7 @@ pub fn fix_branch_name(
     if !safe_git_branch(prefix, 79) {
         return Err("invalid fix branch prefix");
     }
-    let receipt = format!("{:x}", Sha256::digest(comment_id));
+    let receipt = revu_core::digest::lower_hex(&Sha256::digest(comment_id));
     let branch = format!("{prefix}/pr-{pr}-{}-{}", &head[..12], &receipt[..8]);
     safe_git_branch(&branch, 120)
         .then_some(branch)

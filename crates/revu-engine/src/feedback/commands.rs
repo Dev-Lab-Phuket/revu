@@ -146,7 +146,7 @@ pub fn parse_command(body: &str) -> Option<ParsedCommand<'_>> {
 }
 
 pub fn command_digest(body: &str) -> String {
-    format!("{:x}", Sha256::digest(body.as_bytes()))
+    revu_core::digest::lower_hex(&Sha256::digest(body.as_bytes()))
 }
 
 pub const fn question_refusal(error: Option<QuestionError>) -> &'static str {

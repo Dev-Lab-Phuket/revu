@@ -109,7 +109,7 @@ pub fn derive_model_id<'a>(hashes: impl IntoIterator<Item = &'a str>) -> String 
     let joined = hashes.into_iter().collect::<Vec<_>>().join("\n");
     format!(
         "laya-onnx:typed-decisions@{:.12}",
-        format!("{:x}", Sha256::digest(joined))
+        revu_core::digest::lower_hex(&Sha256::digest(joined))
     )
 }
 
@@ -370,7 +370,7 @@ fn copy_and_digest(mut source: impl Read, mut target: impl Write) -> io::Result<
     }
     Ok(FileEntry {
         size,
-        sha256: format!("{:x}", hash.finalize()),
+        sha256: revu_core::digest::lower_hex(&hash.finalize()),
     })
 }
 

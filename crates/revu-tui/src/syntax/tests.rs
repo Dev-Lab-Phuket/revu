@@ -22,7 +22,10 @@ fn tui_render_embedded_parser_catalog_integrity_and_plain_text_fallback() {
             "77cf520a0256a61b66db84b683861d78fdfe4c6724a5cbb7fd6c2eb5b55bc544",
         ),
     ] {
-        assert_eq!(format!("{:x}", Sha256::digest(bytes)), expected);
+        assert_eq!(
+            revu_core::digest::lower_hex(&Sha256::digest(bytes)),
+            expected
+        );
     }
     let assets = catalog::reference()["assets"].as_object().unwrap();
     assert_eq!(assets.len(), 105);

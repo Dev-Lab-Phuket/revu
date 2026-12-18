@@ -109,7 +109,7 @@ pub fn build_decision_state(
     };
     Some(DecisionState {
         state,
-        digest: format!("{:x}", digest.finalize()),
+        digest: revu_core::digest::lower_hex(&digest.finalize()),
     })
 }
 
@@ -178,7 +178,7 @@ pub fn calibration_for<'a>(
 }
 
 pub fn calibration_digest(rows: &[DecisionCalibration]) -> String {
-    format!("{:x}", Sha256::digest(canonical_json(&json!(rows))))
+    revu_core::digest::lower_hex(&Sha256::digest(canonical_json(&json!(rows))))
 }
 
 pub fn calibrate_answer(
