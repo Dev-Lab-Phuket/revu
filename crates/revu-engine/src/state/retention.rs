@@ -227,11 +227,21 @@ impl StateDb {
         let tx = c.unchecked_transaction()?;
         assert_artifact_available(&tx, run_id, Artifact::ReviewerOutputs)?;
         let rows = {
-            let mut stmt = tx.prepare("SELECT task_id, substr(text,1,16384), candidate_count, CASE WHEN length(CAST(text AS BLOB)) > 16384 THEN 1 ELSE truncated END FROM reviewer_outputs WHERE run_id = ? ORDER BY task_id LIMIT 1001")?;
+            let mut stmt = tx.prepare("SELECT task_id, substr(CAST(text AS BLOB),1,16384), candidate_count, length(CAST(text AS BLOB)) > 16384, truncated FROM reviewer_outputs WHERE run_id = ? ORDER BY task_id LIMIT 1001")?;
             stmt.query_map([run_id], |r| {
-                let stored: String = r.get(1)?;
-                let mut text = redact_secrets(&stored);
-                let truncated = r.get::<_, bool>(3)? || text.len() > 16384;
+                let bytes: Vec<u8> = r.get(1)?;
+                let clipped: bool = r.get(3)?;
+                // BLOB slicing preserves embedded NULs but can split a UTF-8 code point.
+                let stored = match std::str::from_utf8(&bytes) {
+                    Ok(text) => text,
+                    Err(error) if clipped && error.error_len().is_none() => {
+                        std::str::from_utf8(&bytes[..error.valid_up_to()])
+                            .map_err(rusqlite::Error::Utf8Error)?
+                    }
+                    Err(error) => return Err(rusqlite::Error::Utf8Error(error)),
+                };
+                let mut text = redact_secrets(stored);
+                let truncated = clipped || r.get::<_, bool>(4)? || text.len() > 16384;
                 text.truncate(text.floor_char_boundary(16384));
                 Ok(ReviewerOutput {
                     task_id: r.get(0)?,

@@ -237,6 +237,156 @@ fn base_state_retention_reviewer_readback_redacts_legacy_text_before_capping() {
 }
 
 #[test]
+fn base_state_retention_reviewer_outputs_redact_private_keys() {
+    let db = StateDb::open(":memory:").unwrap();
+    db.connection()
+        .execute_batch(
+            "INSERT INTO runs(id,repo,mode,started_at,updated_at,status)
+             VALUES ('run','owner/repo','branch','at','at','completed');",
+        )
+        .unwrap();
+    let public = "-----BEGIN PUBLIC KEY-----\nsynthetic-public\n-----END PUBLIC KEY-----";
+    let prefix = format!("start {public} then ");
+    let expected = format!("{prefix}[REDACTED] end");
+    for label in [
+        "PRIVATE KEY",
+        "RSA PRIVATE KEY",
+        "EC PRIVATE KEY",
+        "OPENSSH PRIVATE KEY",
+        "ENCRYPTED PRIVATE KEY",
+    ] {
+        let key = format!("-----BEGIN {label}-----\r\nsynthetic-private\r\n-----END {label}-----");
+        let text = format!("{prefix}{key} end");
+        for (text, expected) in [
+            (text.clone(), expected.clone()),
+            (json!(text).to_string(), json!(expected).to_string()),
+        ] {
+            db.put_reviewer_output("run", "task", &text, None).unwrap();
+            let stored: String = db
+                .connection()
+                .query_row(
+                    "SELECT text FROM reviewer_outputs WHERE run_id='run' AND task_id='task'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(stored, expected);
+            let output = &db.list_reviewer_outputs("run").unwrap()[0];
+            assert_eq!(output.text, expected);
+            assert!(!output.truncated);
+        }
+    }
+
+    // The closing delimiter lies beyond the normal storage/read limit.
+    let large_key = format!(
+        "-----BEGIN PRIVATE KEY-----\n{}\n-----END PRIVATE KEY-----",
+        "synthetic-private\n".repeat(1024),
+    );
+    let text = format!("start {large_key} end");
+    db.put_reviewer_output("run", "task", &text, Some(2))
+        .unwrap();
+    let stored: String = db
+        .connection()
+        .query_row(
+            "SELECT text FROM reviewer_outputs WHERE run_id='run' AND task_id='task'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(stored, "start [REDACTED] end");
+    assert_eq!(
+        db.list_reviewer_outputs("run").unwrap(),
+        vec![ReviewerOutput {
+            task_id: "task".into(),
+            text: stored,
+            candidate_count: Some(2),
+            truncated: false,
+        }]
+    );
+
+    for (text, expected, truncated) in [
+        (
+            format!(
+                "{prefix}-----BEGIN EC PRIVATE KEY-----\nsynthetic-private\n-----END EC PRIVATE KEY----- end"
+            ),
+            expected.clone(),
+            false,
+        ),
+        (text, "start [REDACTED]".into(), false),
+        (
+            "start -----BEGIN RSA PRIVATE KEY-----\nsynthetic-private".into(),
+            "start [REDACTED]".into(),
+            true,
+        ),
+        (
+            r"start -----BEGIN OPENSSH PRIVATE KEY-----
+synthetic-private"
+                .into(),
+            "start [REDACTED]".into(),
+            true,
+        ),
+    ] {
+        if truncated {
+            // A response may already be incomplete when it reaches storage.
+            db.put_reviewer_output("run", "task", &text, None).unwrap();
+            let stored: String = db
+                .connection()
+                .query_row(
+                    "SELECT text FROM reviewer_outputs WHERE run_id='run' AND task_id='task'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(stored, expected);
+        }
+        // Legacy rows bypass the write-time redactor.
+        db.connection().execute(
+            "UPDATE reviewer_outputs SET text=?, truncated=? WHERE run_id='run' AND task_id='task'",
+            rusqlite::params![text, truncated],
+        ).unwrap();
+        let output = &db.list_reviewer_outputs("run").unwrap()[0];
+        assert_eq!(output.text, expected);
+        assert_eq!(output.truncated, truncated || text.len() > 16384);
+    }
+}
+
+#[test]
+fn base_state_retention_reviewer_outputs_preserve_nul_and_utf8_boundaries() {
+    let db = StateDb::open(":memory:").unwrap();
+    db.connection()
+        .execute_batch(
+            "INSERT INTO runs(id,repo,mode,started_at,updated_at,status)
+             VALUES ('run','owner/repo','branch','at','at','completed');",
+        )
+        .unwrap();
+    let prefix = "a".repeat(16383);
+    let boundary = format!("{prefix}🙂after");
+    let exact = format!("{}🙂", "a".repeat(16380));
+    for (text, expected, truncated) in [
+        ("ordinary text", "ordinary text", false),
+        ("before\0after🙂", "before\0after🙂", false),
+        (&exact, &exact, false),
+        (&boundary, &prefix, true),
+    ] {
+        let expected = vec![ReviewerOutput {
+            task_id: "task".into(),
+            text: expected.into(),
+            candidate_count: Some(1),
+            truncated,
+        }];
+        db.put_reviewer_output("run", "task", text, Some(1))
+            .unwrap();
+        assert_eq!(db.list_reviewer_outputs("run").unwrap(), expected);
+        // Also exercise uncapped legacy rows, including a split UTF-8 character.
+        db.connection().execute(
+            "UPDATE reviewer_outputs SET text=?, truncated=0 WHERE run_id='run' AND task_id='task'",
+            [text],
+        ).unwrap();
+        assert_eq!(db.list_reviewer_outputs("run").unwrap(), expected);
+    }
+}
+
+#[test]
 fn base_state_retention_reviewer_writes_cannot_resurrect_expired_artifacts() {
     let mut db = StateDb::open(":memory:").unwrap();
     db.connection()
