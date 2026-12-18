@@ -1,4 +1,7 @@
 mod providers_support;
+mod support {
+    pub mod stages;
+}
 
 use providers_support::{Sandbox, assert_pid_reaped, assert_reaped};
 use revu_core::{
@@ -98,12 +101,33 @@ fn input(cwd: &Path, base: &str, head: &str, files: &[&str]) -> ReviewInput {
 }
 
 fn hunk(file: &str, text: &str, line: u64) -> DiffHunk {
+    let mut old_lines = 0;
+    let mut new_lines = 0;
+    let mut added_lines = Vec::new();
+    for row in text.lines() {
+        if row.starts_with(['-', ' ']) {
+            old_lines += 1;
+        }
+        if row.starts_with('+') {
+            added_lines.push(line + new_lines);
+        }
+        if row.starts_with(['+', ' ']) {
+            new_lines += 1;
+        }
+    }
     DiffHunk {
         file: file.into(),
-        text: text.into(),
+        text: format!(
+            "@@ -{},{} +{},{} @@\n{}",
+            if old_lines == 0 { line - 1 } else { line },
+            old_lines,
+            line,
+            new_lines,
+            text.trim_end_matches('\n')
+        ),
         new_start: line,
-        new_lines: 1,
-        added_lines: vec![line],
+        new_lines,
+        added_lines,
     }
 }
 
@@ -113,6 +137,7 @@ fn callers<'a>(input: &'a ReviewInput) -> EvidenceRequest<'a> {
         files: &input.changed_files,
         symbols: &[],
         symbols_complete: true,
+        chunk: None,
         limits: EvidenceLimits {
             max_symbols: 10,
             max_sites_per_symbol: 5,
@@ -323,11 +348,7 @@ fn providers_context_git_omitted_symbol_metadata_is_bounded() {
     assert_eq!(evidence.status, CallerStatus::Partial);
     assert!(evidence.symbols.len() <= limits.max_symbols);
     assert_eq!(evidence.omitted_symbols + evidence.symbols.len(), 2000);
-    let pack = PackCallerEvidence {
-        status: Status::Partial,
-        symbols: evidence.symbols,
-        omitted_symbols: evidence.omitted_symbols,
-    };
+    let pack = evidence.into_pack();
     assert!(caller_evidence_stats(Some(&pack)).unwrap().bytes <= limits.max_bytes as u64);
     let context = InputPackContext {
         reviewer: Some(revu_core::types::FindingSource::Correctness),
@@ -343,12 +364,19 @@ fn providers_context_git_omitted_symbol_metadata_is_bounded() {
         symbols: vec![revu_engine::input::pack::PackCallerSymbol {
             file: "api.ts".into(),
             symbol: "first".into(),
-            sites: vec![],
+            declaration_line: 1,
+            sites: vec![revu_engine::input::pack::PackCallerSite {
+                file: "caller.ts".into(),
+                line: 1,
+                excerpt: "first();".into(),
+            }],
             missing: false,
             truncated: false,
             note: None,
         }],
         omitted_symbols: 1999,
+        inventory: None,
+        suppressed: false,
     };
     assert_eq!(
         effective_tool_read_budget(
@@ -812,11 +840,7 @@ fn providers_context_gitnexus() {
     assert!(evidence.symbols.len() <= 10);
     assert_eq!(evidence.symbols.len() + evidence.omitted_symbols, 2001);
     assert_eq!(evidence.sites.len(), 1);
-    let pack = revu_engine::input::pack::PackCallerEvidence {
-        status: Status::Partial,
-        symbols: evidence.symbols,
-        omitted_symbols: evidence.omitted_symbols,
-    };
+    let pack = evidence.into_pack();
     assert!(
         revu_engine::input::pack::caller_evidence_stats(Some(&pack))
             .unwrap()
@@ -968,7 +992,7 @@ fn providers_context_gitnexus_falls_back_for_requested_file() {
 fn providers_context_gitnexus_requires_matching_declaration_location() {
     use revu_engine::input::{
         git::callers::CallerSymbol,
-        pack::{InputPackContext, PackCallerEvidence, effective_tool_read_budget},
+        pack::{InputPackContext, effective_tool_read_budget},
     };
     let (s, mut input, analyzer, _) = private_snapshot_fixture();
     let cwd = Path::new(&input.cwd);
@@ -1025,15 +1049,7 @@ fn providers_context_gitnexus_requires_matching_declaration_location() {
         assert_eq!(evidence.status, expected_status, "declaration line {line}");
         assert_eq!(evidence.symbols.len(), if line == 12 { 1 } else { 2 });
         assert_eq!(evidence.symbols.iter().any(|row| row.missing), line != 12);
-        let pack = PackCallerEvidence {
-            status: match evidence.status {
-                CallerStatus::Ok => Status::Ok,
-                CallerStatus::Partial => Status::Partial,
-                CallerStatus::Unavailable => Status::Unavailable,
-            },
-            symbols: evidence.symbols,
-            omitted_symbols: evidence.omitted_symbols,
-        };
+        let pack = evidence.into_pack();
         assert_eq!(
             effective_tool_read_budget(
                 &input,
@@ -1050,6 +1066,508 @@ fn providers_context_gitnexus_requires_matching_declaration_location() {
         );
     }
     binding.dispose().unwrap();
+}
+
+fn fixture_graph_provider(
+    s: &Sandbox,
+    input: &ReviewInput,
+    analyzer: &SnapshotAnalyzer,
+) -> (
+    GitNexusContextProvider,
+    Arc<revu_engine::context::snapshot::SnapshotBinding>,
+) {
+    let env = env(s);
+    let SnapshotPreparation::Ready(binding) = prepare_snapshot(
+        input,
+        SnapshotOptions {
+            analyzer,
+            host_env: &env,
+            tmp: &s.path("tmp"),
+            cancelled: None,
+        },
+    )
+    .unwrap() else {
+        panic!("snapshot was not ready")
+    };
+    let provider = GitNexusContextProvider::new(
+        GitContextProvider::new(&env),
+        Some(binding.clone()),
+        None,
+        5,
+        Arc::new(AtomicBool::new(false)),
+    );
+    (provider, binding)
+}
+
+fn evidence_budget(
+    input: &ReviewInput,
+    chunk: Option<&revu_engine::input::chunk::ReviewChunk>,
+    pack: &revu_engine::input::pack::PackCallerEvidence,
+) -> usize {
+    use revu_engine::input::pack::{InputPackContext, effective_tool_read_budget};
+    effective_tool_read_budget(
+        input,
+        &InputPackContext {
+            chunk,
+            reviewer: Some(revu_core::types::FindingSource::Correctness),
+            caller_evidence: Some(pack),
+            evidence_read_budget: Some(6),
+            ..Default::default()
+        },
+        None,
+    )
+}
+
+#[test]
+fn providers_context_gitnexus_requires_every_changed_declaration() {
+    use revu_engine::input::chunk::{ChunkLimits, ChunkOptions, chunk_review_input};
+    use revu_engine::input::git::callers::enrich_caller_context_for_input;
+    for (discovered, duplicate, expected_budget) in
+        [(false, false, 40), (true, false, 6), (true, true, 40)]
+    {
+        let (s, mut input, analyzer, _) = private_snapshot_fixture();
+        let cwd = Path::new(&input.cwd);
+        let source = "export function prSymbol() {}\nexport function secondSymbol() {}\n";
+        fs::write(cwd.join("api.ts"), source).unwrap();
+        fs::write(cwd.join("caller.ts"), "prSymbol();\nsecondSymbol();\n").unwrap();
+        input.head_sha = commit(&s, cwd, "two added declarations");
+        input.hunks = vec![hunk(
+            "api.ts",
+            "+export function prSymbol() {}\n+export function secondSymbol() {}",
+            1,
+        )];
+        let fake = fs::read_to_string(&analyzer.cli).unwrap();
+        let fake = if discovered {
+            fake
+        } else {
+            fake.replace("if 'secondSymbol' in source:", "if False:")
+        };
+        let fake = fake.replace("result = {'isError': True}", "result = dict(target=dict(id='function:second'), epistemic='exact', risk='LOW', summary=dict(direct=1), byDepthCounts={'1': 1}, affected_processes=[], byDepth={'1': [dict(filePath='caller.ts', line=2, excerpt='secondSymbol()')]})");
+        let fake = if duplicate {
+            fake.replace("elif name == 'impact' and 'target_uid' in args:", "    result['changed_symbols'].append(result['changed_symbols'][0])\n        elif name == 'impact' and 'target_uid' in args:")
+        } else {
+            fake
+        };
+        fs::write(&analyzer.cli, fake).unwrap();
+        let (provider, binding) = fixture_graph_provider(&s, &input, &analyzer);
+        // The missing-declaration response really is graph-complete by file.
+        assert_eq!(
+            provider.risk_report(&input).unwrap().status,
+            if duplicate {
+                Status::Partial
+            } else {
+                Status::Ok
+            }
+        );
+        let mut chunks = chunk_review_input(
+            &input,
+            &Default::default(),
+            ChunkLimits {
+                max_files: 10,
+                max_diff_lines: 100,
+            },
+            ChunkOptions::default(),
+        );
+        assert_eq!(chunks.len(), 1);
+        let git = Git::new(&env(&s));
+
+        // Inspect through interior mutability because CallerLookup is Fn, not FnMut.
+        let inventory = std::cell::RefCell::new(None);
+        let evidence = enrich_caller_context_for_input(
+            &git,
+            &input,
+            &input.head_sha,
+            &mut chunks,
+            Default::default(),
+            Some(&|request| {
+                inventory.replace(Some((request.symbols.to_vec(), request.symbols_complete)));
+                Ok(provider.caller_evidence(request).unwrap())
+            }),
+        )
+        .unwrap()
+        .remove(0)
+        .unwrap();
+        let (symbols, complete) = inventory.into_inner().unwrap();
+        assert!(complete);
+        let requests: Vec<_> = symbols
+            .iter()
+            .map(|s| (s.symbol.as_str(), s.line))
+            .collect();
+        assert_eq!(requests, [("prSymbol", 1), ("secondSymbol", 2)]);
+        assert_eq!(evidence.symbols.len(), 2);
+        assert_eq!(evidence.symbols.iter().any(|row| row.missing), !discovered);
+        let pack = evidence.into_pack();
+        assert_eq!(
+            evidence_budget(&input, Some(&chunks[0]), &pack),
+            expected_budget
+        );
+        // A provider claiming Ok with only one located row cannot bypass the gate.
+        let mut claimed = pack;
+        if expected_budget == 6 {
+            let mut moved = chunks[0].clone();
+            moved.input.hunks[0].new_start += 1;
+            assert_eq!(evidence_budget(&input, Some(&moved), &claimed), 40);
+            claimed.status = Status::Partial;
+            assert_eq!(evidence_budget(&input, Some(&chunks[0]), &claimed), 40);
+            claimed.status = Status::Ok;
+            claimed.symbols.push(claimed.symbols[0].clone());
+            assert_eq!(evidence_budget(&input, Some(&chunks[0]), &claimed), 40);
+            claimed.symbols.pop();
+        }
+        claimed.status = Status::Ok;
+        claimed.symbols.retain(|s| s.symbol == "prSymbol");
+        claimed.symbols[0].missing = false;
+        claimed.symbols[0].truncated = false;
+        assert_eq!(evidence_budget(&input, Some(&chunks[0]), &claimed), 40);
+        let empty = input.with_changes(vec![], input.changed_files.clone());
+        assert_eq!(evidence_budget(&empty, None, &claimed), 40);
+        binding.dispose().unwrap();
+    }
+}
+
+#[test]
+fn providers_context_git_distinct_same_name_declarations_are_ambiguous() {
+    let s = Sandbox::new();
+    let cwd = s.checkout();
+    init(&s, &cwd);
+    fs::write(cwd.join("run.ts"), "namespace A {\n  export function run() {}\n}\nnamespace B {\n  export function run() {}\n}\n").unwrap();
+    let head = commit(&s, &cwd, "two namespaces");
+    let mut input = input(&cwd, &head, &head, &["run.ts"]);
+    input.hunks = vec![
+        hunk("run.ts", "+  export function run() {}", 2),
+        hunk("run.ts", "+  export function run() {}", 5),
+    ];
+    let provider = GitContextProvider::new(&env(&s));
+    let evidence = provider.caller_evidence(callers(&input)).unwrap();
+    assert_eq!(evidence.status, CallerStatus::Partial);
+    assert_eq!(
+        evidence
+            .symbols
+            .iter()
+            .map(|s| (s.symbol.as_str(), s.declaration_line))
+            .collect::<Vec<_>>(),
+        [("run", 2), ("run", 5)]
+    );
+    assert!(evidence.sites.is_empty());
+    assert!(
+        evidence
+            .symbols
+            .iter()
+            .all(|s| s.missing && s.truncated && s.sites.is_empty())
+    );
+    assert_eq!(evidence_budget(&input, None, &evidence.into_pack()), 40);
+}
+
+#[test]
+fn providers_context_caller_rendered_byte_floor() {
+    use revu_engine::input::pack::caller_evidence_stats;
+    let s = Sandbox::new();
+    let cwd = s.checkout();
+    init(&s, &cwd);
+    fs::write(cwd.join("api.ts"), "export function known() {}\n").unwrap();
+    fs::write(cwd.join("caller.ts"), "known();\n").unwrap();
+    let head = commit(&s, &cwd, "byte bound");
+    let mut input = input(&cwd, &head, &head, &["api.ts"]);
+    input
+        .hunks
+        .push(hunk("api.ts", "+export function known() {}", 1));
+    let provider = GitContextProvider::new(&env(&s));
+    let empty = input.with_changes(vec![], vec!["empty.ts".into()]);
+    for (input, count) in [(&empty, 0), (&input, 1)] {
+        let request = callers(input);
+        // No discovered candidates for the empty-inventory case.
+        let request = if count == 0 {
+            EvidenceRequest {
+                files: &[],
+                ..request
+            }
+        } else {
+            request
+        };
+        let minimal = provider
+            .caller_evidence(EvidenceRequest {
+                limits: EvidenceLimits {
+                    max_symbols: 0,
+                    ..request.limits
+                },
+                ..request
+            })
+            .unwrap()
+            .into_pack();
+        let minimum = caller_evidence_stats(Some(&minimal)).unwrap().bytes as usize;
+        assert!(minimum > 1);
+        for cap in [0, 1, minimum - 1, minimum, 8000] {
+            let request = callers(input);
+            let request = if count == 0 {
+                EvidenceRequest {
+                    files: &[],
+                    ..request
+                }
+            } else {
+                request
+            };
+            let evidence = provider
+                .caller_evidence(EvidenceRequest {
+                    limits: EvidenceLimits {
+                        max_bytes: cap,
+                        ..request.limits
+                    },
+                    ..request
+                })
+                .unwrap();
+            assert_eq!(evidence.symbols.len() + evidence.omitted_symbols, count);
+            let pack = evidence.into_pack();
+            let stats = caller_evidence_stats(Some(&pack)).unwrap();
+            assert!(stats.bytes <= cap as u64, "{cap}: {}", stats.bytes);
+            if cap <= minimum {
+                assert_eq!(pack.omitted_symbols, count);
+                assert_eq!(stats.symbols, 0);
+                assert_eq!(pack.suppressed, cap < minimum);
+                assert_eq!(evidence_budget(input, None, &pack), 40);
+            } else if count == 1 {
+                assert_eq!(evidence_budget(input, None, &pack), 6);
+            }
+        }
+    }
+    // Graph results use the same total rendered-byte bound.
+    let (s, input, analyzer, _) = private_snapshot_fixture();
+    let (provider, binding) = fixture_graph_provider(&s, &input, &analyzer);
+    for cap in [0, 1, 8000] {
+        let request = callers(&input);
+        let evidence = provider
+            .caller_evidence(EvidenceRequest {
+                limits: EvidenceLimits {
+                    max_bytes: cap,
+                    ..request.limits
+                },
+                ..request
+            })
+            .unwrap();
+        assert_eq!(evidence.symbols.len() + evidence.omitted_symbols, 1);
+        let pack = evidence.into_pack();
+        assert!(caller_evidence_stats(Some(&pack)).unwrap().bytes <= cap as u64);
+        assert_eq!(
+            evidence_budget(&input, None, &pack),
+            if cap == 8000 { 6 } else { 40 }
+        );
+    }
+    binding.dispose().unwrap();
+}
+
+#[tokio::test]
+async fn providers_context_body_tasks_require_owned_declaration_evidence() {
+    use revu_core::types::{EffectiveProfile, ReviewTestsPolicy, Reviewer};
+    use revu_engine::{
+        input::{
+            chunk::{ChunkLimits, ChunkOptions, ChunkWork, chunk_review_input},
+            git::callers::enrich_caller_context_for_input,
+            pack::InputPackContext,
+            reviewed_source::ReviewedSource,
+        },
+        runner::decision::DecisionCancellation,
+        stages::review::{
+            ReviewConfig, ReviewPlanInput, ReviewRouting, ReviewRunOptions, plan_review_tasks,
+            run_configured_reviews,
+        },
+    };
+    use std::collections::BTreeMap;
+    use support::stages::FakeRunner;
+    use tokio_util::sync::CancellationToken;
+    for (discovered, unaccounted, budget) in
+        [(false, false, 40), (true, false, 6), (true, true, 40)]
+    {
+        let (s, mut input, analyzer, _) = private_snapshot_fixture();
+        let cwd = Path::new(&input.cwd);
+        let first = format!(
+            "export function prSymbol() {{\n{}}}\n",
+            "  const x = 1;\n".repeat(210)
+        );
+        let gap = if unaccounted {
+            "// boundary outside the declaration\n"
+        } else {
+            ""
+        };
+        let second = format!(
+            "export function secondSymbol() {{\n{}}}\n{gap}",
+            "  const y = 2;\n".repeat(210)
+        );
+        let source = format!("{first}{second}");
+        let second_line = first.lines().count() as u64 + 1;
+        fs::write(cwd.join("api.ts"), &source).unwrap();
+        fs::write(cwd.join("caller.ts"), "prSymbol();\nsecondSymbol();\n").unwrap();
+        input.head_sha = commit(&s, cwd, "large added declarations");
+        input.hunks = vec![hunk(
+            "api.ts",
+            &source
+                .lines()
+                .map(|line| format!("+{line}"))
+                .collect::<Vec<_>>()
+                .join("\n"),
+            1,
+        )];
+        let fake = fs::read_to_string(&analyzer.cli).unwrap().replace(
+            "kind='Function', line=2)",
+            &format!("kind='Function', line={second_line})"),
+        );
+        let fake = if discovered {
+            fake.replace("result = {'isError': True}", "result = dict(target=dict(id='function:second'), epistemic='exact', risk='LOW', summary=dict(direct=1), byDepthCounts={'1': 1}, affected_processes=[], byDepth={'1': [dict(filePath='caller.ts', line=2, excerpt='secondSymbol()')]})")
+        } else {
+            fake.replace("if 'secondSymbol' in source:", "if False:")
+        };
+        fs::write(&analyzer.cli, fake).unwrap();
+        let (provider, binding) = fixture_graph_provider(&s, &input, &analyzer);
+        let sources = BTreeMap::from([("api.ts".into(), ReviewedSource::Ok { text: source })]);
+        let rules = BTreeMap::new();
+        let mut chunks = chunk_review_input(
+            &input,
+            &rules,
+            ChunkLimits {
+                max_files: 10,
+                max_diff_lines: 1000,
+            },
+            ChunkOptions {
+                sources: Some(&sources),
+                ..Default::default()
+            },
+        );
+        assert_eq!(
+            chunks.len(),
+            3,
+            "expected two body chunks and one file-level chunk"
+        );
+        let body_id = chunks.iter().find(|chunk| matches!(&chunk.work, ChunkWork::Body { declarations, .. } if declarations.iter().any(|d| d.declaration.name == "secondSymbol"))).unwrap().chunk.wire.id.clone();
+        let git = Git::new(&env(&s));
+        let requested = std::cell::RefCell::new(None);
+        let evidence = enrich_caller_context_for_input(
+            &git,
+            &input,
+            &input.head_sha,
+            &mut chunks,
+            Default::default(),
+            Some(&|request| {
+                if request.chunk.is_some_and(|c| c.chunk.wire.id == body_id) {
+                    requested.replace(Some((request.symbols.to_vec(), request.symbols_complete)));
+                }
+                Ok(provider.caller_evidence(request).unwrap())
+            }),
+        )
+        .unwrap();
+        let (symbols, complete) = requested.into_inner().unwrap();
+        assert_eq!(
+            symbols
+                .iter()
+                .map(|s| (s.symbol.as_str(), s.line))
+                .collect::<Vec<_>>(),
+            [("secondSymbol", second_line)]
+        );
+        assert_eq!(complete, !unaccounted);
+        let evidence = chunks
+            .iter()
+            .zip(evidence)
+            .map(|(chunk, ev)| (chunk.chunk.wire.id.clone(), ev.unwrap().into_pack()))
+            .collect::<BTreeMap<_, _>>();
+        let body = chunks
+            .iter()
+            .find(|chunk| chunk.chunk.wire.id == body_id)
+            .unwrap();
+        assert_eq!(
+            evidence_budget(&input, Some(body), &evidence[&body_id]),
+            budget
+        );
+        let file_level = chunks
+            .iter()
+            .find(|chunk| matches!(chunk.work, ChunkWork::FileLevel { .. }))
+            .unwrap();
+        assert_eq!(
+            evidence_budget(
+                &input,
+                Some(file_level),
+                &evidence[&file_level.chunk.wire.id]
+            ),
+            budget
+        );
+        // Missing body identities cannot be replaced by complete evidence from
+        // another task, even if the chunk ID is reused.
+        let mut unidentified = body.clone();
+        if let ChunkWork::Body { declarations, .. } = &mut unidentified.work {
+            declarations.clear();
+        }
+        assert_eq!(
+            evidence_budget(&input, Some(&unidentified), &evidence[&body_id]),
+            40
+        );
+        let profile: EffectiveProfile = serde_json::from_value(json!({"name":"standard","source":"cli","reason":"fixture","reviewers":["correctness"],"samples":{"correctness":1,"guidelines":1,"security":1},"samples_explicit":true,"chunk_max_files":10,"chunk_max_lines":1000,"max_tool_reads":40,"verifier_effort":"low","correctness_model":"correctness","verify":true,"max_parallel":1})).unwrap();
+        let reviewers = [ReviewConfig {
+            reviewer: Reviewer::Correctness,
+            model: "fixture/reviewer",
+            effort: None,
+            required: true,
+            timeout: None,
+            max_turns: None,
+        }];
+        let routing = ReviewRouting::default();
+        let decisions = DecisionCancellation::default();
+        let mut plan = plan_review_tasks(&ReviewPlanInput {
+            chunks: &chunks,
+            reviewers: &reviewers,
+            profile: &profile,
+            routing: &routing,
+            review_tests: ReviewTestsPolicy::Full,
+            correctness_tests_model: "fixture/reviewer",
+            security_lens: false,
+            learnings: &[],
+            documentation: None,
+            docs_contract: None,
+            custom_agents: &[],
+            custom_reviewer: None,
+            decisions: None,
+            cancellation: &decisions,
+        })
+        .await;
+        assert_eq!(plan.tasks.len(), 3);
+        plan.tasks
+            .retain(|task| task.chunk.chunk.wire.id == body_id);
+        assert_eq!(plan.tasks.len(), 1);
+        let task_id = plan.tasks[0].task_id.clone();
+        assert!(matches!(plan.tasks[0].chunk.work, ChunkWork::Body { .. }));
+        let mut runner = FakeRunner::new([FakeRunner::text("```json\n[]\n```")]);
+        let result = run_configured_reviews(
+            plan,
+            &mut [&mut runner],
+            &ReviewRunOptions {
+                input: &input,
+                rules: &rules,
+                profile: &profile,
+                pack: InputPackContext {
+                    caller_evidence_by_chunk: Some(&evidence),
+                    evidence_read_budget: Some(6),
+                    ..Default::default()
+                },
+                run_id: Some("fixture-run"),
+                cancel: &CancellationToken::new(),
+                timeout: Duration::from_secs(2),
+                max_parallel: Some(1),
+                reused: None,
+                build_pack: None,
+            },
+        )
+        .await
+        .unwrap();
+        runner.assert_consumed();
+        assert_eq!(runner.calls.len(), 1);
+        assert!(
+            runner.calls[0]
+                .prompt
+                .contains(&format!("Use at most {budget} weighted read/search units")),
+            "task {task_id}"
+        );
+        assert_eq!(result.reviewer_instances.len(), 1);
+        assert_eq!(
+            result.reviewer_instances[0].task_id.as_deref(),
+            Some(task_id.as_str())
+        );
+        binding.dispose().unwrap();
+    }
 }
 
 #[test]

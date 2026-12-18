@@ -67,6 +67,10 @@ pub struct PackCallerEvidence {
     pub symbols: Vec<PackCallerSymbol>,
     #[serde(skip_serializing_if = "is_zero")]
     pub omitted_symbols: usize,
+    #[serde(skip)]
+    pub inventory: Option<super::git::callers::DeclarationInventory>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub suppressed: bool,
 }
 
 fn is_zero(value: &usize) -> bool {
@@ -77,6 +81,7 @@ fn is_zero(value: &usize) -> bool {
 pub struct PackCallerSymbol {
     pub file: String,
     pub symbol: String,
+    pub declaration_line: u64,
     pub sites: Vec<PackCallerSite>,
     pub truncated: bool,
     pub missing: bool,
@@ -339,27 +344,67 @@ pub fn effective_tool_read_budget(
     if compact_reviewer(context)
         && let (Some(evidence), Some(budget)) =
             (context.caller_evidence, context.evidence_read_budget)
-        && !evidence.symbols.is_empty()
-        && evidence.omitted_symbols == 0
+        && complete_caller_coverage(input, context, evidence)
     {
-        if evidence.status == Status::Ok
-            && !evidence
-                .symbols
-                .iter()
-                .any(|row| row.missing || row.truncated)
-        {
-            return budget;
-        }
-        if evidence.status == Status::Partial
-            && !evidence
-                .symbols
-                .iter()
-                .any(|row| row.missing || row.truncated)
-        {
-            return 40usize.saturating_sub(2 * evidence.symbols.len()).max(10);
-        }
+        return budget;
     }
     40
+}
+
+/// A provider's status alone cannot establish coverage of the changed work.
+fn complete_caller_coverage(
+    input: &ReviewInput,
+    context: &InputPackContext<'_>,
+    evidence: &PackCallerEvidence,
+) -> bool {
+    use super::git::callers::{CallerSymbol, declaration_scope_digest, hunk_symbols};
+    if evidence.status != Status::Ok || evidence.suppressed || evidence.omitted_symbols != 0 {
+        return false;
+    }
+    // Without a planned chunk, use the same conservative ordinary-hunk inventory.
+    let fallback;
+    let required = if let Some(chunk) = context.chunk {
+        let Some(inventory) = evidence.inventory.as_ref().filter(|inventory| {
+            inventory.complete
+                && inventory.chunk_id == chunk.chunk.wire.id
+                && inventory.scope_digest == declaration_scope_digest(chunk)
+        }) else {
+            return false;
+        };
+        &inventory.symbols
+    } else {
+        let (symbols, complete) = hunk_symbols(input, &input.changed_files);
+        if !complete {
+            return false;
+        }
+        fallback = symbols;
+        &fallback
+    };
+    if required.is_empty() {
+        return false;
+    }
+    let mut located = BTreeSet::new();
+    for row in &evidence.symbols {
+        if row.missing
+            || row.truncated
+            || row.declaration_line == 0
+            || row.sites.is_empty()
+            || !located.insert(CallerSymbol {
+                file: row.file.clone(),
+                symbol: row.symbol.clone(),
+                line: row.declaration_line,
+            })
+        {
+            return false;
+        }
+    }
+    let expected: BTreeSet<_> = required.iter().cloned().collect();
+    let mut names = BTreeSet::new();
+    expected.len() == required.len()
+        && expected == located
+        && expected
+            .iter()
+            .all(|symbol| names.insert((&symbol.file, &symbol.symbol)))
 }
 
 fn render_budget(budget: usize) -> String {
@@ -1034,7 +1079,7 @@ fn render_linked(linked: Option<&LinkedEvidence>) -> String {
 }
 
 pub(crate) fn render_callers(evidence: Option<&PackCallerEvidence>) -> String {
-    evidence.map_or_else(String::new, |evidence| {
+    evidence.filter(|e| !e.suppressed).map_or_else(String::new, |evidence| {
         let mut value = json!({"instruction":"Candidate/reference locations only; not proven calls. Search missing, truncated or omitted symbols, or when a shown caller passes the changed value further.","status":evidence.status,"symbols":evidence.symbols});
         if evidence.omitted_symbols != 0 {
             value["omitted_symbols"] = json!(evidence.omitted_symbols);

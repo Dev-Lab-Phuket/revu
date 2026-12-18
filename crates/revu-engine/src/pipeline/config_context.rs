@@ -3,7 +3,7 @@ use std::{collections::BTreeMap, ffi::OsStr, io, path::Path, sync::Arc};
 
 use revu_core::{
     child_env::ChildEnv,
-    types::{ReviewInput, RiskReport, Status},
+    types::{ReviewInput, RiskReport},
 };
 use serde_json::Value;
 use tokio_util::sync::CancellationToken;
@@ -14,7 +14,7 @@ use crate::{
         qmd::{QMD_TIMEOUT, QmdEvidence, QmdOptions, qmd_evidence},
     },
     input::{
-        chunk::{CallerStatus, ReviewChunk},
+        chunk::ReviewChunk,
         git::{
             Git, GitError, GitOptions,
             callers::{EvidenceRequest, enrich_caller_context_for_input},
@@ -144,18 +144,7 @@ pub(crate) async fn callers(
         .zip(evidence)
         .filter_map(|(chunk, evidence)| {
             let evidence = evidence?;
-            Some((
-                chunk.chunk.wire.id.clone(),
-                PackCallerEvidence {
-                    status: match evidence.status {
-                        CallerStatus::Ok => Status::Ok,
-                        CallerStatus::Partial => Status::Partial,
-                        CallerStatus::Unavailable => Status::Unavailable,
-                    },
-                    symbols: evidence.symbols,
-                    omitted_symbols: evidence.omitted_symbols,
-                },
-            ))
+            Some((chunk.chunk.wire.id.clone(), evidence.into_pack()))
         })
         .collect())
 }

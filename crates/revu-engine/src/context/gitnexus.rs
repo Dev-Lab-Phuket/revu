@@ -295,21 +295,35 @@ impl ContextProvider for GitNexusContextProvider {
                 ..request
             });
         }
+        // Scope located graph candidates to the requested declarations. A
+        // same-name unlocated candidate is ambiguous, so retain it and let the
+        // coverage gate reject it. Do not fall back to lexical evidence simply
+        // because the graph found a different declaration in this file.
+        let graph_files: BTreeSet<_> = analysis
+            .sites
+            .iter()
+            .map(|(candidate, _, _)| candidate.file.clone())
+            .collect();
+        if request.chunk.is_some() && request.symbols_complete {
+            analysis.sites.retain(|(candidate, _, _)| {
+                request.symbols.iter().any(|symbol| {
+                    symbol.file == candidate.file
+                        && symbol.symbol == candidate.name
+                        && candidate.line.is_none_or(|line| symbol.line == line)
+                })
+            });
+        }
         let uncovered_files: Vec<_> = request
             .files
             .iter()
-            .filter(|file| {
-                !analysis
-                    .sites
-                    .iter()
-                    .any(|(candidate, _, _)| &candidate.file == *file)
-            })
+            .filter(|file| !graph_files.contains(*file))
             .cloned()
             .collect();
         let mut sites = Vec::new();
         let mut bytes = 0;
         let coverage_complete = analysis.report.status == Status::Ok
             && request.symbols_complete
+            && (request.chunk.is_none() || !request.symbols.is_empty())
             && uncovered_files.is_empty();
         let mut symbols = Vec::new();
         let mut omitted_symbols = 0;
@@ -336,6 +350,7 @@ impl ContextProvider for GitNexusContextProvider {
             let mut symbol = PackCallerSymbol {
                 file: candidate.file,
                 symbol: candidate.name,
+                declaration_line: candidate.line.unwrap_or(0),
                 sites: vec![],
                 truncated: !coverage_complete
                     || !located
@@ -398,6 +413,7 @@ impl ContextProvider for GitNexusContextProvider {
                 symbols.push(PackCallerSymbol {
                     file: requested.file.clone(),
                     symbol: requested.symbol.clone(),
+                    declaration_line: requested.line,
                     sites: vec![],
                     truncated: true,
                     missing: true,
@@ -418,6 +434,8 @@ impl ContextProvider for GitNexusContextProvider {
             sites,
             symbols,
             omitted_symbols,
+            inventory: None,
+            suppressed: false,
         }
         .bound(request.limits))
     }
@@ -492,6 +510,7 @@ fn discover(result: &Value, selected: &BTreeSet<&str>) -> Result<Discovery, Prov
             })
     });
     let mut seen = BTreeSet::new();
+    let discovered = candidates.len();
     candidates.retain(|candidate| {
         let id = candidate.uid.clone().unwrap_or_else(|| {
             format!(
@@ -501,6 +520,7 @@ fn discover(result: &Value, selected: &BTreeSet<&str>) -> Result<Discovery, Prov
         });
         seen.insert(id)
     });
+    let deduplicated = discovered - candidates.len();
     let omitted = candidates.len().saturating_sub(32);
     candidates.truncate(32);
     let uncovered = selected
@@ -515,9 +535,16 @@ fn discover(result: &Value, selected: &BTreeSet<&str>) -> Result<Discovery, Prov
     if result["truncated"] == true {
         notes.push("GitNexus result truncated".into());
     }
-    let exact =
-        notes.is_empty() && invalid == 0 && ignored == 0 && omitted == 0 && uncovered.is_empty();
+    let exact = notes.is_empty()
+        && invalid == 0
+        && ignored == 0
+        && omitted == 0
+        && deduplicated == 0
+        && uncovered.is_empty();
     notes.push(format!("GitNexus discovery: discovered={} attempted={} omitted={omitted} ignored-out-of-scope={ignored} malformed={invalid}", rows.len(), candidates.len()));
+    if deduplicated != 0 {
+        notes.push(format!("GitNexus discovery: deduplicated={deduplicated}"));
+    }
     notes.push(format!(
         "GitNexus coverage: covered={} uncovered={}",
         listed(covered.iter().map(String::as_str)),

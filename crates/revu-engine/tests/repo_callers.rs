@@ -192,7 +192,7 @@ fn repo_git_callers_bounds_and_no_callers_are_distinct() {
 
 fn provider(available: bool, request: EvidenceRequest<'_>) -> Result<CallerEvidence, GitError> {
     assert_eq!(request.files, ["exports.ts"]);
-    assert!(request.symbols.is_empty() && request.symbols_complete);
+    assert!(request.symbols.is_empty() && !request.symbols_complete);
     assert_eq!(
         request.limits,
         EvidenceLimits {
@@ -208,6 +208,8 @@ fn provider(available: bool, request: EvidenceRequest<'_>) -> Result<CallerEvide
         status: CallerStatus::Partial,
         symbols: vec![],
         omitted_symbols: 0,
+        inventory: None,
+        suppressed: false,
         sites: vec![
             CallerSite {
                 export_name: "other".into(),

@@ -8,7 +8,7 @@ use crate::{
         chunk::{CallerSite, CallerStatus},
         git::{
             Git, GitError, GitOptions,
-            callers::{CallerEvidence, EvidenceRequest},
+            callers::{CallerEvidence, EXPORT, EvidenceRequest},
             git_options, is_git_object_id,
         },
         pack::{PackCallerSite, PackCallerSymbol},
@@ -29,12 +29,6 @@ use std::{
 
 static DECL: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?m)^[+ ](?:export\s+)?(?:async\s+)?(?:function|class|const|let|var)\s+([A-Za-z_$][A-Za-z0-9_$]*)").unwrap()
-});
-pub(super) static EXPORT: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(
-        r"^\+\s*export\s+(?:async\s+)?(function|class|const|let|var)\s+([A-Za-z_$][A-Za-z0-9_$]*)",
-    )
-    .unwrap()
 });
 static EXPORT_ANY: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^\+\s*export\b").unwrap());
 static TEST: LazyLock<Regex> =
@@ -284,6 +278,7 @@ impl ContextProvider for GitContextProvider {
             files,
             symbols,
             symbols_complete,
+            chunk,
             limits,
             cancelled,
             risk_report,
@@ -292,9 +287,17 @@ impl ContextProvider for GitContextProvider {
         let mut selected = Vec::new();
         let mut seen = BTreeSet::new();
         let mut add = |file: &str, symbol: &str, line, unsupported| {
-            if files.iter().any(|wanted| wanted == file)
-                && seen.insert((file.to_owned(), symbol.to_owned()))
-            {
+            if !files.iter().any(|wanted| wanted == file) {
+                return;
+            }
+            let key = (file.to_owned(), symbol.to_owned(), line);
+            if line == 0 && seen.iter().any(|(f, s, _)| f == file && s == symbol) {
+                return;
+            }
+            if line != 0 && seen.remove(&(file.to_owned(), symbol.to_owned(), 0)) {
+                selected.retain(|(f, s, n, _)| !(f == file && s == symbol && *n == 0));
+            }
+            if seen.insert(key) {
                 selected.push((file.to_owned(), symbol.to_owned(), line, unsupported));
             }
         };
@@ -303,12 +306,22 @@ impl ContextProvider for GitContextProvider {
             add(&symbol.file, &symbol.symbol, symbol.line, false);
         }
         let mut complete = symbols_complete;
+        // Complete chunk inventories are already derived from the scoped rows,
+        // including declaration bodies. The comparison-wide hunks are useful
+        // for heuristics, but must not add unrelated identities to this request.
+        let scoped_complete = chunk.is_some() && symbols_complete;
+        let mut known_declarations = BTreeSet::new();
         for hunk in input.hunks.iter().filter(|h| files.contains(&h.file)) {
             process::check(cancelled)?;
             let mut line = hunk.new_start;
             for row in hunk.text.lines() {
                 process::check(cancelled)?;
                 if let Some(m) = EXPORT.captures(row) {
+                    known_declarations.insert((hunk.file.clone(), m[2].to_owned(), line));
+                    if scoped_complete {
+                        line = line.saturating_add(1);
+                        continue;
+                    }
                     add(&hunk.file, &m[2], line, false);
                     // The lexical parser rejects ambiguous/multi-declarator variable
                     // statements, including declarations that continue beyond this line.
@@ -321,7 +334,7 @@ impl ContextProvider for GitContextProvider {
                     {
                         complete = false;
                     }
-                } else if row.starts_with(['+', '-']) {
+                } else if !scoped_complete && row.starts_with(['+', '-']) {
                     complete = false;
                     if EXPORT_ANY.is_match(row) {
                         add(&hunk.file, "<unsupported export>", line, true);
@@ -332,7 +345,7 @@ impl ContextProvider for GitContextProvider {
                 }
             }
         }
-        {
+        if !scoped_complete {
             let scoped;
             let risk_input =
                 if !input.changed_files.is_empty() && input.changed_files.len() <= MAX_ENTRIES {
@@ -378,10 +391,28 @@ impl ContextProvider for GitContextProvider {
                 sites: Vec::new(),
                 symbols: Vec::new(),
                 omitted_symbols: 0,
-            });
+                inventory: None,
+                suppressed: false,
+            }
+            .bound(limits));
         }
         let omitted_symbols = selected.len().saturating_sub(limits.max_symbols);
-        let coverage_complete = complete;
+        known_declarations.extend(
+            selected
+                .iter()
+                .filter(|(_, _, line, _)| *line > 0)
+                .map(|(file, symbol, line, _)| (file.clone(), symbol.clone(), *line)),
+        );
+        let mut declarations = BTreeSet::new();
+        let mut names = BTreeSet::new();
+        let mut ambiguous = BTreeSet::new();
+        for (file, symbol, line) in known_declarations {
+            declarations.insert((file.clone(), line));
+            if !names.insert((file.clone(), symbol.clone())) {
+                ambiguous.insert((file, symbol));
+            }
+        }
+        let coverage_complete = complete && !declarations.is_empty();
         let mut sites = Vec::new();
         let mut symbols = Vec::new();
         let mut bytes = 0;
@@ -394,6 +425,7 @@ impl ContextProvider for GitContextProvider {
             let mut row = PackCallerSymbol {
                 file: file.clone(),
                 symbol: symbol.clone(),
+                declaration_line: declaration,
                 sites: vec![],
                 truncated: !coverage_complete || declaration == 0,
                 missing: true,
@@ -401,6 +433,12 @@ impl ContextProvider for GitContextProvider {
             };
             if unsupported || !IDENT.is_match(&symbol) || !cwd.is_absolute() {
                 row.note = Some("unsupported export".into());
+                symbols.push(row);
+                continue;
+            }
+            if ambiguous.contains(&(file.clone(), symbol.clone())) {
+                row.truncated = true;
+                row.note = Some("ambiguous name at multiple declaration locations".into());
                 symbols.push(row);
                 continue;
             }
@@ -447,7 +485,8 @@ impl ContextProvider for GitContextProvider {
                 .map(|(path, line, text)| (path.strip_prefix("./").unwrap_or(path), line, text))
                 .filter(|(path, line, _)| {
                     safe_source_path(path)
-                        && (*path != file || (declaration != 0 && *line != declaration))
+                        && (*path != file || declaration != 0)
+                        && !declarations.contains(&(path.to_string(), *line))
                         && (test_chunk || !TEST.is_match(path))
                 })
                 .collect();
@@ -486,7 +525,9 @@ impl ContextProvider for GitContextProvider {
         }
         process::check(cancelled)?;
         Ok(CallerEvidence {
-            status: if omitted_symbols > 0 || symbols.iter().any(|row| row.missing || row.truncated)
+            status: if !coverage_complete
+                || omitted_symbols > 0
+                || symbols.iter().any(|row| row.missing || row.truncated)
             {
                 CallerStatus::Partial
             } else {
@@ -495,6 +536,8 @@ impl ContextProvider for GitContextProvider {
             sites,
             symbols,
             omitted_symbols,
+            inventory: None,
+            suppressed: false,
         }
         .bound(limits))
     }
