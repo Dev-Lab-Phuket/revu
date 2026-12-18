@@ -38,6 +38,13 @@ impl Server {
     /// Respond to one scripted request. Use a scoped/background thread for clients
     /// that block waiting for the response. Only Content-Length bodies are supported.
     pub fn reply(&self, status: u16, body: &str) -> io::Result<Request> {
+        self.reply_with(|_| (status, body))
+    }
+
+    pub fn reply_with<'a>(
+        &self,
+        response: impl FnOnce(&Request) -> (u16, &'a str),
+    ) -> io::Result<Request> {
         let deadline = Instant::now() + DEADLINE;
         let mut stream = loop {
             match self.0.accept() {
@@ -53,6 +60,7 @@ impl Server {
         stream.set_nonblocking(false)?;
         stream.set_write_timeout(Some(DEADLINE))?;
         let request = read_request(&mut stream, deadline)?;
+        let (status, body) = response(&request);
         write!(
             stream,
             "HTTP/1.1 {status} Fixture\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",

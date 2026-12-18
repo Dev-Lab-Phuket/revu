@@ -23,6 +23,19 @@ const REFRESH_MS: i64 = 300_000;
 #[derive(Clone)]
 pub struct AppAuth(Arc<Inner>);
 
+/// Only the built-in AppAuth can certify a token acquisition error as safe to report.
+/// Its errors contain static diagnostics and validated GitHub endpoint paths, never
+/// raw provider responses, key paths, or bearer credentials.
+#[derive(Clone, Debug, thiserror::Error)]
+#[error(transparent)]
+pub struct AppTokenError(Box<GhError>);
+
+impl AppTokenError {
+    pub(crate) fn into_inner(self) -> GhError {
+        *self.0
+    }
+}
+
 struct Inner {
     app_id: u64,
     private_key: PathBuf,
@@ -156,6 +169,8 @@ impl AppAuth {
             return Err(GhError::Invalid("GitHub App API origin"));
         }
         let client = Client::builder()
+            // GitHub requires a User-Agent; Bun fetch supplied one implicitly.
+            .user_agent("revu")
             .no_proxy()
             .redirect(Policy::none())
             .timeout(timeout)
@@ -415,7 +430,11 @@ impl AppAuth {
 
 impl TokenSource for AppAuth {
     fn token<'a>(&'a self, repo: &'a str) -> Operation<'a, String> {
-        Box::pin(self.token_for_repo(repo))
+        Box::pin(async {
+            self.token_for_repo(repo)
+                .await
+                .map_err(|error| GhError::AppToken(AppTokenError(Box::new(error))))
+        })
     }
     fn login(&self) -> Operation<'_, String> {
         Box::pin(async { Ok(format!("{}[bot]", self.identity().await?.slug)) })
@@ -468,6 +487,12 @@ fn cache_error() -> GhError {
 fn http_error(error: reqwest::Error) -> GhError {
     GhError::Failed(if error.is_timeout() {
         "GitHub App HTTP request timed out"
+    } else if error.is_dns() {
+        "GitHub App DNS lookup failed"
+    } else if error.is_connect() {
+        "GitHub App connection or TLS handshake failed"
+    } else if error.is_builder() {
+        "GitHub App HTTP request construction failed"
     } else {
         "GitHub App HTTP request failed"
     })

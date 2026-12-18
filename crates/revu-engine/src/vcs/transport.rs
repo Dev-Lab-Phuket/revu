@@ -38,6 +38,8 @@ pub enum GhError {
         effect: &'static str,
         source: Box<GhError>,
     },
+    #[error(transparent)]
+    AppToken(crate::github_app::AppTokenError),
     #[error("GitHub App {method} {path} failed: HTTP {status}")]
     AppHttp {
         method: &'static str,
@@ -234,10 +236,11 @@ impl Gh {
             match (&self.app, request.repo) {
                 (Some(app), Some(repo)) => {
                     let repo = repo_name(repo)?;
-                    let token = app
-                        .token(&repo)
-                        .await
-                        .map_err(|_| GhError::Failed("GitHub App token acquisition failed"))?;
+                    let token = app.token(&repo).await.map_err(|error| match error {
+                        GhError::AppToken(safe) => safe.into_inner(),
+                        // Third-party token suppliers may include credentials in errors.
+                        _ => GhError::Failed("GitHub App token acquisition failed"),
+                    })?;
                     if token.trim().is_empty() || revu_core::control::has_ascii_control(&token) {
                         return Err(GhError::Failed(
                             "GitHub App auth token supplier returned an invalid token",

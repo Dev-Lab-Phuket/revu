@@ -82,7 +82,14 @@ pub(super) fn app_identity_jwt_requests_cache_and_probes() {
                 (200, "{\"id\":-5}".into(), "GET", "/repos/example/bad/installation", jwt.clone()),
             ];
             for (index, (status, body, method, path, expected_bearer)) in expected.into_iter().enumerate() {
-                let request = server.reply(status, &body).unwrap();
+                let request = server.reply_with(|request| {
+                    if request.header("user-agent") == Some("revu") {
+                        (status, body.as_str())
+                    } else {
+                        (403, "User-Agent required")
+                    }
+                }).unwrap();
+                assert_eq!(request.header("user-agent"), Some("revu"));
                 assert_eq!((request.method.as_str(), request.target.as_str()), (method, path));
                 let bearer = request.header("authorization").unwrap();
                 assert!(bearer.strip_prefix("Bearer ").is_some_and(|key| key == expected_bearer));
@@ -157,6 +164,132 @@ pub(super) fn app_identity_jwt_requests_cache_and_probes() {
             assert!(!bytes.windows(secret.len()).any(|window| window == secret));
         }
     }
+}
+
+#[test]
+fn providers_vcs_app_pkcs1_and_pkcs8_sign_identical_valid_jwts() {
+    use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+    use jsonwebtoken::{Algorithm, DecodingKey, crypto::verify};
+
+    let pkcs1 = include_bytes!("../fixtures/providers_vcs/synthetic-test-key-pkcs1.pem");
+    let public = DecodingKey::from_rsa_pem(include_bytes!(
+        "../fixtures/providers_vcs/synthetic-test-key-public.pem"
+    ))
+    .unwrap();
+    for key_bytes in [KEY, pkcs1.as_slice()] {
+        let fake = Fake::new("exit 94");
+        let server = http::Server::bind();
+        let app = setup(
+            &fake,
+            &server,
+            BTreeMap::from([("example/project".into(), 41)]),
+            None,
+            Duration::from_secs(2),
+        );
+        fs::write(fake.path("fixture.pem"), key_bytes).unwrap();
+        let expected = sign_app_jwt(99, KEY, clock()).unwrap();
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                let request = server
+                    .reply(
+                        201,
+                        &json!({"token":"fixture-installation-token","expires_at":EXPIRES})
+                            .to_string(),
+                    )
+                    .unwrap();
+                assert_eq!(request.method, "POST");
+                assert_eq!(request.target, "/app/installations/41/access_tokens");
+                let jwt = request
+                    .header("authorization")
+                    .unwrap()
+                    .strip_prefix("Bearer ")
+                    .unwrap();
+                assert!(jwt == expected, "JWT parity mismatch");
+                let (message, signature) = jwt.rsplit_once('.').unwrap();
+                let (header, claims) = message.split_once('.').unwrap();
+                let decode = |part| {
+                    serde_json::from_slice::<Value>(&URL_SAFE_NO_PAD.decode(part).unwrap()).unwrap()
+                };
+                assert_eq!(decode(header), json!({"alg":"RS256","typ":"JWT"}));
+                let now = clock() / 1000;
+                assert_eq!(decode(claims), json!({"iss":99,"iat":now-60,"exp":now+540}));
+                assert!(verify(signature, message.as_bytes(), &public, Algorithm::RS256).unwrap());
+            });
+            assert!(run(app.token_for_repo("example/project")).is_ok());
+        });
+    }
+}
+
+#[test]
+fn providers_vcs_app_connection_failure_is_not_a_generic_token_error() {
+    let mut fake = Fake::new("exit 94");
+    let server = http::Server::bind();
+    let app = setup(
+        &fake,
+        &server,
+        BTreeMap::new(),
+        None,
+        Duration::from_secs(2),
+    );
+    // Closing the loopback listener exercises a connection failure without
+    // consulting DNS or reaching any external host.
+    drop(server);
+    fake.gh = fake.gh.app(Arc::new(app), None).unwrap();
+    let error = run(fake.gh.pull_request(&reference())).unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        "GitHub App connection or TLS handshake failed"
+    );
+    assert!(fake.calls().is_empty());
+}
+
+#[test]
+fn providers_vcs_app_auth_denials_preserve_safe_diagnostics_without_dispatch() {
+    let mut fake = Fake::new("exit 94");
+    let server = http::Server::bind();
+    let app = setup(
+        &fake,
+        &server,
+        BTreeMap::new(),
+        None,
+        Duration::from_secs(2),
+    );
+    fake.gh = fake.gh.app(Arc::new(app), None).unwrap();
+    let jwt = sign_app_jwt(99, KEY, clock()).unwrap();
+    let secret = format!("body-sentinel {jwt} token-sentinel");
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            let request = server.reply(403, &secret).unwrap();
+            assert_eq!(request.target, "/repos/example/project/installation");
+            let request = server.reply(200, r#"{"id":41}"#).unwrap();
+            assert_eq!(request.target, "/repos/example/project/installation");
+            let request = server.reply(401, &secret).unwrap();
+            assert_eq!(request.target, "/app/installations/41/access_tokens");
+        });
+        run(async {
+            let read = fake.gh.pull_request(&reference()).await.unwrap_err();
+            let write = fake
+                .gh
+                .resolve_thread(&reference(), "T", WriteOptions::default())
+                .await
+                .unwrap_err();
+            assert_eq!(
+                read.to_string(),
+                "GitHub App GET /repos/example/project/installation failed: HTTP 403"
+            );
+            assert!(write.not_dispatched());
+            assert_eq!(
+                write.to_string(),
+                "GitHub write not dispatched: GitHub App POST /app/installations/41/access_tokens failed: HTTP 401"
+            );
+            for error in [read, write] {
+                let diagnostic = format!("{error} {error:?}");
+                assert!(!diagnostic.contains("sentinel"));
+                assert!(!diagnostic.contains(&jwt));
+            }
+            assert!(fake.calls().is_empty());
+        });
+    });
 }
 
 #[test]

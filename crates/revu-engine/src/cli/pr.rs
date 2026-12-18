@@ -284,7 +284,7 @@ async fn run_pr_inner(
             options.config,
             "gh",
             &env,
-            &root,
+            &std::env::current_dir()?,
             Some(&reference.repo),
             app_state,
         )?;
