@@ -388,6 +388,108 @@ fn pipeline_pr_cli_incremental_dispatch_includes_pinned_graph_and_linked_evidenc
 }
 
 #[test]
+fn pipeline_pr_cli_cancel_during_qmd_before_gate_dispatch() {
+    let fixture = Fixture::new();
+    fixture.script(
+        &fixture.bin.join("qmd"),
+        "touch \"$HOME/qmd-started\"\nexec /bin/sleep 60",
+    );
+    let listener = listener();
+    let mut child = launch(
+        &fixture,
+        &listener,
+        "[context]\nprovider = 'git'\nqmd = true",
+        &["--dry-run"],
+    );
+    let root = child.root().to_owned();
+    let config = fixture.ctx.root().join("config.toml");
+    let text = fs::read_to_string(&config).unwrap();
+    fs::write(
+        &config,
+        text.replace("profile = \"quick\"", "profile = \"quick\"\ngate = 'on'")
+            .replace("[models]", "[models]\ngate = 'fixture/reviewer'"),
+    )
+    .unwrap();
+    seed_previous_review(&fixture, &root);
+    fs::write(root.join("fixture-ready"), "").unwrap();
+
+    // Respond to any wrongly dispatched gate call so the old ordering reaches
+    // the same blocked QMD lookup, then assert that no model calls were made.
+    let mut requests = Vec::new();
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while !root.join("qmd-started").exists() {
+        match listener.accept() {
+            Ok((stream, _)) => {
+                stream.set_nonblocking(false).unwrap();
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(3)))
+                    .unwrap();
+                let mut response = Some(|request: &Value| {
+                    let prompt = messages(request);
+                    let (_, payload) = prompt.rsplit_once("\n\n[").unwrap();
+                    let files: Vec<Value> = serde_json::from_str(&format!("[{payload}")).unwrap();
+                    Value::Array(
+                        files.iter().map(|file| json!({"path":file["path"],"treatment":"full","reason":"fixture gate"})).collect(),
+                    ).to_string()
+                });
+                if let Some(request) = handle_request(stream, &mut response) {
+                    requests.push(request);
+                }
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                assert!(child.try_wait().unwrap().is_none(), "CLI exited before QMD");
+                assert!(Instant::now() < deadline, "QMD lookup did not start");
+                thread::sleep(Duration::from_millis(5));
+            }
+            Err(error) => panic!("model accept: {error}"),
+        }
+    }
+    assert!(
+        Command::new("/bin/kill")
+            .args(["-INT", &child.id().to_string()])
+            .status()
+            .unwrap()
+            .success()
+    );
+    let output = child.wait_output().unwrap();
+    assert_eq!(
+        output.status.code(),
+        Some(1), // Non-TTY CLI maps the engine's abort code (130) to 1.
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let db = StateDb::open(root.join("state.db")).unwrap();
+    let id: String = db
+        .connection()
+        .query_row(
+            "SELECT id FROM runs WHERE id != 'earlier-review'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    let run = db.get_run(&id).unwrap().unwrap();
+    assert_eq!(run.status, "aborted");
+    assert_eq!(run.metrics.tokens_input, Some(0));
+    assert_eq!(run.metrics.tokens_output, Some(0));
+    assert_eq!(run.metrics.cost_usd, Some(0.0));
+    assert!(!root.join("writes").exists());
+    assert!(
+        events(&output.stdout)
+            .iter()
+            .all(|event| event["type"] != "task.completed")
+    );
+    assert!(
+        requests.is_empty(),
+        "gate dispatched before QMD: {} requests",
+        requests.len()
+    );
+    assert_eq!(
+        listener.accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+}
+
+#[test]
 fn pipeline_pr_cli_cancel_during_leased_identity_lookup_before_any_write() {
     let mut fixture = Fixture::new();
     // Start this fresh PR from a base that authorizes blocking reviews.
