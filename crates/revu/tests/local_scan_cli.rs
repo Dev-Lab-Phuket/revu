@@ -395,7 +395,7 @@ fn local_scan_hands_persisted_finding_to_github_only_with_host_opt_in() {
         assert_eq!(rows[0].finding.title, "Scan handoff fixture");
         assert_eq!(rows[0].issue.number, enabled.then_some(41));
         if enabled {
-            let sent = fs::read_to_string(ctx.repo.join("gh.body")).unwrap();
+            let sent = fs::read_to_string(ctx.repo.join("gh.issue-body")).unwrap();
             assert!(
                 sent.contains(
                     &revu_core::scan::issues::scan_issue_marker(REPO, &rows[0].finding.fingerprint)
@@ -410,6 +410,32 @@ fn local_scan_hands_persisted_finding_to_github_only_with_host_opt_in() {
     assert_eq!(
         fs::read_to_string(ctx.repo.join("gh.calls")).unwrap(),
         "GET\nPOST\n"
+    );
+    assert_eq!(
+        fs::read_to_string(ctx.repo.join("gh.body")).unwrap(),
+        include_str!("golden_local_scan/gh.sh")
+    );
+    let output = std::process::Command::new(&gh)
+        .env_clear()
+        .env("GH_HOST", "github.com")
+        .current_dir(&ctx.repo)
+        .args([
+            "api",
+            "--method",
+            "GET",
+            "repos/fixture/local-review/issues?state=all",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(output.stdout, b"[]\n");
+    assert_eq!(
+        fs::read_to_string(ctx.repo.join("gh.calls")).unwrap(),
+        "GET\nPOST\nGET\n"
     );
 }
 

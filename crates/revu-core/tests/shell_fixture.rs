@@ -21,17 +21,14 @@ fn generated_shell_body_can_launch_while_open_for_writing() {
         // Negative control: direct exec of the generated file fails with
         // exactly ETXTBSY, not merely a missing execute permission.
         fs::set_permissions(&body, fs::Permissions::from_mode(0o700)).unwrap();
-        // Python uses a fork/exec error pipe here, which preserves the
-        // original errno even on systems whose posix_spawn returns 127.
-        let direct = Command::new("/usr/bin/python3")
-            .args(["-c", "import errno, subprocess, sys\ntry:\n subprocess.run([sys.argv[1]], preexec_fn=lambda: None, check=True)\nexcept OSError as e:\n assert e.errno == errno.ETXTBSY, e\nelse:\n raise AssertionError('expected ETXTBSY')"])
-            .arg(&body)
-            .output().unwrap();
-        assert!(
-            direct.status.success(),
-            "{}",
-            String::from_utf8_lossy(&direct.stderr)
-        );
+        // A basename with an explicit child PATH selects Rust's fork/exec
+        // path, preserving the original errno even if posix_spawn returns 127.
+        let error = Command::new(body.file_name().unwrap())
+            .env_clear()
+            .env("PATH", ctx.root())
+            .output()
+            .unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::ExecutableFileBusy);
     }
     let output = Command::new(&path)
         .env_clear()
