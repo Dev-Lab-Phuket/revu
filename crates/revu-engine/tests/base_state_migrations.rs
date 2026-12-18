@@ -1,4 +1,4 @@
-use revu_core::test_support::TestContext;
+use revu_core::test_support::{TEST_WATCHDOG, TestContext};
 use revu_engine::state::{StateDb, StateError};
 use rusqlite::{Connection, StatementStatus};
 use serde_json::{Value, json};
@@ -277,12 +277,31 @@ fn base_state_lock_is_bounded() {
     let c = Connection::open(&fixture.state).unwrap();
     c.execute_batch("PRAGMA journal_mode=WAL; BEGIN IMMEDIATE")
         .unwrap();
-    let started = Instant::now();
-    assert!(StateDb::open(&fixture.state).is_err());
-    let elapsed = started.elapsed();
+    // The five-second busy timeout is a per-operation SQLite policy (pinned
+    // by base_state_paths_and_pragmas), not a wall-clock deadline for open.
+    // Exercise real contention and require the specific SQLite busy failure;
+    // use the fixture watchdog only to detect a stuck open on a loaded host.
+    let (done, result) = std::sync::mpsc::channel();
+    let path = fixture.state.clone();
+    let opener = thread::spawn(move || {
+        let started = Instant::now();
+        let error = StateDb::open(path)
+            .err()
+            .expect("migration must not acquire the held lock");
+        done.send((error, started.elapsed())).unwrap();
+    });
+    let (error, elapsed) = result
+        .recv_timeout(TEST_WATCHDOG)
+        .expect("state open stuck under contention");
+    opener.join().unwrap();
     assert!(
-        (Duration::from_secs(4)..Duration::from_secs(9)).contains(&elapsed),
-        "{elapsed:?}"
+        matches!(error, StateError::Sqlite(ref error)
+        if error.sqlite_error_code() == Some(rusqlite::ErrorCode::DatabaseBusy)),
+        "{error:?}"
+    );
+    assert!(
+        elapsed >= Duration::from_secs(4),
+        "busy timeout returned early: {elapsed:?}"
     );
     c.execute_batch("ROLLBACK").unwrap();
     assert_eq!(

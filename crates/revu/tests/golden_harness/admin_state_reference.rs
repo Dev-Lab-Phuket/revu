@@ -194,7 +194,11 @@ fn admin_state_reference_cli_streams_and_effects() {
     let reference: Value =
         serde_json::from_str(include_str!("../golden/admin_state/reference.json")).unwrap();
     for (name, case) in reference.as_object().unwrap() {
-        let ctx = TestContext::new().unwrap();
+        let ctx = if name.starts_with("doctor-") {
+            TestContext::new_private_ancestors().unwrap()
+        } else {
+            TestContext::new().unwrap()
+        };
         let bin = ctx.repo.join("bin");
         fs::create_dir(&bin).unwrap();
         let gh = bin.join("gh");

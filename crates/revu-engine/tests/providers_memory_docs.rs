@@ -1,11 +1,6 @@
 mod providers_support;
 
-use std::{
-    fs, io,
-    os::unix::fs::symlink,
-    path::Path,
-    time::{Duration, Instant},
-};
+use std::{fs, io, os::unix::fs::symlink, path::Path, time::Duration};
 
 use providers_support::{Sandbox, http::Server};
 use revu_core::{
@@ -23,9 +18,9 @@ use revu_engine::{
         },
         learning_context::{LearningContextOptions, LearningMode, resolve_learning_context},
         learnings::{
-            EnsureResult, LearningEdit, LearningStore, RemoveResult, canonical_learning_path,
-            encode_repo_key, hash_learning_value, learning_record_hash, lock_path,
-            parse_strict_learning_text,
+            EnsureResult, LearningEdit, LearningError, LearningStore, RemoveResult,
+            canonical_learning_path, encode_repo_key, hash_learning_value, learning_record_hash,
+            lock_path, parse_strict_learning_text,
         },
     },
     providers::build_memory_provider,
@@ -309,9 +304,25 @@ fn providers_memory_docs_file_and_recall() {
     let expected = parse_strict_learning_text(YAML).unwrap();
     let source = expected[0].clone();
     let lock = lock_connection(&store);
-    let start = Instant::now();
-    assert!(store.add_at(source.clone().into(), AT).is_err());
-    assert!((Duration::from_millis(400)..Duration::from_secs(2)).contains(&start.elapsed()));
+    // Exact retry bounds are pinned by the scheduler-independent lock test.
+    // Here verify real SQLite contention and absence of mutation, with a hang
+    // guard rather than a wall-clock assertion about host scheduling.
+    let (done, result) = std::sync::mpsc::channel();
+    let attempted = store.clone();
+    let input = source.clone();
+    let writer = std::thread::spawn(move || {
+        done.send(attempted.add_at(input.into(), AT)).unwrap();
+    });
+    let error = result
+        .recv_timeout(revu_core::test_support::TEST_WATCHDOG)
+        .expect("learning store lock acquisition stuck")
+        .unwrap_err();
+    writer.join().unwrap();
+    assert!(
+        matches!(error, LearningError::Sqlite(ref error)
+        if error.sqlite_error_code() == Some(rusqlite::ErrorCode::DatabaseBusy)),
+        "{error:?}"
+    );
     assert!(!store.path().exists());
     drop(lock);
     std::thread::scope(|scope| {

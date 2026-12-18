@@ -273,8 +273,11 @@ impl LayaOnnxDecisionClient {
                     None
                 } else {
                     if answers.is_none() {
-                        worker.unavailable();
+                        // On an ordinary inference failure, dispose of the native
+                        // session before waking callers. A timeout or external
+                        // cancellation can still return without waiting on native work.
                         let _ = session.close();
+                        worker.unavailable();
                     }
                     answers
                 }

@@ -487,6 +487,14 @@ pub(crate) fn with_filesystem_lock<T>(
     path: &Path,
     callback: impl FnOnce() -> Result<T, LearningError>,
 ) -> Result<T, LearningError> {
+    with_filesystem_lock_retry(path, callback, std::thread::sleep)
+}
+
+fn with_filesystem_lock_retry<T>(
+    path: &Path,
+    callback: impl FnOnce() -> Result<T, LearningError>,
+    mut sleep: impl FnMut(Duration),
+) -> Result<T, LearningError> {
     let sidecar = lock_path(path);
     let attempts = 50;
     for attempt in 0..=attempts {
@@ -509,7 +517,7 @@ pub(crate) fn with_filesystem_lock<T>(
                         )
                     ) =>
             {
-                std::thread::sleep(Duration::from_millis(10));
+                sleep(Duration::from_millis(10));
                 continue;
             }
             Err(err) => return Err(err.into()),
@@ -966,4 +974,30 @@ pub fn hash_learning_value(row: &Value) -> String {
         created: &row["created"],
     };
     revu_core::output::js_number::json_sha256(&record)
+}
+
+#[cfg(test)]
+mod lock_tests {
+    use super::*;
+
+    #[test]
+    fn providers_memory_docs_learning_lock_bounds_retries() {
+        let fixture = revu_core::test_support::TestContext::new().unwrap();
+        let path = fixture.root().join("learnings.yaml");
+        let holder = Connection::open(lock_path(&path)).unwrap();
+        holder.execute_batch("BEGIN IMMEDIATE").unwrap();
+        let mut delays = Vec::new();
+        let error = with_filesystem_lock_retry(
+            &path,
+            || -> Result<(), LearningError> { panic!("mutation entered while lock held") },
+            |delay| delays.push(delay),
+        )
+        .unwrap_err();
+        assert!(matches!(error, LearningError::Sqlite(ref error)
+            if error.sqlite_error_code() == Some(rusqlite::ErrorCode::DatabaseBusy)));
+        // Pin the actual retry and sleep budget, independent of scheduler latency.
+        assert_eq!(delays, vec![Duration::from_millis(10); 50]);
+        holder.execute_batch("ROLLBACK").unwrap();
+        with_filesystem_lock_retry(&path, || Ok(()), |_| panic!("unexpected retry")).unwrap();
+    }
 }

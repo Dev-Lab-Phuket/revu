@@ -48,7 +48,7 @@ fn expect(output: Output, code: i32, stdout: &str) {
 
 #[test]
 fn codex_auth_doctor_is_offline_even_with_live_opt_in_in_ci() {
-    let context = TestContext::new().unwrap();
+    let context = TestContext::new_private_ancestors().unwrap();
     let output = cli(
         &context,
         &context.home,
@@ -78,7 +78,7 @@ fn codex_auth_doctor_is_offline_even_with_live_opt_in_in_ci() {
 
 #[test]
 fn codex_auth_default_is_home_relative_and_never_uses_environment_or_xdg_credentials() {
-    let context = TestContext::new().unwrap();
+    let context = TestContext::new_private_ancestors().unwrap();
     let xdg = context.home.join("different-xdg");
     let home_path = context
         .home
@@ -135,7 +135,7 @@ fn codex_auth_default_is_home_relative_and_never_uses_environment_or_xdg_credent
 
 #[test]
 fn codex_auth_status_coalesces_aliases_and_selected_logout_leaves_other_stores_intact() {
-    let context = TestContext::new().unwrap();
+    let context = TestContext::new_private_ancestors().unwrap();
     let xdg: PathBuf = context.home.join("xdg");
     let primary = context.home.join("primary/auth.json");
     let other = context.home.join("other/auth.json");

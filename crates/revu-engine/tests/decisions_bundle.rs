@@ -669,11 +669,15 @@ mod lifecycle {
             });
             let warnings = Arc::new(AtomicUsize::new(0));
             let captured = warnings.clone();
+            let closed_at_warning = Arc::new(AtomicUsize::new(0));
+            let observed = closed_at_warning.clone();
+            let close_counter = closes.clone();
             let client = LayaOnnxDecisionClient::new(
                 options(&fixture),
                 loader,
                 Arc::new(move |warn| {
                     assert_eq!(warn, UNAVAILABLE);
+                    observed.store(close_counter.load(Ordering::SeqCst), Ordering::SeqCst);
                     captured.fetch_add(1, Ordering::SeqCst);
                 }),
             );
@@ -685,7 +689,8 @@ mod lifecycle {
                 client.decide(&state, &q, &cancel)
             );
             assert!(a.is_none() && b.is_none());
-            wait_closed(&closes).await;
+            assert_eq!(closed_at_warning.load(Ordering::SeqCst), 1);
+            assert_eq!(closes.load(Ordering::SeqCst), 1);
             assert_eq!(calls.load(Ordering::SeqCst), 1);
             assert_eq!(warnings.load(Ordering::SeqCst), 1);
         }

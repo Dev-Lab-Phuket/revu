@@ -438,8 +438,14 @@ impl Transport for EditTransport {
         use serde_json::json;
         Box::pin(async move {
             let turn = self.turns.fetch_add(1, Ordering::Relaxed);
-            if self.behavior == "runner-timeout" && turn > 0 {
-                tokio::time::sleep(Duration::from_secs(20)).await;
+            if self.behavior == "runner-timeout" {
+                if turn == 0 {
+                    // Freeze time while executing the real edits, then let the
+                    // pending second request drive the virtual runner deadline.
+                    tokio::time::pause();
+                } else {
+                    std::future::pending::<()>().await;
+                }
             }
             let edit = |id: &str, path: &str, old: &str, new: &str| ToolCall {
                 id: id.into(),
@@ -658,11 +664,7 @@ output = 2.0
         let cancel = CancellationToken::new();
         settings.max_cost_usd = if case == "cost" { 0.000001 } else { 2.0 };
         settings.limits.max_files = usize::from(case != "invalid") * 20;
-        settings.timeout = if case == "runner-timeout" {
-            Duration::from_millis(120)
-        } else {
-            Duration::from_secs(10)
-        };
+        settings.timeout = Duration::from_secs(10);
         let result = handle_fix_comment(
             &snapshot.info,
             "123",
@@ -697,6 +699,7 @@ output = 2.0
             assert_eq!(result.status, FixStatus::Completed);
         }
         if case == "runner-timeout" {
+            tokio::time::resume();
             assert_eq!(result.usage.as_ref().unwrap().input, 10);
             assert!(result.run.as_ref().unwrap().timed_out);
             assert!(result.cost_usd.is_some());

@@ -229,29 +229,10 @@ fn ask_offline_metered_fallback_obeys_cost_guard() {
     );
     drop(db);
 
-    // The credential store rejects world-writable ancestors (including /tmp
-    // on Linux). Create only an empty, owned fixture directory under HOME when
-    // necessary; the production path never consults the host's real auth file.
-    struct AuthDir(PathBuf);
-    impl Drop for AuthDir {
-        fn drop(&mut self) {
-            fs::remove_dir_all(&self.0).expect("remove owned auth fixture");
-        }
-    }
-    use std::os::unix::fs::PermissionsExt;
-    let home = if sandbox
-        .home
-        .ancestors()
-        .any(|dir| fs::metadata(dir).unwrap().permissions().mode() & 0o022 != 0)
-    {
-        std::env::home_dir().unwrap().canonicalize().unwrap()
-    } else {
-        sandbox.home.clone()
-    };
-    let auth_dir = home.join(sandbox.root().file_name().unwrap());
+    let auth_context = TestContext::new_private_ancestors().unwrap();
+    let auth_dir = auth_context.home.join("auth-owner");
     fs::DirBuilder::new().mode(0o700).create(&auth_dir).unwrap();
-    let auth_dir = AuthDir(auth_dir);
-    let auth_file = auth_dir.0.join("codex.json");
+    let auth_file = auth_dir.join("codex.json");
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
     listener.set_nonblocking(true).unwrap();
     let config = parse_config(

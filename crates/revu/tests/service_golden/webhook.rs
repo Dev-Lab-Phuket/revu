@@ -927,7 +927,7 @@ case "$*" in
 'api --method GET repos/owner/repo/issues/1/comments '*) printf '%s\n' '{}' ;;
 'api repos/owner/repo/issues/1/comments --method POST'*) /bin/cat > /dev/null; printf '%s\n' '{}' >&2; exit 1 ;;
 'api --method GET repos/owner/repo/issues/comments/2/reactions '*content=confused) printf '[]\n' ;;
-'api repos/owner/repo/issues/comments/2/reactions --method POST'*) printf '%s\n' '{{"id":44}}' ;;
+'api repos/owner/repo/issues/comments/2/reactions --method POST'*) /bin/cat > /dev/null; printf '%s\n' '{{"id":44}}' ;;
 *) exit 97 ;;
 esac
 "#,
@@ -993,7 +993,10 @@ esac
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
         };
-        let (result, ()) = tokio::time::timeout(Duration::from_secs(6), async {
+        // This only guards fixture subprocess I/O against a hang; the worker
+        // has no six-second delivery commitment. Keep the receipt assertions
+        // below and include the fake gh trace if it never settles.
+        let (result, ()) = tokio::time::timeout(revu_core::test_support::TEST_WATCHDOG, async {
             tokio::join!(
                 Box::pin(run_command_worker(
                     &handler,
@@ -1009,7 +1012,7 @@ esac
             )
         })
         .await
-        .unwrap();
+        .unwrap_or_else(|_| panic!("worker did not settle (posted={remotely_posted}, expired={window_expired}, permanent={permanent}); calls: {:?}", fs::read_to_string(&trace)));
         result.unwrap();
         let calls = fs::read_to_string(trace).unwrap();
         assert!(calls.contains("api --method GET repos/owner/repo/issues/1/comments "));

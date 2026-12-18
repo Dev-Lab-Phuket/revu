@@ -23,7 +23,7 @@ pub struct CodexFixture {
 
 impl CodexFixture {
     pub fn new() -> io::Result<Self> {
-        let context = TestContext::new()?;
+        let context = TestContext::new_private_ancestors()?;
         let dir = context.home.join("auth-owner");
         DirBuilder::new().mode(0o700).create(&dir)?;
         let auth_file = dir.join("openai-codex.json");
