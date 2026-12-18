@@ -451,9 +451,12 @@ fn tui_replay_attach_and_theme_flags_reach_the_viewer() -> Result<()> {
     Ok(())
 }
 
-#[test]
-fn tui_replay_tui_actions_tui_render_stored_excerpt_editor_clipboard_and_error_restore()
--> Result<()> {
+fn seed_stored_excerpt(
+    context: &TestContext,
+    source: &str,
+    line: u64,
+    end_line: Option<u64>,
+) -> Result<(revu_engine::state::StateDb, String)> {
     use revu_engine::{
         output::protocol::OutputEvent,
         state::{
@@ -463,7 +466,6 @@ fn tui_replay_tui_actions_tui_render_stored_excerpt_editor_clipboard_and_error_r
     };
     use serde_json::json;
 
-    let context = TestContext::new()?;
     context.git(&["init", "-b", "main"])?;
     context.git(&[
         "remote",
@@ -471,10 +473,7 @@ fn tui_replay_tui_actions_tui_render_stored_excerpt_editor_clipboard_and_error_r
         "origin",
         "https://github.com/owner/repo.git",
     ])?;
-    fs::write(
-        context.repo.join("sample.ts"),
-        "export const excerptMarker = 2;\n",
-    )?;
+    fs::write(context.repo.join("sample.ts"), source)?;
     context.git(&["add", "sample.ts"])?;
     context.git(&[
         "-c",
@@ -486,15 +485,7 @@ fn tui_replay_tui_actions_tui_render_stored_excerpt_editor_clipboard_and_error_r
         "fixture",
     ])?;
     let head = context.git(&["rev-parse", "HEAD"])?;
-    let head = std::str::from_utf8(&head.stdout)?.trim();
-    let config = context.root().join("fixture.toml");
-    fs::write(
-        &config,
-        "[context]\nprovider = 'git'\n[memory]\nprovider = 'file'\n\
-         [engine.direct.endpoints.fixture]\ntransport = 'openai-compatible'\n\
-         base_url = 'http://127.0.0.1:1/v1'\napi_key_env = 'TUI_FIXTURE_ROUTE'\n",
-    )?;
-    let config = config.to_str().unwrap();
+    let head = std::str::from_utf8(&head.stdout)?.trim().to_owned();
     let id = "fixture-review";
     let mut db = StateDb::open(&context.state)?;
     let stamp = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
@@ -508,9 +499,13 @@ fn tui_replay_tui_actions_tui_render_stored_excerpt_editor_clipboard_and_error_r
         pid: None,
         metrics: Default::default(),
     })?;
+    let mut finding = json!({"id":"selected","source":"correctness","kind":"bug","severity":"high","file":"sample.ts","line":line,"title":"Fixture selected finding","body":"Actual finding body","confidence":1,"verdict":"real","fingerprint":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"});
+    if let Some(end_line) = end_line {
+        finding["end_line"] = json!(end_line);
+    }
     for payload in [
         json!({"type":"run.started", "mode":"branch", "repo":"owner/repo", "profile":"quick", "reason":"fixture", "head_sha":head, "base_sha":head, "plan":{"chunks":1,"reviewers":["correctness"],"samples":{"correctness":1},"review_runs":1}}),
-        json!({"type":"finding.added", "finding":{"id":"selected","source":"correctness","kind":"bug","severity":"high","file":"sample.ts","line":1,"title":"Fixture selected finding","body":"Actual finding body","confidence":1,"verdict":"real","fingerprint":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}}),
+        json!({"type":"finding.added", "finding":finding}),
         json!({"type":"run.completed", "exit_code":0, "stats":{"tokens_est":0,"findings_n":1,"chunks_reused":0}}),
     ] {
         db.append_output_event(&OutputEvent::new(stamp, id, &payload)?)?;
@@ -522,6 +517,23 @@ fn tui_replay_tui_actions_tui_render_stored_excerpt_editor_clipboard_and_error_r
             ..Default::default()
         },
     )?;
+    Ok((db, head))
+}
+
+#[test]
+fn tui_replay_tui_actions_tui_render_stored_excerpt_editor_clipboard_and_error_restore()
+-> Result<()> {
+    let context = TestContext::new()?;
+    let (db, head) = seed_stored_excerpt(&context, "export const excerptMarker = 2;\n", 1, None)?;
+    let config = context.root().join("fixture.toml");
+    fs::write(
+        &config,
+        "[context]\nprovider = 'git'\n[memory]\nprovider = 'file'\n\
+         [engine.direct.endpoints.fixture]\ntransport = 'openai-compatible'\n\
+         base_url = 'http://127.0.0.1:1/v1'\napi_key_env = 'TUI_FIXTURE_ROUTE'\n",
+    )?;
+    let config = config.to_str().unwrap();
+    let id = "fixture-review";
     tool(
         &context,
         "fixture-editor",
@@ -593,7 +605,7 @@ fn tui_replay_tui_actions_tui_render_stored_excerpt_editor_clipboard_and_error_r
     );
     let prompt = fs::read_to_string(context.root().join("copied"))?
         .replace(context.repo.canonicalize()?.to_str().unwrap(), "<repo>")
-        .replace(head, &"b".repeat(40));
+        .replace(&head, &"b".repeat(40));
     assert_eq!(prompt, expected["clipboard"]["prompt"]);
     assert!(text.contains("excerptMarker"), "{text}");
     assert!(
@@ -697,6 +709,166 @@ fn tui_replay_tui_actions_tui_render_stored_excerpt_editor_clipboard_and_error_r
     assert_eq!(code, 1, "{text}");
     assert!(text.contains("non-contiguous event history"), "{text}");
     assert!(text.contains("\x1b[?1049l"), "{text}");
+    Ok(())
+}
+
+#[test]
+fn tui_render_binary_excerpt_range_emphasis() -> Result<()> {
+    use ratatui::style::{Color, Modifier};
+    use revu_tui::theme::{Capability, Resolver};
+    use std::cell::RefCell;
+
+    let context = TestContext::new()?;
+    let source = [
+        "// before",
+        r#"export const excerptMarker = "alpha";"#,
+        r#"export const otherMarker = "beta";"#,
+        "// after",
+    ];
+    let (db, _) = seed_stored_excerpt(&context, &source.join("\n"), 2, Some(3))?;
+    drop(db);
+    let config = context.root().join("colors.toml");
+    fs::write(
+        &config,
+        "[context]\nprovider = 'git'\n[memory]\nprovider = 'file'\n[tui]\ntheme = 'catppuccin'\n",
+    )?;
+    let args = [
+        "--config",
+        config.to_str().unwrap(),
+        "tui",
+        "--run",
+        "fixture-review",
+    ];
+    let size = PtySize {
+        rows: 40,
+        cols: 100,
+        pixel_width: 0,
+        pixel_height: 0,
+    };
+    for capability in [Capability::Truecolor, Capability::Monochrome] {
+        let mut colors = vec![("TERM", "xterm-ghostty"), ("COLORTERM", "truecolor")];
+        if capability == Capability::Monochrome {
+            colors.push(("NO_COLOR", "1"));
+        }
+        let theme = Resolver {
+            capability,
+            no_color: capability == Capability::Monochrome,
+            ..Default::default()
+        }
+        .load("catppuccin")
+        .unwrap();
+        let captured = RefCell::new(None);
+        let (code, output) = pty_steps_with_colors(
+            &context,
+            &args,
+            size,
+            &[
+                (b"\r", &|bytes| {
+                    Ok(screen_text(bytes).contains("enter findings"))
+                }),
+                (b"qq", &|bytes| {
+                    let cells = styled_screen(bytes, size);
+                    let row = |y| {
+                        (0..size.cols)
+                            .map(|x| cells[(x, y)].symbol())
+                            .collect::<String>()
+                    };
+                    // Wait for all four source lines and native syntax, independently
+                    // of the background and gutter cue being tested below.
+                    let Some(first) = (0..size.rows - 3)
+                        .find(|&y| row(y).starts_with("1    ") && row(y).contains(source[0]))
+                    else {
+                        return Ok(false);
+                    };
+                    if !source
+                        .iter()
+                        .enumerate()
+                        .all(|(i, text)| row(first + i as u16).contains(text))
+                        || !cells[(6, first + 3)].modifier.contains(Modifier::ITALIC)
+                    {
+                        return Ok(false);
+                    }
+                    captured.replace(Some((cells, first)));
+                    Ok(true)
+                }),
+            ],
+            &colors,
+        )?;
+        assert_eq!(
+            code,
+            0,
+            "{capability:?}: {}",
+            String::from_utf8_lossy(&output)
+        );
+        assert!(String::from_utf8_lossy(&output).contains("\x1b[?1049l"));
+        let (cells, first) = captured.into_inner().expect("excerpt frame captured");
+        let finding_bg = theme.terminal("finding_bg");
+        if capability == Capability::Truecolor {
+            assert!(matches!(finding_bg, Color::Rgb(..)));
+            assert_ne!(finding_bg, theme.terminal("bg"));
+        }
+        for (i, text) in source.iter().enumerate() {
+            let y = first + i as u16;
+            let line = i + 1;
+            let marked = (2..=3).contains(&line);
+            let row: String = (0..size.cols).map(|x| cells[(x, y)].symbol()).collect();
+            assert!(row.starts_with(&format!("{line:<5}")), "{row:?}");
+            assert_eq!(
+                (6..size.cols)
+                    .map(|x| cells[(x, y)].symbol())
+                    .collect::<String>()
+                    .trim_end(),
+                *text
+            );
+            if capability == Capability::Truecolor {
+                for x in 0..size.cols {
+                    assert_eq!(
+                        cells[(x, y)].bg == finding_bg,
+                        marked,
+                        "line {line}, cell {x}: {capability:?}"
+                    );
+                }
+                if marked {
+                    let keyword = cells[(6, y)].fg;
+                    let string = cells[(6 + text.find('"').unwrap() as u16, y)].fg;
+                    assert_eq!(keyword, theme.terminal("accent"));
+                    assert_eq!(string, theme.terminal("success"));
+                    assert!(matches!(keyword, Color::Rgb(..)) && matches!(string, Color::Rgb(..)));
+                    assert_ne!(keyword, string);
+                    assert_ne!(keyword, theme.terminal("fg"));
+                    assert_ne!(string, theme.terminal("fg"));
+                    eprintln!("line {line}: syntax foregrounds {keyword:?}, {string:?}");
+                }
+            }
+            let gutter: String = (0..6).map(|x| cells[(x, y)].symbol()).collect();
+            assert_eq!(
+                gutter,
+                format!(
+                    "{line:<5}{}",
+                    if marked && capability == Capability::Monochrome {
+                        '▸'
+                    } else {
+                        ' '
+                    }
+                )
+            );
+            if capability == Capability::Truecolor {
+                let background_cells = (0..size.cols)
+                    .filter(|&x| cells[(x, y)].bg == finding_bg)
+                    .count();
+                eprintln!(
+                    "{capability:?} line {line}: {background_cells}/{} {finding_bg:?} background cells, gutter {gutter:?}",
+                    size.cols
+                );
+            } else {
+                eprintln!("{capability:?} line {line}: gutter {gutter:?}");
+            }
+        }
+        // No stray cue in the remaining excerpt gutter below the source.
+        for y in first + source.len() as u16..size.rows - 1 {
+            assert!((0..6).all(|x| cells[(x, y)].symbol() != "▸"));
+        }
+    }
     Ok(())
 }
 
