@@ -386,20 +386,33 @@ async fn codex_auth_truncated_and_stalled_token_replies_are_bounded() {
         )
         .with_clock(now);
         let cancel = CancellationToken::new();
+        // Freeze the request deadline through lock acquisition and socket I/O.
+        // The blocking guard prevents Tokio from auto-advancing while awaiting I/O.
+        tokio::time::pause();
+        let (release_clock, hold_clock) = std::sync::mpsc::channel();
+        let clock_guard =
+            tokio::task::spawn_blocking(move || hold_clock.recv_timeout(Duration::from_secs(10)));
         let (result, ()) = tokio::join!(
             task.acquire(Instant::now() + Duration::from_millis(300), &cancel),
             async {
                 let (mut socket, _) = fixture::accept(&server).await;
                 socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 500\r\nConnection: close\r\n\r\n{malformed token fixture").await.unwrap();
                 if stalled {
+                    tokio::time::resume();
                     let mut byte = [0u8; 1];
                     assert!(matches!(
-                        timeout(Duration::from_secs(2), socket.read(&mut byte)).await,
+                        timeout(Duration::from_secs(5), socket.read(&mut byte)).await,
                         Ok(Ok(0) | Err(_))
                     ));
                 }
             }
         );
+        // The truncated reply must fail on EOF without needing the deadline.
+        if !stalled {
+            tokio::time::resume();
+        }
+        release_clock.send(()).unwrap();
+        clock_guard.await.unwrap().unwrap();
         assert!(matches!(result, Err(RefreshError::Expired)));
         assert!(store.snapshot().unwrap().unwrap().same_generation(&before));
         assert!(

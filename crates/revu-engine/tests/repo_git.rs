@@ -1,7 +1,9 @@
 use revu_core::child_env::ChildEnv;
 use revu_core::input::{ReviewMode, repo_contracts::ChangeStatus};
 use revu_core::test_support::{TEST_WATCHDOG, TestContext, shell_fixture};
-use revu_engine::cli::local_repo::{legacy_review_directories, local_review_root, safe_repo_key};
+use revu_engine::cli::local_repo::{
+    legacy_review_directories_for_test, local_review_root, safe_repo_key,
+};
 use revu_engine::input::git::local::{
     PrepareContext, PreparedInput, prepare_all_changes_input, prepare_branch_input,
     prepare_commit_input, prepare_staged_input,
@@ -147,11 +149,12 @@ fn repo_git_identity_and_legacy_aliases() {
             fallback
         );
     }
+    // Verify alias selection separately from the UI's best-effort time budget.
     assert_eq!(
-        legacy_review_directories(&f.git, &root),
+        legacy_review_directories_for_test(&f.git, &root, TEST_WATCHDOG),
         [root.join("tracked"), root.join("tracked/inner")]
     );
-    assert!(legacy_review_directories(&f.git, f.test.root()).is_empty());
+    assert!(legacy_review_directories_for_test(&f.git, f.test.root(), TEST_WATCHDOG).is_empty());
     let error = prepare_branch_input(f.ctx(), f.test.root(), None)
         .unwrap_err()
         .to_string();
@@ -286,7 +289,7 @@ fn repo_git_branch_reviewed_source_and_output_bound() {
                 &input.source_reader(&f.git),
                 file,
                 hunks,
-                Duration::from_secs(5),
+                TEST_WATCHDOG,
                 None,
             )
         },
