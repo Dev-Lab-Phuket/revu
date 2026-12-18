@@ -1,13 +1,6 @@
 //! One-shot Ask orchestration. Only the owned comparison and Ask receipts are writable by the host.
 
-use std::{
-    path::Path,
-    sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-    },
-    time::Duration,
-};
+use std::{path::Path, sync::Arc, time::Duration};
 
 use revu_core::{
     child_env::ChildEnv,
@@ -47,7 +40,6 @@ use crate::{
         direct::create_runner,
         http::{HttpClient, TransportError},
         routing::{Route, RouteError, TrustedRoutes},
-        telemetry::Event,
     },
     state::db::{
         StateDb,
@@ -548,12 +540,6 @@ impl AskRun {
             self.finding_context,
             pack.text
         );
-        let prior_retry = AtomicBool::new(false);
-        let telemetry = |event: Event<'_>| {
-            if matches!(event, Event::Retry { .. }) {
-                prior_retry.store(true, Ordering::Relaxed);
-            }
-        };
         let task = RunOptions {
             agent: "ask",
             model,
@@ -569,7 +555,7 @@ impl AskRun {
             write_scope: None,
             finalize_on_limit: true,
             transport_retries: true,
-            telemetry: Some(&telemetry),
+            telemetry: None,
             cache_key: None,
             variant: None,
         };
@@ -654,15 +640,11 @@ impl AskRun {
             let failure = runner_error(&error, options.cancel);
             if !matches!(failure, Failure::Refused(_)) {
                 let mut meta = *error.meta;
-                // The reference's API abort preserves measured-turn cost completeness
-                // while marking the interrupted request's usage detail unavailable.
+                // Match the reference's measured-turn API abort receipt only
+                // when the interrupted request was the sole source of uncertainty.
                 if matches!(failure, Failure::Aborted(_))
                     && meta.usage.turns > 0
-                    && !prior_retry.load(Ordering::Relaxed)
-                    && meta.endpoint.as_deref().is_some_and(|endpoint| {
-                        options.config["engine"]["direct"]["endpoints"][endpoint]["transport"]
-                            == "openai-compatible"
-                    })
+                    && meta.usage_complete_before_abort == Some(true)
                 {
                     meta.usage_complete = true;
                 }

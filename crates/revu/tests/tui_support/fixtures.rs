@@ -234,6 +234,59 @@ pub(super) fn complete_styled_screen(
     Some(styled_screen(&bytes[..end], size))
 }
 
+fn excerpt_colors_ready(
+    bytes: &[u8],
+    size: PtySize,
+    theme: &revu_tui::theme::Theme,
+    matches_color: impl Fn(ratatui::style::Color, &str) -> bool,
+) -> bool {
+    let Some(cells) = complete_styled_screen(bytes, size) else {
+        return false;
+    };
+    (0..size.rows).any(|y| {
+        let text: String = (0..size.cols).map(|x| cells[(x, y)].symbol()).collect();
+        text.contains("excerptMarker")
+            && (0..size.cols).all(|x| matches_color(cells[(x, y)].bg, "finding_bg"))
+            && matches_color(cells[(6, y)].fg, "accent")
+            && cells[(6, y)]
+                .modifier
+                .contains(ratatui::style::Modifier::BOLD)
+            && text.contains('▸') == theme.range_cue()
+    })
+}
+
+#[test]
+fn tui_render_pty_excerpt_colors_wait_for_complete_frame() {
+    use revu_tui::theme::{Capability, Resolver};
+    let size = PtySize {
+        rows: 4,
+        cols: 30,
+        ..PtySize::default()
+    };
+    let theme = Resolver {
+        capability: Capability::Monochrome,
+        no_color: true,
+        ..Default::default()
+    }
+    .load("catppuccin")
+    .unwrap();
+    let ready = |bytes: &[u8]| {
+        excerpt_colors_ready(bytes, size, &theme, |actual, token| {
+            actual == theme.terminal(token)
+        })
+    };
+    // A prior complete frame followed by the marker and correctly styled prefix
+    // of an unfinished excerpt. The as-yet untouched trailing cells are Reset.
+    let mut bytes = b"\x1b[?1049h\x1b[1;1Hprogress\x1b[?25l\x1b[2;6H".to_vec();
+    assert!(theme.range_cue());
+    bytes.extend_from_slice("▸\x1b[1mexcerptMarker\x1b[22m".as_bytes());
+    assert!(!ready(&bytes));
+    bytes.extend_from_slice(b"\x1b[2;30H\x1b[41m \x1b[?25l");
+    assert!(!ready(&bytes));
+    bytes.extend_from_slice(b"\x1b[2;30H\x1b[49m \x1b[?25l");
+    assert!(ready(&bytes));
+}
+
 #[test]
 fn tui_render_pty_decoder_waits_for_complete_frame() {
     use ratatui::style::Modifier;
@@ -294,7 +347,7 @@ pub(crate) fn pty_steps(
     pty_steps_with_colors(context, args, size, steps, &[])
 }
 
-fn pty_steps_with_colors(
+pub(super) fn pty_steps_with_colors(
     context: &TestContext,
     args: &[&str],
     size: PtySize,
@@ -776,7 +829,7 @@ fn tui_replay_tui_actions_tui_render_stored_excerpt_editor_clipboard_and_error_r
         .unwrap();
         // The backend can encode named ANSI16 colors as indexed SGR 0..15.
         // Accept either wire representation of that exact palette entry.
-        let matches_color = |actual, token| {
+        let matches_color = |actual: ratatui::style::Color, token: &str| {
             actual == theme.terminal(token)
                 || (capability == Capability::Ansi16 && actual == theme.color(token).terminal())
         };
@@ -786,7 +839,9 @@ fn tui_replay_tui_actions_tui_render_stored_excerpt_editor_clipboard_and_error_r
             colors_size,
             &[
                 (b"\r", &|bytes| {
-                    let cells = styled_screen(bytes, colors_size);
+                    let Some(cells) = complete_styled_screen(bytes, colors_size) else {
+                        return Ok(false);
+                    };
                     let text: String = (0..colors_size.cols)
                         .map(|x| cells[(x, 4)].symbol())
                         .collect();
@@ -798,20 +853,12 @@ fn tui_replay_tui_actions_tui_render_stored_excerpt_editor_clipboard_and_error_r
                     Ok(screen_text(bytes).contains("revu — progress"))
                 }),
                 (b"qqq", &|bytes| {
-                    let cells = styled_screen(bytes, colors_size);
-                    Ok((0..colors_size.rows).any(|y| {
-                        let text: String = (0..colors_size.cols)
-                            .map(|x| cells[(x, y)].symbol())
-                            .collect();
-                        text.contains("excerptMarker")
-                            && (0..colors_size.cols)
-                                .all(|x| matches_color(cells[(x, y)].bg, "finding_bg"))
-                            && matches_color(cells[(6, y)].fg, "accent")
-                            && cells[(6, y)]
-                                .modifier
-                                .contains(ratatui::style::Modifier::BOLD)
-                            && text.contains('▸') == theme.range_cue()
-                    }))
+                    Ok(excerpt_colors_ready(
+                        bytes,
+                        colors_size,
+                        &theme,
+                        matches_color,
+                    ))
                 }),
             ],
             colors,

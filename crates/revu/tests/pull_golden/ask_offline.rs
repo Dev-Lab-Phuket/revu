@@ -190,6 +190,36 @@ fn ask_offline_cancellation_and_finalization_receipts() {
 }
 
 #[test]
+fn ask_offline_abort_preserves_incomplete_prior_usage() {
+    let sandbox = TestContext::new().unwrap();
+    let spec = Scenario {
+        name: "abort-incomplete".into(),
+        scenario: "abort-incomplete".into(),
+        format: "json".into(),
+        model: "configured".into(),
+        response: None,
+        requests: 2,
+        exit: 130,
+    };
+    let (output, requests, child) = exchange(&spec, &sandbox);
+    assert_eq!(output.status.code(), Some(130));
+    assert_eq!(requests.len(), 2);
+    let answer: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(answer["status"], "aborted");
+    assert_eq!(answer["usage"]["turns"], 1);
+    assert_eq!(answer["usage"]["input"], 8);
+    assert_eq!(answer["usage_detail_complete"], false);
+    assert_eq!(answer["cost_complete"], false);
+    let db = StateDb::open(child.root().join("state.db")).unwrap();
+    let row = db
+        .get_run(answer["run_id"].as_str().unwrap())
+        .unwrap()
+        .unwrap();
+    assert_eq!(row.status, "aborted");
+    assert_eq!(row.metrics.cost_complete, Some(false));
+}
+
+#[test]
 fn ask_offline_cost_refusal_unavailable_input_and_timeout() {
     replay(&["cost", "unavailable", "timeout"]);
 }
@@ -795,7 +825,8 @@ fn record(
             }
             continue;
         }
-        if scenario == "abort" && requests.len() == 2 {
+        let abort = matches!(scenario, "abort" | "abort-incomplete");
+        if abort && requests.len() == 2 {
             let sent = std::process::Command::new("/bin/kill")
                 .args(["-INT", &pid.to_string()])
                 .status()
@@ -811,12 +842,20 @@ fn record(
         if scenario == "cleanup" {
             fs::remove_dir_all(repo.join(".git")).unwrap();
         }
-        let choice = if scenario == "abort" {
+        let choice = if abort {
             json!({"message":{"content":null,"tool_calls":[{"id":"read","type":"function","function":{"name":"read_file","arguments":"{\"path\":\"source.txt\"}"}}]},"finish_reason":"tool_calls"})
         } else {
             json!({"message":{"content":answer.unwrap_or("unexpected model dispatch")},"finish_reason":"stop"})
         };
-        let response = json!({"choices": [choice], "usage": {"prompt_tokens": 10, "completion_tokens": 4, "prompt_tokens_details": {"cached_tokens": 2}, "completion_tokens_details": {"reasoning_tokens": 1}}}).to_string();
+        let mut response = json!({"choices": [choice], "usage": {"prompt_tokens": 10, "completion_tokens": 4, "prompt_tokens_details": {"cached_tokens": 2}, "completion_tokens_details": {"reasoning_tokens": 1}}});
+        if scenario == "abort-incomplete" {
+            // A received tool-call turn lacks completion usage; no retry occurs.
+            response["usage"]
+                .as_object_mut()
+                .unwrap()
+                .remove("completion_tokens");
+        }
+        let response = response.to_string();
         write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{response}", response.len()).unwrap();
     }
     requests

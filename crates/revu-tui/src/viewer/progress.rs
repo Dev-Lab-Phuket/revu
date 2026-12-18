@@ -426,8 +426,8 @@ pub fn progress_rows(state: &ProgressState, width: usize, height: usize) -> Vec<
         if let Some(c) = &terminal.counts {
             let tasks_token = match terminal.outcome {
                 Outcome::Failed { aborted: false, .. } => "error",
-                Outcome::Completed { .. } if terminal.refusal.is_some() => "warning",
                 _ if c.failed > 0 => "error",
+                Outcome::Completed { .. } if terminal.refusal.is_some() => "warning",
                 Outcome::Failed { aborted: true, .. } => "warning",
                 _ if partial
                     || state.skipped.is_some()

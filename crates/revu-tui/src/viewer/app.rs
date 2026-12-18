@@ -681,10 +681,11 @@ impl Viewer {
         if !self.compact {
             if let Some(s) = &f.suggestion {
                 detail.extend(["".into(), StyledLine::from("Suggestion").bold(true)]);
-                detail.extend(
-                    s.split('\n')
-                        .map(|line| StyledLine::from(format!("+ {line}")).fg("diff_add")),
-                );
+                detail.extend(s.split('\n').map(|line| {
+                    StyledLine::from(format!("+ {line}"))
+                        .preserve_whitespace()
+                        .fg("diff_add")
+                }));
             }
             if let Some(reason) = &f.verifier_reason {
                 detail.extend([

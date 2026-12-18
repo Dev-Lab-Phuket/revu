@@ -372,6 +372,33 @@ fn tui_render_findings_severity_filter_and_detail_styles() {
 }
 
 #[test]
+fn tui_render_suggestion_wrap_preserves_boundary_spaces() {
+    let theme = revu_tui::theme::Resolver {
+        capability: revu_tui::theme::Capability::Truecolor,
+        ..Default::default()
+    }
+    .load("catppuccin")
+    .unwrap();
+    let mut viewer = Viewer::default();
+    viewer.set_theme(theme.clone());
+    let mut progress = ProgressState::default();
+    let mut item = finding("one", "a.rs", Severity::High);
+    let code = "x".repeat(58);
+    item.suggestion = Some(format!("{code}    sentinel"));
+    progress.finding(item, None);
+    viewer.open("run".into(), progress, false);
+    key(&mut viewer, KeyCode::Enter);
+    // The stacked layout uses the full 60-column width for detail rows.
+    let cells = styled_frame(&mut viewer, 60, 42);
+    let row = |y| (0..60).map(|x| cells[(x, y)].symbol()).collect::<String>();
+    let first = (0..41).find(|&y| row(y) == format!("+ {code}")).unwrap();
+    assert!(row(first + 1).starts_with("    sentinel"));
+    for (y, end) in [(first, 60), (first + 1, 12)] {
+        assert!((0..end).all(|x| cells[(x, y)].fg == theme.terminal("diff_add")));
+    }
+}
+
+#[test]
 fn tui_render_findings_keys_keep_selection_and_scope_late_details() {
     let mut viewer = Viewer::default();
     assert_eq!(key(&mut viewer, KeyCode::Enter), Command::None);
@@ -568,6 +595,21 @@ fn tui_render_run_statuses_and_clipped_terminal_counts() {
                 failed: 0,
             },
             "warning",
+        ),
+        (
+            Outcome::Completed {
+                partial: false,
+                code: 2,
+            },
+            None,
+            "refused (cost)",
+            TaskCounts {
+                planned: 3,
+                completed: 2,
+                successful: 1,
+                failed: 1,
+            },
+            "error",
         ),
         (
             Outcome::Completed {

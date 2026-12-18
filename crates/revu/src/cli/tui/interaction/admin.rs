@@ -85,18 +85,11 @@ impl Shortcuts<'_> {
             if rows.is_empty() {
                 lines.push("No learnings".into());
             }
-            lines.extend(
-                loaded
-                    .diagnostics
-                    .iter()
-                    .map(|text| StyledLine::from(format!("{text:?}")).fg("warning")),
-            );
-            lines.push(
-                StyledLine::from(
-                    "j/k move · e edit · x remove · p promote · c conflicts · Esc back",
-                )
-                .fg("muted"),
-            );
+            lines.push(if loaded.diagnostics.is_empty() {
+                StyledLine::from("d details · j/k move · e edit · x remove · p promote · c conflicts · Esc back").fg("muted")
+            } else {
+                StyledLine::from("Incomplete · d details · j/k · e edit · x remove · p promote · c conflicts · Esc").fg("warning")
+            });
             modal::paint_selection(terminal, &lines)?;
             let Some(key) = modal::input(terminal)? else {
                 continue;
@@ -107,6 +100,33 @@ impl Shortcuts<'_> {
             match key.code {
                 KeyCode::Up | KeyCode::Char('k') => selected = selected.saturating_sub(1),
                 KeyCode::Down | KeyCode::Char('j') => selected = selected.saturating_add(1),
+                KeyCode::Char('d') => {
+                    let mut details = vec![
+                        StyledLine::from("Learning details")
+                            .fg("heading")
+                            .bold(true),
+                    ];
+                    if let Some(row) = rows.get(selected) {
+                        details.extend([
+                            format!("Scope: {:?}", row.scope).into(),
+                            "Pattern:".into(),
+                            StyledLine::from(row.pattern.clone()).preserve_whitespace(),
+                            "Statement:".into(),
+                            StyledLine::from(row.statement.clone()).preserve_whitespace(),
+                        ]);
+                    } else {
+                        details.push("No learnings".into());
+                    }
+                    if !loaded.diagnostics.is_empty() {
+                        details.push(StyledLine::from("Incomplete load").fg("warning").bold(true));
+                        details.extend(loaded.diagnostics.iter().map(|text| {
+                            StyledLine::from(format!("{text:?}"))
+                                .preserve_whitespace()
+                                .fg("warning")
+                        }));
+                    }
+                    modal::message_rows(terminal, &details)?;
+                }
                 KeyCode::Char('c') => {
                     let configured = &settings.config;
                     let report = modal::run(
