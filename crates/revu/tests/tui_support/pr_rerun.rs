@@ -50,7 +50,10 @@ fn tui_actions_pr_rerun_keeps_the_pinned_comparison_and_never_posts() -> Result<
         .replace("[models]\n", "[models]\nguidelines = \"fixture/reviewer\"\nsecurity = \"fixture/reviewer\"\nmaintainability = \"fixture/reviewer\"\n");
     fs::write(&config, &config_text)?;
     fs::create_dir_all(context.root().join("bin"))?;
-    fs::copy(context.home.join("bin/gh"), context.root().join("bin/gh"))?;
+    revu_core::test_support::shell_fixture(
+        &context.root().join("bin/gh"),
+        fs::read(context.home.join("bin/gh"))?,
+    )?;
     for file in ["pr.json", "allow-post"] {
         fs::copy(context.home.join(file), context.root().join(file))?;
     }

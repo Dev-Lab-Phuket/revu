@@ -128,9 +128,8 @@ fn bench_offline() {
     let fake_bin = ctx.root().join("bin");
     fs::create_dir(&fake_bin).unwrap();
     let fake_gh = fake_bin.join("gh");
-    fs::copy(parity.join("fake-gh.sh"), &fake_gh).unwrap();
-    use std::os::unix::fs::PermissionsExt;
-    fs::set_permissions(&fake_gh, fs::Permissions::from_mode(0o700)).unwrap();
+    revu_core::test_support::shell_fixture(&fake_gh, fs::read(parity.join("fake-gh.sh")).unwrap())
+        .unwrap();
     let config = ctx.root().join("config.toml");
     fs::write(&config, "").unwrap();
     let db = parity.join("bench.db");

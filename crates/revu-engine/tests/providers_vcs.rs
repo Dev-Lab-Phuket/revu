@@ -5,8 +5,9 @@ mod provider_vcs_cases;
 mod providers_support;
 
 use providers_support::{assert_reaped, http};
+use revu_core::test_support::shell_fixture;
 use serde_json::{Value, json};
-use std::{fs, future::Future, os::unix::fs::PermissionsExt, sync::Arc, time::Duration};
+use std::{fs, future::Future, sync::Arc, time::Duration};
 
 fn run<T>(future: impl Future<Output = T>) -> T {
     tokio::runtime::Builder::new_current_thread()
@@ -27,8 +28,7 @@ impl Fake {
     fn with_env(script: &str, vars: &[(&str, &str)]) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let bin = dir.path().join("gh");
-        fs::write(&bin, format!("#!/bin/sh\ncd \"${{FIXTURE:?}}\" || exit 90\nprintf '%s\\n' \"$*\" >> calls\n{script}\n")).unwrap();
-        fs::set_permissions(&bin, fs::Permissions::from_mode(0o700)).unwrap();
+        shell_fixture(&bin, format!("#!/bin/sh\ncd \"${{FIXTURE:?}}\" || exit 90\nprintf '%s\\n' \"$*\" >> calls\n{script}\n")).unwrap();
         let mut env: revu_core::child_env::ChildEnv = vars
             .iter()
             .map(|(name, value)| ((*name).into(), (*value).into()))

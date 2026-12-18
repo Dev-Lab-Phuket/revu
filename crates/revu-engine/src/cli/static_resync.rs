@@ -128,8 +128,9 @@ pub async fn resync_static_summary(options: StaticResync<'_>) -> Result<bool, Pr
 mod tests {
     use super::*;
     use crate::{stages::r#static::CiSource, vcs::SUMMARY_MARKER};
+    use revu_core::test_support::shell_fixture;
     use revu_core::{child_env::ChildEnv, test_support::TestContext};
-    use std::{fs, os::unix::fs::PermissionsExt};
+    use std::fs;
 
     #[tokio::test]
     async fn poll_offline_static_resync_patches_only_the_summary_and_clears_pending() {
@@ -149,7 +150,7 @@ mod tests {
             (&pr.repo, &pr.head_sha, &summary),
         ).unwrap();
         let bin = ctx.repo.join("gh");
-        fs::write(&bin, r#"#!/bin/sh
+        shell_fixture(&bin, r#"#!/bin/sh
 set -eu
 case "$*" in
     *check-runs*check_name=lint) printf '%s\n' '{"check_runs":[{"id":5,"name":"lint","status":"completed","conclusion":"success","output":{"annotations_count":0}}]}' ;;
@@ -160,7 +161,6 @@ case "$*" in
     *) exit 42 ;;
 esac
 "#).unwrap();
-        fs::set_permissions(&bin, fs::Permissions::from_mode(0o700)).unwrap();
         let provider = Gh::new(bin, &ChildEnv::new());
         let tools = [StaticToolConfig {
             name: "lint".into(),

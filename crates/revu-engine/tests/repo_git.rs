@@ -1,6 +1,6 @@
 use revu_core::child_env::ChildEnv;
 use revu_core::input::{ReviewMode, repo_contracts::ChangeStatus};
-use revu_core::test_support::{TEST_WATCHDOG, TestContext};
+use revu_core::test_support::{TEST_WATCHDOG, TestContext, shell_fixture};
 use revu_engine::cli::local_repo::{legacy_review_directories, local_review_root, safe_repo_key};
 use revu_engine::input::git::local::{
     PrepareContext, PreparedInput, prepare_all_changes_input, prepare_branch_input,
@@ -19,7 +19,7 @@ use revu_engine::input::scan::{
 use std::cell::Cell;
 use std::fs;
 use std::io;
-use std::os::unix::fs::{PermissionsExt, symlink};
+use std::os::unix::fs::symlink;
 use std::path::Path;
 use std::time::Duration;
 
@@ -470,12 +470,11 @@ fn repo_git_snapshot_unavailability_and_cancellation() {
 
 fn wrapper(f: &Fixture, body: &str) -> Git {
     let path = f.test.root().join("controlled-git");
-    fs::write(
+    shell_fixture(
         &path,
         format!("#!/bin/sh\n{body}\nexec /usr/bin/git \"$@\"\n"),
     )
     .unwrap();
-    fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
     let mut env = ChildEnv::from([
         ("PATH".into(), "/usr/bin:/bin".into()),
         ("LC_ALL".into(), "C".into()),

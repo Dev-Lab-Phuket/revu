@@ -538,13 +538,14 @@ fn service_webhook_execute_fix_is_prompt_only_and_replay_safe() {
 
 #[cfg(unix)]
 async fn execute_fix_is_prompt_only_and_replay_safe() {
+    use revu_core::test_support::shell_fixture;
     use revu_core::{config::load_config, types::ModelStats};
     use revu_engine::{
         feedback::{command_host::CommandHost, commands::parse_command},
         state::db::service::{CommandKey, PollClaim},
         webhook::{SERVICE_LEASE, WorkerPolicy, run_command_worker},
     };
-    use std::{fs, os::unix::fs::PermissionsExt};
+    use std::fs;
     use tokio_util::sync::CancellationToken;
     let fixture = TestContext::new().unwrap();
     let vcs_script = fixture.root().join("gh");
@@ -563,7 +564,7 @@ async fn execute_fix_is_prompt_only_and_replay_safe() {
     let live = json!({"id":2,"body":"@revu fix","user":{"login":"author","type":"User"},"author_association":"OWNER","created_at":at,"updated_at":at});
     let posted = json!({"id":5,"body":"fixture","user":{"login":"revu[bot]","type":"Bot"},"author_association":"NONE","created_at":at,"updated_at":at});
     let listing = json!({"data":{"repository":{"pullRequest":{"reviewThreads":{"pageInfo":{"hasNextPage":false},"nodes":[]}}}}});
-    fs::write(&vcs_script,format!(r#"#!/bin/sh
+    shell_fixture(&vcs_script,format!(r#"#!/bin/sh
 set -eu
 root=${{0%/*}}
 printf '%s\n' "$*" >> "$root/calls"
@@ -577,7 +578,6 @@ case "$*" in
 *) exit 97;;
 esac
 "#)).unwrap();
-    fs::set_permissions(&vcs_script, fs::Permissions::from_mode(0o700)).unwrap();
     let env = Default::default();
     let vcs = revu_engine::vcs::Gh::new(vcs_script.as_os_str(), &env);
     let mut db = StateDb::open(&fixture.state).unwrap();
@@ -713,8 +713,9 @@ fn service_webhook_ack_worker_revalidates_and_recovers_ambiguous_eyes() {
 
 #[cfg(unix)]
 async fn ack_worker_recovers_ambiguous_eyes() {
+    use revu_core::test_support::shell_fixture;
     use revu_engine::webhook::{SERVICE_LEASE, WorkerPolicy, run_command_worker};
-    use std::{collections::HashSet, fs, os::unix::fs::PermissionsExt, sync::Arc};
+    use std::{collections::HashSet, fs, sync::Arc};
     use tokio_util::sync::CancellationToken;
 
     let case = TestContext::new().unwrap();
@@ -726,7 +727,7 @@ async fn ack_worker_recovers_ambiguous_eyes() {
         json!({"id":id,"body":body,"user":{"login":author,"type":"User"},"author_association":"OWNER","created_at":at,"updated_at":at}).to_string()
     };
     let pull = json!({"number":1,"baseRefName":"main","baseRefOid":"a".repeat(40),"headRefName":"branch","headRefOid":"b".repeat(40),"author":{"login":"author"},"state":"OPEN"});
-    fs::write(
+    shell_fixture(
         &script,
         format!(
             r#"#!/bin/sh
@@ -763,7 +764,6 @@ esac
         ),
     )
     .unwrap();
-    fs::set_permissions(&script, fs::Permissions::from_mode(0o700)).unwrap();
     let vcs = revu_engine::vcs::Gh::new(script.as_os_str(), &Default::default());
     let state = Arc::new(Mutex::new(StateDb::open(&case.state).unwrap()));
     let handler = handler(WebhookMode::AckOnly, 4096, 100, 10);
@@ -895,8 +895,9 @@ fn service_webhook_ack_worker_restart_reconciles_reply_or_reports_expiry() {
 
 #[cfg(unix)]
 async fn ack_worker_recovers_reply() {
+    use revu_core::test_support::shell_fixture;
     use revu_engine::webhook::{SERVICE_LEASE, WorkerPolicy, run_command_worker};
-    use std::{fs, os::unix::fs::PermissionsExt};
+    use std::fs;
     use tokio_util::sync::CancellationToken;
 
     for (remotely_posted, window_expired, permanent) in [
@@ -918,7 +919,7 @@ async fn ack_worker_recovers_reply() {
             "user": {"login": "revu[bot]", "type": "Bot"}, "author_association": "NONE",
             "created_at": at, "updated_at": at,
         }]]);
-        fs::write(
+        shell_fixture(
             &script,
             format!(
                 r#"#!/bin/sh
@@ -941,7 +942,6 @@ esac
             ),
         )
         .unwrap();
-        fs::set_permissions(&script, fs::Permissions::from_mode(0o700)).unwrap();
         let vcs = revu_engine::vcs::Gh::new(script.as_os_str(), &Default::default());
         // Durable snapshot after the POST was dispatched but before its result was saved.
         {

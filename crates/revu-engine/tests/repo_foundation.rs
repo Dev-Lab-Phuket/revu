@@ -1,5 +1,6 @@
 use revu_core::child_env::ChildEnv;
 use revu_core::input::repo_contracts::{BaseTreeReadOutcome, ChangeStatus};
+use revu_core::test_support::shell_fixture;
 use revu_core::test_support::{ChildLimits, TestContext};
 use revu_engine::diff::parse::{DiffParseError, changed_paths, parse_unified_diff};
 use revu_engine::input::git::{Git, GitError, GitOptions};
@@ -8,7 +9,6 @@ use revu_engine::input::worktree::{WorktreeError, cleanup_worktree, prepare_head
 use std::cell::RefCell;
 use std::ffi::OsStr;
 use std::fs;
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -60,8 +60,7 @@ fn commit(context: &TestContext, message: &str) -> String {
 
 fn script(context: &TestContext, name: &str, body: &str) -> PathBuf {
     let path = context.root().join(name);
-    fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
-    fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
+    shell_fixture(&path, body).unwrap();
     path
 }
 

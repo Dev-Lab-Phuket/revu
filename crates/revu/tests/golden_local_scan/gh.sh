@@ -20,7 +20,7 @@ case "$method:$endpoint" in
   GET:repos/fixture/local-review/issues\?*) printf '[]\n' ;;
   POST:repos/fixture/local-review/issues)
     [ "$title" = 'Scan handoff fixture' ]
-    printf '%s\n' "$body" > gh.body
+    printf '%s\n' "$body" > gh.issue-body
     printf '{"number":41,"title":"Scan handoff fixture","body":"","state":"open","html_url":"https://github.com/fixture/local-review/issues/41","updated_at":"2026-01-01T00:00:00Z"}\n'
     ;;
   *) exit 95 ;;

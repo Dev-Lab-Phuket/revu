@@ -1,5 +1,6 @@
 use super::*;
-use std::os::unix::fs::{PermissionsExt, symlink};
+use revu_core::test_support::shell_fixture;
+use std::os::unix::fs::symlink;
 
 #[test]
 fn tui_actions_editor_uses_one_executable_fixed_argv_and_boundary() {
@@ -8,12 +9,11 @@ fn tui_actions_editor_uses_one_executable_fixed_argv_and_boundary() {
     let source = root.join("a file.rs");
     fs::write(&source, "fn main() {}\n").unwrap();
     let bin = root.join("editor");
-    fs::write(
+    shell_fixture(
         &bin,
         "#!/bin/sh\nprintf '%s\n' \"$1\" \"$2\" \"${CONTEXT7_API_KEY-unset}\" \"${REVU_STATE_PATH-unset}\" \"${FIXTURE_API_KEY-unset}\" > \"$CAPTURE\"\n",
     )
     .unwrap();
-    fs::set_permissions(&bin, fs::Permissions::from_mode(0o700)).unwrap();
     let capture = root.join("argv");
     let mut env = ChildEnv::from([
         ("EDITOR".into(), bin.clone().into_os_string()),
@@ -66,12 +66,11 @@ async fn tui_actions_clipboard_falls_through_in_order_and_renders_before_spawn()
     fs::create_dir(&bin).unwrap();
     for (name, code) in [("pbcopy", "exit 1"), ("xclip", "/bin/cat > \"$OUTPUT\"")] {
         let path = bin.join(name);
-        fs::write(
+        shell_fixture(
             &path,
             format!("#!/bin/sh\nprintf '%s\n' '{name}' \"$*\" >> \"$TRACE\"\n{code}\n"),
         )
         .unwrap();
-        fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
     }
     let trace = root.join("trace");
     let output = root.join("clipboard");
@@ -112,12 +111,11 @@ async fn tui_actions_clipboard_cancel_reaps_blocked_child_without_writing_fallba
     let bin = root.join("bin");
     fs::create_dir(&bin).unwrap();
     let script = bin.join("pbcopy");
-    fs::write(
+    shell_fixture(
         &script,
         "#!/bin/sh\nprintf '%s\\n' \"$$\" > \"$PID_FILE\"\nexec /bin/sleep 30\n",
     )
     .unwrap();
-    fs::set_permissions(script, fs::Permissions::from_mode(0o700)).unwrap();
     let pid_file = root.join("pid");
     let env = ChildEnv::from([
         ("PATH".into(), bin.into_os_string()),

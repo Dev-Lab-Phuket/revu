@@ -5,7 +5,6 @@ use std::{
     fs,
     io::{Read, Write},
     net::{Ipv4Addr, TcpStream},
-    os::unix::fs::PermissionsExt,
     sync::mpsc,
     thread,
     time::{Duration, Instant},
@@ -14,7 +13,7 @@ use std::{
 use anyhow::{Context, Result, ensure};
 use portable_pty::{CommandBuilder, PtySize, native_pty_system};
 use ratatui::{Terminal, backend::TestBackend};
-use revu_core::test_support::{ChildLimits, TEST_WATCHDOG, TestContext};
+use revu_core::test_support::{ChildLimits, TEST_WATCHDOG, TestContext, shell_fixture};
 
 use super::model::FakeModel;
 
@@ -30,8 +29,7 @@ pub(super) fn tool(context: &TestContext, name: &str, script: &str) -> Result<()
     fs::create_dir_all(&directory)?;
     let file = directory.join(name);
     context.assert_owned(&file)?;
-    fs::write(&file, format!("#!/bin/sh\n{script}\n"))?;
-    fs::set_permissions(file, fs::Permissions::from_mode(0o700))?;
+    shell_fixture(&file, script)?;
     Ok(())
 }
 
@@ -686,7 +684,10 @@ fn tui_replay_owned_pr_dry_run_never_posts_and_ctrl_c_drains() -> Result<()> {
             fs::copy(context.home.join(name), context.root().join(name))?;
         }
         fs::create_dir_all(context.root().join("bin"))?;
-        fs::copy(context.home.join("bin/gh"), context.root().join("bin/gh"))?;
+        shell_fixture(
+            &context.root().join("bin/gh"),
+            fs::read(context.home.join("bin/gh"))?,
+        )?;
         let (code, output) = pty_when(
             &context,
             &[
