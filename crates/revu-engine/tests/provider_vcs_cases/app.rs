@@ -168,15 +168,60 @@ pub(super) fn app_identity_jwt_requests_cache_and_probes() {
 
 #[test]
 fn providers_vcs_app_pkcs1_and_pkcs8_sign_identical_valid_jwts() {
-    use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+    use base64::{
+        Engine,
+        engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD},
+    };
     use jsonwebtoken::{Algorithm, DecodingKey, crypto::verify};
 
-    let pkcs1 = include_bytes!("../fixtures/providers_vcs/synthetic-test-key-pkcs1.pem");
+    // Read a DER tag and length from the synthetic fixture, advancing to the next field.
+    fn field<'a>(input: &mut &'a [u8], tag: u8) -> &'a [u8] {
+        assert_eq!(input[0], tag);
+        let length = input[1];
+        *input = &input[2..];
+        let length = if length < 128 {
+            usize::from(length)
+        } else {
+            let bytes = usize::from(length & 0x7f);
+            assert!((1..=size_of::<usize>()).contains(&bytes));
+            let (encoded, rest) = input.split_at(bytes);
+            *input = rest;
+            encoded
+                .iter()
+                .fold(0, |length, &byte| (length << 8) | usize::from(byte))
+        };
+        let (value, rest) = input.split_at(length);
+        *input = rest;
+        value
+    }
+
+    // PrivateKeyInfo contains a version, algorithm identifier and PKCS#1 OCTET STRING.
+    let encoded: String = std::str::from_utf8(KEY)
+        .unwrap()
+        .lines()
+        .filter(|line| !line.starts_with("-----"))
+        .collect();
+    let der = STANDARD.decode(encoded).unwrap();
+    let mut input = der.as_slice();
+    let mut info = field(&mut input, 0x30);
+    assert!(input.is_empty());
+    assert_eq!(field(&mut info, 0x02), &[0]);
+    field(&mut info, 0x30);
+    let private_key = field(&mut info, 0x04);
+    assert!(info.is_empty());
+
+    let label = "RSA PRIVATE KEY";
+    let mut pkcs1 = format!("-----BEGIN {label}-----\n");
+    for line in STANDARD.encode(private_key).as_bytes().chunks(64) {
+        pkcs1.push_str(std::str::from_utf8(line).unwrap());
+        pkcs1.push('\n');
+    }
+    pkcs1.push_str(&format!("-----END {label}-----\n"));
     let public = DecodingKey::from_rsa_pem(include_bytes!(
         "../fixtures/providers_vcs/synthetic-test-key-public.pem"
     ))
     .unwrap();
-    for key_bytes in [KEY, pkcs1.as_slice()] {
+    for key_bytes in [KEY, pkcs1.as_bytes()] {
         let fake = Fake::new("exit 94");
         let server = http::Server::bind();
         let app = setup(
