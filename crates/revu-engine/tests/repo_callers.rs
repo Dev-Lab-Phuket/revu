@@ -206,6 +206,7 @@ fn provider(available: bool, request: EvidenceRequest<'_>) -> Result<CallerEvide
     }
     Ok(CallerEvidence {
         status: CallerStatus::Partial,
+        symbols: vec![],
         sites: vec![
             CallerSite {
                 export_name: "other".into(),

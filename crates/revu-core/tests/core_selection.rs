@@ -330,6 +330,7 @@ fn core_model_validation_and_fallbacks() {
             "invalid model override: broken",
         ),
         ("unknown=route/r", "unknown model stage: unknown"),
+        ("fixer=route/r", "unknown model stage: fixer"),
         ("constructor=route/r", "duplicate model stage: constructor"),
         (
             "correctness=route/base, correctness=route/x",
@@ -350,12 +351,20 @@ fn core_model_validation_and_fallbacks() {
     let no_overrides = parse_model_overrides("\u{feff}, , ").unwrap();
     assert!(no_overrides.is_empty());
     let saved = config(
-        "[models]\ncorrectness='r/c'\ncorrectness_tests='r/t'\nguidelines='r/g'\nverifier='r/v'",
+        "[models]\ncorrectness='r/c'\ncorrectness_tests='r/t'\nguidelines='r/g'\nverifier='r/v'\nfixer='r/f'",
     );
     let override_verifier = parse_model_overrides(",verifier=r/v2,,").unwrap();
     let model = resolve_effective_models(&saved, &override_verifier).unwrap();
     assert_eq!(model[&Ask], "r/v");
     assert_eq!(model[&Verifier], "r/v2");
+    assert_eq!(model[&Fixer], "r/f");
+    let fixer_override = [(Fixer, "r/other".into())].into();
+    assert_eq!(
+        resolve_effective_models(&saved, &fixer_override)
+            .unwrap_err()
+            .to_string(),
+        "unknown model stage: fixer"
+    );
     assert_eq!(
         model_for_reviewer(
             Correctness,

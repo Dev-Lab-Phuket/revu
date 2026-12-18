@@ -308,6 +308,132 @@ fn local_state_cache_pinned_inputs() {
 }
 
 #[tokio::test]
+async fn local_config_optional_context_and_custom_agents_reach_review_tasks() {
+    use std::os::unix::fs::PermissionsExt;
+    let mut fixture = Fixture::new();
+    let qmd = fixture.context.root().join("qmd");
+    fs::write(&qmd, "#!/bin/sh\nprintf '%s\\n' '[{\"file\":\"fixture.md\",\"snippet\":\"fixture-qmd-evidence\"}]'\n").unwrap();
+    fs::set_permissions(&qmd, fs::Permissions::from_mode(0o700)).unwrap();
+    fixture.env.insert(
+        "PATH".into(),
+        format!("{}:/usr/bin:/bin", fixture.context.root().display()).into(),
+    );
+    fs::write(fixture.context.repo.join(".revu.yaml"), "revu:\n  agents:\n    - name: FixtureAgent\n      instructions: inspect-fixture-agent\n      include: [sample.ts]\n").unwrap();
+    fs::write(
+        fixture.context.repo.join("caller.ts"),
+        "import { value } from './sample';\nconsole.log(value);\n",
+    )
+    .unwrap();
+    fixture.git_write(&["add", ".revu.yaml", "caller.ts"]);
+    let endpoint = Endpoint::start_with(false, |index| {
+        if index == 0 {
+            RESPONSE.to_owned()
+        } else {
+            json!({"choices":[{"message":{"content":"[]"},"finish_reason":"stop"}],"usage":{"prompt_tokens":1,"completion_tokens":1}}).to_string()
+        }
+    });
+    let config = parse_config(
+        &(CONFIG
+            .replace(
+                "@ENDPOINT@",
+                &format!("http://127.0.0.1:{}/v1", endpoint.port),
+            )
+            .replace("qmd = false", "qmd = true")
+            + "\n[review]\ncaller_evidence=true\nevidence_read_budget=6\n"),
+        Some(&fixture.context.home),
+        &fixture.context.repo,
+    )
+    .unwrap();
+    let overrides = ModelStats::new();
+    let opts = fixture.options(&config, &overrides, Mode::Changes);
+    let mut state = StateDb::open(&fixture.context.state).unwrap();
+    let mut output = Vec::new();
+    let result = run_local(
+        &opts,
+        CallbackInput {
+            run_id: "config-context",
+            cancel: &CancellationToken::new(),
+            state: Some(&mut state),
+        },
+        &mut output,
+        &|_| {},
+    )
+    .await
+    .unwrap();
+    let requests = endpoint.finish();
+    assert_eq!(result.exit_code, 0, "{}", String::from_utf8_lossy(&output));
+    assert!(
+        requests.iter().any(|r| r.contains("fixture-qmd-evidence")),
+        "qmd evidence missing"
+    );
+    assert!(
+        requests.iter().any(|r| r.contains("inspect-fixture-agent")),
+        "custom agent missing"
+    );
+    assert!(
+        requests
+            .iter()
+            .any(|r| r.contains("Caller evidence (untrusted)")),
+        "caller evidence missing"
+    );
+    fixture.assert_clean();
+}
+
+#[tokio::test]
+async fn local_config_evidence_read_budget_uses_complete_evidence() {
+    let fixture = Fixture::new();
+    // One newly declared symbol and a caller outside the reviewed diff. The
+    // standard profile's default budget is reduced only with complete evidence.
+    fs::write(fixture.context.repo.join("sample.ts"), "// fixture\n").unwrap();
+    fixture.git_write(&["add", "sample.ts"]);
+    fs::write(fixture.context.repo.join("caller.ts"), "inspect();\n").unwrap();
+    fixture.git_write(&["add", "caller.ts"]);
+    fixture.git_write(&[
+        "-c",
+        "user.name=Fixture",
+        "-c",
+        "user.email=fixture@example.invalid",
+        "commit",
+        "-qm",
+        "caller",
+    ]);
+    fs::write(
+        fixture.context.repo.join("sample.ts"),
+        "// fixture\nexport function inspect() {}\n",
+    )
+    .unwrap();
+    fixture.git_write(&["add", "sample.ts"]);
+    let endpoint = Endpoint::start(false);
+    let config = parse_config(&(CONFIG.replace("@ENDPOINT@", &format!("http://127.0.0.1:{}/v1", endpoint.port)) + "\n[profiles.standard]\nreviewers=['correctness']\n[review]\ncaller_evidence=true\nevidence_read_budget=6\n"), Some(&fixture.context.home), &fixture.context.repo).unwrap();
+    let overrides = ModelStats::new();
+    let mut opts = fixture.options(&config, &overrides, Mode::Staged);
+    opts.profile = Some("standard");
+    let mut state = StateDb::open(&fixture.context.state).unwrap();
+    let mut output = Vec::new();
+    let result = run_local(
+        &opts,
+        CallbackInput {
+            run_id: "evidence-budget",
+            cancel: &CancellationToken::new(),
+            state: Some(&mut state),
+        },
+        &mut output,
+        &|_| {},
+    )
+    .await
+    .unwrap();
+    let requests = endpoint.finish();
+    assert_eq!(result.exit_code, 0);
+    assert!(
+        requests
+            .iter()
+            .any(|r| r.contains("Use at most 6 weighted read/search units")),
+        "evidence budget not applied"
+    );
+    fixture.assert_clean();
+}
+
+#[tokio::test]
 async fn local_state_cache_report_and_event_replay() {
     let fixture = Fixture::new();
     let endpoint = Endpoint::start(false);

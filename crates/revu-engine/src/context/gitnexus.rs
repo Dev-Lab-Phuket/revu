@@ -10,6 +10,7 @@ use crate::{
     input::{
         chunk::{CallerSite, CallerStatus, js_cmp},
         git::callers::{CallerEvidence, EvidenceRequest},
+        pack::{PackCallerSite, PackCallerSymbol},
         pr_provider::ProviderError,
     },
 };
@@ -266,58 +267,82 @@ impl ContextProvider for GitNexusContextProvider {
     ) -> Result<CallerEvidence, ProviderError> {
         let Ok(analysis) = self.analyze(request.input, request.cancelled) else {
             check(request.cancelled)?;
-            return Ok(CallerEvidence {
-                status: CallerStatus::Unavailable,
-                sites: vec![],
-            });
+            return self.local.caller_evidence(request);
         };
         if analysis.sites.is_empty() {
-            return Ok(CallerEvidence {
-                status: CallerStatus::Unavailable,
-                sites: vec![],
-            });
+            return self.local.caller_evidence(request);
         }
         let mut sites = Vec::new();
         let mut bytes = 0;
-        let mut exact = analysis.report.status == Status::Ok && request.symbols_complete;
-        let mut symbols = 0;
-        for (candidate, rows, callers_complete) in analysis.sites {
-            if !request.files.contains(&candidate.file) {
-                continue;
-            }
-            symbols += 1;
-            if symbols > request.limits.max_symbols {
-                exact = false;
-                break;
-            }
-            if !callers_complete
-                || rows.is_empty()
-                || rows.len() > request.limits.max_sites_per_symbol
-            {
-                exact = false;
-            }
-            for row in rows.into_iter().take(request.limits.max_sites_per_symbol) {
-                if row.text.len() > request.limits.max_bytes.saturating_sub(bytes) {
-                    exact = false;
-                    break;
+        let coverage_complete = analysis.report.status == Status::Ok && request.symbols_complete;
+        let mut symbols = Vec::new();
+        for (index, (candidate, rows, callers_complete)) in analysis
+            .sites
+            .into_iter()
+            .filter(|(candidate, _, _)| request.files.contains(&candidate.file))
+            .enumerate()
+        {
+            let mut symbol = PackCallerSymbol {
+                file: candidate.file,
+                symbol: candidate.name,
+                sites: vec![],
+                truncated: !coverage_complete
+                    || !callers_complete
+                    || rows.len() > request.limits.max_sites_per_symbol,
+                missing: true,
+                note: None,
+            };
+            if index >= request.limits.max_symbols {
+                symbol.truncated = true;
+                symbol.note = Some("symbol limit".into());
+            } else {
+                for row in rows.into_iter().take(request.limits.max_sites_per_symbol) {
+                    if row.text.len() > request.limits.max_bytes.saturating_sub(bytes) {
+                        symbol.truncated = true;
+                        break;
+                    }
+                    bytes += row.text.len();
+                    symbol.sites.push(PackCallerSite {
+                        file: row.file.clone(),
+                        line: row.line,
+                        excerpt: row.text.clone(),
+                    });
+                    sites.push(row);
                 }
-                bytes += row.text.len();
-                sites.push(row);
             }
+            symbol.missing = symbol.sites.is_empty();
+            symbols.push(symbol);
         }
-        exact &= request
+        for requested in request
             .symbols
             .iter()
             .filter(|symbol| request.files.contains(&symbol.file))
-            .all(|symbol| sites.iter().any(|site| site.export_name == symbol.symbol));
+        {
+            if !symbols
+                .iter()
+                .any(|s| s.file == requested.file && s.symbol == requested.symbol)
+            {
+                symbols.push(PackCallerSymbol {
+                    file: requested.file.clone(),
+                    symbol: requested.symbol.clone(),
+                    sites: vec![],
+                    truncated: true,
+                    missing: true,
+                    note: Some("GitNexus locations unavailable".into()),
+                });
+            }
+        }
         check(request.cancelled)?;
         Ok(CallerEvidence {
-            status: if exact {
-                CallerStatus::Ok
-            } else {
+            status: if symbols.is_empty() {
+                CallerStatus::Unavailable
+            } else if symbols.iter().any(|row| row.missing || row.truncated) {
                 CallerStatus::Partial
+            } else {
+                CallerStatus::Ok
             },
             sites,
+            symbols,
         })
     }
     fn excerpt(

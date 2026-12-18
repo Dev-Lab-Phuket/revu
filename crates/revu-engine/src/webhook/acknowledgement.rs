@@ -145,9 +145,9 @@ pub(super) async fn acknowledge(
         ctx.transition(work, "superseded", None, None)?;
         return Ok(());
     }
-    let expires = chrono::DateTime::parse_from_rfc3339(&work.created).map_err(sql_error)?
-        + chrono::Duration::hours(i64::from(policy.max_age_hours));
-    if chrono::DateTime::<chrono::Utc>::from(std::time::SystemTime::now()) > expires {
+    let created = chrono::DateTime::parse_from_rfc3339(&work.created).map_err(sql_error)?;
+    let age_ms = chrono::Utc::now().timestamp_millis() - created.timestamp_millis();
+    if age_ms as f64 > policy.max_age_hours * 3_600_000.0 {
         ctx.transition(work, "expired", None, None)?;
         return Ok(());
     }

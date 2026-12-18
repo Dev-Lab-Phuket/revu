@@ -1,6 +1,7 @@
 //! Shared review stages. Comparison selection and publication belong to callers.
 
 mod cancellation;
+pub(crate) mod config_context;
 pub(crate) mod contracts;
 pub(crate) mod decisions;
 pub(crate) mod documentation;

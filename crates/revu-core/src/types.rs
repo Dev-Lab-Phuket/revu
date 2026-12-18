@@ -256,6 +256,9 @@ pub enum ModelStage {
     Gate,
     #[serde(rename = "ask")]
     Ask,
+    /// Host-configured fixer model, not a CLI-overridable review stage.
+    #[serde(rename = "fixer")]
+    Fixer,
 }
 
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]

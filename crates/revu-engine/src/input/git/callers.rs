@@ -33,6 +33,8 @@ pub struct EvidenceLimits {
 pub struct CallerEvidence {
     pub status: CallerStatus,
     pub sites: Vec<CallerSite>,
+    /// Per-symbol coverage is required for prompt evidence and budget reduction.
+    pub symbols: Vec<crate::input::pack::PackCallerSymbol>,
 }
 
 pub type CallerLookup<'a> = dyn Fn(EvidenceRequest<'_>) -> Result<CallerEvidence, GitError> + 'a;
@@ -289,6 +291,7 @@ fn provider_evidence(
             Err(_) => CallerEvidence {
                 status: CallerStatus::Unavailable,
                 sites: vec![],
+                symbols: vec![],
             },
         };
         evidence.push(Some(result));

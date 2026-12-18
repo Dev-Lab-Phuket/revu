@@ -54,6 +54,7 @@ pub struct InputPackContext<'a> {
     pub documentation: Option<&'a DocumentationProjection>,
     pub custom_agent: Option<&'a ResolvedCustomAgent>,
     pub caller_evidence: Option<&'a PackCallerEvidence>,
+    pub caller_evidence_by_chunk: Option<&'a BTreeMap<String, PackCallerEvidence>>,
     pub author_instructions: Option<&'a str>,
     pub tool_hints: Option<&'a str>,
     pub tool_read_budget: Option<usize>,
@@ -66,7 +67,7 @@ pub struct PackCallerEvidence {
     pub symbols: Vec<PackCallerSymbol>,
 }
 
-#[derive(serde::Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
 pub struct PackCallerSymbol {
     pub file: String,
     pub symbol: String,
@@ -77,7 +78,7 @@ pub struct PackCallerSymbol {
     pub note: Option<String>,
 }
 
-#[derive(serde::Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
 pub struct PackCallerSite {
     pub file: String,
     pub line: u64,

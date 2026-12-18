@@ -80,6 +80,7 @@ use crate::{
         },
     },
     pipeline::{
+        config_context,
         contracts::{Decisions, apply_second_samples, route_admitted_samples},
         decisions::{self, GateChunkTreatments},
         documentation as docs, equivalence,
@@ -711,6 +712,20 @@ async fn review_pinned(
         })
         .collect();
     let models = resolve_effective_models(options.config, options.overrides)?;
+    let custom_agents = config_context::custom_agents(repo_cfg, pinned.prepared.cwd(), warn)?;
+    let custom_reviewer = (!custom_agents.agents.is_empty()).then(|| ReviewConfig {
+        reviewer: Reviewer::Guidelines,
+        model: &models[&ModelStage::Guidelines],
+        effort: intent
+            .and_then(|intent| intent.reviewer_effort)
+            .and_then(|effort| serde_json::from_value(json!(effort)).ok())
+            .or_else(|| {
+                serde_json::from_value(review_cfg["reviewer_effort"]["guidelines"].clone()).ok()
+            }),
+        required: false,
+        timeout: None,
+        max_turns: None,
+    });
     let prices: Prices =
         serde_json::from_value(options.config["prices"].clone()).unwrap_or_default();
     let reviewers: Vec<_> = profile
@@ -881,7 +896,48 @@ async fn review_pinned(
             }),
         )
     };
-    let baseline_chunks = make_chunks(&GateChunkTreatments::default());
+    let caller_context = (review_cfg["caller_evidence"] == true).then(|| {
+        use crate::context::{
+            ContextProvider, GitContextProvider, gitnexus::GitNexusContextProvider,
+        };
+        let local = GitContextProvider::new(env);
+        let provider: Box<dyn ContextProvider> =
+            if options.config["context"]["provider"] == "gitnexus" {
+                let (binding, unavailable) = match &snapshot {
+                    Some(SnapshotPreparation::Ready(binding)) => (Some(binding.clone()), None),
+                    Some(
+                        SnapshotPreparation::Unavailable(reason)
+                        | SnapshotPreparation::NotApplicable(reason),
+                    ) => (None, Some(*reason)),
+                    None => (None, Some("snapshot preparation unavailable")),
+                };
+                Box::new(
+                    GitNexusContextProvider::new(
+                        local,
+                        binding,
+                        unavailable,
+                        review_cfg["escalate_fan_in"].as_i64().unwrap_or(5),
+                        Default::default(),
+                    )
+                    .with_cancellation(options.cancel.clone()),
+                )
+            } else {
+                Box::new(local)
+            };
+        provider
+    });
+    let mut baseline_chunks = make_chunks(&GateChunkTreatments::default());
+    let caller_evidence = if exact.is_none() && !snapshot_options.admission_refused {
+        config_context::callers(
+            git,
+            &pinned.prepared,
+            &mut baseline_chunks,
+            caller_context.as_deref(),
+            options.cancel,
+        )?
+    } else {
+        Default::default()
+    };
     let baseline_docs = docs::chunks(
         profile.reviewers.contains(&Reviewer::Guidelines),
         git,
@@ -902,8 +958,8 @@ async fn review_pinned(
         learnings: &[],
         documentation: baseline_docs.as_ref(),
         docs_contract: None,
-        custom_agents: &[],
-        custom_reviewer: None,
+        custom_agents: &custom_agents.agents,
+        custom_reviewer,
         decisions: planning_decision.as_ref(),
         cancellation: &cancellation,
     };
@@ -1032,7 +1088,20 @@ async fn review_pinned(
         .collect();
     let treatment = GateChunkTreatments::new(input, &gate, gate_mode, delta.as_ref());
     let changed_roster = exact.is_none() && !treatment.is_empty();
-    let treated_chunks = changed_roster.then(|| make_chunks(&treatment));
+    let mut treated_chunks = changed_roster.then(|| make_chunks(&treatment));
+    let treated_evidence = if let Some(chunks) = &mut treated_chunks
+        && !snapshot_options.admission_refused
+    {
+        Some(config_context::callers(
+            git,
+            &pinned.prepared,
+            chunks,
+            caller_context.as_deref(),
+            options.cancel,
+        )?)
+    } else {
+        None
+    };
     let chunks = treated_chunks.as_ref().unwrap_or(&baseline_chunks);
     let treated_docs = if changed_roster {
         docs::chunks(
@@ -1070,7 +1139,25 @@ async fn review_pinned(
     } else {
         GitContextProvider::new(env).tool_hints()
     };
+    let qmd = config_context::qmd(
+        skipped.is_none()
+            && !snapshot_options.admission_refused
+            && options.config["context"]["qmd"] == true,
+        input,
+        env,
+        options.cancel,
+        warn,
+    )
+    .await?;
     let pack = InputPackContext {
+        qmd: qmd.as_ref(),
+        caller_evidence_by_chunk: caller_context
+            .as_ref()
+            .map(|_| treated_evidence.as_ref().unwrap_or(&caller_evidence)),
+        evidence_read_budget: caller_context
+            .as_ref()
+            .and_then(|_| review_cfg["evidence_read_budget"].as_u64())
+            .map(|n| n as usize),
         tool_hints: Some(tool_hints),
         classifications: Some(&classifications),
         full_hunks: Some(&selected.full_hunks),

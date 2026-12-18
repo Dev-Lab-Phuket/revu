@@ -11,6 +11,7 @@ use crate::{
             callers::{CallerEvidence, EvidenceRequest},
             git_options, is_git_object_id,
         },
+        pack::{PackCallerSite, PackCallerSymbol},
         pr_provider::ProviderError,
     },
     output::suggestion_source::read_suggestion_source,
@@ -299,23 +300,38 @@ impl ContextProvider for GitContextProvider {
             return Ok(CallerEvidence {
                 status: CallerStatus::Unavailable,
                 sites: Vec::new(),
+                symbols: Vec::new(),
             });
         }
-        complete &= selected.len() <= limits.max_symbols;
+        let coverage_complete = complete;
         let mut sites = Vec::new();
+        let mut symbols = Vec::new();
         let mut bytes = 0;
         let cwd = Path::new(&input.cwd);
         let test_chunk = files.iter().all(|f| TEST.is_match(f));
-        for (file, symbol, declaration, unsupported) in
-            selected.into_iter().take(limits.max_symbols)
-        {
+        for (index, (file, symbol, declaration, unsupported)) in selected.into_iter().enumerate() {
             process::check(cancelled)?;
+            let mut row = PackCallerSymbol {
+                file: file.clone(),
+                symbol: symbol.clone(),
+                sites: vec![],
+                truncated: !coverage_complete || declaration == 0,
+                missing: true,
+                note: None,
+            };
+            if index >= limits.max_symbols {
+                row.truncated = true;
+                row.note = Some("symbol limit".into());
+                symbols.push(row);
+                continue;
+            }
             if unsupported || !IDENT.is_match(&symbol) || !cwd.is_absolute() {
-                complete = false;
+                row.note = Some("unsupported export".into());
+                symbols.push(row);
                 continue;
             }
             if declaration == 0 {
-                complete = false;
+                row.note = Some("declaration location unavailable".into());
             }
             let options = GitOptions {
                 cancelled,
@@ -341,12 +357,14 @@ impl ContextProvider for GitContextProvider {
                 Err(GitError::Exit { code: 1, .. }) => String::new(),
                 Err(err) if err.is_cancelled() => return Err(err.into()),
                 _ => {
-                    complete = false;
+                    row.note = Some("git grep unavailable".into());
+                    symbols.push(row);
                     continue;
                 }
             };
             if raw.lines().take(51).count() > 50 {
-                complete = false;
+                row.note = Some("ambiguous name".into());
+                symbols.push(row);
                 continue;
             }
             let mut rows: Vec<_> = raw
@@ -360,10 +378,9 @@ impl ContextProvider for GitContextProvider {
                 })
                 .collect();
             rows.sort_by(|a, b| locale_cmp(a.0, b.0).then(a.1.cmp(&b.1)));
-            let start = sites.len();
             for (path, line, _) in rows {
-                if sites.len() - start >= limits.max_sites_per_symbol {
-                    complete = false;
+                if row.sites.len() >= limits.max_sites_per_symbol {
+                    row.truncated = true;
                     break;
                 }
                 if let Ok(text) = self.excerpt(cwd, path, line, 8) {
@@ -371,10 +388,15 @@ impl ContextProvider for GitContextProvider {
                         continue;
                     }
                     if text.len() > limits.max_bytes.saturating_sub(bytes) {
-                        complete = false;
+                        row.truncated = true;
                         break;
                     }
                     bytes += text.len();
+                    row.sites.push(PackCallerSite {
+                        file: path.into(),
+                        line,
+                        excerpt: text.clone(),
+                    });
                     sites.push(CallerSite {
                         export_name: symbol.clone(),
                         file: path.into(),
@@ -383,18 +405,18 @@ impl ContextProvider for GitContextProvider {
                     });
                 }
             }
-            if start == sites.len() {
-                complete = false;
-            }
+            row.missing = row.sites.is_empty() || declaration == 0;
+            symbols.push(row);
         }
         process::check(cancelled)?;
         Ok(CallerEvidence {
-            status: if complete {
-                CallerStatus::Ok
-            } else {
+            status: if symbols.iter().any(|row| row.missing || row.truncated) {
                 CallerStatus::Partial
+            } else {
+                CallerStatus::Ok
             },
             sites,
+            symbols,
         })
     }
 

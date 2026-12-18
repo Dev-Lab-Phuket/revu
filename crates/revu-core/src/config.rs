@@ -112,6 +112,11 @@ const BUILT_INS: [&str; 5] = ["standard", "deep", "quick", "triage", "scan"];
 
 fn resolve_config(mut raw: Value, home: Option<&Path>, cwd: &Path) -> Result<Config, ConfigError> {
     let has_profile = raw["review"].get("profile").is_some();
+    // loadConfig in the reference spreads the raw review into an object before
+    // validation. Non-table review values therefore contribute no known fields.
+    if raw.get("review").is_some_and(|review| !review.is_object()) {
+        raw["review"] = json!({});
+    }
     let overrides = |raw: &Value| {
         OVERRIDES
             .into_iter()

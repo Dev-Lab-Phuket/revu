@@ -309,12 +309,16 @@ fn pipeline_pr_cli_incremental_dispatch_includes_pinned_graph_and_linked_evidenc
     let fixture = Fixture::new();
     fixture.install_analyzer(false);
     fixture.script(&fixture.bin.join("rg"), "case \"$*\" in *earlierSymbol*|*callerSymbol*) exit 12;; esac\ncase \"$*\" in *prSymbol*) printf './consumer.ts:1:prSymbol()\\n';; *) exit 13;; esac");
+    fixture.script(
+        &fixture.bin.join("qmd"),
+        "printf '%s\\n' '[{\"file\":\"fixture.md\",\"snippet\":\"fixture-pr-qmd\"}]'",
+    );
     let listener = listener();
     let mut child = launch(
         &fixture,
         &listener,
         &format!(
-            "[context]\nprovider = 'gitnexus'\n[[repos]]\npath = {repo:?}\nlinked = [{linked:?}]\n[[repos]]\npath = {linked:?}",
+            "[context]\nprovider = 'gitnexus'\nqmd = true\n[[repos]]\npath = {repo:?}\nlinked = [{linked:?}]\n[[repos]]\npath = {linked:?}",
             repo = fixture.ctx.repo.to_str().unwrap(),
             linked = fixture.linked.to_str().unwrap(),
         ),
@@ -339,6 +343,7 @@ fn pipeline_pr_cli_incremental_dispatch_includes_pinned_graph_and_linked_evidenc
     assert_eq!(records[0]["head_sha"], fixture.info.head_sha);
     assert_eq!(records.last().unwrap()["type"], "run.completed");
     let prompt = messages(&request);
+    assert!(prompt.contains("fixture-pr-qmd"));
     let (_, scoped) = prompt.split_once("## Diff hunks in scope").unwrap();
     let (diff, evidence) = scoped.split_once("## Risk report").unwrap();
     assert!(

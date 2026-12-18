@@ -167,6 +167,11 @@ fn providers_context_git() {
     assert_eq!(sites.status, CallerStatus::Ok);
     assert_eq!(sites.sites.len(), 1);
     assert_eq!(sites.sites[0].file, "caller.ts");
+    assert_eq!(sites.symbols.len(), 1);
+    assert_eq!(sites.symbols[0].file, "api.ts");
+    assert_eq!(sites.symbols[0].symbol, "changed");
+    assert_eq!(sites.symbols[0].sites[0].file, "caller.ts");
+    assert!(!sites.symbols[0].missing && !sites.symbols[0].truncated);
     fs::write(cwd.join("api.test.ts"), "test('api')\n").unwrap();
     let report = run_risk_stage(&input, &provider, None);
     assert_eq!(report.report.entries[0].has_test, HasTest::Yes);
@@ -219,6 +224,9 @@ fn providers_context_git_search_no_match_failure_and_ambiguity() {
         let callers = provider.caller_evidence(callers(&input)).unwrap();
         assert_eq!(callers.status, CallerStatus::Partial);
         assert!(callers.sites.is_empty());
+        assert_eq!(callers.symbols[0].symbol, "changed");
+        assert!(callers.symbols[0].missing);
+        assert!(callers.symbols[0].sites.is_empty());
     }
 }
 
@@ -606,6 +614,8 @@ fn providers_context_gitnexus() {
     assert_eq!(report.entries[0].priority, RiskPriority::High);
     let evidence = provider.caller_evidence(callers(&input)).unwrap();
     assert_eq!(evidence.sites[0].text, "prSymbol()");
+    assert_eq!(evidence.symbols[0].symbol, "prSymbol");
+    assert_eq!(evidence.symbols[0].sites[0].excerpt, "prSymbol()");
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
