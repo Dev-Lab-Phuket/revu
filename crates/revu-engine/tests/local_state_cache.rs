@@ -381,6 +381,20 @@ async fn local_config_optional_context_and_custom_agents_reach_review_tasks() {
 
 #[tokio::test]
 async fn local_config_evidence_read_budget_uses_complete_evidence() {
+    local_evidence_budget_case(false, "export function inspect() {}", 6).await;
+}
+
+#[tokio::test]
+async fn local_config_unreadable_caller_keeps_full_budget() {
+    local_evidence_budget_case(true, "export function inspect() {}", 40).await;
+}
+
+#[tokio::test]
+async fn local_config_multi_declarator_keeps_full_budget() {
+    local_evidence_budget_case(false, "export const inspect = 1, second = 2;", 40).await;
+}
+
+async fn local_evidence_budget_case(large_caller: bool, declaration: &str, budget: usize) {
     let fixture = Fixture::new();
     // One newly declared symbol and a caller outside the reviewed diff. The
     // standard profile's default budget is reduced only with complete evidence.
@@ -388,6 +402,14 @@ async fn local_config_evidence_read_budget_uses_complete_evidence() {
     fixture.git_write(&["add", "sample.ts"]);
     fs::write(fixture.context.repo.join("caller.ts"), "inspect();\n").unwrap();
     fixture.git_write(&["add", "caller.ts"]);
+    if large_caller {
+        fs::write(
+            fixture.context.repo.join("large.ts"),
+            format!("inspect();\n{}\n", "x".repeat(1024 * 1024)),
+        )
+        .unwrap();
+        fixture.git_write(&["add", "large.ts"]);
+    }
     fixture.git_write(&[
         "-c",
         "user.name=Fixture",
@@ -399,7 +421,7 @@ async fn local_config_evidence_read_budget_uses_complete_evidence() {
     ]);
     fs::write(
         fixture.context.repo.join("sample.ts"),
-        "// fixture\nexport function inspect() {}\n",
+        format!("// fixture\n{declaration}\n"),
     )
     .unwrap();
     fixture.git_write(&["add", "sample.ts"]);
@@ -424,13 +446,96 @@ async fn local_config_evidence_read_budget_uses_complete_evidence() {
     .unwrap();
     let requests = endpoint.finish();
     assert_eq!(result.exit_code, 0);
+    let reviews: Vec<_> = requests
+        .iter()
+        .filter(|r| r.contains("Caller evidence (untrusted)"))
+        .collect();
+    assert!(!reviews.is_empty());
     assert!(
-        requests
+        reviews
             .iter()
-            .any(|r| r.contains("Use at most 6 weighted read/search units")),
-        "evidence budget not applied"
+            .all(|r| r.contains(&format!("Use at most {budget} weighted read/search units"))),
+        "incorrect evidence budget"
     );
+    if budget == 40 {
+        assert!(
+            reviews
+                .iter()
+                .all(|r| r.contains("\\\"truncated\\\": true")),
+            "incomplete coverage not reported"
+        );
+    }
     fixture.assert_clean();
+}
+
+#[tokio::test]
+async fn local_config_custom_agent_route_only_for_matching_paths() {
+    for matching in [false, true] {
+        let fixture = Fixture::new();
+        let path = if matching { "sample.ts" } else { "absent.ts" };
+        fs::write(fixture.context.repo.join(".revu.yaml"), format!("revu:\n  agents:\n    - name: FixtureAgent\n      instructions: inspect-fixture-agent\n      include: [{path}]\n")).unwrap();
+        fixture.git_write(&["add", ".revu.yaml"]);
+        fixture.git_write(&[
+            "-c",
+            "user.name=Fixture",
+            "-c",
+            "user.email=fixture@example.invalid",
+            "commit",
+            "-qm",
+            "agent config",
+            "--",
+            ".revu.yaml",
+        ]);
+        let endpoint = Endpoint::start(false);
+        let config = parse_config(
+            &(CONFIG
+                .replace(
+                    "@ENDPOINT@",
+                    &format!("http://127.0.0.1:{}/v1", endpoint.port),
+                )
+                .replace(
+                    "guidelines = \"fixture-model\"",
+                    "guidelines = \"unmapped-guidelines\"",
+                )
+                + "\n[profiles.standard]\nreviewers=['correctness']\n"),
+            Some(&fixture.context.home),
+            &fixture.context.repo,
+        )
+        .unwrap();
+        let overrides = ModelStats::new();
+        let mut opts = fixture.options(&config, &overrides, Mode::Changes);
+        opts.profile = Some("standard");
+        let mut state = StateDb::open(&fixture.context.state).unwrap();
+        let mut output = Vec::new();
+        let result = run_local(
+            &opts,
+            CallbackInput {
+                run_id: "custom-route",
+                cancel: &CancellationToken::new(),
+                state: Some(&mut state),
+            },
+            &mut output,
+            &|_| {},
+        )
+        .await;
+        let requests = endpoint.finish();
+        if matching {
+            assert!(
+                result.is_err(),
+                "matching agent must require its model route"
+            );
+            assert!(requests.is_empty());
+        } else {
+            assert_eq!(result.unwrap().exit_code, 0);
+            assert!(!requests.is_empty());
+            assert!(
+                requests
+                    .iter()
+                    .all(|r| !r.contains("inspect-fixture-agent"))
+            );
+        }
+        fixture.assert_clean();
+    }
 }
 
 #[tokio::test]
@@ -1121,6 +1226,77 @@ async fn local_state_cache_partial_takes_precedence_over_fail_on() {
         1
     );
     assert!(!endpoint.finish().is_empty());
+    fixture.assert_clean();
+}
+
+#[tokio::test]
+async fn local_config_risk_discovery_can_be_cancelled_on_current_thread() {
+    use std::os::unix::fs::PermissionsExt;
+    let mut fixture = Fixture::new();
+    let root = fixture.context.root();
+    let rg = root.join("rg");
+    let searches = root.join("searches");
+    fs::write(&rg, "#!/bin/sh\nif [ \"$1\" = --version ]; then exit 0; fi\nprintf '%s\\n' \"$$\" >> \"$HOME/../searches\"\nexec /bin/sleep 60\n").unwrap();
+    fs::set_permissions(&rg, fs::Permissions::from_mode(0o700)).unwrap();
+    fixture.env.insert(
+        "PATH".into(),
+        format!("{}:/usr/bin:/bin", root.display()).into(),
+    );
+    let endpoint = Endpoint::start(false);
+    let config = parse_config(
+        &(CONFIG.replace(
+            "@ENDPOINT@",
+            &format!("http://127.0.0.1:{}/v1", endpoint.port),
+        ) + "\n[review]\ncaller_evidence=true\n"),
+        Some(&fixture.context.home),
+        &fixture.context.repo,
+    )
+    .unwrap();
+    let overrides = ModelStats::new();
+    let opts = fixture.options(&config, &overrides, Mode::Staged);
+    let cancel = CancellationToken::new();
+    let mut output = Vec::new();
+    let mut state = StateDb::open(&fixture.context.state).unwrap();
+    let start = std::time::Instant::now();
+    let review = run_local(
+        &opts,
+        CallbackInput {
+            run_id: "risk-cancel",
+            cancel: &cancel,
+            state: Some(&mut state),
+        },
+        &mut output,
+        &|_| {},
+    );
+    let cancel_when_started = async {
+        tokio::time::timeout(TEST_WATCHDOG, async {
+            while !fs::read_to_string(&searches).is_ok_and(|s| s.ends_with('\n')) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("risk search did not start");
+        cancel.cancel();
+    };
+    let (result, _) = tokio::join!(review, cancel_when_started);
+    assert!(matches!(result, Err(CallbackError::Cancelled)));
+    let searches = fs::read_to_string(searches).unwrap();
+    assert_eq!(searches.lines().count(), 1);
+    for pid in searches.lines() {
+        assert!(
+            !std::process::Command::new("/bin/kill")
+                .args(["-0", pid])
+                .output()
+                .unwrap()
+                .status
+                .success()
+        );
+    }
+    assert!(
+        start.elapsed() < Duration::from_secs(5),
+        "risk discovery waited for its timeout"
+    );
+    assert!(endpoint.finish().is_empty());
     fixture.assert_clean();
 }
 

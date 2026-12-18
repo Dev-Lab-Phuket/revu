@@ -31,7 +31,10 @@ static DECL: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?m)^[+ ](?:export\s+)?(?:async\s+)?(?:function|class|const|let|var)\s+([A-Za-z_$][A-Za-z0-9_$]*)").unwrap()
 });
 pub(super) static EXPORT: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"^\+\s*export\s+(?:async\s+)?(?:function|class|const|let|var)\s+([A-Za-z_$][A-Za-z0-9_$]*)").unwrap()
+    Regex::new(
+        r"^\+\s*export\s+(?:async\s+)?(function|class|const|let|var)\s+([A-Za-z_$][A-Za-z0-9_$]*)",
+    )
+    .unwrap()
 });
 static EXPORT_ANY: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^\+\s*export\b").unwrap());
 static TEST: LazyLock<Regex> =
@@ -71,6 +74,7 @@ impl GitContextProvider {
         &self,
         cwd: &Path,
         args: &[&str],
+        cancelled: process::Cancel<'_>,
     ) -> io::Result<(std::process::ExitStatus, Vec<u8>, bool)> {
         process::capture(
             Command::new(&self.rg)
@@ -81,20 +85,16 @@ impl GitContextProvider {
                 .current_dir(cwd),
             Duration::from_secs(5),
             PROVIDER_READ_CAP_BYTES,
-            None,
+            cancelled,
         )
     }
-}
 
-impl ContextProvider for GitContextProvider {
-    fn name(&self) -> &'static str {
-        "git"
-    }
-    fn tool_hints(&self) -> &'static str {
-        "Git provider hints: cheapest first: signatures, lines:N-M, and search each cost 1 weighted read unit; full-file reads cost 3. Use provider excerpts for changed-file context, read-only git commands for diff/log/blame/show, and keep searches targeted to changed files and symbols."
-    }
-
-    fn risk_report(&self, input: &ReviewInput) -> Result<RiskReport, ProviderError> {
+    fn risk_report_cancellable(
+        &self,
+        input: &ReviewInput,
+        cancelled: process::Cancel<'_>,
+    ) -> Result<RiskReport, ProviderError> {
+        process::check(cancelled)?;
         let cwd = Path::new(&input.cwd);
         if !cwd.is_absolute() {
             return Ok(unavailable(
@@ -102,9 +102,13 @@ impl ContextProvider for GitContextProvider {
                 "git worktree must be absolute",
             ));
         }
-        if !self.check(cwd).ok {
+        if !self.check_cancellable(cwd, cancelled)?.ok {
             return Ok(unavailable("git context unavailable", "git unavailable"));
         }
+        let options = GitOptions {
+            cancelled,
+            ..git_options(PROVIDER_READ_CAP_BYTES)
+        };
         let mut files = clean_files(input.changed_files.iter().map(String::as_str));
         let mut notes = Vec::new();
         if files.is_empty()
@@ -122,21 +126,24 @@ impl ContextProvider for GitContextProvider {
                     &input.head_sha,
                     "--",
                 ],
-                git_options(PROVIDER_READ_CAP_BYTES),
+                options,
             ) {
                 Ok(Some(found)) => files = clean_files(found.split('\0')),
+                Err(err) if err.is_cancelled() => return Err(err.into()),
                 _ => notes.push("git diff unavailable".into()),
             }
         }
         if files.len() > MAX_ENTRIES {
             notes.push("changed file limit reached".into());
         }
-        let tests = discover_tests(cwd);
+        let tests = discover_tests(cwd, cancelled);
+        process::check(cancelled)?;
         if tests.is_err() {
             notes.push("test files unavailable".into());
         }
         let mut entries = Vec::new();
         for file in files.into_iter().take(MAX_ENTRIES) {
+            process::check(cancelled)?;
             let symbol = input
                 .hunks
                 .iter()
@@ -160,7 +167,9 @@ impl ContextProvider for GitContextProvider {
                     &symbol,
                     ".",
                 ],
+                cancelled,
             );
+            process::check(cancelled)?;
             let priority = match search {
                 Ok((status, text, false)) if status.success() => {
                     let rows = String::from_utf8_lossy(&text);
@@ -223,6 +232,49 @@ impl ContextProvider for GitContextProvider {
         })
     }
 
+    fn check_cancellable(
+        &self,
+        cwd: &Path,
+        cancelled: process::Cancel<'_>,
+    ) -> io::Result<Availability> {
+        let options = GitOptions {
+            cancelled,
+            ..git_options(64)
+        };
+        let (ok, detail) = if !cwd.is_absolute() {
+            (false, "cwd must be absolute")
+        } else if !matches!(self.git.text(cwd, &["rev-parse", "--is-inside-work-tree"], options), Ok(Some(text)) if text.trim() == "true")
+        {
+            (false, "git unavailable")
+        } else if matches!(self.rg(cwd, &["--version"], cancelled), Ok((status, _, false)) if status.success())
+        {
+            (true, "git and rg available")
+        } else {
+            (true, "git available; rg unavailable")
+        };
+        process::check(cancelled)?;
+        Ok(Availability { ok, detail })
+    }
+}
+
+impl ContextProvider for GitContextProvider {
+    fn name(&self) -> &'static str {
+        "git"
+    }
+    fn tool_hints(&self) -> &'static str {
+        "Git provider hints: cheapest first: signatures, lines:N-M, and search each cost 1 weighted read unit; full-file reads cost 3. Use provider excerpts for changed-file context, read-only git commands for diff/log/blame/show, and keep searches targeted to changed files and symbols."
+    }
+    fn risk_report(&self, input: &ReviewInput) -> Result<RiskReport, ProviderError> {
+        self.risk_report_cancellable(input, None)
+    }
+    fn risk_report_cancelled(
+        &self,
+        input: &ReviewInput,
+        cancelled: Option<&dyn Fn() -> bool>,
+    ) -> Result<RiskReport, ProviderError> {
+        self.risk_report_cancellable(input, cancelled)
+    }
+
     fn caller_evidence(
         &self,
         request: EvidenceRequest<'_>,
@@ -234,6 +286,7 @@ impl ContextProvider for GitContextProvider {
             symbols_complete,
             limits,
             cancelled,
+            risk_report,
         } = request;
         process::check(cancelled)?;
         let mut selected = Vec::new();
@@ -246,14 +299,28 @@ impl ContextProvider for GitContextProvider {
             }
         };
         for symbol in symbols {
+            process::check(cancelled)?;
             add(&symbol.file, &symbol.symbol, symbol.line, false);
         }
         let mut complete = symbols_complete;
         for hunk in input.hunks.iter().filter(|h| files.contains(&h.file)) {
+            process::check(cancelled)?;
             let mut line = hunk.new_start;
             for row in hunk.text.lines() {
+                process::check(cancelled)?;
                 if let Some(m) = EXPORT.captures(row) {
-                    add(&hunk.file, &m[1], line, false);
+                    add(&hunk.file, &m[2], line, false);
+                    // The lexical parser rejects ambiguous/multi-declarator variable
+                    // statements, including declarations that continue beyond this line.
+                    if matches!(&m[1], "const" | "let" | "var")
+                        && !matches!(
+                            revu_core::input::declarations::parse_declarations(&hunk.file, &row[1..]),
+                            revu_core::input::declarations::DeclarationParse::Ok { declarations }
+                                if declarations.len() == 1 && declarations[0].name == m[2]
+                        )
+                    {
+                        complete = false;
+                    }
                 } else if row.starts_with(['+', '-']) {
                     complete = false;
                     if EXPORT_ANY.is_match(row) {
@@ -282,8 +349,17 @@ impl ContextProvider for GitContextProvider {
                     );
                     &scoped
                 };
-            if let Ok(report) = self.risk_report(risk_input) {
-                let mut entries = report.entries;
+            let discovered;
+            let risk = if risk_input == input
+                && risk_report.is_some_and(|report| report.status != Status::Unavailable)
+            {
+                risk_report
+            } else {
+                discovered = self.risk_report_cancellable(risk_input, cancelled)?;
+                Some(&discovered)
+            };
+            if let Some(report) = risk {
+                let mut entries: Vec<_> = report.entries.iter().collect();
                 entries.sort_by_key(|entry| match entry.priority {
                     RiskPriority::High => 0,
                     RiskPriority::Medium => 1,
@@ -301,15 +377,19 @@ impl ContextProvider for GitContextProvider {
                 status: CallerStatus::Unavailable,
                 sites: Vec::new(),
                 symbols: Vec::new(),
+                omitted_symbols: 0,
             });
         }
+        let omitted_symbols = selected.len().saturating_sub(limits.max_symbols);
         let coverage_complete = complete;
         let mut sites = Vec::new();
         let mut symbols = Vec::new();
         let mut bytes = 0;
         let cwd = Path::new(&input.cwd);
         let test_chunk = files.iter().all(|f| TEST.is_match(f));
-        for (index, (file, symbol, declaration, unsupported)) in selected.into_iter().enumerate() {
+        for (file, symbol, declaration, unsupported) in
+            selected.into_iter().take(limits.max_symbols)
+        {
             process::check(cancelled)?;
             let mut row = PackCallerSymbol {
                 file: file.clone(),
@@ -319,12 +399,6 @@ impl ContextProvider for GitContextProvider {
                 missing: true,
                 note: None,
             };
-            if index >= limits.max_symbols {
-                row.truncated = true;
-                row.note = Some("symbol limit".into());
-                symbols.push(row);
-                continue;
-            }
             if unsupported || !IDENT.is_match(&symbol) || !cwd.is_absolute() {
                 row.note = Some("unsupported export".into());
                 symbols.push(row);
@@ -383,10 +457,10 @@ impl ContextProvider for GitContextProvider {
                     row.truncated = true;
                     break;
                 }
-                if let Ok(text) = self.excerpt(cwd, path, line, 8) {
-                    if text.is_empty() {
-                        continue;
-                    }
+                process::check(cancelled)?;
+                if let Ok(text) = self.excerpt(cwd, path, line, 8)
+                    && !text.is_empty()
+                {
                     if text.len() > limits.max_bytes.saturating_sub(bytes) {
                         row.truncated = true;
                         break;
@@ -403,6 +477,8 @@ impl ContextProvider for GitContextProvider {
                         line,
                         text,
                     });
+                } else {
+                    row.truncated = true;
                 }
             }
             row.missing = row.sites.is_empty() || declaration == 0;
@@ -410,14 +486,17 @@ impl ContextProvider for GitContextProvider {
         }
         process::check(cancelled)?;
         Ok(CallerEvidence {
-            status: if symbols.iter().any(|row| row.missing || row.truncated) {
+            status: if omitted_symbols > 0 || symbols.iter().any(|row| row.missing || row.truncated)
+            {
                 CallerStatus::Partial
             } else {
                 CallerStatus::Ok
             },
             sites,
             symbols,
-        })
+            omitted_symbols,
+        }
+        .bound(limits))
     }
 
     fn excerpt(
@@ -457,18 +536,10 @@ impl ContextProvider for GitContextProvider {
     }
 
     fn check(&self, cwd: &Path) -> Availability {
-        let (ok, detail) = if !cwd.is_absolute() {
-            (false, "cwd must be absolute")
-        } else if !matches!(self.git.text(cwd, &["rev-parse", "--is-inside-work-tree"], git_options(64)), Ok(Some(text)) if text.trim() == "true")
-        {
-            (false, "git unavailable")
-        } else if matches!(self.rg(cwd, &["--version"]), Ok((status, _, false)) if status.success())
-        {
-            (true, "git and rg available")
-        } else {
-            (true, "git available; rg unavailable")
-        };
-        Availability { ok, detail }
+        self.check_cancellable(cwd, None).unwrap_or(Availability {
+            ok: false,
+            detail: "git unavailable",
+        })
     }
 }
 
@@ -487,12 +558,14 @@ fn stem(file: &str) -> &str {
         .map_or(basename, |(stem, _)| stem)
 }
 
-fn discover_tests(cwd: &Path) -> io::Result<Vec<String>> {
+fn discover_tests(cwd: &Path, cancelled: process::Cancel<'_>) -> io::Result<Vec<String>> {
     let mut queue = vec![String::new()];
     let mut out = Vec::new();
 
     while let Some(dir) = queue.pop() {
+        process::check(cancelled)?;
         for entry in std::fs::read_dir(cwd.join(&dir))? {
+            process::check(cancelled)?;
             let entry = entry?;
             let name = entry.file_name();
             let Some(name) = name.to_str() else {

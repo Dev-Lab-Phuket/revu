@@ -71,7 +71,7 @@ use crate::{
         filter::{FilterInput, filter_findings},
         finding_equivalence::EquivalenceExecution,
         review::{ReviewConfig, ReviewPlanInput, ReviewRunOptions},
-        risk::{RiskStageResult, run_risk_stage},
+        risk::RiskStageResult,
         r#static::{
             StaticStageOptions, has_failed_builtin, project_static_checks, run_static_stage,
         },
@@ -198,7 +198,7 @@ pub(super) async fn review(
         status: Status::Ok,
         notes: None,
     };
-    let context = build_context_provider(
+    let context: Arc<dyn crate::context::ContextProvider> = build_context_provider(
         config,
         opts.env,
         None,
@@ -206,7 +206,8 @@ pub(super) async fn review(
         false,
         None,
     )
-    .context;
+    .context
+    .into();
     progress("risk", "start");
     let risk = if trivial.reason.is_some() || input.hunks.is_empty() {
         RiskStageResult {
@@ -214,7 +215,15 @@ pub(super) async fn review(
             findings: vec![],
         }
     } else {
-        run_risk_stage(input, &*context, Some(&selected.classifications))
+        config_context::risk(input, &context, &selected.classifications, run.cancel)
+            .await
+            .map_err(|error| {
+                if run.cancel.is_cancelled() {
+                    CallbackError::Cancelled
+                } else {
+                    review_error(error)
+                }
+            })?
     };
     progress("risk", "end");
     let linked = linked_context::collect(
@@ -351,7 +360,35 @@ pub(super) async fn review(
         .collect();
     let custom_agents = config_context::custom_agents(runtime_value, prepared.cwd(), &human)
         .map_err(review_error)?;
-    let custom_reviewer = (!custom_agents.agents.is_empty()).then(|| ReviewConfig {
+    // All gate-treated chunks contain subsets of the selected review paths;
+    // no later treatment can introduce a new matching path. Exact and scan
+    // use their own baseline chunk roster below.
+    let make_chunks = |treatment: &GateChunkTreatments| {
+        if skip.is_some() {
+            vec![]
+        } else if let Some(chunk) = exact {
+            vec![chunk.clone()]
+        } else if let Some((files, _)) = scan {
+            scan_review_chunks(input, files, limits, treatment.files())
+        } else {
+            chunk_review_input(
+                input,
+                &rules,
+                limits,
+                treatment.apply(ChunkOptions {
+                    sources: sources.as_ref(),
+                    ..Default::default()
+                }),
+            )
+        }
+    };
+    let custom_reviewer = (!custom_agents.agents.is_empty()
+        && !crate::stages::custom_agent_tasks::plan_custom_agent_tasks(
+            &make_chunks(&GateChunkTreatments::default()),
+            &custom_agents.agents,
+        )
+        .is_empty())
+    .then(|| ReviewConfig {
         reviewer: Reviewer::Guidelines,
         model: model_for_reviewer(
             ModelStage::Guidelines,
@@ -510,37 +547,28 @@ pub(super) async fn review(
         Ok(())
     };
     persist_gate(initial_gate)?;
-    let make_chunks = |treatment: &GateChunkTreatments| {
-        if skip.is_some() {
-            vec![]
-        } else if let Some(chunk) = exact {
-            vec![chunk.clone()]
-        } else if let Some((files, _)) = scan {
-            scan_review_chunks(input, files, limits, treatment.files())
-        } else {
-            chunk_review_input(
-                input,
-                &rules,
-                limits,
-                treatment.apply(ChunkOptions {
-                    sources: sources.as_ref(),
-                    ..Default::default()
-                }),
-            )
-        }
-    };
     let treatment = GateChunkTreatments::new(input, initial_gate, gate_mode, None);
-    let caller_provider = (config["review"]["caller_evidence"] == true).then_some(&*context);
+    let caller_provider = (config["review"]["caller_evidence"] == true).then_some(&context);
+    let caller_risk = (trivial.reason.is_none() && !input.hunks.is_empty()).then_some(&risk.report);
     let mut chunks = make_chunks(&treatment);
     let caller_evidence = if scan.is_none() && exact.is_none() {
-        config_context::callers(opts.git, prepared, &mut chunks, caller_provider, run.cancel)
-            .map_err(|error| {
-                if error.is_cancelled() {
-                    CallbackError::Cancelled
-                } else {
-                    review_error(error)
-                }
-            })?
+        config_context::callers(
+            opts.git,
+            prepared,
+            input,
+            &mut chunks,
+            caller_provider,
+            caller_risk,
+            run.cancel,
+        )
+        .await
+        .map_err(|error| {
+            if error.is_cancelled() {
+                CallbackError::Cancelled
+            } else {
+                review_error(error)
+            }
+        })?
     } else {
         Default::default()
     };
@@ -685,14 +713,23 @@ pub(super) async fn review(
         && scan.is_none()
     {
         Some(
-            config_context::callers(opts.git, prepared, chunks, caller_provider, run.cancel)
-                .map_err(|error| {
-                    if error.is_cancelled() {
-                        CallbackError::Cancelled
-                    } else {
-                        review_error(error)
-                    }
-                })?,
+            config_context::callers(
+                opts.git,
+                prepared,
+                input,
+                chunks,
+                caller_provider,
+                caller_risk,
+                run.cancel,
+            )
+            .await
+            .map_err(|error| {
+                if error.is_cancelled() {
+                    CallbackError::Cancelled
+                } else {
+                    review_error(error)
+                }
+            })?,
         )
     } else {
         None

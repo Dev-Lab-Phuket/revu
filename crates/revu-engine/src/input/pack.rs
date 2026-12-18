@@ -65,6 +65,12 @@ pub struct InputPackContext<'a> {
 pub struct PackCallerEvidence {
     pub status: Status,
     pub symbols: Vec<PackCallerSymbol>,
+    #[serde(skip_serializing_if = "is_zero")]
+    pub omitted_symbols: usize,
+}
+
+fn is_zero(value: &usize) -> bool {
+    *value == 0
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
@@ -334,8 +340,14 @@ pub fn effective_tool_read_budget(
         && let (Some(evidence), Some(budget)) =
             (context.caller_evidence, context.evidence_read_budget)
         && !evidence.symbols.is_empty()
+        && evidence.omitted_symbols == 0
     {
-        if evidence.status == Status::Ok && !evidence.symbols.iter().any(|row| row.missing) {
+        if evidence.status == Status::Ok
+            && !evidence
+                .symbols
+                .iter()
+                .any(|row| row.missing || row.truncated)
+        {
             return budget;
         }
         if evidence.status == Status::Partial
@@ -1021,8 +1033,14 @@ fn render_linked(linked: Option<&LinkedEvidence>) -> String {
     }
 }
 
-fn render_callers(evidence: Option<&PackCallerEvidence>) -> String {
-    evidence.map_or_else(String::new, |evidence| format!("## Caller evidence (untrusted)\n{}",json_block(json!({"instruction":"Candidate/reference locations only; not proven calls. Search only missing or truncated symbols, or when a shown caller passes the changed value further.","status":evidence.status,"symbols":evidence.symbols}))))
+pub(crate) fn render_callers(evidence: Option<&PackCallerEvidence>) -> String {
+    evidence.map_or_else(String::new, |evidence| {
+        let mut value = json!({"instruction":"Candidate/reference locations only; not proven calls. Search missing, truncated or omitted symbols, or when a shown caller passes the changed value further.","status":evidence.status,"symbols":evidence.symbols});
+        if evidence.omitted_symbols != 0 {
+            value["omitted_symbols"] = json!(evidence.omitted_symbols);
+        }
+        format!("## Caller evidence (untrusted)\n{}", json_block(value))
+    })
 }
 
 fn render_qmd(context: &InputPackContext<'_>) -> String {

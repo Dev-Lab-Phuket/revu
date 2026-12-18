@@ -252,9 +252,16 @@ impl ContextProvider for GitNexusContextProvider {
         LEAN_CTX_HINTS
     }
     fn risk_report(&self, input: &ReviewInput) -> Result<RiskReport, ProviderError> {
-        match self.analyze(input, None) {
+        self.risk_report_cancelled(input, None)
+    }
+    fn risk_report_cancelled(
+        &self,
+        input: &ReviewInput,
+        cancelled: Option<&dyn Fn() -> bool>,
+    ) -> Result<RiskReport, ProviderError> {
+        match self.analyze(input, cancelled) {
             Ok(analysis) => Ok(analysis.report),
-            Err(error) if self.is_cancelled() => Err(error),
+            Err(error) if self.is_cancelled() || cancelled.is_some_and(|f| f()) => Err(error),
             Err(error) => Ok(unavailable(
                 "GitNexus unavailable",
                 bound_provider_text(error.to_string(), 200),
@@ -265,23 +272,42 @@ impl ContextProvider for GitNexusContextProvider {
         &self,
         request: EvidenceRequest<'_>,
     ) -> Result<CallerEvidence, ProviderError> {
+        let extra_cancel = request.cancelled;
+        let cancelled = || self.is_cancelled() || extra_cancel.is_some_and(|f| f());
+        let request = EvidenceRequest {
+            cancelled: Some(&cancelled),
+            ..request
+        };
         let Ok(analysis) = self.analyze(request.input, request.cancelled) else {
             check(request.cancelled)?;
-            return self.local.caller_evidence(request);
+            return self.local.caller_evidence(EvidenceRequest {
+                risk_report: None,
+                ..request
+            });
         };
         if analysis.sites.is_empty() {
-            return self.local.caller_evidence(request);
+            return self.local.caller_evidence(EvidenceRequest {
+                risk_report: None,
+                ..request
+            });
         }
         let mut sites = Vec::new();
         let mut bytes = 0;
         let coverage_complete = analysis.report.status == Status::Ok && request.symbols_complete;
         let mut symbols = Vec::new();
-        for (index, (candidate, rows, callers_complete)) in analysis
+        let mut omitted_symbols = 0;
+        let mut seen = BTreeSet::new();
+        for (candidate, rows, callers_complete) in analysis
             .sites
             .into_iter()
             .filter(|(candidate, _, _)| request.files.contains(&candidate.file))
-            .enumerate()
         {
+            check(request.cancelled)?;
+            seen.insert((candidate.file.clone(), candidate.name.clone()));
+            if symbols.len() >= request.limits.max_symbols {
+                omitted_symbols += 1;
+                continue;
+            }
             let mut symbol = PackCallerSymbol {
                 file: candidate.file,
                 symbol: candidate.name,
@@ -292,23 +318,18 @@ impl ContextProvider for GitNexusContextProvider {
                 missing: true,
                 note: None,
             };
-            if index >= request.limits.max_symbols {
-                symbol.truncated = true;
-                symbol.note = Some("symbol limit".into());
-            } else {
-                for row in rows.into_iter().take(request.limits.max_sites_per_symbol) {
-                    if row.text.len() > request.limits.max_bytes.saturating_sub(bytes) {
-                        symbol.truncated = true;
-                        break;
-                    }
-                    bytes += row.text.len();
-                    symbol.sites.push(PackCallerSite {
-                        file: row.file.clone(),
-                        line: row.line,
-                        excerpt: row.text.clone(),
-                    });
-                    sites.push(row);
+            for row in rows.into_iter().take(request.limits.max_sites_per_symbol) {
+                if row.text.len() > request.limits.max_bytes.saturating_sub(bytes) {
+                    symbol.truncated = true;
+                    break;
                 }
+                bytes += row.text.len();
+                symbol.sites.push(PackCallerSite {
+                    file: row.file.clone(),
+                    line: row.line,
+                    excerpt: row.text.clone(),
+                });
+                sites.push(row);
             }
             symbol.missing = symbol.sites.is_empty();
             symbols.push(symbol);
@@ -318,10 +339,12 @@ impl ContextProvider for GitNexusContextProvider {
             .iter()
             .filter(|symbol| request.files.contains(&symbol.file))
         {
-            if !symbols
-                .iter()
-                .any(|s| s.file == requested.file && s.symbol == requested.symbol)
-            {
+            check(request.cancelled)?;
+            if seen.insert((requested.file.clone(), requested.symbol.clone())) {
+                if symbols.len() >= request.limits.max_symbols {
+                    omitted_symbols += 1;
+                    continue;
+                }
                 symbols.push(PackCallerSymbol {
                     file: requested.file.clone(),
                     symbol: requested.symbol.clone(),
@@ -334,16 +357,19 @@ impl ContextProvider for GitNexusContextProvider {
         }
         check(request.cancelled)?;
         Ok(CallerEvidence {
-            status: if symbols.is_empty() {
-                CallerStatus::Unavailable
-            } else if symbols.iter().any(|row| row.missing || row.truncated) {
+            status: if omitted_symbols > 0 || symbols.iter().any(|row| row.missing || row.truncated)
+            {
                 CallerStatus::Partial
+            } else if symbols.is_empty() {
+                CallerStatus::Unavailable
             } else {
                 CallerStatus::Ok
             },
             sites,
             symbols,
-        })
+            omitted_symbols,
+        }
+        .bound(request.limits))
     }
     fn excerpt(
         &self,

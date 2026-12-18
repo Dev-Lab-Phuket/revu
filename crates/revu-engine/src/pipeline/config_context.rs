@@ -1,9 +1,9 @@
 //! Optional review context selected by the validated host and repository configuration.
-use std::{collections::BTreeMap, ffi::OsStr, io, path::Path};
+use std::{collections::BTreeMap, ffi::OsStr, io, path::Path, sync::Arc};
 
 use revu_core::{
     child_env::ChildEnv,
-    types::{ReviewInput, Status},
+    types::{ReviewInput, RiskReport, Status},
 };
 use serde_json::Value;
 use tokio_util::sync::CancellationToken;
@@ -17,12 +17,14 @@ use crate::{
         chunk::{CallerStatus, ReviewChunk},
         git::{
             Git, GitError, GitOptions,
-            callers::{EvidenceRequest, enrich_caller_context},
+            callers::{EvidenceRequest, enrich_caller_context_for_input},
             local::PreparedInput,
         },
         pack::PackCallerEvidence,
     },
-    rules::custom_agents::{CustomAgent, ResolvedCustomAgents, resolve_custom_agents},
+    rules::custom_agents::{
+        CustomAgent, CustomAgentDiagnosticCode, ResolvedCustomAgents, resolve_custom_agents,
+    },
 };
 
 pub(crate) async fn qmd(
@@ -58,29 +60,85 @@ pub(crate) async fn qmd(
     Ok(evidence)
 }
 
-pub(crate) fn callers(
+pub(crate) async fn risk(
+    input: &ReviewInput,
+    provider: &Arc<dyn ContextProvider>,
+    classifications: &BTreeMap<String, crate::input::selection::FileClassification>,
+    cancel: &CancellationToken,
+) -> io::Result<crate::stages::risk::RiskStageResult> {
+    let input = input.clone();
+    let provider = provider.clone();
+    let classifications = classifications.clone();
+    super::cancellation::context_worker(cancel, move |token| {
+        Ok(crate::stages::risk::run_risk_stage_cancelled(
+            &input,
+            &*provider,
+            Some(&classifications),
+            Some(&|| token.is_cancelled()),
+        ))
+    })
+    .await
+}
+
+pub(crate) async fn callers(
     git: &Git,
     prepared: &PreparedInput,
+    input: &ReviewInput,
     chunks: &mut [ReviewChunk],
-    provider: Option<&dyn ContextProvider>,
+    provider: Option<&Arc<dyn ContextProvider>>,
+    risk_report: Option<&RiskReport>,
     cancel: &CancellationToken,
 ) -> Result<BTreeMap<String, PackCallerEvidence>, GitError> {
-    let lookup = |request: EvidenceRequest<'_>| {
-        provider
-            .expect("enabled provider")
-            .caller_evidence(request)
-            .map_err(|_| io::Error::other("caller evidence unavailable").into())
-    };
-    let evidence = enrich_caller_context(
-        git,
-        prepared,
-        chunks,
-        GitOptions {
-            cancelled: Some(&|| cancel.is_cancelled()),
-            ..Default::default()
-        },
-        provider.map(|_| &lookup as &crate::input::git::callers::CallerLookup<'_>),
-    )?;
+    let git = git.clone();
+    let input = input.clone();
+    let reviewed_tree = prepared.reviewed_tree.clone();
+    let provider = provider.cloned();
+    let risk_report = risk_report.cloned();
+    let mut collected = chunks.to_vec();
+    let (collected, evidence) = super::cancellation::context_worker(cancel, move |token| {
+        let lookup = |request: EvidenceRequest<'_>| {
+            provider
+                .as_ref()
+                .expect("enabled provider")
+                .caller_evidence(EvidenceRequest {
+                    risk_report: risk_report.as_ref(),
+                    ..request
+                })
+                .map_err(|_| {
+                    if token.is_cancelled() {
+                        GitError::Cancelled
+                    } else {
+                        io::Error::other("caller evidence unavailable").into()
+                    }
+                })
+        };
+        let evidence = enrich_caller_context_for_input(
+            &git,
+            &input,
+            &reviewed_tree,
+            &mut collected,
+            GitOptions {
+                cancelled: Some(&|| token.is_cancelled()),
+                ..Default::default()
+            },
+            provider
+                .as_ref()
+                .map(|_| &lookup as &crate::input::git::callers::CallerLookup<'_>),
+        )
+        .map_err(io::Error::other)?;
+        Ok((collected, evidence))
+    })
+    .await
+    .map_err(|error| {
+        if cancel.is_cancelled() {
+            GitError::Cancelled
+        } else {
+            error.into()
+        }
+    })?;
+    for (chunk, collected) in chunks.iter_mut().zip(collected) {
+        *chunk = collected;
+    }
     Ok(chunks
         .iter()
         .zip(evidence)
@@ -95,6 +153,7 @@ pub(crate) fn callers(
                         CallerStatus::Unavailable => Status::Unavailable,
                     },
                     symbols: evidence.symbols,
+                    omitted_symbols: evidence.omitted_symbols,
                 },
             ))
         })
@@ -112,10 +171,52 @@ pub(crate) fn custom_agents(
     let agents: Vec<CustomAgent> = serde_json::from_value(agents.clone())?;
     let resolved = resolve_custom_agents(&agents, reviewed_root)?;
     for diagnostic in &resolved.diagnostics {
+        let action = if diagnostic.code == CustomAgentDiagnosticCode::InstructionsTruncated {
+            "limited"
+        } else {
+            "skipped"
+        };
         warn(&format!(
-            "Custom agent {} skipped: {}",
+            "Custom agent {} {action}: {}",
             diagnostic.name, diagnostic.message
         ));
     }
     Ok(resolved)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    use std::cell::RefCell;
+
+    #[test]
+    fn custom_agent_diagnostics_distinguish_truncation_and_omission() {
+        let root = tempfile::tempdir().unwrap();
+        let warnings = RefCell::new(Vec::new());
+        let resolved = custom_agents(
+            &json!({"agents": [
+                {"name": "Large", "instructions": "é".repeat(10_001)},
+                {"name": "Missing", "file": "missing.md"}
+            ]}),
+            root.path(),
+            &|msg| warnings.borrow_mut().push(msg.to_owned()),
+        )
+        .unwrap();
+        assert_eq!(resolved.agents.len(), 1);
+        assert_eq!(resolved.agents[0].name, "Large");
+        assert_eq!(resolved.agents[0].instructions.chars().count(), 10_000);
+        assert!(crate::rules::custom_agents::matches_custom_agent(
+            &resolved.agents[0],
+            &["api.ts".into()]
+        ));
+        let warnings = warnings.into_inner();
+        assert_eq!(warnings.len(), 2);
+        assert!(
+            warnings[0].contains("Large")
+                && warnings[0].contains("truncated")
+                && !warnings[0].contains("skipped")
+        );
+        assert!(warnings[1].contains("Missing skipped") && warnings[1].contains("missing"));
+    }
 }

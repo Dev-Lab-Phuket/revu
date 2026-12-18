@@ -119,6 +119,7 @@ fn callers<'a>(input: &'a ReviewInput) -> EvidenceRequest<'a> {
             max_bytes: 8000,
         },
         cancelled: None,
+        risk_report: None,
     }
 }
 
@@ -185,6 +186,181 @@ fn providers_context_git() {
     let report = run_risk_stage(&input, &failed, None);
     assert_eq!(report.report.status, Status::Unavailable);
     assert!(report.findings.is_empty());
+}
+
+#[test]
+fn providers_context_git_unreadable_caller_is_partial() {
+    let sandbox = Sandbox::new();
+    let cwd = sandbox.checkout();
+    init(&sandbox, &cwd);
+    fs::write(cwd.join("api.ts"), "export function changed() {}\n").unwrap();
+    fs::write(cwd.join("caller.ts"), "changed();\n").unwrap();
+    fs::write(
+        cwd.join("large.ts"),
+        format!("changed();\n{}\n", "x".repeat(1024 * 1024)),
+    )
+    .unwrap();
+    let head = commit(&sandbox, &cwd, "reviewed");
+    let mut input = input(&cwd, &head, &head, &["api.ts"]);
+    input
+        .hunks
+        .push(hunk("api.ts", "+export function changed() {}", 1));
+    let provider = GitContextProvider::new(&env(&sandbox));
+    let evidence = provider.caller_evidence(callers(&input)).unwrap();
+    assert_eq!(evidence.status, CallerStatus::Partial);
+    assert_eq!(evidence.sites.len(), 1);
+    assert_eq!(evidence.sites[0].file, "caller.ts");
+    assert_eq!(evidence.symbols.len(), 1);
+    assert!(evidence.symbols[0].truncated);
+    assert!(!evidence.symbols[0].missing);
+}
+
+#[test]
+fn providers_context_git_risk_discovery_cancellation() {
+    let sandbox = Sandbox::new();
+    let cwd = sandbox.checkout();
+    init(&sandbox, &cwd);
+    for file in ["a.ts", "b.ts", "c.ts"] {
+        fs::write(cwd.join(file), "export function changed() {}\n").unwrap();
+    }
+    let head = commit(&sandbox, &cwd, "reviewed");
+    let mut input = input(&cwd, &head, &head, &["a.ts", "b.ts", "c.ts"]);
+    input
+        .hunks
+        .push(hunk("a.ts", "+export function changed() {}", 1));
+    let rg = sandbox.fake("blocked-rg", "if [ \"$1\" = --version ]; then exit 0; fi\nprintf '%s\\n' \"$$\" >> searches\nexec /bin/sleep 60");
+    let provider = GitContextProvider::new(&env(&sandbox)).with_executables("/usr/bin/git", rg);
+    let cancelled =
+        || fs::read_to_string(cwd.join("searches")).is_ok_and(|text| text.ends_with('\n'));
+    let started = Instant::now();
+    let result = provider.caller_evidence(EvidenceRequest {
+        cancelled: Some(&cancelled),
+        ..callers(&input)
+    });
+    let searches = fs::read_to_string(cwd.join("searches")).unwrap();
+    for pid in searches.lines() {
+        assert_pid_reaped(pid.parse().unwrap());
+    }
+    assert_eq!(
+        searches.lines().count(),
+        1,
+        "started more searches after cancellation"
+    );
+    assert!(started.elapsed() < Duration::from_secs(3));
+    let error = result.unwrap_err();
+    assert_eq!(
+        error.downcast_ref::<io::Error>().unwrap().kind(),
+        io::ErrorKind::Interrupted
+    );
+}
+
+#[test]
+fn providers_context_git_reuses_corresponding_risk_report() {
+    let sandbox = Sandbox::new();
+    let cwd = sandbox.checkout();
+    init(&sandbox, &cwd);
+    fs::write(cwd.join("api.ts"), "export function changed() {}\n").unwrap();
+    fs::write(cwd.join("caller.ts"), "changed();\n").unwrap();
+    let head = commit(&sandbox, &cwd, "reviewed");
+    let mut input = input(&cwd, &head, &head, &["api.ts"]);
+    input
+        .hunks
+        .push(hunk("api.ts", "+export function changed() {}", 1));
+    let rg = sandbox.fake(
+        "count-rg",
+        "if [ \"$1\" = --version ]; then exit 0; fi\nprintf 'search\\n' >> searches\nexit 1",
+    );
+    let provider = GitContextProvider::new(&env(&sandbox)).with_executables("/usr/bin/git", rg);
+    let risk = provider.risk_report(&input).unwrap();
+    let evidence = provider
+        .caller_evidence(EvidenceRequest {
+            risk_report: Some(&risk),
+            ..callers(&input)
+        })
+        .unwrap();
+    assert_eq!(evidence.status, CallerStatus::Ok);
+    assert_eq!(
+        fs::read_to_string(cwd.join("searches")).unwrap(),
+        "search\n"
+    );
+}
+
+#[test]
+fn providers_context_git_omitted_symbol_metadata_is_bounded() {
+    use revu_engine::input::pack::{
+        InputPackContext, PackCallerEvidence, caller_evidence_stats, effective_tool_read_budget,
+    };
+    let sandbox = Sandbox::new();
+    let cwd = sandbox.checkout();
+    init(&sandbox, &cwd);
+    let source: String = (0..2000)
+        .map(|i| format!("export function named{i:04}() {{}}\n"))
+        .collect();
+    fs::write(cwd.join("api.ts"), &source).unwrap();
+    let references: String = (0..12)
+        .map(|i| format!("named{i:04}(); // {}\n", "\\\"".repeat(500)))
+        .collect();
+    fs::write(cwd.join("caller.ts"), references).unwrap();
+    let head = commit(&sandbox, &cwd, "reviewed");
+    let mut input = input(&cwd, &head, &head, &["api.ts"]);
+    let diff = source
+        .lines()
+        .map(|line| format!("+{line}\n"))
+        .collect::<String>();
+    input.hunks.push(hunk("api.ts", &diff, 1));
+    let provider = GitContextProvider::new(&env(&sandbox));
+    let limits = EvidenceLimits {
+        max_symbols: 12,
+        max_sites_per_symbol: 3,
+        max_bytes: 24 * 1024,
+    };
+    let evidence = provider
+        .caller_evidence(EvidenceRequest {
+            limits,
+            ..callers(&input)
+        })
+        .unwrap();
+    assert_eq!(evidence.status, CallerStatus::Partial);
+    assert!(evidence.symbols.len() <= limits.max_symbols);
+    assert_eq!(evidence.omitted_symbols + evidence.symbols.len(), 2000);
+    let pack = PackCallerEvidence {
+        status: Status::Partial,
+        symbols: evidence.symbols,
+        omitted_symbols: evidence.omitted_symbols,
+    };
+    assert!(caller_evidence_stats(Some(&pack)).unwrap().bytes <= limits.max_bytes as u64);
+    let context = InputPackContext {
+        reviewer: Some(revu_core::types::FindingSource::Correctness),
+        caller_evidence: Some(&pack),
+        evidence_read_budget: Some(6),
+        ..Default::default()
+    };
+    assert_eq!(effective_tool_read_budget(&input, &context, None), 40);
+    // A nonzero omission count is sufficient to reject reduced budgets even
+    // when every detailed symbol retained has complete coverage.
+    let clean = PackCallerEvidence {
+        status: Status::Partial,
+        symbols: vec![revu_engine::input::pack::PackCallerSymbol {
+            file: "api.ts".into(),
+            symbol: "first".into(),
+            sites: vec![],
+            missing: false,
+            truncated: false,
+            note: None,
+        }],
+        omitted_symbols: 1999,
+    };
+    assert_eq!(
+        effective_tool_read_budget(
+            &input,
+            &InputPackContext {
+                caller_evidence: Some(&clean),
+                ..context
+            },
+            None
+        ),
+        40
+    );
 }
 
 #[test]
@@ -616,6 +792,37 @@ fn providers_context_gitnexus() {
     assert_eq!(evidence.sites[0].text, "prSymbol()");
     assert_eq!(evidence.symbols[0].symbol, "prSymbol");
     assert_eq!(evidence.symbols[0].sites[0].excerpt, "prSymbol()");
+    // Both the graph-provided rows and requests with no graph location share
+    // the same record and rendered byte budgets.
+    let requested: Vec<_> = (0..2000)
+        .map(|i| revu_engine::input::git::callers::CallerSymbol {
+            file: "api.ts".into(),
+            symbol: format!("extra{i:04}{}", "x".repeat(2000)),
+            line: 1,
+        })
+        .collect();
+    let request = callers(&input);
+    let evidence = provider
+        .caller_evidence(EvidenceRequest {
+            symbols: &requested,
+            ..request
+        })
+        .unwrap();
+    assert_eq!(evidence.status, CallerStatus::Partial);
+    assert!(evidence.symbols.len() <= 10);
+    assert_eq!(evidence.symbols.len() + evidence.omitted_symbols, 2001);
+    assert_eq!(evidence.sites.len(), 1);
+    let pack = revu_engine::input::pack::PackCallerEvidence {
+        status: Status::Partial,
+        symbols: evidence.symbols,
+        omitted_symbols: evidence.omitted_symbols,
+    };
+    assert!(
+        revu_engine::input::pack::caller_evidence_stats(Some(&pack))
+            .unwrap()
+            .bytes
+            <= 8000
+    );
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()

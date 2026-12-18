@@ -901,7 +901,7 @@ async fn review_pinned(
             ContextProvider, GitContextProvider, gitnexus::GitNexusContextProvider,
         };
         let local = GitContextProvider::new(env);
-        let provider: Box<dyn ContextProvider> =
+        let provider: std::sync::Arc<dyn ContextProvider> =
             if options.config["context"]["provider"] == "gitnexus" {
                 let (binding, unavailable) = match &snapshot {
                     Some(SnapshotPreparation::Ready(binding)) => (Some(binding.clone()), None),
@@ -911,7 +911,7 @@ async fn review_pinned(
                     ) => (None, Some(*reason)),
                     None => (None, Some("snapshot preparation unavailable")),
                 };
-                Box::new(
+                std::sync::Arc::new(
                     GitNexusContextProvider::new(
                         local,
                         binding,
@@ -922,19 +922,24 @@ async fn review_pinned(
                     .with_cancellation(options.cancel.clone()),
                 )
             } else {
-                Box::new(local)
+                std::sync::Arc::new(local)
             };
         provider
     });
+    let caller_input = pinned.context_input(input)?;
+    let caller_risk = risk.as_ref().map(|risk| &risk.report);
     let mut baseline_chunks = make_chunks(&GateChunkTreatments::default());
     let caller_evidence = if exact.is_none() && !snapshot_options.admission_refused {
         config_context::callers(
             git,
             &pinned.prepared,
+            &caller_input,
             &mut baseline_chunks,
-            caller_context.as_deref(),
+            caller_context.as_ref(),
+            caller_risk,
             options.cancel,
-        )?
+        )
+        .await?
     } else {
         Default::default()
     };
@@ -1092,13 +1097,18 @@ async fn review_pinned(
     let treated_evidence = if let Some(chunks) = &mut treated_chunks
         && !snapshot_options.admission_refused
     {
-        Some(config_context::callers(
-            git,
-            &pinned.prepared,
-            chunks,
-            caller_context.as_deref(),
-            options.cancel,
-        )?)
+        Some(
+            config_context::callers(
+                git,
+                &pinned.prepared,
+                &caller_input,
+                chunks,
+                caller_context.as_ref(),
+                caller_risk,
+                options.cancel,
+            )
+            .await?,
+        )
     } else {
         None
     };

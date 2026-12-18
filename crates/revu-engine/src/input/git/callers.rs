@@ -35,6 +35,58 @@ pub struct CallerEvidence {
     pub sites: Vec<CallerSite>,
     /// Per-symbol coverage is required for prompt evidence and budget reduction.
     pub symbols: Vec<crate::input::pack::PackCallerSymbol>,
+    pub omitted_symbols: usize,
+}
+
+impl CallerEvidence {
+    /// Bound the actual pretty-printed prompt block, not just the raw excerpts.
+    /// Remove tail sites before whole records, preserving deterministic ordering.
+    pub(crate) fn bound(mut self, limits: EvidenceLimits) -> Self {
+        use crate::input::pack::{PackCallerEvidence, render_callers};
+        use revu_core::types::Status;
+        let mut pack = PackCallerEvidence {
+            status: match self.status {
+                CallerStatus::Ok => Status::Ok,
+                CallerStatus::Partial => Status::Partial,
+                CallerStatus::Unavailable => Status::Unavailable,
+            },
+            symbols: std::mem::take(&mut self.symbols),
+            omitted_symbols: self.omitted_symbols,
+        };
+        while render_callers(Some(&pack)).len() > limits.max_bytes {
+            let Some(last) = pack.symbols.last_mut() else {
+                break;
+            };
+            pack.status = Status::Partial;
+            if last.sites.pop().is_some() {
+                last.truncated = true;
+                last.missing |= last.sites.is_empty();
+            } else {
+                pack.symbols.pop();
+                pack.omitted_symbols += 1;
+            }
+        }
+        self.symbols = pack.symbols;
+        self.omitted_symbols = pack.omitted_symbols;
+        self.status = if pack.status == Status::Partial || self.omitted_symbols > 0 {
+            CallerStatus::Partial
+        } else {
+            self.status
+        };
+        self.sites = self
+            .symbols
+            .iter()
+            .flat_map(|symbol| {
+                symbol.sites.iter().map(|site| CallerSite {
+                    export_name: symbol.symbol.clone(),
+                    file: site.file.clone(),
+                    line: site.line,
+                    text: site.excerpt.clone(),
+                })
+            })
+            .collect();
+        self
+    }
 }
 
 pub type CallerLookup<'a> = dyn Fn(EvidenceRequest<'_>) -> Result<CallerEvidence, GitError> + 'a;
@@ -45,6 +97,8 @@ pub struct EvidenceRequest<'a> {
     pub symbols_complete: bool,
     pub limits: EvidenceLimits,
     pub cancelled: Option<&'a dyn Fn() -> bool>,
+    /// Risk evidence for exactly `input`, if already collected by this provider.
+    pub risk_report: Option<&'a revu_core::types::RiskReport>,
 }
 
 /// Inline evidence stays in file-level work; optional provider evidence is returned
@@ -56,9 +110,28 @@ pub fn enrich_caller_context(
     options: GitOptions<'_>,
     provider: Option<&CallerLookup<'_>>,
 ) -> Result<Vec<Option<CallerEvidence>>, GitError> {
+    enrich_caller_context_for_input(
+        git,
+        &prepared.input,
+        &prepared.reviewed_tree,
+        chunks,
+        options,
+        provider,
+    )
+}
+
+pub(crate) fn enrich_caller_context_for_input(
+    git: &Git,
+    input: &ReviewInput,
+    reviewed_tree: &str,
+    chunks: &mut [ReviewChunk],
+    options: GitOptions<'_>,
+    provider: Option<&CallerLookup<'_>>,
+) -> Result<Vec<Option<CallerEvidence>>, GitError> {
     if let Some(provider) = provider {
-        return provider_evidence(prepared, chunks, options, provider);
+        return provider_evidence(input, chunks, options, provider);
     }
+    let cwd = std::path::Path::new(&input.cwd);
     if !chunks
         .iter()
         .any(|chunk| matches!(chunk.work, ChunkWork::FileLevel { .. }))
@@ -67,8 +140,8 @@ pub fn enrich_caller_context(
     }
     check_cancelled(options.cancelled)?;
     let list = match git.text(
-        prepared.cwd(),
-        &["ls-tree", "-r", "-z", &prepared.reviewed_tree],
+        cwd,
+        &["ls-tree", "-r", "-z", reviewed_tree],
         GitOptions {
             timeout: Some(
                 options
@@ -128,7 +201,7 @@ pub fn enrich_caller_context(
             check_cancelled(options.cancelled)?;
             if !cached.contains_key(path) {
                 let source = match oid {
-                    Some(oid) => read_source(git, prepared, oid, options)?,
+                    Some(oid) => read_source(git, cwd, oid, options)?,
                     None => None,
                 };
                 cached.insert(path, source);
@@ -196,12 +269,12 @@ pub fn enrich_caller_context(
 
 fn read_source(
     git: &Git,
-    prepared: &PreparedInput,
+    cwd: &std::path::Path,
     oid: &str,
     options: GitOptions<'_>,
 ) -> Result<Option<String>, GitError> {
     match git.bytes(
-        prepared.cwd(),
+        cwd,
         &["cat-file", "blob", oid],
         GitOptions {
             stdout_limit: Some(
@@ -241,7 +314,7 @@ fn contains_identifier(line: &str, symbol: &str) -> bool {
 }
 
 fn provider_evidence(
-    prepared: &PreparedInput,
+    input: &ReviewInput,
     chunks: &mut [ReviewChunk],
     options: GitOptions<'_>,
     provider: &CallerLookup<'_>,
@@ -252,7 +325,8 @@ fn provider_evidence(
         let (symbols, symbols_complete) = declaration_symbols(chunks, &chunks[index]);
         let chunk = &mut chunks[index];
         let result = provider(EvidenceRequest {
-            input: &prepared.input,
+            input,
+            risk_report: None,
             files: &chunk.chunk.wire.files,
             symbols: &symbols,
             symbols_complete,
@@ -292,6 +366,7 @@ fn provider_evidence(
                 status: CallerStatus::Unavailable,
                 sites: vec![],
                 symbols: vec![],
+                omitted_symbols: 0,
             },
         };
         evidence.push(Some(result));
