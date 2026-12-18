@@ -104,7 +104,7 @@ fn handler(mode: WebhookMode, cap: usize, queue: u32, per_pr: u32) -> WebhookHan
             max_queue_per_pr: per_pr,
             ..Default::default()
         },
-        WebhookSecret::from_bytes(SECRET),
+        WebhookSecret::from_bytes(SECRET).unwrap(),
         vec![RepositoryIdentity {
             repo: "Owner/Repo".into(),
             installation_id: "7".into(),
@@ -1065,6 +1065,11 @@ esac
             );
         }
     }
+}
+
+#[test]
+fn service_webhook_secret_rejects_empty_bytes() {
+    assert!(WebhookSecret::from_bytes(b"").is_err());
 }
 
 #[cfg(unix)]

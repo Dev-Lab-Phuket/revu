@@ -508,7 +508,7 @@ fn advisory_finding(package: &Package<'_>, advisory: &str) -> Finding {
     finding(
         package.file,
         package.line,
-        format!("static:osv:{hash:x}"),
+        format!("static:osv:{}", revu_core::digest::lower_hex(&hash)),
         (
             "Known vulnerability in locked dependency",
             &format!(

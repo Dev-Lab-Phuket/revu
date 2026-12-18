@@ -600,7 +600,7 @@ pub(crate) fn js_cmp(a: &str, b: &str) -> std::cmp::Ordering {
 }
 
 pub(crate) fn sha256(bytes: impl AsRef<[u8]>) -> String {
-    format!("{:x}", Sha256::digest(bytes.as_ref()))
+    revu_core::digest::lower_hex(&Sha256::digest(bytes.as_ref()))
 }
 
 pub(crate) fn framed<S: AsRef<str>>(version: &str, values: impl IntoIterator<Item = S>) -> String {

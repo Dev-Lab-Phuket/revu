@@ -107,7 +107,10 @@ fn decisions_bundle_copy_records_actual_size_without_a_source_manifest_size_requ
     assert_eq!(entry.size, 128 * 1024);
     use sha2::{Digest, Sha256};
     let input_bytes = fs::read(input.join("laya.onnx.data")).unwrap();
-    assert_eq!(entry.sha256, format!("{:x}", Sha256::digest(&input_bytes)));
+    assert_eq!(
+        entry.sha256,
+        revu_core::digest::lower_hex(&Sha256::digest(&input_bytes))
+    );
     let original = manifest();
     assert_ne!(staged.bundle().manifest().model_id, original["model_id"]);
     staged.publish().unwrap();

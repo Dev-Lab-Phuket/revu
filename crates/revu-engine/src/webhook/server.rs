@@ -345,7 +345,7 @@ mod tests {
         let state = Mutex::new(StateDb::open(":memory:").unwrap());
         let handler = WebhookHandler::new(
             WebhookOptions::default(),
-            WebhookSecret::from_bytes(b"fixture"),
+            WebhookSecret::from_bytes(b"fixture").unwrap(),
             vec![],
         )
         .unwrap();

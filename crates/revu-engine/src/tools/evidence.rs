@@ -125,7 +125,7 @@ impl EvidenceRecorder {
 pub fn digest_input(input: &str) -> RunInputDigest {
     RunInputDigest {
         bytes: input.len() as u64,
-        sha256: format!("{:x}", Sha256::digest(input.as_bytes())),
+        sha256: revu_core::digest::lower_hex(&Sha256::digest(input.as_bytes())),
     }
 }
 

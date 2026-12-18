@@ -87,7 +87,8 @@ fn bench_offline_typescript_selected_rows_and_corruption() {
         ("x".repeat(16 * 1024 * 1024 + 1), None),
     ];
     for (payload, hash) in cases {
-        let hash = hash.unwrap_or_else(|| format!("{:x}", Sha256::digest(payload.as_bytes())));
+        let hash = hash
+            .unwrap_or_else(|| revu_core::digest::lower_hex(&Sha256::digest(payload.as_bytes())));
         db.connection()
             .execute(
                 "UPDATE benchmark_snapshots SET payload_json=?, digest=? WHERE run_id='matching'",

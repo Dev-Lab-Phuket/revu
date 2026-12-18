@@ -62,8 +62,7 @@ pub fn finding_fingerprint(input: FingerprintInput<'_>) -> Result<String, Identi
         .filter(|id| !id.is_empty())
         .unwrap_or(input.kind);
     let line = normalize_line(input.line_text);
-    Ok(format!(
-        "{:x}",
-        Sha1::digest([repo.as_str(), &file, rule, &line].join("\0"))
-    ))
+    Ok(crate::digest::lower_hex(&Sha1::digest(
+        [repo.as_str(), &file, rule, &line].join("\0"),
+    )))
 }

@@ -311,7 +311,7 @@ fn upsert(
 ) -> Result<()> {
     validate_finding(finding)?;
     let fingerprint = hex_id(&finding.fingerprint)?;
-    let id = format!("{:x}", Sha256::digest(format!("{repo}\0{fingerprint}")));
+    let id = revu_core::digest::lower_hex(&Sha256::digest(format!("{repo}\0{fingerprint}")));
     let original = &finding.original;
     let current = &finding.current;
     conn.execute(

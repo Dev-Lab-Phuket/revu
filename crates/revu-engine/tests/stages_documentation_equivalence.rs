@@ -87,7 +87,7 @@ impl Fake {
     }
 }
 fn digest(text: &str) -> String {
-    format!("{:x}", Sha256::digest(text.as_bytes()))
+    revu_core::digest::lower_hex(&Sha256::digest(text.as_bytes()))
 }
 fn read_json(text: &str) -> Value {
     serde_json::from_str(text).unwrap()
