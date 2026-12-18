@@ -219,7 +219,7 @@ fn tui_render_plaintext_range_survives_wrap_resize_and_scroll() {
             viewer.detail_request().unwrap(),
             Ok(Some(Excerpt {
                 start_line: 1,
-                text: format!("before\n{}\n\nafter", "界 plain ".repeat(45))
+                text: format!("before\n{}\n\nafter", "界 plain ".repeat(150))
             }))
         ));
         key(&mut viewer, KeyCode::Tab);
@@ -233,16 +233,27 @@ fn tui_render_plaintext_range_survives_wrap_resize_and_scroll() {
                     .collect::<String>()
             };
             let marked = (0..30).find(|&y| row(y).starts_with("2    ")).unwrap();
+            assert!(row(marked - 1).starts_with("1    "));
             for y in marked..marked + 2 {
                 assert!(!row(y).contains('▸'));
                 assert!((x..width).all(|col| buffer[(col, y)].bg == theme.terminal("finding_bg")));
             }
             key(&mut viewer, KeyCode::Down);
             let scrolled = styled_frame(&mut viewer, width, 30);
-            assert!(
-                (x..width).all(|col| scrolled[(col, marked)].bg == theme.terminal("finding_bg"))
-            );
+            let scrolled_row = |y| {
+                (x..width)
+                    .map(|col| scrolled[(col, y)].symbol())
+                    .collect::<String>()
+            };
+            assert!(scrolled_row(marked - 1).starts_with("2    "));
+            assert!(!(0..30).any(|y| scrolled_row(y).starts_with("1    ")));
+            for y in marked - 1..=marked + 1 {
+                assert!(
+                    (x..width).all(|col| scrolled[(col, y)].bg == theme.terminal("finding_bg"))
+                );
+            }
             key(&mut viewer, KeyCode::Up);
+            assert_eq!(styled_frame(&mut viewer, width, 30), buffer);
         }
     }
 }
@@ -469,7 +480,7 @@ fn tui_render_run_statuses_and_clipped_terminal_counts() {
     let lines = frame(&mut viewer, 110, 30);
     assert!(lines.contains("mean task time: 1.0s   ETA: 2.0s"));
     assert!(lines.contains("tokens: 22   cost: $0.2500 (partial, unpriced model present)"));
-    for (outcome, skip, status) in [
+    for (outcome, skip, status, counts, tasks_token) in [
         (
             Outcome::Completed {
                 partial: false,
@@ -477,6 +488,43 @@ fn tui_render_run_statuses_and_clipped_terminal_counts() {
             },
             None,
             "completed",
+            TaskCounts {
+                planned: 3,
+                completed: 3,
+                successful: 3,
+                failed: 0,
+            },
+            "success",
+        ),
+        (
+            Outcome::Completed {
+                partial: false,
+                code: 0,
+            },
+            None,
+            "completed",
+            TaskCounts {
+                planned: 3,
+                completed: 2,
+                successful: 2,
+                failed: 0,
+            },
+            "warning",
+        ),
+        (
+            Outcome::Completed {
+                partial: false,
+                code: 0,
+            },
+            None,
+            "completed",
+            TaskCounts {
+                planned: 3,
+                completed: 3,
+                successful: 2,
+                failed: 1,
+            },
+            "error",
         ),
         (
             Outcome::Completed {
@@ -485,6 +533,13 @@ fn tui_render_run_statuses_and_clipped_terminal_counts() {
             },
             Some("small change"),
             "skipped: small change",
+            TaskCounts {
+                planned: 0,
+                completed: 0,
+                successful: 0,
+                failed: 0,
+            },
+            "warning",
         ),
         (
             Outcome::Completed {
@@ -493,6 +548,13 @@ fn tui_render_run_statuses_and_clipped_terminal_counts() {
             },
             None,
             "partial",
+            TaskCounts {
+                planned: 3,
+                completed: 2,
+                successful: 2,
+                failed: 0,
+            },
+            "warning",
         ),
         (
             Outcome::Failed {
@@ -501,6 +563,13 @@ fn tui_render_run_statuses_and_clipped_terminal_counts() {
             },
             None,
             "failed: bad route",
+            TaskCounts {
+                planned: 3,
+                completed: 2,
+                successful: 1,
+                failed: 1,
+            },
+            "error",
         ),
         (
             Outcome::Failed {
@@ -509,16 +578,22 @@ fn tui_render_run_statuses_and_clipped_terminal_counts() {
             },
             None,
             "aborted: cancelled",
+            TaskCounts {
+                planned: 3,
+                completed: 1,
+                successful: 1,
+                failed: 0,
+            },
+            "warning",
         ),
     ] {
+        let tasks = format!(
+            "tasks: planned {}  completed {}  successful {}  failed {}",
+            counts.planned, counts.completed, counts.successful, counts.failed
+        );
         viewer.progress.terminal = Some(TerminalEvent {
             outcome,
-            counts: Some(TaskCounts {
-                planned: 3,
-                completed: 2,
-                successful: 1,
-                failed: 1,
-            }),
+            counts: Some(counts),
             cache: Some("local cache: off (fixture)".into()),
             cache_status: Some(revu_core::types::CacheStatus::Off),
             tokens: Some(22),
@@ -527,7 +602,7 @@ fn tui_render_run_statuses_and_clipped_terminal_counts() {
         viewer.progress.skipped = skip.map(str::to_owned);
         let lines = frame(&mut viewer, 110, 30);
         assert!(lines.contains(&format!("status: {status}")));
-        assert!(lines.contains("tasks: planned 3  completed 2  successful 1  failed 1"));
+        assert!(lines.contains(&tasks));
         assert!(lines.contains("local cache: off (fixture)"));
         let cells = styled_frame(&mut viewer, 110, 30);
         let status_row = lines
@@ -540,6 +615,15 @@ fn tui_render_run_statuses_and_clipped_terminal_counts() {
             _ => "error",
         };
         assert_eq!(cells[(0, status_row)].fg, theme.terminal(expected));
+        let tasks_row = lines
+            .lines()
+            .position(|line| line.starts_with(&tasks))
+            .unwrap() as u16;
+        assert!(
+            (0..tasks.len() as u16)
+                .all(|x| cells[(x, tasks_row)].fg == theme.terminal(tasks_token)),
+            "{status}: {tasks}"
+        );
         assert!(
             cells[(0, status_row)]
                 .modifier

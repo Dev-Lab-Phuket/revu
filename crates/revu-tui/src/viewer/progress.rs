@@ -409,12 +409,25 @@ pub fn progress_rows(state: &ProgressState, width: usize, height: usize) -> Vec<
                 .bold(true),
         );
         if let Some(c) = &terminal.counts {
+            let tasks_token = match terminal.outcome {
+                Outcome::Failed { aborted: false, .. } => "error",
+                _ if c.failed > 0 => "error",
+                Outcome::Failed { aborted: true, .. } => "warning",
+                _ if partial
+                    || state.skipped.is_some()
+                    || c.successful != c.completed
+                    || c.completed != c.planned =>
+                {
+                    "warning"
+                }
+                _ => "success",
+            };
             summary.push(
                 StyledLine::from(format!(
                     "tasks: planned {}  completed {}  successful {}  failed {}",
                     c.planned, c.completed, c.successful, c.failed
                 ))
-                .fg(if partial { "warning" } else { "success" }),
+                .fg(tasks_token),
             );
         }
     } else {

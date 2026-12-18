@@ -131,6 +131,24 @@ fn styled_screen(bytes: &[u8], size: PtySize) -> ratatui::buffer::Buffer {
     let mut buffer = Buffer::empty(Rect::new(0, 0, size.cols, size.rows));
     let (mut x, mut y, mut last) = (0u16, 0u16, 0usize);
     let mut style = Style::default().fg(Color::Reset).bg(Color::Reset);
+    const ANSI: [Color; 16] = [
+        Color::Black,
+        Color::Red,
+        Color::Green,
+        Color::Yellow,
+        Color::Blue,
+        Color::Magenta,
+        Color::Cyan,
+        Color::Gray,
+        Color::DarkGray,
+        Color::LightRed,
+        Color::LightGreen,
+        Color::LightYellow,
+        Color::LightBlue,
+        Color::LightMagenta,
+        Color::LightCyan,
+        Color::White,
+    ];
     for capture in CSI.captures_iter(&text) {
         let command = capture.get(0).unwrap();
         for ch in text[last..command.start()].chars() {
@@ -167,6 +185,10 @@ fn styled_screen(bytes: &[u8], size: PtySize) -> ratatui::buffer::Buffer {
                     3 => style = style.add_modifier(Modifier::ITALIC),
                     22 => style = style.remove_modifier(Modifier::BOLD | Modifier::DIM),
                     23 => style = style.remove_modifier(Modifier::ITALIC),
+                    30..=37 => style = style.fg(ANSI[usize::from(code - 30)]),
+                    40..=47 => style = style.bg(ANSI[usize::from(code - 40)]),
+                    90..=97 => style = style.fg(ANSI[usize::from(code - 90 + 8)]),
+                    100..=107 => style = style.bg(ANSI[usize::from(code - 100 + 8)]),
                     39 => style = style.fg(Color::Reset),
                     49 => style = style.bg(Color::Reset),
                     38 | 48 => {
@@ -194,6 +216,35 @@ fn styled_screen(bytes: &[u8], size: PtySize) -> ratatui::buffer::Buffer {
         last = command.end();
     }
     buffer
+}
+
+#[test]
+fn tui_render_pty_decoder_distinguishes_ansi_rgb_indexed_and_reset() {
+    use ratatui::style::Color;
+    let size = PtySize {
+        rows: 2,
+        cols: 10,
+        pixel_width: 0,
+        pixel_height: 0,
+    };
+    let cells = styled_screen(
+        b"\x1b[2;2H\x1b[31;44mA\x1b[91;104mB\x1b[39;49mC\x1b[38;2;1;2;3;48;5;42mD\x1b[0mE\x1b[2;1H",
+        size,
+    );
+    for (i, (symbol, fg, bg)) in [
+        ("A", Color::Red, Color::Blue),
+        ("B", Color::LightRed, Color::LightBlue),
+        ("C", Color::Reset, Color::Reset),
+        ("D", Color::Rgb(1, 2, 3), Color::Indexed(42)),
+        ("E", Color::Reset, Color::Reset),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let cell = &cells[(i as u16 + 1, 1)];
+        assert_eq!(cell.symbol(), symbol);
+        assert_eq!((cell.fg, cell.bg), (fg, bg), "{symbol}");
+    }
 }
 
 pub(crate) type PtyStep<'a> = (&'a [u8], &'a dyn Fn(&[u8]) -> Result<bool>);
@@ -644,6 +695,7 @@ fn tui_replay_tui_actions_tui_render_stored_excerpt_editor_clipboard_and_error_r
     for (capability, colors) in [
         (Capability::Truecolor, ghostty.as_slice()),
         (Capability::Ansi256, &[][..]),
+        (Capability::Ansi16, &[("TERM", "xterm")][..]),
         (Capability::Monochrome, no_color.as_slice()),
     ] {
         let theme = Resolver {
@@ -653,6 +705,12 @@ fn tui_replay_tui_actions_tui_render_stored_excerpt_editor_clipboard_and_error_r
         }
         .load("catppuccin")
         .unwrap();
+        // The backend can encode named ANSI16 colors as indexed SGR 0..15.
+        // Accept either wire representation of that exact palette entry.
+        let matches_color = |actual, token| {
+            actual == theme.terminal(token)
+                || (capability == Capability::Ansi16 && actual == theme.color(token).terminal())
+        };
         let (code, output) = pty_steps_with_colors(
             &context,
             &color_args,
@@ -664,8 +722,8 @@ fn tui_replay_tui_actions_tui_render_stored_excerpt_editor_clipboard_and_error_r
                         .map(|x| cells[(x, 4)].symbol())
                         .collect();
                     Ok(text.contains("completed")
-                        && cells[(2, 4)].fg == theme.terminal("selection_fg")
-                        && cells[(2, 4)].bg == theme.terminal("selection_bg"))
+                        && matches_color(cells[(2, 4)].fg, "selection_fg")
+                        && matches_color(cells[(2, 4)].bg, "selection_bg"))
                 }),
                 (b"\r", &|bytes| {
                     Ok(screen_text(bytes).contains("revu — progress"))
@@ -678,8 +736,8 @@ fn tui_replay_tui_actions_tui_render_stored_excerpt_editor_clipboard_and_error_r
                             .collect();
                         text.contains("excerptMarker")
                             && (0..colors_size.cols)
-                                .all(|x| cells[(x, y)].bg == theme.terminal("finding_bg"))
-                            && cells[(6, y)].fg == theme.terminal("accent")
+                                .all(|x| matches_color(cells[(x, y)].bg, "finding_bg"))
+                            && matches_color(cells[(6, y)].fg, "accent")
                             && cells[(6, y)]
                                 .modifier
                                 .contains(ratatui::style::Modifier::BOLD)

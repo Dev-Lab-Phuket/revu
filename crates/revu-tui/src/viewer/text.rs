@@ -120,15 +120,22 @@ pub fn wrap(text: &str, limit: usize) -> Vec<String> {
             continue;
         }
         let before = out.len();
-        let mut line = String::new();
-        let mut cells = 0;
-        for word in segment.split(' ') {
-            if cells > 0 && cells + 1 + width(word) > limit {
-                out.push(std::mem::take(&mut line));
-                cells = 0;
-            } else if cells > 0 {
-                line.push(' ');
-                cells += 1;
+        let content = segment.trim_start_matches(' ');
+        let indent = segment.len() - content.len();
+        out.extend(std::iter::repeat_n(" ".repeat(limit), indent / limit));
+        let mut cells = indent % limit;
+        let mut line = " ".repeat(cells);
+        for (index, word) in content.split(' ').enumerate() {
+            // The first word starts immediately after the indentation, even if
+            // it needs to be hard-wrapped into the remaining cells.
+            if index > 0 && cells > 0 {
+                if cells + 1 + width(word) > limit {
+                    out.push(std::mem::take(&mut line));
+                    cells = 0;
+                } else {
+                    line.push(' ');
+                    cells += 1;
+                }
             }
             let span = Span::raw(word);
             for cell in span.styled_graphemes(Style::default()) {
@@ -153,4 +160,29 @@ pub fn wrap(text: &str, limit: usize) -> Vec<String> {
 
 pub(super) fn pad(text: &str, min: usize) -> String {
     format!("{text}{}", " ".repeat(min.saturating_sub(width(text))))
+}
+
+#[cfg(test)]
+#[test]
+fn tui_render_styled_wrap_preserves_indentation_and_style() {
+    let text = format!("    {}", "x".repeat(80));
+    let line = StyledLine::from(text.clone()).selected().bold(true);
+    for (limit, count) in [(80, 2), (84, 1), (3, 28)] {
+        let rows = styled_rows(std::slice::from_ref(&line), limit);
+        assert_eq!(rows.len(), count);
+        assert_eq!(
+            rows.iter().map(|row| row.text.as_str()).collect::<String>(),
+            text
+        );
+        for row in rows {
+            assert!(width(&row.text) <= limit);
+            assert_eq!(row.fg, line.fg);
+            assert_eq!(row.bg, line.bg);
+            assert!(row.bold);
+        }
+    }
+    let text = "    界e\u{301}👩‍💻";
+    let rows = wrap(text, 4);
+    assert_eq!(rows.concat(), text);
+    assert!(rows.iter().all(|row| width(row) <= 4));
 }
