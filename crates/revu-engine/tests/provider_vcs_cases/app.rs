@@ -41,7 +41,7 @@ pub(super) fn app_identity_jwt_requests_cache_and_probes() {
     let signer = || sign_app_jwt(vector["appId"].as_u64().unwrap(), KEY, clock()).unwrap();
     let jwt = signer();
     assert_eq!(
-        format!("{:x}", Sha256::digest(jwt.as_bytes())),
+        revu_core::digest::lower_hex(&Sha256::digest(jwt.as_bytes())),
         vector["jwtSha256"].as_str().unwrap()
     );
     assert!(sign_app_jwt(0, KEY, clock()).is_err());

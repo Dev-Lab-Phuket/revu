@@ -147,7 +147,7 @@ impl Loaded {
             let mut cursor = QueryCursor::new();
             let mut matched = cursor.captures(query, tree.root_node(), source.as_bytes());
             while let Some((item, index)) = matched.next() {
-                let capture = item.captures[*index];
+                let capture = item.captures()[*index];
                 let bytes = capture.node.byte_range();
                 if !bytes.is_empty()
                     && let Some(style) =

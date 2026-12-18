@@ -377,7 +377,7 @@ pub(crate) fn matches_git_blob_id(bytes: &[u8], oid: &str) -> bool {
         let mut hash = D::new();
         hash.update(header);
         hash.update(bytes);
-        hash.finalize().iter().map(|b| format!("{b:02x}")).collect()
+        revu_core::digest::lower_hex(&hash.finalize())
     }
 
     let header = format!("blob {}\0", bytes.len());

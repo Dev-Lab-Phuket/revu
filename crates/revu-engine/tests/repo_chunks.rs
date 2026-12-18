@@ -753,7 +753,7 @@ fn repo_chunks_documentation_contract_fallback_support_and_owned_rows() {
     assert!(docs_contract_owns(&contract, "docs/API.md", 1, 1));
     assert!(!docs_contract_owns(&contract, "docs/API.md", 1, 2));
     assert_eq!(
-        format!("{:x}", Sha256::digest(&contract.block)),
+        revu_core::digest::lower_hex(&Sha256::digest(&contract.block)),
         "dd156ffd9ec7d04bb2170dc86d6d7ad98c559b86e3b16a0a62675a52e64cf881"
     );
     let mut ranked = input.clone();
@@ -775,7 +775,7 @@ fn repo_chunks_documentation_contract_fallback_support_and_owned_rows() {
         "5eb0e962c01c088f7db6b302e3e84bbabf6fa8bc211d37781ec0409198aa90aa"
     );
     assert_eq!(
-        format!("{:x}", Sha256::digest(&ranked.block)),
+        revu_core::digest::lower_hex(&Sha256::digest(&ranked.block)),
         "b5da53c2d3b663d62af442d903c8b84a23a3a9b691a9da0f2d478c8936136921"
     );
     assert_eq!(

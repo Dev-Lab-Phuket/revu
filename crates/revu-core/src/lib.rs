@@ -5,6 +5,7 @@ pub mod config;
 pub mod control;
 pub mod cost;
 pub mod cost_guard;
+pub mod digest;
 pub mod input;
 pub mod model_overrides;
 pub mod output;

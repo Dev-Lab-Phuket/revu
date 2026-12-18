@@ -487,5 +487,5 @@ fn framed(domain: &str, components: &[&str]) -> String {
         hash.update((component.len() as u64).to_be_bytes());
         hash.update(component.as_bytes());
     }
-    format!("{:x}", hash.finalize())
+    revu_core::digest::lower_hex(&hash.finalize())
 }

@@ -65,7 +65,7 @@ fn sql_row(db: &StateDb, sql: &str, key: &str) -> Value {
     db.connection()
         .query_row(sql, [key], |r| {
             let mut map = Map::new();
-            for (i, column) in r.as_ref().column_names().into_iter().enumerate() {
+            for (i, column) in r.as_ref().column_names().enumerate() {
                 let value = match r.get_ref(i)? {
                     ValueRef::Null => Value::Null,
                     ValueRef::Integer(n) => json!(n),
