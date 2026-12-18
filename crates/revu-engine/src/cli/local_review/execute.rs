@@ -795,6 +795,15 @@ pub(super) async fn review(
         linked: linked.as_ref(),
         ..Default::default()
     };
+    let observe = |task_id: &str, text: &str, count| {
+        if let Some(state) = run.state()
+            && state
+                .put_reviewer_output(run.id, task_id, text, count)
+                .is_err()
+        {
+            diagnostic("Warning: reviewer output diagnostics not stored.");
+        }
+    };
     let run_options = ReviewRunOptions {
         input,
         rules: &rules,
@@ -806,6 +815,7 @@ pub(super) async fn review(
         max_parallel: None,
         reused: None,
         build_pack: None,
+        on_reviewer_output: Some(&observe),
     };
     let verifier_effort = json!(profile.verifier_effort);
     // Tool reads are not limited to the hunk or its rendered prompt.

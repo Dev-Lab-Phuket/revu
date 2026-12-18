@@ -223,6 +223,7 @@ async fn stages_pack_review_integrated_reference_routing_bytes_and_provenance() 
             max_parallel: Some(1),
             reused: None,
             build_pack: None,
+            on_reviewer_output: None,
         },
     )
     .await
@@ -440,6 +441,7 @@ async fn stages_pack_review_calibrated_sample_decision_controls_dispatch_and_pre
                 max_parallel: None,
                 reused: None,
                 build_pack: None,
+                on_reviewer_output: None,
             },
         )
         .await
@@ -608,6 +610,7 @@ async fn stages_pack_review_overlapping_body_and_file_tasks_enforce_reportable_s
             max_parallel: None,
             reused: None,
             build_pack: None,
+            on_reviewer_output: None,
         },
     )
     .await
@@ -778,6 +781,7 @@ async fn stages_pack_review_policy_docs_and_custom_agents_are_task_scoped() {
             max_parallel: None,
             reused: None,
             build_pack: None,
+            on_reviewer_output: None,
         },
     )
     .await
@@ -866,6 +870,7 @@ async fn stages_pack_review_optional_pack_failure_and_required_fresh_failure_kee
         max_parallel: None,
         reused: None,
         build_pack: None,
+        on_reviewer_output: None,
     };
     let build = |task: &PlannedReviewTask<'_>, _: &InputPackContext<'_>| {
         if task.config.required {
@@ -1104,6 +1109,7 @@ async fn stages_pack_review_scheduler_case(terminal: bool) {
                 max_parallel: None,
                 reused: None,
                 build_pack: Some(&|task, _| Ok(task.task_index.to_string())),
+                on_reviewer_output: None,
             },
         ),
     )
@@ -1246,6 +1252,7 @@ async fn stages_pack_review_docs_contract_is_a_single_validated_owned_task() {
         max_parallel: None,
         reused: None,
         build_pack: None,
+        on_reviewer_output: None,
     };
     let result = run_configured_reviews(plan, &mut [&mut runner], &options)
         .await
@@ -1331,6 +1338,7 @@ async fn stages_pack_review_missing_ids_repair_except_in_scan() {
                 max_parallel: None,
                 reused: None,
                 build_pack: None,
+                on_reviewer_output: None,
             },
         )
         .await
@@ -1744,6 +1752,7 @@ async fn stages_pack_review_specific_repair_and_failure_accounting() {
                 max_parallel: None,
                 reused: None,
                 build_pack: None,
+                on_reviewer_output: None,
             },
         )
         .await;
@@ -1874,6 +1883,7 @@ async fn stages_pack_review_rejects_unsafe_paths_and_repairs_once() {
         allow_missing_ids: false,
         security_lens: false,
         cancel: &cancel,
+        on_output: None,
     };
     let result = run_review_task(&mut runner, options(), "review pack").await;
     assert!(result.complete);
@@ -1930,6 +1940,7 @@ async fn stages_pack_review_security_lens_capped_finalizer_is_not_repaired() {
             allow_missing_ids: false,
             security_lens: true,
             cancel: &cancel,
+            on_output: None,
         },
         "pack",
     )

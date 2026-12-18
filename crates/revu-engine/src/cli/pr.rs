@@ -41,6 +41,7 @@ use crate::{
         local_repo::local_review_root,
         poll,
         review_history::median_task_cost,
+        run_completion::{reviewer_skips, set_reviewer_metrics},
         strings,
     },
     context::snapshot::SnapshotPreparation,
@@ -539,6 +540,7 @@ async fn review_pinned(
             &profile,
             plan,
             Vec::new(),
+            &measured.skipped,
             &stats,
             0,
             true,
@@ -1491,6 +1493,14 @@ async fn review_pinned(
             "task_id":task.task_id,"duration_ms":0,"findings_n":0,"tokens_est":0,"remaining_est_ms":0,
             "completed":completed,"total":runnable.len(),"usage":RunUsage::default(),"cost_usd":0,"cached_input_tokens":0,"reused":true}))?;
     }
+    let observe = |task_id: &str, text: &str, count| {
+        if event_state
+            .put_reviewer_output(id, task_id, text, count)
+            .is_err()
+        {
+            warn("Warning: reviewer output diagnostics not stored.");
+        }
+    };
     let review_options = ReviewRunOptions {
         input,
         rules: &rules.rules,
@@ -1502,8 +1512,27 @@ async fn review_pinned(
         max_parallel: None,
         reused: None,
         build_pack: options.debug_artifacts.then_some(&render),
+        on_reviewer_output: Some(&observe),
     };
     let review = run_cached_reviews(&cache, &runner, &review_options).await;
+    let observed = match &review {
+        Ok(review) => Some(review),
+        Err(CachedReviewError::Stopped(error)) => Some(error.partial.as_ref()),
+        Err(_) => None,
+    };
+    if let Some(observed) = observed {
+        measured.skipped = reviewer_skips(observed);
+        // Checkpoint the metadata before any later stage can refuse or abort.
+        let summary = set_reviewer_metrics(
+            &mut measured.reviewer_metrics,
+            &observed.reviewer_instances,
+            &measured.skipped,
+        );
+        let instances = state.replace_reviewer_instances(id, &observed.reviewer_instances);
+        if summary.is_err() || instances.is_err() {
+            warn("Warning: reviewer instance diagnostics not stored.");
+        }
+    }
     let review = match review {
         Ok(review) => review,
         Err(CachedReviewError::Stopped(error)) => {
@@ -2280,6 +2309,7 @@ async fn review_pinned(
         &profile,
         plan,
         filtered.findings.clone(),
+        &measured.skipped,
         &stats,
         code,
         false,
@@ -2354,6 +2384,7 @@ fn finish_refusal(
         profile,
         plan,
         Vec::new(),
+        &measured.skipped,
         &stats,
         2,
         false,
@@ -2432,6 +2463,7 @@ fn final_json(
     profile: &EffectiveProfile,
     plan: OutputPlan,
     findings: Vec<Finding>,
+    skipped: &ReviewerSkippedStats,
     stats: &Value,
     code: u8,
     no_op: bool,
@@ -2469,7 +2501,7 @@ fn final_json(
                 },
                 plan,
                 findings,
-                skipped: ReviewerSkippedStats::default(),
+                skipped: skipped.clone(),
                 stats,
                 exit_code: i32::from(code),
                 reviewed_files: no_op.then_some(0),
@@ -2584,6 +2616,8 @@ struct Accounting {
     cache: Option<revu_core::types::CacheAccounting>,
     prefix: Option<(u64, u64)>,
     static_checks: Vec<revu_core::types::StaticCheckStat>,
+    skipped: ReviewerSkippedStats,
+    reviewer_metrics: RunMetrics,
 }
 
 impl Accounting {
@@ -2744,6 +2778,8 @@ impl Accounting {
             tokens_reasoning: Some(self.usage.reasoning as i64),
             cost_usd: Some(self.known_cost),
             cost_complete: Some(!self.incomplete_cost),
+            instance_stats_json: self.reviewer_metrics.instance_stats_json.clone(),
+            skipped_json: self.reviewer_metrics.skipped_json.clone(),
             ..Default::default()
         };
         if let Some((hits, measured)) = self.prefix.filter(|&(_, measured)| measured != 0) {

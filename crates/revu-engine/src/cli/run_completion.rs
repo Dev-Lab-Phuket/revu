@@ -2,7 +2,7 @@
 
 use revu_core::{
     output::js_number::json_stringify,
-    types::{ReviewerInstanceStats, TaskCounts},
+    types::{ReviewerInstanceStats, ReviewerSkippedStats, TaskCounts},
 };
 use rusqlite::{OptionalExtension, TransactionBehavior, params};
 
@@ -20,7 +20,7 @@ use crate::{
     state::{
         StateDb,
         db::{
-            transactions::{FinishRun, RunStatus, TransactionError},
+            transactions::{FinishRun, RunMetrics, RunStatus, TransactionError},
             valid_provider_id,
         },
         retention::{
@@ -48,12 +48,16 @@ pub fn finish_review_run(
     let mut complete = true;
     let mut verifier_reused = 0_i64;
     let mut reviewers = Vec::new();
+    let mut skipped = ReviewerSkippedStats::new();
     let mut reviewed = false;
     for stage in stages {
         let (done, counts) = match stage {
             Stage::Review(v) => {
                 reviewed = true;
                 reviewers.extend(v.reviewer_instances.iter().cloned());
+                for (role, count) in reviewer_skips(v) {
+                    *skipped.entry(role).or_default() += count;
+                }
                 (v.complete, &v.task_counts)
             }
             Stage::Verify(v) => {
@@ -95,7 +99,7 @@ pub fn finish_review_run(
     finish.metrics.successful = Some(successful);
     finish.metrics.failed = Some(failed);
     if reviewed {
-        finish.metrics.instance_stats_json = Some(instance_summary(&reviewers)?);
+        set_reviewer_metrics(&mut finish.metrics, &reviewers, &skipped)?;
     }
     if stages.iter().any(|stage| matches!(stage, Stage::Verify(_))) {
         finish.metrics.verifier_reused = Some(verifier_reused);
@@ -113,6 +117,28 @@ pub fn finish_review_run(
             .map_err(|error| TransactionError::Invalid(error.to_string()))?;
     }
     Ok(status)
+}
+
+pub(crate) fn reviewer_skips(review: &ReviewStageResult) -> ReviewerSkippedStats {
+    let mut skipped = ReviewerSkippedStats::new();
+    for observation in &review.observations {
+        if observation.skip_reason.is_some() {
+            *skipped.entry(observation.reviewer).or_default() += 1;
+        }
+    }
+    skipped
+}
+
+/// Shared reviewer metadata for both ordinary and atomic PR-post completion.
+/// The caller owns status and cumulative accounting for its pipeline.
+pub(crate) fn set_reviewer_metrics(
+    metrics: &mut RunMetrics,
+    instances: &[ReviewerInstanceStats],
+    skipped: &ReviewerSkippedStats,
+) -> Result<(), TransactionError> {
+    metrics.skipped_json = Some(json_stringify(skipped));
+    metrics.instance_stats_json = Some(instance_summary(instances)?);
+    Ok(())
 }
 
 fn instance_summary(instances: &[ReviewerInstanceStats]) -> Result<String, TransactionError> {

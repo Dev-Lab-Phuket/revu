@@ -511,7 +511,10 @@ pub struct ReviewExecution<'a> {
     pub allow_missing_ids: bool,
     pub security_lens: bool,
     pub cancel: &'a CancellationToken,
+    pub on_output: Option<&'a ReviewResponseObserver<'a>>,
 }
+
+pub type ReviewResponseObserver<'a> = dyn Fn(&str, Option<usize>) + 'a;
 
 #[derive(Debug)]
 pub enum ReviewAttemptOutcome {
@@ -644,6 +647,17 @@ pub async fn run_review_task(
             .await;
         match run {
             Ok(run) if task.cancel.is_cancelled() => {
+                if let Some(observe) = task.on_output {
+                    let count = parse_findings(
+                        &run.text,
+                        task.source,
+                        task.allow_missing_ids,
+                        task.security_lens,
+                    )
+                    .ok()
+                    .map(|findings| findings.len());
+                    observe(&run.text, count);
+                }
                 result.attempts.push(ReviewAttempt {
                     ordinal,
                     outcome: ReviewAttemptOutcome::Interrupted,
@@ -659,6 +673,9 @@ pub async fn run_review_task(
                 task.security_lens,
             ) {
                 Ok(mut findings) => {
+                    if let Some(observe) = task.on_output {
+                        observe(&run.text, Some(findings.len()));
+                    }
                     findings.retain(|finding| task_owns_finding(task.chunk, finding));
                     for finding in &mut findings {
                         if task.security_lens
@@ -679,6 +696,9 @@ pub async fn run_review_task(
                     break;
                 }
                 Err(error) => {
+                    if let Some(observe) = task.on_output {
+                        observe(&run.text, None);
+                    }
                     result.attempts.push(ReviewAttempt {
                         ordinal,
                         outcome: ReviewAttemptOutcome::InvalidResponse,
@@ -1138,7 +1158,10 @@ pub struct ReviewRunOptions<'a> {
     pub max_parallel: Option<usize>,
     pub reused: Option<&'a BTreeSet<String>>,
     pub build_pack: Option<&'a ReviewPackBuilder<'a>>,
+    pub on_reviewer_output: Option<&'a ReviewerOutputObserver<'a>>,
 }
+
+pub type ReviewerOutputObserver<'a> = dyn Fn(&str, &str, Option<usize>) + 'a;
 
 pub type ReviewPackBuilder<'a> =
     dyn Fn(&PlannedReviewTask<'_>, &pack::InputPackContext<'_>) -> Result<String, String> + 'a;
@@ -1561,6 +1584,11 @@ async fn execute_planned(
         })
         .unwrap_or(options.timeout);
     let max_turns = review_max_turns(task, options.profile, budget);
+    let observe = |text: &str, count| {
+        if let Some(observer) = options.on_reviewer_output {
+            observer(&task.task_id, text, count);
+        }
+    };
     let mut result = run_review_task(
         runner,
         ReviewExecution {
@@ -1575,6 +1603,9 @@ async fn execute_planned(
             allow_missing_ids: options.input.mode == revu_core::types::ReviewMode::Scan,
             security_lens: task.security_lens,
             cancel,
+            on_output: options
+                .on_reviewer_output
+                .map(|_| &observe as &ReviewResponseObserver<'_>),
         },
         &pack,
     )

@@ -53,6 +53,8 @@ pub enum RetentionError {
     Expired(Artifact),
     #[error("corrupt run input")]
     CorruptRunInput,
+    #[error("invalid reviewer output identity")]
+    InvalidReviewerOutputIdentity,
     #[error("database compaction requires --confirm; stop all Revu processes first")]
     ConfirmationRequired,
     #[error("database compaction requires an idle connection")]
@@ -188,6 +190,31 @@ impl StateDb {
     }
     pub fn compact_database(&self, confirmed: bool) -> Result<(), RetentionError> {
         compact_database(self.connection(), confirmed)
+    }
+
+    /// Retain the latest response per task, without resurrecting expired artifacts.
+    pub fn put_reviewer_output(
+        &self,
+        run_id: &str,
+        task_id: &str,
+        text: &str,
+        candidate_count: Option<usize>,
+    ) -> Result<(), RetentionError> {
+        if !super::db::valid_provider_id(run_id) || !super::db::valid_provider_id(task_id) {
+            return Err(RetentionError::InvalidReviewerOutputIdentity);
+        }
+        let mut text = redact_secrets(text);
+        let truncated = text.len() > 16384;
+        text.truncate(text.floor_char_boundary(16384));
+        let tx = Transaction::new_unchecked(self.connection(), TransactionBehavior::Immediate)?;
+        assert_artifact_available(&tx, run_id, Artifact::ReviewerOutputs)?;
+        tx.execute(
+            "INSERT INTO reviewer_outputs(run_id, task_id, text, candidate_count, truncated) VALUES (?, ?, ?, ?, ?)
+             ON CONFLICT(run_id, task_id) DO UPDATE SET text = excluded.text, candidate_count = excluded.candidate_count, truncated = excluded.truncated",
+            params![run_id, task_id, text, candidate_count, truncated],
+        )?;
+        tx.commit()?;
+        Ok(())
     }
 
     /// Returns the bounded stored reviewer output only if the *whole* artifact is available.

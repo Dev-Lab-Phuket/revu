@@ -237,6 +237,46 @@ fn base_state_retention_reviewer_readback_redacts_legacy_text_before_capping() {
 }
 
 #[test]
+fn base_state_retention_reviewer_writes_cannot_resurrect_expired_artifacts() {
+    let mut db = StateDb::open(":memory:").unwrap();
+    db.connection()
+        .execute_batch(
+            "INSERT INTO runs(id,repo,mode,started_at,finished_at,updated_at,status)
+         VALUES ('run','owner/repo','branch','2026-01-01','2026-01-01','2026-01-01','completed');",
+        )
+        .unwrap();
+    db.put_reviewer_output("run", "task", "invalid", None)
+        .unwrap();
+    db.put_reviewer_output("run", "task", "[]", Some(0))
+        .unwrap();
+    assert_eq!(
+        db.list_reviewer_outputs("run").unwrap(),
+        vec![ReviewerOutput {
+            task_id: "task".into(),
+            text: "[]".into(),
+            candidate_count: Some(0),
+            truncated: false,
+        }]
+    );
+    assert_eq!(
+        db.prune_artifacts(opts(false, false, NOW))
+            .unwrap()
+            .deleted
+            .rows,
+        1
+    );
+    assert!(matches!(
+        db.put_reviewer_output("run", "task", "[]", Some(0)),
+        Err(RetentionError::Expired(Artifact::ReviewerOutputs))
+    ));
+    assert_eq!(count(&db, "reviewer_outputs"), 0);
+    assert!(matches!(
+        db.list_reviewer_outputs("run"),
+        Err(RetentionError::Expired(Artifact::ReviewerOutputs))
+    ));
+}
+
+#[test]
 fn base_state_retention_manual_preserves_workflows_and_logically_expires_remnants() {
     let mut db = StateDb::open(":memory:").unwrap();
     db.connection().execute_batch("WITH numbers(n) AS (VALUES(1),(2),(3),(4),(5),(6))
