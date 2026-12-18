@@ -7,7 +7,7 @@ use std::{
 };
 
 use anyhow::{Context, Result, ensure};
-use revu_core::test_support::TestContext;
+use revu_core::test_support::{TestContext, shell_fixture};
 use serde::Deserialize;
 use std::collections::BTreeMap;
 
@@ -34,8 +34,7 @@ impl Sandbox {
         let context = TestContext::new()?;
         let bin = context.root().join("bin");
         fs::create_dir(&bin)?;
-        fs::write(bin.join("gh"), GH)?;
-        fs::set_permissions(bin.join("gh"), fs::Permissions::from_mode(0o700))?;
+        shell_fixture(&bin.join("gh"), GH)?;
         fs::write(context.home.join("unusable"), "not a directory\n")?;
         Ok(Self { context, bin })
     }

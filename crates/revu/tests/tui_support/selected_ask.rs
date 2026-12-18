@@ -40,7 +40,8 @@ fn tui_actions_selected_ask_uses_the_stored_pr_and_finding() -> anyhow::Result<(
     let gh = context.root().join("bin/gh");
     let script =
         fs::read_to_string(&gh)?.replace("printf 'pr view\\n'", "printf 'pr view %s\\n' \"$3\"");
-    fs::write(gh, script)?;
+    fs::remove_file(&gh)?;
+    revu_core::test_support::shell_fixture(&gh, script)?;
     let metadata_path = context.root().join("pr.json");
     let mut metadata: serde_json::Value = serde_json::from_slice(&fs::read(&metadata_path)?)?;
     metadata["number"] = json!(9);

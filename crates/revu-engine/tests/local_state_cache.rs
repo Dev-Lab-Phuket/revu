@@ -14,7 +14,7 @@ use revu_core::{
     config::{Config, parse_config},
     input::repo_identity::repo_key,
     output::wire::OutputFormat,
-    test_support::{ChildLimits, TEST_WATCHDOG, TestContext},
+    test_support::{ChildLimits, TEST_WATCHDOG, TestContext, shell_fixture},
     types::{ModelStats, ReviewMode},
 };
 use revu_engine::{
@@ -1103,14 +1103,12 @@ async fn local_state_cache_report_failure_and_append_failure() {
 
 #[tokio::test]
 async fn local_state_cache_cleanup_warning_preserves_report_error() {
-    use std::os::unix::fs::PermissionsExt;
     let fixture = Fixture::new();
     let endpoint = Endpoint::start(false);
     let config = fixture.config(endpoint.port);
     let overrides = ModelStats::new();
     let wrapper = fixture.context.root().join("git-wrapper");
-    fs::write(&wrapper, "#!/bin/sh\nif [ \"$7\" = worktree ] && [ \"$8\" = remove ]; then printf 'injected removal failure\\n' >&2; exit 1; fi\nexec /usr/bin/git \"$@\"\n").unwrap();
-    fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o700)).unwrap();
+    shell_fixture(&wrapper, "#!/bin/sh\nif [ \"$7\" = worktree ] && [ \"$8\" = remove ]; then printf 'injected removal failure\\n' >&2; exit 1; fi\nexec /usr/bin/git \"$@\"\n").unwrap();
     let git = Git::new(&fixture.env).with_executable(&wrapper);
     let mut opts = fixture.options(&config, &overrides, Mode::Staged);
     opts.git = &git;
@@ -1221,9 +1219,8 @@ fn local_state_cache_legacy_learnings() {
     let key = repo_key(repo, None);
     // A slow checkout lookup must not silently drop the current directory's
     // legacy store. Keep the real repository and delay only that Git probe.
-    use std::os::unix::fs::PermissionsExt;
     let wrapper = f.context.root().join("slow-git");
-    fs::write(
+    shell_fixture(
         &wrapper,
         r#"#!/bin/sh
 if [ "$7 $8" = 'rev-parse --show-toplevel' ]; then
@@ -1233,7 +1230,6 @@ exec /usr/bin/git "$@"
 "#,
     )
     .unwrap();
-    fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o700)).unwrap();
     let git = Git::new(&f.env).with_executable(&wrapper);
     let store = |path: &Path| {
         LearningStore::for_repo(

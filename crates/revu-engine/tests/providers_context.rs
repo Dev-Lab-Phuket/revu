@@ -528,12 +528,15 @@ fn providers_context_snapshot_resolves_only_trusted_analyzers() {
     let trusted_cli = install_package(&s.path("host-gitnexus"));
     install_package(&review.join("gitnexus"));
     let other_cli = install_package(&s.path("other-gitnexus"));
-    let trusted_node = s.fake("node", "exit 99");
-    let trusted_shim = s.fake(
-        "gitnexus",
-        "# aube-bin-shim v1 target=../host-gitnexus/dist/cli/index.js
-exit 99",
-    );
+    // These files are inspected, never launched by this resolver test.
+    let trusted_node = trusted_bin.join("node");
+    let trusted_shim = trusted_bin.join("gitnexus");
+    fs::write(&trusted_node, "checkout runtime fixture").unwrap();
+    fs::write(
+        &trusted_shim,
+        "# aube-bin-shim v1 target=../host-gitnexus/dist/cli/index.js\nexit 99\n",
+    )
+    .unwrap();
     // An external canonical target does not make a checkout-controlled PATH entry trusted.
     for bin in [&repo_bin, &review_bin] {
         fs::create_dir_all(bin).unwrap();
@@ -870,7 +873,10 @@ fn providers_context_mcp_reaps_all_exchanges() {
             Some(&cancel),
             |pid| spawned_pid = Some(pid),
         );
-        let pid = spawned_pid.unwrap_or_else(|| panic!("{mode}: MCP child did not spawn"));
+        let pid = spawned_pid.unwrap_or_else(|| match &result {
+            Err(error) => panic!("{mode}: MCP child did not spawn: {error}"),
+            Ok(_) => panic!("{mode}: MCP spawn observer was not called"),
+        });
         match (mode, result) {
             ("success", Ok(_))
             | ("init-error", Err(McpError::Tool))

@@ -4,8 +4,8 @@
 pub mod http;
 
 use revu_core::child_env::ChildEnv;
+use revu_core::test_support::shell_fixture;
 use std::fs;
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use tempfile::TempDir;
@@ -60,8 +60,7 @@ impl Sandbox {
         assert!(!name.is_empty() && Path::new(name).components().count() == 1);
         assert!(name.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-'));
         let path = self.path("bin").join(name);
-        fs::write(&path, format!("#!/bin/sh\nset -eu\n{script}\n")).unwrap();
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
+        shell_fixture(&path, format!("set -eu\n{script}\n")).unwrap();
         path
     }
 

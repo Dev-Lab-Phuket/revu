@@ -417,9 +417,7 @@ mod tests {
             })));
         });
         let gh = ctx.root().join("fixture-gh");
-        fs::write(&gh, "#!/bin/sh\nexit 0\n").unwrap();
-        use std::os::unix::fs::PermissionsExt as _;
-        fs::set_permissions(&gh, fs::Permissions::from_mode(0o700)).unwrap();
+        revu_core::test_support::shell_fixture(&gh, "exit 0\n").unwrap();
         TEST_PATHS.with(|paths| {
             paths.replace(Some(TestPaths {
                 home: ctx.home.clone(),
