@@ -45,6 +45,8 @@ pub struct RunMeta {
     pub steps: usize,
     pub usage: RunUsage,
     pub usage_complete: bool,
+    /// Prior accounting before a dispatched compatible API request was aborted.
+    pub usage_complete_before_abort: Option<bool>,
     pub usage_details_complete: Option<bool>,
     pub cache_read_complete: Option<bool>,
     pub backend: Option<&'static str>,
@@ -68,6 +70,7 @@ impl Default for RunMeta {
             steps: 0,
             usage: RunUsage::default(),
             usage_complete: true,
+            usage_complete_before_abort: None,
             usage_details_complete: None,
             cache_read_complete: None,
             backend: None,

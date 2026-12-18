@@ -190,6 +190,36 @@ fn ask_offline_cancellation_and_finalization_receipts() {
 }
 
 #[test]
+fn ask_offline_abort_preserves_incomplete_prior_usage() {
+    let sandbox = TestContext::new().unwrap();
+    let spec = Scenario {
+        name: "abort-incomplete".into(),
+        scenario: "abort-incomplete".into(),
+        format: "json".into(),
+        model: "configured".into(),
+        response: None,
+        requests: 2,
+        exit: 130,
+    };
+    let (output, requests, child) = exchange(&spec, &sandbox);
+    assert_eq!(output.status.code(), Some(130));
+    assert_eq!(requests.len(), 2);
+    let answer: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(answer["status"], "aborted");
+    assert_eq!(answer["usage"]["turns"], 1);
+    assert_eq!(answer["usage"]["input"], 8);
+    assert_eq!(answer["usage_detail_complete"], false);
+    assert_eq!(answer["cost_complete"], false);
+    let db = StateDb::open(child.root().join("state.db")).unwrap();
+    let row = db
+        .get_run(answer["run_id"].as_str().unwrap())
+        .unwrap()
+        .unwrap();
+    assert_eq!(row.status, "aborted");
+    assert_eq!(row.metrics.cost_complete, Some(false));
+}
+
+#[test]
 fn ask_offline_cost_refusal_unavailable_input_and_timeout() {
     replay(&["cost", "unavailable", "timeout"]);
 }
@@ -318,7 +348,10 @@ base_url = "http://{}/v1"
 fn ask_offline_runner_limits_and_predispatch_refusal() {
     use tokio_util::sync::CancellationToken;
 
-    struct BoundedRunner;
+    use revu_engine::runner::contracts::{RunError, RunMeta, RunUsage};
+    use revu_tui::actions::ask_lines;
+
+    struct BoundedRunner(Option<RunMeta>);
     impl Runner for BoundedRunner {
         fn freeze_routes(&mut self, models: &[&str]) -> Result<(), RouteError> {
             assert_eq!(models, ["fixture/check"]);
@@ -343,6 +376,12 @@ fn ask_offline_runner_limits_and_predispatch_refusal() {
             assert!(options.write_scope.is_none());
             assert!(options.prompt.contains(&"😀".repeat(2_000)));
             Box::pin(async {
+                if let Some(meta) = self.0.take() {
+                    return Err(RunFailure {
+                        kind: RunError::Aborted,
+                        meta: Box::new(meta),
+                    });
+                }
                 Ok(RunResult {
                     text: r#"{"answer":"verified limits"}"#.into(),
                     meta: Default::default(),
@@ -379,13 +418,49 @@ fn ask_offline_runner_limits_and_predispatch_refusal() {
         .enable_all()
         .build()
         .unwrap();
-    let result = runtime.block_on(ask_with_runner(options(), Some(&mut BoundedRunner)));
+    let result = runtime.block_on(ask_with_runner(options(), Some(&mut BoundedRunner(None))));
     assert_eq!(result.result.answer, "verified limits");
     assert_eq!(result.result.exit_code, 0);
+    assert!(result.usage_complete);
 
+    for (usage, expected) in [
+        (RunUsage::default(), "usage: unavailable"),
+        (
+            RunUsage {
+                input: 10,
+                output: 20,
+                ..Default::default()
+            },
+            "usage: unavailable; partial measured subtotals: prompt 10 completion 20",
+        ),
+    ] {
+        let mut runner = BoundedRunner(Some(RunMeta {
+            usage,
+            usage_complete: false,
+            usage_details_complete: Some(false),
+            ..Default::default()
+        }));
+        let result = runtime.block_on(ask_with_runner(options(), Some(&mut runner)));
+        assert_eq!(result.result.exit_code, 130);
+        assert!(!result.usage_complete);
+        let rows = ask_lines(&result.result, result.usage_complete);
+        assert_eq!(
+            rows.iter()
+                .find(|row| row.text.starts_with("usage:"))
+                .unwrap()
+                .text,
+            expected
+        );
+        assert!(
+            serde_json::to_value(&result.result)
+                .unwrap()
+                .get("usage_complete")
+                .is_none()
+        );
+    }
     let refuse = || Err(AdmissionError::Once);
     let mut refused = AdmittedRunner::new(
-        BoundedRunner,
+        BoundedRunner(None),
         AdmissionGuards {
             once: Some(&refuse),
             on_dispatch: Some(&|| panic!("refused Ask dispatched")),
@@ -401,6 +476,15 @@ fn ask_offline_runner_limits_and_predispatch_refusal() {
     assert_eq!(result.result.repo, None);
     assert!(result.result.base_sha.is_some() && result.result.head_sha.is_some());
     assert_eq!(result.result.usage, Default::default());
+    assert!(result.usage_complete);
+    let rows = ask_lines(&result.result, result.usage_complete);
+    assert_eq!(
+        rows.iter()
+            .find(|row| row.text.starts_with("usage:"))
+            .unwrap()
+            .text,
+        "usage: in 0 cache 0/0 out 0 reasoning 0 turns 0"
+    );
     assert!(result.result.cost_complete);
     assert_eq!(result.result.cost_usd, 0.0);
     let db = StateDb::open(&sandbox.state).unwrap();
@@ -741,7 +825,8 @@ fn record(
             }
             continue;
         }
-        if scenario == "abort" && requests.len() == 2 {
+        let abort = matches!(scenario, "abort" | "abort-incomplete");
+        if abort && requests.len() == 2 {
             let sent = std::process::Command::new("/bin/kill")
                 .args(["-INT", &pid.to_string()])
                 .status()
@@ -757,12 +842,20 @@ fn record(
         if scenario == "cleanup" {
             fs::remove_dir_all(repo.join(".git")).unwrap();
         }
-        let choice = if scenario == "abort" {
+        let choice = if abort {
             json!({"message":{"content":null,"tool_calls":[{"id":"read","type":"function","function":{"name":"read_file","arguments":"{\"path\":\"source.txt\"}"}}]},"finish_reason":"tool_calls"})
         } else {
             json!({"message":{"content":answer.unwrap_or("unexpected model dispatch")},"finish_reason":"stop"})
         };
-        let response = json!({"choices": [choice], "usage": {"prompt_tokens": 10, "completion_tokens": 4, "prompt_tokens_details": {"cached_tokens": 2}, "completion_tokens_details": {"reasoning_tokens": 1}}}).to_string();
+        let mut response = json!({"choices": [choice], "usage": {"prompt_tokens": 10, "completion_tokens": 4, "prompt_tokens_details": {"cached_tokens": 2}, "completion_tokens_details": {"reasoning_tokens": 1}}});
+        if scenario == "abort-incomplete" {
+            // A received tool-call turn lacks completion usage; no retry occurs.
+            response["usage"]
+                .as_object_mut()
+                .unwrap()
+                .remove("completion_tokens");
+        }
+        let response = response.to_string();
         write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{response}", response.len()).unwrap();
     }
     requests

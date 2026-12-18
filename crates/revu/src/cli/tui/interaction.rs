@@ -23,7 +23,7 @@ use revu_engine::{
 };
 use revu_tui::{
     actions::{FindingRef, Receipt, ask_lines},
-    viewer::{KeyCode, KeyEvent, Page, TerminalView, Viewer},
+    viewer::{KeyCode, KeyEvent, Page, StyledLine, TerminalView, Viewer},
 };
 
 use super::{
@@ -61,6 +61,7 @@ impl Shortcuts<'_> {
         appearance: &mut Appearance,
         terminal: &mut TerminalView,
     ) -> Result<(), Error> {
+        terminal.set_theme(appearance.theme.clone());
         if key.code == KeyCode::Char('t') {
             return modal::pick_theme(terminal, appearance);
         }
@@ -106,7 +107,7 @@ impl Shortcuts<'_> {
                 if matches!(receipt, Ok(Receipt::Committed { .. })) {
                     viewer.invalidate_excerpt();
                 }
-                receipt_text(receipt?, |_| "Editor closed".into())
+                vec![receipt_text(receipt?, |_| "Editor closed".into())]
             }
             'f' | 'F' => {
                 let env = actions::system::action_env(&env, &settings.config);
@@ -122,14 +123,14 @@ impl Shortcuts<'_> {
                         )
                     }
                 })?;
-                receipt_text(receipt, |copy| match copy.destination {
+                vec![receipt_text(receipt, |copy| match copy.destination {
                     CopyDestination::Clipboard => {
                         format!("Copied fix prompt ({} findings)", copy.count)
                     }
                     CopyDestination::File(path) => {
                         format!("Wrote fix prompt to {}", path.display())
                     }
-                })
+                })]
             }
             'A' => {
                 if !run.pr.is_some_and(|number| number > 0) {
@@ -147,7 +148,7 @@ impl Shortcuts<'_> {
                     true,
                     |cancel| async move {
                         if cancel.is_cancelled() {
-                            return Ok("Ask aborted".to_owned());
+                            return Ok(vec![StyledLine::from("Ask aborted").fg("warning")]);
                         }
                         let db = StateDb::open(path)?;
                         let reply = actions::paid::ask_finding(
@@ -168,9 +169,11 @@ impl Shortcuts<'_> {
                         )
                         .await;
                         Ok(match reply {
-                            AskReply::Service(outcome) => ask_lines(&outcome.result).join("\n"),
-                            AskReply::Failed(error) => error,
-                            AskReply::Refused(error) => error.into(),
+                            AskReply::Service(outcome) => {
+                                ask_lines(&outcome.result, outcome.usage_complete)
+                            }
+                            AskReply::Failed(error) => vec![StyledLine::from(error).fg("error")],
+                            AskReply::Refused(error) => vec![StyledLine::from(error).fg("warning")],
                         })
                     },
                 )?
@@ -190,7 +193,7 @@ impl Shortcuts<'_> {
             }
             _ => unreachable!(),
         };
-        modal::message(terminal, &message)
+        modal::message_rows(terminal, &message)
     }
 }
 
@@ -260,7 +263,7 @@ impl Shortcuts<'_> {
             viewer.open(id, progress, viewer.has_dashboard());
             Ok(())
         } else {
-            modal::message(terminal, &receipt_text(receipt, |_| unreachable!()))
+            modal::message_rows(terminal, &[receipt_text(receipt, |_| unreachable!())])
         }
     }
 }
@@ -303,13 +306,12 @@ fn action_root(
         .ok_or_else(|| format!("no configured repo path for {repo}").into())
 }
 
-fn receipt_text<T>(receipt: Receipt<T>, success: impl FnOnce(T) -> String) -> String {
-    match receipt {
-        Receipt::Committed { value, .. } => success(value),
-        Receipt::Failed(error)
-        | Receipt::Refused(error)
-        | Receipt::Conflict(error)
-        | Receipt::Aborted(error) => error,
-        Receipt::Pending => "Action pending".into(),
-    }
+fn receipt_text<T>(receipt: Receipt<T>, success: impl FnOnce(T) -> String) -> StyledLine {
+    let (message, token) = match receipt {
+        Receipt::Committed { value, .. } => (success(value), "success"),
+        Receipt::Failed(error) | Receipt::Conflict(error) => (error, "error"),
+        Receipt::Refused(error) | Receipt::Aborted(error) => (error, "warning"),
+        Receipt::Pending => ("Action pending".into(), "warning"),
+    };
+    StyledLine::from(message).fg(token).bold(true)
 }

@@ -3,11 +3,11 @@ use std::{
     collections::{BTreeMap, HashSet},
 };
 
-use revu_core::types::{Finding, TaskCounts};
+use revu_core::types::{CacheStatus, Finding, TaskCounts};
 
 use super::{
     app::Filter,
-    text::{pad, physical, wrap},
+    text::{StyledLine, pad, styled_rows},
 };
 
 #[derive(Clone, Debug, PartialEq)]
@@ -60,10 +60,17 @@ pub enum Outcome {
 }
 
 #[derive(Clone, Debug, PartialEq)]
+pub struct Refusal {
+    pub reason: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
 pub struct TerminalEvent {
     pub outcome: Outcome,
+    pub refusal: Option<Refusal>,
     pub counts: Option<TaskCounts>,
     pub cache: Option<String>,
+    pub cache_status: Option<CacheStatus>,
     pub tokens: Option<u64>,
     pub cost: Option<f64>,
 }
@@ -273,25 +280,27 @@ fn duration(ms: f64) -> String {
     }
 }
 
-pub fn progress_rows(state: &ProgressState, width: usize, height: usize) -> Vec<String> {
-    let mut body = vec!["revu — progress".into()];
+pub fn progress_rows(state: &ProgressState, width: usize, height: usize) -> Vec<StyledLine> {
+    let mut body = vec![StyledLine::from("revu — progress").fg("heading").bold(true)];
     let Some(run) = &state.run else {
-        body.push("Waiting for run to start…".into());
-        return physical(&body, width).into_iter().take(height).collect();
+        body.push(StyledLine::from("Waiting for run to start…").fg("muted"));
+        return styled_rows(&body, width).into_iter().take(height).collect();
     };
     body.extend([
         format!(
             "{}  {}  profile:{} ({})",
             run.repo, run.mode, run.profile, run.reason
-        ),
+        )
+        .into(),
         format!(
             "plan: {} chunks · {} · {} review runs",
             run.chunks,
             run.reviewers.join(","),
             run.planned
-        ),
-        String::new(),
-        "Stages".into(),
+        )
+        .into(),
+        "".into(),
+        StyledLine::from("Stages").bold(true),
     ]);
     if state.stages.is_empty() {
         body.push("  (none started)".into());
@@ -305,7 +314,13 @@ pub fn progress_rows(state: &ProgressState, width: usize, height: usize) -> Vec<
         } else {
             "▶ running"
         };
-        body.push(format!("  {}{label}{time}", pad(name, 12)));
+        body.push(
+            StyledLine::from(format!("  {}{label}{time}", pad(name, 12))).fg(if stage.done {
+                "success"
+            } else {
+                "warning"
+            }),
+        );
     }
     let mut counters = format!(
         "review {}/{}   verifier {}/{}",
@@ -330,9 +345,9 @@ pub fn progress_rows(state: &ProgressState, width: usize, height: usize) -> Vec<
             .collect();
         counters.push_str(&format!("   {}", labels.join(", ")));
     }
-    body.extend([String::new(), counters]);
+    body.extend(["".into(), counters.into()]);
     if state.retries > 0 {
-        body.push(format!("retries: {}", state.retries));
+        body.push(StyledLine::from(format!("retries: {}", state.retries)).fg("warning"));
     }
     let totals = state.totals();
     let mean = totals.mean_ms.map_or_else(|| "n/a".into(), duration);
@@ -355,16 +370,30 @@ pub fn progress_rows(state: &ProgressState, width: usize, height: usize) -> Vec<
         format!("   cost: ${cost:.4}{suffix}")
     });
     body.extend([
-        String::new(),
-        format!("mean task time: {mean}   ETA: {eta}"),
-        format!("tokens: {}{cost}", totals.tokens),
+        "".into(),
+        format!("mean task time: {mean}   ETA: {eta}").into(),
+        format!("tokens: {}{cost}", totals.tokens).into(),
     ]);
     let mut summary = Vec::new();
     if let Some(terminal) = &state.terminal {
         if let Some(cache) = &terminal.cache {
-            body.push(cache.clone());
+            body.push(StyledLine::from(cache.clone()).fg(
+                if matches!(
+                    terminal.cache_status,
+                    Some(CacheStatus::Active | CacheStatus::Written)
+                ) {
+                    "success"
+                } else {
+                    "warning"
+                },
+            ));
         }
         let label = match &terminal.outcome {
+            Outcome::Completed { .. } if terminal.refusal.is_some() => terminal
+                .refusal
+                .as_ref()
+                .and_then(|refusal| refusal.reason.as_deref())
+                .map_or_else(|| "refused".into(), |reason| format!("refused ({reason})")),
             Outcome::Completed { partial, .. } => state.skipped.as_ref().map_or_else(
                 || {
                     if *partial {
@@ -379,26 +408,63 @@ pub fn progress_rows(state: &ProgressState, width: usize, height: usize) -> Vec<
                 format!("{}: {error}", if *aborted { "aborted" } else { "failed" })
             }
         };
-        summary.push(format!("status: {label}"));
+        let partial = matches!(terminal.outcome, Outcome::Completed { partial: true, .. });
+        let token = match terminal.outcome {
+            Outcome::Failed { .. } => "error",
+            Outcome::Completed { .. }
+                if terminal.refusal.is_some() || partial || state.skipped.is_some() =>
+            {
+                "warning"
+            }
+            _ => "success",
+        };
+        summary.push(
+            StyledLine::from(format!("status: {label}"))
+                .fg(token)
+                .bold(true),
+        );
         if let Some(c) = &terminal.counts {
-            summary.push(format!(
-                "tasks: planned {}  completed {}  successful {}  failed {}",
-                c.planned, c.completed, c.successful, c.failed
-            ));
+            let tasks_token = match terminal.outcome {
+                Outcome::Failed { aborted: false, .. } => "error",
+                _ if c.failed > 0 => "error",
+                Outcome::Completed { .. } if terminal.refusal.is_some() => "warning",
+                Outcome::Failed { aborted: true, .. } => "warning",
+                _ if partial
+                    || state.skipped.is_some()
+                    || c.successful != c.completed
+                    || c.completed != c.planned =>
+                {
+                    "warning"
+                }
+                _ => "success",
+            };
+            summary.push(
+                StyledLine::from(format!(
+                    "tasks: planned {}  completed {}  successful {}  failed {}",
+                    c.planned, c.completed, c.successful, c.failed
+                ))
+                .fg(tasks_token),
+            );
         }
     } else {
-        summary.push("status: incomplete (live) — no terminal event yet".into());
+        summary.push(
+            StyledLine::from("status: incomplete (live) — no terminal event yet")
+                .fg("warning")
+                .bold(true),
+        );
     }
-    body.push(String::new());
-    let mut body = physical(&body, width);
-    let mut summary = physical(&summary, width);
+    body.push("".into());
+    let mut body = styled_rows(&body, width);
+    let mut summary = styled_rows(&summary, width);
     if body.len() + summary.len() > height {
         summary.truncate(height.saturating_sub(1));
         let body_rows = height - summary.len();
         if body_rows >= 3 {
             body.truncate(body_rows - 1);
             body.extend(
-                wrap("… progress details omitted", width)
+                StyledLine::from("… progress details omitted")
+                    .fg("muted")
+                    .wrap(width)
                     .into_iter()
                     .take(1),
             );

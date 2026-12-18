@@ -227,6 +227,7 @@ impl DirectRunner {
             options,
             telemetry: TurnTelemetry::new(options.telemetry),
             usage: UsageAccumulator::default(),
+            usage_complete_before_abort: None,
         };
         let result = loop {
             if options.cancel.is_cancelled() {
@@ -413,6 +414,7 @@ impl DirectRunner {
         meta.cost_reported = usage.cost_reported();
         meta.usage = usage.usage;
         meta.usage_complete = usage.usage_complete;
+        meta.usage_complete_before_abort = turns.usage_complete_before_abort;
         meta.usage_details_complete = usage.usage_details_complete;
         meta.cache_read_complete = usage.cache_read_complete;
         meta.first_step_usage = usage.first_step_usage;
@@ -453,6 +455,7 @@ struct TurnLifecycle<'a, 'run> {
     options: &'a RunOptions<'run>,
     telemetry: TurnTelemetry<'run>,
     usage: UsageAccumulator,
+    usage_complete_before_abort: Option<bool>,
 }
 
 impl TurnLifecycle<'_, '_> {
@@ -497,6 +500,9 @@ impl TurnLifecycle<'_, '_> {
                 Ok(response) => return Ok(response),
                 Err(TransportError::Aborted) => {
                     if dispatched {
+                        if policy.transport == ApiTransport::OpenAiCompatible {
+                            self.usage_complete_before_abort = Some(self.usage.usage_complete);
+                        }
                         self.usage.mark_uncertain();
                     }
                     return Err(RunError::Aborted);

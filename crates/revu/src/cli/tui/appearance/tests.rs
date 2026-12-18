@@ -3,6 +3,69 @@ use revu_tui::theme::{Color, Source};
 use std::fs;
 
 #[test]
+fn tui_render_ghostty_capability_matches_reference() {
+    let temp = tempfile::tempdir().unwrap();
+    let config = revu_core::config::parse_config(
+        "[tui]\ntheme = 'catppuccin'\n[[repos]]\npath = '~/Development/Groove/kb-themes'",
+        None,
+        temp.path(),
+    )
+    .unwrap();
+    for (term, colorterm, no_color, expected) in [
+        (
+            "xterm-ghostty",
+            Some("truecolor"),
+            None,
+            Capability::Truecolor,
+        ),
+        ("xterm-ghostty", Some("24BIT"), None, Capability::Truecolor),
+        ("XTERM-256COLOR", None, None, Capability::Ansi256),
+        ("dumb", None, None, Capability::Ansi16),
+        (
+            "xterm-ghostty",
+            Some("truecolor"),
+            Some(""),
+            Capability::Monochrome,
+        ),
+        (
+            "xterm-ghostty",
+            Some("truecolor"),
+            Some("0"),
+            Capability::Monochrome,
+        ),
+    ] {
+        let app = Appearance::launch(
+            &config,
+            &temp.path().join("config.toml"),
+            temp.path(),
+            None,
+            false,
+            |key| match key {
+                "TERM" => Some(term.into()),
+                "COLORTERM" => colorterm.map(str::to_owned),
+                "NO_COLOR" => no_color.map(str::to_owned),
+                "TERM_PROGRAM" => Some("ghostty".into()),
+                "CLICOLOR" | "FORCE_COLOR" => Some("0".into()),
+                "CLICOLOR_FORCE" => Some("1".into()),
+                _ => None,
+            },
+            &mut |_| {},
+        )
+        .unwrap();
+        assert_eq!(app.theme.capability, expected);
+        assert_eq!(app.theme.range_cue(), expected == Capability::Monochrome);
+        assert_eq!(
+            app.theme.name,
+            if expected == Capability::Monochrome {
+                "monochrome"
+            } else {
+                "catppuccin"
+            }
+        );
+    }
+}
+
+#[test]
 fn tui_render_launch_theme_precedence_and_stderr_diagnostics() {
     let temp = tempfile::tempdir().unwrap();
     let repo = temp.path().join("repo");
@@ -160,8 +223,12 @@ fn tui_render_picker_save_failure_restores_original_and_accepts_fresh_preview() 
     assert!(
         app.picker_lines()
             .iter()
-            .any(|line| line == "▸ default (active)")
+            .any(|line| line.text == "▸ default (active)"
+                && line.bg == Some("selection_bg")
+                && line.fg == Some("selection_fg"))
     );
+    assert!(app.picker_lines()[0].bold);
+    assert_eq!(app.picker_lines()[0].fg, Some("heading"));
     let generation = app.picker.select("nord");
     app.settle_preview(generation, app.resolve_preview("nord"))
         .unwrap();

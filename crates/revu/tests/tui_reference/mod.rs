@@ -136,6 +136,13 @@ fn tui_render_responsive_headless_cells_match_typescript_layout() -> Result<()> 
         None,
     );
     let mut viewer = Viewer::default();
+    let theme = revu_tui::theme::Resolver {
+        capability: revu_tui::theme::Capability::Truecolor,
+        ..Default::default()
+    }
+    .load("nord")
+    .unwrap();
+    viewer.set_theme(theme.clone());
     viewer.open("fixture".into(), state, false);
     viewer.key(KeyEvent::from(KeyCode::Enter));
     assert_eq!(viewer.page(), Page::Findings);
@@ -147,6 +154,21 @@ fn tui_render_responsive_headless_cells_match_typescript_layout() -> Result<()> 
         let mut terminal = Terminal::new(TestBackend::new(cols, 29))?;
         terminal.draw(|frame| viewer.render(frame))?;
         let cells = terminal.backend().buffer();
+        // Semantic expectations from the pinned reference findings.ts and app.ts.
+        assert_eq!(cells[(0, 0)].fg, theme.terminal("heading"));
+        assert!(
+            cells[(0, 0)]
+                .modifier
+                .contains(ratatui::style::Modifier::BOLD)
+        );
+        assert_eq!(cells[(0, 1)].fg, theme.terminal("muted"));
+        assert_eq!(cells[(0, 3)].fg, theme.terminal("selection_fg"));
+        assert_eq!(cells[(0, 3)].bg, theme.terminal("selection_bg"));
+        assert!(
+            cells[(0, 2)]
+                .modifier
+                .contains(ratatui::style::Modifier::BOLD)
+        );
         let detail_row = if layout["wide"] == true {
             2
         } else {

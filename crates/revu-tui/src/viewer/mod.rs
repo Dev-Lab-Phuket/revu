@@ -8,4 +8,4 @@ mod text;
 pub use app::*;
 pub use progress::*;
 pub use terminal::*;
-pub use text::{clip, wrap};
+pub use text::{StyledLine, clip, styled_rows, wrap};
