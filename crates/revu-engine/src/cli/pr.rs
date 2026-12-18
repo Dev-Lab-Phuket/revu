@@ -284,7 +284,6 @@ async fn run_pr_inner(
             options.config,
             "gh",
             &env,
-            &root,
             Some(&reference.repo),
             app_state,
         )?;

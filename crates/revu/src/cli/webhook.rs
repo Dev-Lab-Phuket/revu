@@ -242,7 +242,7 @@ async fn run_service(
         let (identities, worker_rows): (Vec<_>, Vec<_>) = identities.into_iter().unzip();
         let (policies, repositories): (Vec<_>,Vec<_>) = worker_rows.into_iter().unzip();
         let vcs = if mode != WebhookMode::ReceiveOnly {
-            match revu_engine::vcs::github_provider(&settings.config, "gh", &env::vars_os().collect(), &settings.cwd, None, Some(state.clone())) {
+            match revu_engine::vcs::github_provider(&settings.config, "gh", &env::vars_os().collect(), None, Some(state.clone())) {
                 Ok(vcs) => Some(vcs), Err(_) => return refusal("webhook App identity unavailable"),
             }
         } else { None };
@@ -326,13 +326,8 @@ async fn identities(
     )>,
     String,
 > {
-    let auth = AppAuth::from_config(
-        &settings.config,
-        settings.home.as_deref(),
-        &settings.cwd,
-        None,
-    )
-    .map_err(|_| "webhook App identity unavailable")?;
+    let auth = AppAuth::from_config(&settings.config, None)
+        .map_err(|_| "webhook App identity unavailable")?;
     let app = auth
         .identity()
         .await

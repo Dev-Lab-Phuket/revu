@@ -3,7 +3,7 @@ mod repo;
 mod routing;
 mod schema;
 
-use crate::path::canonical_path;
+use crate::path::{canonical_path, expand_path, lexical_absolute};
 pub use repo::{
     RepoRuntime, apply_repo_runtime_overrides, repo_runtime_overrides, repo_runtime_overrides_with,
     resolve_repo_runtime_config,
@@ -28,16 +28,26 @@ pub enum ConfigError {
 
 #[derive(Clone, Debug, PartialEq, serde::Serialize)]
 #[serde(transparent)]
-pub struct Config(Value);
+pub struct Config {
+    value: Value,
+    // Host paths must be resolved before selecting any repository checkout.
+    // Keep the configured string unchanged in the public config representation.
+    #[serde(skip)]
+    github_app_key: PathBuf,
+}
 impl Config {
     pub fn as_value(&self) -> &Value {
-        &self.0
+        &self.value
+    }
+
+    pub fn github_app_key(&self) -> &Path {
+        &self.github_app_key
     }
 }
 impl std::ops::Deref for Config {
     type Target = Value;
     fn deref(&self) -> &Value {
-        &self.0
+        &self.value
     }
 }
 
@@ -209,5 +219,16 @@ fn resolve_config(mut raw: Value, home: Option<&Path>, cwd: &Path) -> Result<Con
             }
         }
     }
-    Ok(Config(parsed))
+    let github_app_key = expand_path(
+        parsed["github"]["private_key_path"]
+            .as_str()
+            .expect("validated key path"),
+        home,
+        cwd,
+    );
+    let github_app_key = lexical_absolute(&github_app_key, cwd);
+    Ok(Config {
+        value: parsed,
+        github_app_key,
+    })
 }

@@ -35,7 +35,7 @@ impl Fake {
             .collect();
         env.insert("FIXTURE".into(), dir.path().as_os_str().into());
         let config = revu_core::config::parse_config("", Some(dir.path()), dir.path()).unwrap();
-        let gh = github_provider(&config, bin, &env, dir.path(), None, None).unwrap();
+        let gh = github_provider(&config, bin, &env, None, None).unwrap();
         Self { dir, gh }
     }
     fn path(&self, name: &str) -> std::path::PathBuf {
@@ -136,6 +136,18 @@ impl TokenSource for PendingToken {
     }
 }
 struct RejectToken;
+struct RejectHttpToken;
+impl TokenSource for RejectHttpToken {
+    fn token<'a>(&'a self, _: &'a str) -> Operation<'a, String> {
+        Box::pin(async {
+            Err(GhError::AppHttp {
+                method: "GET",
+                path: "sensitive token error".into(),
+                status: 403,
+            })
+        })
+    }
+}
 impl TokenSource for RejectToken {
     fn token<'a>(&'a self, _: &'a str) -> Operation<'a, String> {
         Box::pin(async { Err(GhError::Failed("sensitive token error")) })
@@ -214,6 +226,20 @@ fn providers_vcs_write_dispatch_fences() {
             .unwrap_err();
         assert!(err.not_dispatched());
         assert!(!err.to_string().contains("sensitive"));
+        fake.gh = fake.gh.app(Arc::new(RejectHttpToken), None).unwrap();
+        let err = fake.gh.pull_request(&pr).await.unwrap_err();
+        assert_eq!(err.to_string(), "GitHub App token acquisition failed");
+        let err = fake
+            .gh
+            .resolve_thread(&pr, "T", WriteOptions::default())
+            .await
+            .unwrap_err();
+        assert!(err.not_dispatched());
+        assert_eq!(
+            err.to_string(),
+            "GitHub write not dispatched: GitHub App token acquisition failed"
+        );
+        assert!(fake.calls().is_empty());
         let source = Arc::new(PendingToken(Default::default(), Default::default()));
         fake.gh = fake.gh.app(source.clone(), None).unwrap();
         let c = Cancellation::default();
