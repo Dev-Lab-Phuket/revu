@@ -1,0 +1,320 @@
+#![cfg(unix)]
+
+use revu_engine::{state, vcs::*};
+mod provider_vcs_cases;
+mod providers_support;
+
+use providers_support::{assert_reaped, http};
+use serde_json::{Value, json};
+use std::{fs, future::Future, os::unix::fs::PermissionsExt, sync::Arc, time::Duration};
+
+fn run<T>(future: impl Future<Output = T>) -> T {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(future)
+}
+
+struct Fake {
+    dir: tempfile::TempDir,
+    gh: Gh,
+}
+impl Fake {
+    fn new(script: &str) -> Self {
+        Self::with_env(script, &[])
+    }
+    fn with_env(script: &str, vars: &[(&str, &str)]) -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join("gh");
+        fs::write(&bin, format!("#!/bin/sh\ncd \"${{FIXTURE:?}}\" || exit 90\nprintf '%s\\n' \"$*\" >> calls\n{script}\n")).unwrap();
+        fs::set_permissions(&bin, fs::Permissions::from_mode(0o700)).unwrap();
+        let mut env: revu_core::child_env::ChildEnv = vars
+            .iter()
+            .map(|(name, value)| ((*name).into(), (*value).into()))
+            .collect();
+        env.insert("FIXTURE".into(), dir.path().as_os_str().into());
+        let config = revu_core::config::parse_config("", Some(dir.path()), dir.path()).unwrap();
+        let gh = github_provider(&config, bin, &env, dir.path(), None, None).unwrap();
+        Self { dir, gh }
+    }
+    fn path(&self, name: &str) -> std::path::PathBuf {
+        self.dir.path().join(name)
+    }
+    fn calls(&self) -> String {
+        fs::read_to_string(self.path("calls")).unwrap_or_default()
+    }
+}
+#[test]
+fn providers_vcs_app_oracle() {
+    provider_vcs_cases::app_oracle();
+}
+
+#[test]
+fn providers_vcs_gh_adapter() {
+    provider_vcs_cases::gh_adapter();
+}
+
+fn reference() -> PrRef {
+    PrRef {
+        repo: "example/project".into(),
+        number: 12,
+    }
+}
+
+#[test]
+fn providers_vcs_graphql_oracle() {
+    let fixture: Value = serde_json::from_str(include_str!(
+        "../../revu/tests/golden/providers_vcs/oracle.json"
+    ))
+    .unwrap();
+    let fake = Fake::new("printf '%s\\n' \"$@\" > args; /bin/cat > request; /bin/cat response");
+    run(async {
+        let vectors = fixture["mutations"].as_array().unwrap();
+        assert_eq!(vectors.len(), 3, "expected all mutation parity vectors");
+        assert_eq!(
+            vectors
+                .iter()
+                .map(|v| v["kind"].as_str().unwrap())
+                .collect::<Vec<_>>(),
+            ["reply", "reply", "resolve"]
+        );
+        for vector in vectors.iter().chain(vectors) {
+            let kind = vector["kind"].as_str().unwrap();
+            let thread = vector["threadId"].as_str().unwrap();
+            let body = vector["body"].as_str().unwrap();
+            let id = &vector["request"]["variables"]["clientMutationId"];
+            assert_eq!(mutation_id(kind, thread, body), id.as_str().unwrap());
+            let reply = json!({"data":{"addPullRequestReviewThreadReply":{"clientMutationId":id}}});
+            let resolve = json!({"data":{"resolveReviewThread":{"clientMutationId":id,"thread":{"isResolved":true}}}});
+            fs::write(
+                fake.path("response"),
+                if kind == "reply" { reply } else { resolve }.to_string(),
+            )
+            .unwrap();
+            if kind == "reply" {
+                fake.gh
+                    .reply(&reference(), thread, body, WriteOptions::default())
+                    .await
+                    .unwrap();
+            } else {
+                fake.gh
+                    .resolve_thread(&reference(), thread, WriteOptions::default())
+                    .await
+                    .unwrap();
+            }
+            assert_eq!(
+                serde_json::from_str::<Value>(&fs::read_to_string(fake.path("request")).unwrap())
+                    .unwrap(),
+                vector["request"]
+            );
+            assert_eq!(
+                json!(
+                    fs::read_to_string(fake.path("args"))
+                        .unwrap()
+                        .lines()
+                        .collect::<Vec<_>>()
+                ),
+                vector["args"]
+            );
+        }
+        assert_eq!(
+            mutation_id("reply", "x", &"a".repeat(170)),
+            "revu-reply-60e9c92c5eb6a7f1"
+        );
+    });
+}
+
+struct PendingToken(tokio::sync::Notify, tokio::sync::Notify);
+impl TokenSource for PendingToken {
+    fn token<'a>(&'a self, _: &'a str) -> Operation<'a, String> {
+        Box::pin(async {
+            self.0.notify_one();
+            self.1.notified().await;
+            Ok("fixture-token".into())
+        })
+    }
+}
+struct RejectToken;
+impl TokenSource for RejectToken {
+    fn token<'a>(&'a self, _: &'a str) -> Operation<'a, String> {
+        Box::pin(async { Err(GhError::Failed("sensitive token error")) })
+    }
+}
+
+#[test]
+fn providers_vcs_write_dispatch_fences() {
+    let mut fake = Fake::new("exit 95");
+    let pr = reference();
+    run(async {
+        let c = Cancellation::default();
+        c.cancel();
+        assert!(
+            fake.gh
+                .resolve_thread(
+                    &reference(),
+                    "T",
+                    WriteOptions {
+                        cancellation: Some(&c),
+                        before_write: None
+                    }
+                )
+                .await
+                .unwrap_err()
+                .not_dispatched()
+        );
+        let rejected =
+            || -> Operation<'_, ()> { Box::pin(async { Err(GhError::Failed("reject")) }) };
+        assert!(
+            fake.gh
+                .resolve_thread(
+                    &reference(),
+                    "T",
+                    WriteOptions {
+                        cancellation: None,
+                        before_write: Some(&rejected)
+                    }
+                )
+                .await
+                .unwrap_err()
+                .not_dispatched()
+        );
+        let started = tokio::sync::Notify::new();
+        let ready = tokio::sync::Notify::new();
+        let hook = || -> Operation<'_, ()> {
+            Box::pin(async {
+                started.notify_one();
+                ready.notified().await;
+                Ok(())
+            })
+        };
+        let c = Cancellation::default();
+        let (result, ()) = tokio::join!(
+            fake.gh.resolve_thread(
+                &pr,
+                "T",
+                WriteOptions {
+                    cancellation: Some(&c),
+                    before_write: Some(&hook)
+                }
+            ),
+            async {
+                started.notified().await;
+                c.cancel();
+            }
+        );
+        assert!(result.unwrap_err().not_dispatched());
+        ready.notify_one();
+        assert!(!fake.path("calls").exists());
+        fake.gh = fake.gh.app(Arc::new(RejectToken), None).unwrap();
+        let err = fake
+            .gh
+            .resolve_thread(&reference(), "T", WriteOptions::default())
+            .await
+            .unwrap_err();
+        assert!(err.not_dispatched());
+        assert!(!err.to_string().contains("sensitive"));
+        let source = Arc::new(PendingToken(Default::default(), Default::default()));
+        fake.gh = fake.gh.app(source.clone(), None).unwrap();
+        let c = Cancellation::default();
+        let (result, ()) = tokio::join!(
+            fake.gh.resolve_thread(
+                &pr,
+                "T",
+                WriteOptions {
+                    cancellation: Some(&c),
+                    before_write: None
+                }
+            ),
+            async {
+                source.0.notified().await;
+                c.cancel();
+            }
+        );
+        assert!(result.unwrap_err().not_dispatched());
+        source.1.notify_one();
+        assert!(!fake.path("calls").exists());
+        let missing = Gh::new(fake.path("absent"), &Default::default());
+        assert!(
+            missing
+                .resolve_thread(&reference(), "T", WriteOptions::default())
+                .await
+                .unwrap_err()
+                .not_dispatched()
+        );
+    });
+}
+
+struct Token;
+impl TokenSource for Token {
+    fn token<'a>(&'a self, repo: &'a str) -> Operation<'a, String> {
+        Box::pin(async move { Ok(repo.replace('/', "-")) })
+    }
+}
+
+#[test]
+fn providers_vcs_post_launch_abort_timeout_and_invalid_output() {
+    for script in [
+        "/bin/cat >/dev/null; exit 1",
+        "/bin/cat >/dev/null; printf 'invalid'",
+        "/bin/cat >/dev/null; printf '{\"data\":{\"resolveReviewThread\":{\"thread\":{\"isResolved\":false}}}}'",
+    ] {
+        let fake = Fake::new(script);
+        let error = run(fake
+            .gh
+            .resolve_thread(&reference(), "T", WriteOptions::default()))
+        .unwrap_err();
+        assert!(!error.not_dispatched());
+        assert_eq!(fake.calls().lines().count(), 1);
+    }
+    let fake = Fake::new("exec 0<&-; exit 0");
+    let err = run(fake.gh.reply(
+        &reference(),
+        "T",
+        &"x".repeat(60_000),
+        WriteOptions::default(),
+    ))
+    .unwrap_err();
+    assert!(!err.not_dispatched());
+    let mut fake =
+        Fake::new("printf '%s' \"$$\" > pid; printf '%s' \"$GH_TOKEN\" >&2; exec /bin/sleep 30");
+    fake.gh = fake
+        .gh
+        .app(Arc::new(Token), None)
+        .unwrap()
+        .with_timeout(Duration::from_secs(2));
+    let err = run(fake
+        .gh
+        .resolve_thread(&reference(), "T", WriteOptions::default()))
+    .unwrap_err();
+    assert!(matches!(err, GhError::Timeout(_)));
+    assert!(!err.to_string().contains("example-project"));
+    assert_reaped(&fake.path("pid"));
+    let fake = Fake::new("printf '%s' \"$$\" > pid; exec /bin/sleep 30");
+    let c = Cancellation::default();
+    let pr = reference();
+    let (result, ()) = run(async {
+        tokio::join!(
+            fake.gh.resolve_thread(
+                &pr,
+                "T",
+                WriteOptions {
+                    cancellation: Some(&c),
+                    before_write: None
+                }
+            ),
+            async {
+                for _ in 0..200 {
+                    if fs::read_to_string(fake.path("pid")).is_ok_and(|pid| !pid.is_empty()) {
+                        c.cancel();
+                        return;
+                    }
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+                panic!("child never launched");
+            }
+        )
+    });
+    assert!(matches!(result, Err(GhError::Cancelled)));
+    assert_reaped(&fake.path("pid"));
+}

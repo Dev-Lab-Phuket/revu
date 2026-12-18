@@ -1,0 +1,8 @@
+Usage: revu webhook serve [options]
+
+receive webhooks only by default; optionally acknowledge or execute commands
+
+Options:
+  --ack-only  add reactions and replies without model calls
+  --execute   run authorized commands under all guards
+  -h, --help  display help for command

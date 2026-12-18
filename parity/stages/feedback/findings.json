@@ -1,0 +1,7 @@
+{
+  "body": "Exercise the first line\nExplanation\n\n<!-- revu-agent-prompt:v1 -->\n<details>\n<summary>Prompt for AI agents</summary>\n\n```text\nThis is an agent prompt\n```\n</details>\n\n<!-- revu:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa -->",
+  "expected": [
+    {"id":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","fingerprint":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","source":"correctness","kind":"rule-violation","severity":"medium","file":"src/main.rs","line":42,"rule_id":"rule-example","title":"Exercise the first line","body":"Exercise the first line\nExplanation","confidence":1,"verdict":"real"},
+    {"id":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","fingerprint":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","source":"correctness","kind":"rule-violation","severity":"medium","file":"src/main.rs","line":42,"rule_id":"rule-example","title":"review feedback","body":"review feedback","confidence":1,"verdict":"real"}
+  ]
+}

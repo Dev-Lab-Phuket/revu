@@ -1,0 +1,83 @@
+{
+  "mutations": [
+    {
+      "kind": "reply",
+      "threadId": "PRRT_synthetic",
+      "body": "hello",
+      "args": [
+        "api",
+        "graphql",
+        "--input",
+        "-"
+      ],
+      "request": {
+        "query": "mutation($threadId:ID!,$body:String!,$clientMutationId:String!){addPullRequestReviewThreadReply(input:{pullRequestReviewThreadId:$threadId,body:$body,clientMutationId:$clientMutationId}){clientMutationId}}",
+        "variables": {
+          "threadId": "PRRT_synthetic",
+          "body": "hello",
+          "clientMutationId": "revu-reply-cc1ea086d4aef96a"
+        }
+      }
+    },
+    {
+      "kind": "reply",
+      "threadId": "PRRT_other",
+      "body": "café 🦀\nline two",
+      "args": [
+        "api",
+        "graphql",
+        "--input",
+        "-"
+      ],
+      "request": {
+        "query": "mutation($threadId:ID!,$body:String!,$clientMutationId:String!){addPullRequestReviewThreadReply(input:{pullRequestReviewThreadId:$threadId,body:$body,clientMutationId:$clientMutationId}){clientMutationId}}",
+        "variables": {
+          "threadId": "PRRT_other",
+          "body": "café 🦀\nline two",
+          "clientMutationId": "revu-reply-a67070202c01426e"
+        }
+      }
+    },
+    {
+      "kind": "resolve",
+      "threadId": "PRRT_synthetic",
+      "body": "",
+      "args": [
+        "api",
+        "graphql",
+        "--input",
+        "-"
+      ],
+      "request": {
+        "query": "mutation($threadId:ID!,$clientMutationId:String!){resolveReviewThread(input:{threadId:$threadId,clientMutationId:$clientMutationId}){clientMutationId thread{isResolved}}}",
+        "variables": {
+          "threadId": "PRRT_synthetic",
+          "clientMutationId": "revu-resolve-71537cf15459f0ca"
+        }
+      }
+    }
+  ],
+  "appRequests": [
+    {
+      "method": "GET",
+      "path": "/app",
+      "accept": "application/vnd.github+json",
+      "version": "2026-03-10",
+      "authorizationScheme": "Bearer"
+    },
+    {
+      "method": "GET",
+      "path": "/repos/example/project/installation",
+      "accept": "application/vnd.github+json",
+      "version": "2026-03-10",
+      "authorizationScheme": "Bearer"
+    },
+    {
+      "method": "POST",
+      "path": "/app/installations/41/access_tokens",
+      "accept": "application/vnd.github+json",
+      "version": "2026-03-10",
+      "authorizationScheme": "Bearer"
+    }
+  ]
+}

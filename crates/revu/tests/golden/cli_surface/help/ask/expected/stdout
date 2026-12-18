@@ -1,0 +1,11 @@
+Usage: revu ask [options] <pr> <question>
+
+answer one read-only question about a pull request
+
+Options:
+  --repo <path>             repo path (default: cwd)
+  --model <overrides>       stage=model overrides
+  --output-format <format>  text, json, or stream-json
+  -h, --help                display help for command
+
+GitHub PR conversation comments also accept @revu ask <question> or @revu <multiword question> from trusted humans. Questions are one-shot, read-only, limited to 2,000 Unicode code points, and do not load linked repositories.

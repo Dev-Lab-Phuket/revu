@@ -1,0 +1,14 @@
+Usage: revu doctor [options]
+
+check gh auth, Direct runner, providers, optional documentation, and recent
+token use
+
+Options:
+  --model-probe <provider/model>  run one isolated correctness probe
+  --documentation-probe           probe Context7 with a fixed public example
+  --deep                          load selected ONNX bundle and run a smoke
+                                  test; explicitly opted-in owner subscription
+                                  probe
+  --endpoint <names...>           explicit Codex endpoints for --deep; no paid
+                                  fallback
+  -h, --help                      display help for command

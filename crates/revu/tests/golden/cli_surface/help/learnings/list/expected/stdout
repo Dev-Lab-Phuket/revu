@@ -1,0 +1,8 @@
+Usage: revu learnings list [options]
+
+Options:
+  --repo <path>
+  --scan         use the scan-owner directory store at --repo (or cwd), not
+                 canonical review storage
+  --rule <id>
+  -h, --help     display help for command

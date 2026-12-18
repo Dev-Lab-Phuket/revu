@@ -1,0 +1,129 @@
+{
+  "revision": "9edfdfb73dab85e739a73b6014fbc1b9e6d36574",
+  "source": "header\r\nfirst statement\r\nsecond statement\nthird statement\nfooter\n",
+  "findings": [
+    {
+      "id": "finding-4",
+      "fingerprint": "fingerprint-4",
+      "line": 4,
+      "source": "correctness",
+      "kind": "bug",
+      "severity": "medium",
+      "file": "source.ts",
+      "title": "Statement 4",
+      "body": "Scoped evidence",
+      "confidence": 0.9,
+      "verdict": "real",
+      "verifier_reason": "Verified",
+      "custom_agent_name": "Review agent",
+      "seen_in": {
+        "count": 1,
+        "total": 2
+      }
+    },
+    {
+      "id": "finding-2",
+      "fingerprint": "fingerprint-2",
+      "line": 2,
+      "source": "correctness",
+      "kind": "bug",
+      "severity": "high",
+      "file": "source.ts",
+      "title": "Statement 2",
+      "body": "Scoped evidence",
+      "confidence": 0.9,
+      "verdict": "real",
+      "verifier_reason": "Verified",
+      "custom_agent_name": "Review agent",
+      "seen_in": {
+        "count": 1,
+        "total": 2
+      }
+    },
+    {
+      "id": "finding-3",
+      "fingerprint": "fingerprint-3",
+      "line": 3,
+      "source": "correctness",
+      "kind": "bug",
+      "severity": "medium",
+      "file": "source.ts",
+      "title": "Statement 3",
+      "body": "Scoped evidence",
+      "confidence": 0.9,
+      "verdict": "real",
+      "verifier_reason": "Verified",
+      "custom_agent_name": "Review agent",
+      "seen_in": {
+        "count": 1,
+        "total": 2
+      }
+    }
+  ],
+  "policy_digest": "7cf05a7c3874aaa2b9de46771761777220735c0e7f486e4a7e1ca6d4a196c98c",
+  "pairs": [
+    {
+      "id": "f7ba5d84614c0d819e103788ce457abf8ac6bf58eabb392ea1f760a55cd9805e",
+      "payload": "{\"pair_id\":\"f7ba5d84614c0d819e103788ce457abf8ac6bf58eabb392ea1f760a55cd9805e\",\"findings\":[[\"source.ts\",2,2,\"fingerprint-2\",\"bug\",null,\"correctness\",\"Review agent\",\"Statement 2\",\"Scoped evidence\",null,\"high\",0.9,\"real\",\"Verified\"],[\"source.ts\",3,3,\"fingerprint-3\",\"bug\",null,\"correctness\",\"Review agent\",\"Statement 3\",\"Scoped evidence\",null,\"medium\",0.9,\"real\",\"Verified\"]],\"source\":{\"start\":1,\"end\":5,\"numbered\":\"1: header\\n2: first statement\\n3: second statement\\n4: third statement\\n5: footer\",\"digest\":\"92b55e2233e85e521ff5ed0a9add3e35db3a09a0196a88a2ac8d10bb6fa7189e\"}}"
+    },
+    {
+      "id": "63e2a8fac216bf4a5d665e9000aab59cffd7b621f23d6fe456696c23b676387f",
+      "payload": "{\"pair_id\":\"63e2a8fac216bf4a5d665e9000aab59cffd7b621f23d6fe456696c23b676387f\",\"findings\":[[\"source.ts\",2,2,\"fingerprint-2\",\"bug\",null,\"correctness\",\"Review agent\",\"Statement 2\",\"Scoped evidence\",null,\"high\",0.9,\"real\",\"Verified\"],[\"source.ts\",4,4,\"fingerprint-4\",\"bug\",null,\"correctness\",\"Review agent\",\"Statement 4\",\"Scoped evidence\",null,\"medium\",0.9,\"real\",\"Verified\"]],\"source\":{\"start\":1,\"end\":5,\"numbered\":\"1: header\\n2: first statement\\n3: second statement\\n4: third statement\\n5: footer\",\"digest\":\"92b55e2233e85e521ff5ed0a9add3e35db3a09a0196a88a2ac8d10bb6fa7189e\"}}"
+    },
+    {
+      "id": "e1649e35c06fdbd1e82fdf20febaaa3d4c8ce32447234087c812f0a20976ebd4",
+      "payload": "{\"pair_id\":\"e1649e35c06fdbd1e82fdf20febaaa3d4c8ce32447234087c812f0a20976ebd4\",\"findings\":[[\"source.ts\",3,3,\"fingerprint-3\",\"bug\",null,\"correctness\",\"Review agent\",\"Statement 3\",\"Scoped evidence\",null,\"medium\",0.9,\"real\",\"Verified\"],[\"source.ts\",4,4,\"fingerprint-4\",\"bug\",null,\"correctness\",\"Review agent\",\"Statement 4\",\"Scoped evidence\",null,\"medium\",0.9,\"real\",\"Verified\"]],\"source\":{\"start\":1,\"end\":5,\"numbered\":\"1: header\\n2: first statement\\n3: second statement\\n4: third statement\\n5: footer\",\"digest\":\"92b55e2233e85e521ff5ed0a9add3e35db3a09a0196a88a2ac8d10bb6fa7189e\"}}"
+    }
+  ],
+  "prompt_digest": "2d503bd6a819382e242523730d10b82a4ea605d400aed9c5b26222dbd34341d8",
+  "judgments": [
+    [
+      "f7ba5d84614c0d819e103788ce457abf8ac6bf58eabb392ea1f760a55cd9805e",
+      "same"
+    ],
+    [
+      "63e2a8fac216bf4a5d665e9000aab59cffd7b621f23d6fe456696c23b676387f",
+      "unsure"
+    ],
+    [
+      "e1649e35c06fdbd1e82fdf20febaaa3d4c8ce32447234087c812f0a20976ebd4",
+      "same"
+    ]
+  ],
+  "usage": {
+    "input": 10,
+    "cache_read": 2,
+    "cache_write": 0,
+    "output": 3,
+    "reasoning": 1,
+    "turns": 1
+  },
+  "cost_reported": 0.125,
+  "groups": [
+    {
+      "id": "finding-2",
+      "seen_in": {
+        "count": 1,
+        "total": 2
+      },
+      "custom_agent_name": "Review agent",
+      "fingerprints": [
+        "fingerprint-2",
+        "fingerprint-3"
+      ],
+      "contributors_complete": true
+    },
+    {
+      "id": "finding-4",
+      "seen_in": {
+        "count": 1,
+        "total": 2
+      },
+      "custom_agent_name": "Review agent",
+      "fingerprints": [
+        "fingerprint-4"
+      ],
+      "contributors_complete": true
+    }
+  ]
+}

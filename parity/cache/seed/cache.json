@@ -1,0 +1,230 @@
+{
+  "key_input": {
+    "repo": "owner/repo",
+    "profile": "deep",
+    "reviewer": "correctness",
+    "model": "openai/gpt",
+    "sample_count": 1,
+    "rules_hash": "rules",
+    "learnings_hash": "learnings",
+    "agents_hash": "agents",
+    "policy_hash": "policy",
+    "task_kind": "ordinary",
+    "chunk_semantic_id": "ordinary:src/a.ts",
+    "representation_policy": "ordinary-representation-v1",
+    "task_ids": [
+      "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    ],
+    "hunks": [
+      {
+        "file": "src/a.ts",
+        "text": "@@ -1,2 +10,2 @@ context\n line\n+added",
+        "new_start": 10,
+        "new_lines": 2,
+        "added_lines": [
+          11
+        ]
+      }
+    ]
+  },
+  "cases": {
+    "valid": "31bd08945949c1916bd25921a395d115eb19ae83d8287be562d6fe3ac1da3790",
+    "stale": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+    "unverified": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+    "malformed": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"
+  },
+  "created_at": "2026-01-01T00:00:00.000Z",
+  "now_ms": 1767225600000,
+  "hit": {
+    "chunk_key": "31bd08945949c1916bd25921a395d115eb19ae83d8287be562d6fe3ac1da3790",
+    "repo": "owner/repo",
+    "run_id": "ts-cache-fixture",
+    "created_at": "2026-01-01T00:00:00.000Z",
+    "group": {
+      "version": 2,
+      "sample_count": 1,
+      "candidates": [
+        {
+          "canonical_finding_id": "canonical-finding",
+          "finding": {
+            "file": "src/a.ts",
+            "source": "correctness",
+            "kind": "bug",
+            "severity": "high",
+            "title": "Fixture finding",
+            "body": "Fixture evidence",
+            "confidence": 1,
+            "verdict": "real",
+            "verifier_reason": "confirmed"
+          },
+          "anchor": {
+            "file": "src/a.ts",
+            "hunk_hash": "6a0c604e95137bd0e390648c7b3c44646335a5e4c5c63b3b5d50ced3f4f8d2f8",
+            "line_offset": 1,
+            "hunk_start": 10
+          },
+          "samples": [
+            0
+          ],
+          "disposition": {
+            "source": "runner",
+            "verdict": "real",
+            "reason": "confirmed"
+          },
+          "retained": true,
+          "contributors": [
+            "raw-finding"
+          ]
+        }
+      ],
+      "documentation": {
+        "policy_digest": "7b98fff3eb9711007b9537a8665fb4d3ee6a6d5ff4b42bf0984e7fcaf2132089",
+        "inventory_prompt_digest": "7b98fff3eb9711007b9537a8665fb4d3ee6a6d5ff4b42bf0984e7fcaf2132089",
+        "task_ids": [
+          "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        ],
+        "candidates": [
+          {
+            "candidate_id": "documentation-fixture",
+            "group_id": "7adfc602729e29a7d521ba72153859dbc72a3b51e19d6c941d63062ad5375ae8",
+            "digest": "a36e897345429c24f95156f91c7a6536b323a0c27e0b597e3861d0778fe0d3df",
+            "receipt_digest": "df3e2a3b0eb43c760f2c727a01f96afc3bf4e7224f594ac6a23d96d88cff868d",
+            "canonical_finding_id": "canonical-finding",
+            "kind": "repository_only",
+            "complete": true,
+            "occurrences": [
+              {
+                "task_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                "raw_id": "raw-finding",
+                "finding": {
+                  "id": "raw-finding",
+                  "line": 11,
+                  "file": "src/a.ts",
+                  "source": "correctness",
+                  "kind": "bug",
+                  "severity": "high",
+                  "title": "Fixture finding",
+                  "body": "Fixture evidence",
+                  "confidence": 1,
+                  "verdict": "real",
+                  "verifier_reason": "confirmed"
+                },
+                "canonical_finding_id": "canonical-finding",
+                "canonical_finding": {
+                  "id": "canonical-finding",
+                  "line": 11,
+                  "file": "src/a.ts",
+                  "source": "correctness",
+                  "kind": "bug",
+                  "severity": "high",
+                  "title": "Fixture finding",
+                  "body": "Fixture evidence",
+                  "confidence": 1,
+                  "verdict": "real",
+                  "verifier_reason": "confirmed"
+                }
+              }
+            ]
+          }
+        ],
+        "zero_candidates": false
+      }
+    },
+    "usage": {
+      "input": 12,
+      "cache_read": 3,
+      "cache_write": 2,
+      "output": 8,
+      "reasoning": 4,
+      "turns": 1
+    }
+  },
+  "key_components": {
+    "repo": "owner/repo",
+    "profile": "deep",
+    "reviewer": "correctness",
+    "model": "openai/gpt",
+    "rules_hash": "rules",
+    "learnings_hash": "learnings",
+    "agents_hash": "agents",
+    "task_kind": "ordinary",
+    "chunk_semantic_id": "ordinary:src/a.ts",
+    "representation_policy": "ordinary-representation-v1",
+    "sample_count": 1,
+    "task_ids": [
+      "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    ],
+    "hunk_hashes": [
+      "6a0c604e95137bd0e390648c7b3c44646335a5e4c5c63b3b5d50ced3f4f8d2f8"
+    ],
+    "chunk_files": [
+      "src/a.ts"
+    ],
+    "policy_parts": {
+      "prompt": "fixture"
+    },
+    "policy_extras": {}
+  },
+  "chunk": {
+    "repo": "owner/repo",
+    "cwd": "/offline-fixture",
+    "mode": "staged",
+    "base_sha": "base",
+    "head_sha": "head",
+    "changed_files": [
+      "src/a.ts"
+    ],
+    "hunks": [
+      {
+        "file": "src/a.ts",
+        "text": "@@ -1,2 +10,2 @@ context\n line\n+added",
+        "new_start": 10,
+        "new_lines": 2,
+        "added_lines": [
+          11
+        ]
+      }
+    ],
+    "chunk": {
+      "id": "chunk-1",
+      "index": 0,
+      "total": 1,
+      "files": [
+        "src/a.ts"
+      ],
+      "other_files": []
+    }
+  },
+  "moved_chunk": {
+    "repo": "owner/repo",
+    "cwd": "/offline-fixture",
+    "mode": "staged",
+    "base_sha": "base",
+    "head_sha": "head",
+    "changed_files": [
+      "src/a.ts"
+    ],
+    "hunks": [
+      {
+        "file": "src/a.ts",
+        "text": "@@ -1,2 +20,2 @@ context\n line\n+added",
+        "new_start": 20,
+        "new_lines": 2,
+        "added_lines": [
+          21
+        ]
+      }
+    ],
+    "chunk": {
+      "id": "chunk-1",
+      "index": 0,
+      "total": 1,
+      "files": [
+        "src/a.ts"
+      ],
+      "other_files": []
+    }
+  },
+  "hunk_hash": "6a0c604e95137bd0e390648c7b3c44646335a5e4c5c63b3b5d50ced3f4f8d2f8",
+  "rebased_line": 21
+}

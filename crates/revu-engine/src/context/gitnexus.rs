@@ -1,0 +1,629 @@
+use super::{
+    Availability, ContextProvider, GitContextProvider, LEAN_CTX_HINTS, bound_provider_text,
+    mcp::{McpError, unwrap_result},
+    process::check,
+    snapshot::{BoundSession, SnapshotBinding, outside_graph},
+    unavailable,
+};
+use crate::{
+    diff::parse::safe_source_path,
+    input::{
+        chunk::{CallerSite, CallerStatus, js_cmp},
+        git::callers::{CallerEvidence, EvidenceRequest},
+        pr_provider::ProviderError,
+    },
+};
+use revu_core::{
+    control::locale_cmp,
+    output::js_number::MAX_SAFE_INTEGER,
+    types::{HasTest, ReviewInput, RiskEntry, RiskPriority, RiskReport, Status},
+};
+use serde_json::{Value, json};
+use std::{
+    collections::BTreeSet,
+    path::Path,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
+};
+use tokio_util::sync::CancellationToken;
+
+const TOOL_TIMEOUT: Duration = Duration::from_secs(45);
+pub(super) const TOOL_OUTPUT: usize = 128 * 1024;
+const TOOL_RESULT: usize = 16 * 1024;
+const RISK_TIMEOUT: Duration = Duration::from_secs(60);
+const RISK_OUTPUT: usize = 1024 * 1024;
+
+#[derive(Clone)]
+pub struct SnapshotToolBridge {
+    binding: Option<Arc<SnapshotBinding>>,
+    cancelled: Arc<AtomicBool>,
+}
+
+impl SnapshotToolBridge {
+    pub fn run(&self, tool: &str, arguments: Value) -> Result<Value, ProviderError> {
+        let Some(binding) = self.binding.as_ref().filter(|b| b.is_usable()) else {
+            return Ok(tool_unavailable());
+        };
+        let Some((name, args)) = tool_args(tool, &arguments) else {
+            return Ok(json!({"ok": false,"error":"invalid input"}));
+        };
+        let cancel = || self.cancelled.load(Ordering::Acquire);
+        let value = binding.with_session(TOOL_TIMEOUT, TOOL_OUTPUT, Some(&cancel), |session| {
+            Ok(unwrap_result(session.call(name, args)?, Some(TOOL_RESULT))?)
+        });
+        check(Some(&cancel))?;
+        match value {
+            Ok(mut value) => {
+                sort_tool_result(&mut value);
+                Ok(json!({ "ok": true, "result": value.to_string() }))
+            }
+            Err(_) => Ok(tool_unavailable()),
+        }
+    }
+    pub async fn call(&self, tool: &str, arguments: Value) -> Result<Value, ProviderError> {
+        let bridge = self.clone();
+        let tool = tool.to_owned();
+        tokio::task::spawn_blocking(move || bridge.run(&tool, arguments)).await?
+    }
+}
+
+fn sort_tool_result(value: &mut Value) {
+    match value {
+        Value::Object(values) => {
+            let mut entries: Vec<_> = std::mem::take(values).into_iter().collect();
+            entries.sort_unstable_by(|(a, _), (b, _)| js_cmp(a, b));
+            for (key, mut value) in entries {
+                sort_tool_result(&mut value);
+                values.insert(key, value);
+            }
+        }
+        Value::Array(values) => values.iter_mut().for_each(sort_tool_result),
+        _ => (),
+    }
+}
+
+fn tool_unavailable() -> Value {
+    json!({"ok":false,"error":"gitnexus snapshot unavailable"})
+}
+
+fn tool_args(tool: &str, value: &Value) -> Option<(&'static str, Value)> {
+    let impact = match tool {
+        "impact" | "gitnexus_impact" => true,
+        "context" | "gitnexus_context" => false,
+        _ => return None,
+    };
+    let (symbol, allowed) = if impact {
+        ("symbol", &["symbol", "file", "direction", "depth"][..])
+    } else {
+        ("name", &["name", "file"][..])
+    };
+    if value
+        .as_object()?
+        .keys()
+        .any(|key| !allowed.contains(&key.as_str()))
+    {
+        return None;
+    }
+    let label = value[symbol].as_str().filter(|s| {
+        !s.is_empty() && s.encode_utf16().count() <= 200 && !s.chars().any(char::is_control)
+    })?;
+    let (name, mut args) = if impact {
+        let direction = match value.get("direction") {
+            None => "upstream",
+            Some(value) => value.as_str()?,
+        };
+        if !matches!(direction, "upstream" | "downstream") {
+            return None;
+        }
+        let depth = match value.get("depth") {
+            None => 2,
+            Some(value) => value.as_u64()?,
+        };
+        if !(1..=3).contains(&depth) {
+            return None;
+        }
+        (
+            "impact",
+            json!({"target":label,"direction":direction,"maxDepth":depth,"limit":20,"summaryOnly":true}),
+        )
+    } else {
+        ("context", json!({"name":label,"include_content":false}))
+    };
+    if let Some(file) = value.get("file") {
+        let file = file.as_str().filter(|s| {
+            safe_source_path(s)
+                && s.encode_utf16().count() <= 512
+                && !s.split('/').any(|part| part == ".git")
+        })?;
+        args["file_path"] = json!(file);
+    }
+    Some((name, args))
+}
+
+pub struct GitNexusContextProvider {
+    local: GitContextProvider,
+    binding: Option<Arc<SnapshotBinding>>,
+    unavailable: Option<&'static str>,
+    escalate_fan_in: i64,
+    cancelled: Arc<AtomicBool>,
+    run_cancel: Option<CancellationToken>,
+}
+
+impl GitNexusContextProvider {
+    pub fn new(
+        local: GitContextProvider,
+        binding: Option<Arc<SnapshotBinding>>,
+        unavailable: Option<&'static str>,
+        escalate_fan_in: i64,
+        cancelled: Arc<AtomicBool>,
+    ) -> Self {
+        Self {
+            local,
+            binding,
+            unavailable,
+            escalate_fan_in,
+            cancelled,
+            run_cancel: None,
+        }
+    }
+
+    pub(crate) fn with_cancellation(mut self, cancel: CancellationToken) -> Self {
+        self.run_cancel = Some(cancel);
+        self
+    }
+
+    fn is_cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::Acquire)
+            || self
+                .run_cancel
+                .as_ref()
+                .is_some_and(CancellationToken::is_cancelled)
+    }
+    pub(crate) fn bridge(&self) -> SnapshotToolBridge {
+        SnapshotToolBridge {
+            binding: self.binding.clone(),
+            cancelled: self.cancelled.clone(),
+        }
+    }
+
+    fn analyze(
+        &self,
+        input: &ReviewInput,
+        extra_cancel: super::process::Cancel<'_>,
+    ) -> Result<Analysis, ProviderError> {
+        let cancel = || self.is_cancelled() || extra_cancel.is_some_and(|f| f());
+        check(Some(&cancel))?;
+        if input.changed_files.iter().all(|path| outside_graph(path)) {
+            return Ok(Analysis {
+                report: RiskReport {
+                    entries: vec![],
+                    summary: "no graph-applicable files".into(),
+                    status: Status::Ok,
+                    notes: Some(vec![
+                        "GitNexus coverage: all changed paths outside graph contract".into(),
+                    ]),
+                },
+                sites: vec![],
+            });
+        }
+        let binding = self
+            .binding
+            .as_ref()
+            .filter(|binding| binding.matches(input))
+            .ok_or(
+                self.unavailable
+                    .unwrap_or("GitNexus snapshot missing, invalid, disposed, or mismatched"),
+            )?;
+        let selected = input
+            .changed_files
+            .iter()
+            .filter(|file| !outside_graph(file))
+            .map(String::as_str)
+            .collect::<BTreeSet<_>>();
+        let missing = selected
+            .iter()
+            .copied()
+            .filter(|file| !binding.ingested(file))
+            .collect::<Vec<_>>();
+        binding.with_session(RISK_TIMEOUT, RISK_OUTPUT, Some(&cancel), |session| {
+            let result = unwrap_result(session.call("detect_changes", json!({}))?, None)?;
+            let mut discovery = discover(&result, &selected)?;
+            if !missing.is_empty() {
+                discovery.exact = false;
+                discovery.notes.push(format!(
+                    "GitNexus ingestion incomplete/unknown: {}",
+                    listed(missing.into_iter())
+                ));
+            }
+            enrich(session, discovery, self.escalate_fan_in)
+        })
+    }
+}
+
+impl ContextProvider for GitNexusContextProvider {
+    fn name(&self) -> &'static str {
+        "gitnexus"
+    }
+    fn tool_hints(&self) -> &'static str {
+        LEAN_CTX_HINTS
+    }
+    fn risk_report(&self, input: &ReviewInput) -> Result<RiskReport, ProviderError> {
+        match self.analyze(input, None) {
+            Ok(analysis) => Ok(analysis.report),
+            Err(error) if self.is_cancelled() => Err(error),
+            Err(error) => Ok(unavailable(
+                "GitNexus unavailable",
+                bound_provider_text(error.to_string(), 200),
+            )),
+        }
+    }
+    fn caller_evidence(
+        &self,
+        request: EvidenceRequest<'_>,
+    ) -> Result<CallerEvidence, ProviderError> {
+        let Ok(analysis) = self.analyze(request.input, request.cancelled) else {
+            check(request.cancelled)?;
+            return Ok(CallerEvidence {
+                status: CallerStatus::Unavailable,
+                sites: vec![],
+            });
+        };
+        if analysis.sites.is_empty() {
+            return Ok(CallerEvidence {
+                status: CallerStatus::Unavailable,
+                sites: vec![],
+            });
+        }
+        let mut sites = Vec::new();
+        let mut bytes = 0;
+        let mut exact = analysis.report.status == Status::Ok && request.symbols_complete;
+        let mut symbols = 0;
+        for (candidate, rows, callers_complete) in analysis.sites {
+            if !request.files.contains(&candidate.file) {
+                continue;
+            }
+            symbols += 1;
+            if symbols > request.limits.max_symbols {
+                exact = false;
+                break;
+            }
+            if !callers_complete
+                || rows.is_empty()
+                || rows.len() > request.limits.max_sites_per_symbol
+            {
+                exact = false;
+            }
+            for row in rows.into_iter().take(request.limits.max_sites_per_symbol) {
+                if row.text.len() > request.limits.max_bytes.saturating_sub(bytes) {
+                    exact = false;
+                    break;
+                }
+                bytes += row.text.len();
+                sites.push(row);
+            }
+        }
+        exact &= request
+            .symbols
+            .iter()
+            .filter(|symbol| request.files.contains(&symbol.file))
+            .all(|symbol| sites.iter().any(|site| site.export_name == symbol.symbol));
+        check(request.cancelled)?;
+        Ok(CallerEvidence {
+            status: if exact {
+                CallerStatus::Ok
+            } else {
+                CallerStatus::Partial
+            },
+            sites,
+        })
+    }
+    fn excerpt(
+        &self,
+        cwd: &Path,
+        file: &str,
+        line: u64,
+        radius: u64,
+    ) -> Result<String, ProviderError> {
+        self.local.excerpt(cwd, file, line, radius)
+    }
+    fn check(&self, cwd: &Path) -> Availability {
+        let ok = self.binding.as_ref().is_some_and(|b| b.is_usable()) && self.local.check(cwd).ok;
+        Availability {
+            ok,
+            detail: if ok {
+                "GitNexus snapshot available"
+            } else {
+                "GitNexus snapshot unavailable"
+            },
+        }
+    }
+}
+
+struct Analysis {
+    report: RiskReport,
+    sites: Vec<(Candidate, Vec<CallerSite>, bool)>,
+}
+struct Discovery {
+    candidates: Vec<Candidate>,
+    exact: bool,
+    notes: Vec<String>,
+}
+#[derive(Clone)]
+struct Candidate {
+    file: String,
+    name: String,
+    kind: String,
+    uid: Option<String>,
+    line: Option<u64>,
+}
+
+fn discover(result: &Value, selected: &BTreeSet<&str>) -> Result<Discovery, ProviderError> {
+    let rows = ["changed_symbols", "changedSymbols", "symbols"]
+        .iter()
+        .find_map(|name| result[*name].as_array())
+        .ok_or("GitNexus detect_changes missing changed_symbols")?;
+    let (mut invalid, mut ignored) = (0, 0);
+    let mut covered = BTreeSet::new();
+    let mut candidates = Vec::new();
+    for row in rows {
+        let Some(candidate) = normalize(row) else {
+            invalid += 1;
+            continue;
+        };
+        if !selected.contains(candidate.file.as_str()) {
+            ignored += 1;
+            continue;
+        }
+        covered.insert(candidate.file.clone());
+        candidates.push(candidate);
+    }
+    candidates.sort_by(|a, b| {
+        locale_cmp(&a.file, &b.file)
+            .then(a.line.cmp(&b.line))
+            .then_with(|| {
+                locale_cmp(
+                    a.uid.as_deref().unwrap_or(&a.name),
+                    b.uid.as_deref().unwrap_or(&b.name),
+                )
+            })
+    });
+    let mut seen = BTreeSet::new();
+    candidates.retain(|candidate| {
+        let id = candidate.uid.clone().unwrap_or_else(|| {
+            format!(
+                "{}\0{}\0{}\0{:?}",
+                candidate.file, candidate.kind, candidate.name, candidate.line
+            )
+        });
+        seen.insert(id)
+    });
+    let omitted = candidates.len().saturating_sub(32);
+    candidates.truncate(32);
+    let uncovered = selected
+        .iter()
+        .copied()
+        .filter(|p| !covered.contains(*p))
+        .collect::<Vec<_>>();
+    let mut notes = Vec::new();
+    if result["partial"] == true {
+        notes.push("GitNexus result partial".into());
+    }
+    if result["truncated"] == true {
+        notes.push("GitNexus result truncated".into());
+    }
+    let exact =
+        notes.is_empty() && invalid == 0 && ignored == 0 && omitted == 0 && uncovered.is_empty();
+    notes.push(format!("GitNexus discovery: discovered={} attempted={} omitted={omitted} ignored-out-of-scope={ignored} malformed={invalid}", rows.len(), candidates.len()));
+    notes.push(format!(
+        "GitNexus coverage: covered={} uncovered={}",
+        listed(covered.iter().map(String::as_str)),
+        listed(uncovered.into_iter())
+    ));
+    Ok(Discovery {
+        candidates,
+        exact,
+        notes,
+    })
+}
+
+fn normalize(row: &Value) -> Option<Candidate> {
+    let field = |a: &str, b: &str| {
+        row[a]
+            .as_str()
+            .or_else(|| row[b].as_str())
+            .filter(|s| !s.is_empty())
+    };
+    let file = field("file", "filePath")?.replace('\\', "/");
+    let file = file.strip_prefix("./").unwrap_or(&file).to_owned();
+    let name = field("name", "symbol")?.to_owned();
+    let kind = field("kind", "type")?.to_owned();
+    let uid = field("uid", "id").map(str::to_owned);
+    let line = row["line"]
+        .as_u64()
+        .or_else(|| row["location"]["line"].as_u64())
+        .filter(|&line| (1..=MAX_SAFE_INTEGER).contains(&line));
+    (safe_source_path(&file) && (uid.is_some() || line.is_some())).then_some(Candidate {
+        file,
+        name,
+        kind,
+        uid,
+        line,
+    })
+}
+
+fn enrich(
+    session: &mut BoundSession<'_>,
+    discovery: Discovery,
+    fan_in: i64,
+) -> Result<Analysis, ProviderError> {
+    let Discovery {
+        candidates,
+        exact,
+        mut notes,
+    } = discovery;
+    let (mut attempted, mut completed, mut skipped) = (0, 0, 0);
+    let mut entries = Vec::new();
+    let mut sites = Vec::new();
+    for candidate in candidates {
+        let mut entry = RiskEntry {
+            file: candidate.file.clone(),
+            symbol: candidate.name.clone(),
+            fan_in: -1,
+            flows: vec![],
+            has_test: HasTest::Unknown,
+            priority: RiskPriority::Medium,
+        };
+        let mut callers = Vec::new();
+        let mut callers_complete = false;
+        if session.remaining() >= Duration::from_millis(250) {
+            attempted += 1;
+            let mut args = json!({"direction":"upstream","mode":"callgraph","relationTypes":["CALLS"],"includeTests":false,"maxDepth":3,"limit":100});
+            if let Some(uid) = &candidate.uid {
+                args["target_uid"] = json!(uid);
+            } else {
+                args["target"] = json!(candidate.name);
+                args["file_path"] = json!(candidate.file);
+                args["kind"] = json!(candidate.kind);
+                args["line"] = json!(candidate.line);
+            }
+            let raw = match session.call("impact", args) {
+                Ok(raw) => Some(raw),
+                Err(error) if matches!(error.downcast_ref::<McpError>(), Some(McpError::Tool)) => {
+                    None
+                }
+                Err(error) => return Err(error),
+            };
+            if let Some(raw) = raw
+                && let Ok(data) = unwrap_result(raw, None)
+            {
+                let data = data.get("impact").unwrap_or(&data);
+                let (direct, complete) = map_impact(data, &candidate, &mut entry, fan_in);
+                if complete {
+                    completed += 1;
+                    let rows = data["byDepth"]["1"].as_array();
+                    callers = rows
+                        .into_iter()
+                        .flatten()
+                        .filter_map(|row| {
+                            let file = row["filePath"]
+                                .as_str()
+                                .filter(|path| safe_source_path(path))?;
+                            let line = row["line"]
+                                .as_u64()
+                                .filter(|&line| (1..=MAX_SAFE_INTEGER).contains(&line))?;
+                            let text = row["excerpt"].as_str()?;
+                            Some(CallerSite {
+                                export_name: candidate.name.clone(),
+                                file: file.into(),
+                                line,
+                                text: text.into(),
+                            })
+                        })
+                        .collect();
+                    callers_complete = rows.is_some_and(|rows| rows.len() == callers.len())
+                        && direct == callers.len() as u64;
+                }
+            }
+        } else {
+            skipped += 1;
+        }
+        entries.push(entry);
+        sites.push((candidate, callers, callers_complete));
+    }
+    let degraded = entries.len() - completed;
+    notes.push(format!(
+        "GitNexus impact: attempted={attempted} completed={completed} degraded={degraded}"
+    ));
+    if skipped > 0 {
+        notes.push(format!(
+            "GitNexus impact: skipped={skipped} (session deadline)"
+        ));
+    }
+    let status = if exact && degraded == 0 {
+        Status::Ok
+    } else {
+        Status::Partial
+    };
+    Ok(Analysis {
+        report: RiskReport {
+            status,
+            summary: format!("{} changed symbols", entries.len()),
+            entries,
+            notes: Some(notes),
+        },
+        sites,
+    })
+}
+
+fn map_impact(
+    data: &Value,
+    candidate: &Candidate,
+    entry: &mut RiskEntry,
+    threshold: i64,
+) -> (u64, bool) {
+    let target = &data["target"];
+    let matching = if let Some(uid) = &candidate.uid {
+        target["id"] == uid.as_str()
+    } else {
+        target["name"] == candidate.name
+            && target["filePath"] == candidate.file
+            && target["type"] == candidate.kind
+    };
+    let direct = data["summary"]["direct"]
+        .as_u64()
+        .filter(|&n| n <= MAX_SAFE_INTEGER);
+    let generation = data["byDepthCounts"]["1"].as_u64();
+    let risk = data["risk"].as_str().unwrap_or("UNKNOWN");
+    let mut seen = BTreeSet::new();
+    let flows_exact = data["affected_processes"].as_array().is_some_and(|flows| {
+        flows.iter().all(|flow| {
+            let Some(label) = flow["label"]
+                .as_str()
+                .or_else(|| flow["name"].as_str())
+                .filter(|label| !label.is_empty())
+            else {
+                return false;
+            };
+            let key = flow["id"].as_str().map_or((false, label), |id| (true, id));
+            if seen.insert(key) {
+                entry.flows.push(label.into());
+            }
+            true
+        })
+    });
+    let complete = matching
+        && data["epistemic"] == "exact"
+        && data["partial"] != true
+        && data["truncated"] != true
+        && risk != "UNKNOWN"
+        && direct.is_some()
+        && direct == generation
+        && flows_exact;
+    if complete {
+        entry.fan_in = direct.unwrap_or_default() as i64;
+        entry.priority = if matches!(risk, "HIGH" | "CRITICAL")
+            || entry.fan_in >= threshold
+            || entry.flows.len() >= 3
+        {
+            RiskPriority::High
+        } else if risk == "LOW" {
+            RiskPriority::Low
+        } else {
+            RiskPriority::Medium
+        };
+    }
+    (direct.unwrap_or_default(), complete)
+}
+
+fn listed<'a>(items: impl Iterator<Item = &'a str>) -> String {
+    let mut items = items.collect::<Vec<_>>();
+    if items.is_empty() {
+        return "none".into();
+    }
+    items.sort_unstable();
+    items.truncate(32);
+    bound_provider_text(items.join(","), 300)
+}

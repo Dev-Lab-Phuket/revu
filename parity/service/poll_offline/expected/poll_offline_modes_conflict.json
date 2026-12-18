@@ -1,0 +1,13 @@
+{
+  "args": [
+    "poll",
+    "--once",
+    "--install",
+    "--uninstall"
+  ],
+  "status": 1,
+  "stdout": "",
+  "stderr": "choose only one poll mode\n",
+  "events": [],
+  "artifacts": {}
+}

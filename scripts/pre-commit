@@ -1,11 +1,7 @@
 #!/bin/sh
-# revu lint hook: installed explicitly by scripts/install-lint-hook.mjs.
+# Installed explicitly by scripts/install-lint-hook.sh; never changes the index.
 set -eu
 root=$(git rev-parse --show-toplevel)
 cd "$root"
-if ! command -v bun >/dev/null 2>&1; then
-  printf '%s\n' 'pre-commit: Bun is required; install Bun 1.4.4, then run bun install --frozen-lockfile.' >&2
-  exit 1
-fi
-# Check the working tree without auto-fixing or changing the index.
-exec bun run lint
+cargo fmt --all -- --check
+exec cargo clippy --workspace --all-targets --locked -- -D warnings

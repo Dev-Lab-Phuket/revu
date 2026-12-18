@@ -1,0 +1,14 @@
+{
+  "args": [
+    "webhook",
+    "retry",
+    "owner/repo",
+    "1",
+    "2"
+  ],
+  "status": 1,
+  "stdout": "",
+  "stderr": "terminal receipt not found\n",
+  "events": [],
+  "artifacts": {}
+}

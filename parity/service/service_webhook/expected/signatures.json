@@ -1,0 +1,14 @@
+{
+  "bodies": {
+    "[": "sha256=3230f3e47df8b564e599197e444a909120ac06df9e7e9d8d729a964d8cbcc830",
+    "{}": "sha256=60eeb6c769e8821f5ec5eaad14b52f3ae91a2627936c986bbf3f23098a13ad23",
+    "{\"action\":\"created\",\"repository\":{\"full_name\":\"OWNER/REPO\"},\"installation\":{\"id\":7},\"issue\":{\"number\":1,\"pull_request\":{}},\"comment\":{\"id\":2,\"created_at\":\"2026-12-16T12:00:00Z\",\"body\":\"@revu review\",\"user\":{\"login\":\"author\",\"type\":\"User\"}}}": "sha256=da041f67e95f8a3ed0386eee217bf7e0c52281c0bb9503d992b97d3dc62186e7",
+    "{\"action\":\"created\",\"repository\":{\"full_name\":\"OWNER/REPO\"},\"installation\":{\"id\":7},\"issue\":{\"number\":1,\"pull_request\":{}},\"comment\":{\"id\":3,\"created_at\":\"2026-12-16T12:00:00Z\",\"body\":\"@revu review\",\"user\":{\"login\":\"author\",\"type\":\"User\"}}}": "sha256=b703d92b5e0d4334f37882ae27343f0b9857e964c6761a207a02fea3c10165fd",
+    "{\"action\":\"created\",\"repository\":{\"full_name\":\"OWNER/REPO\"},\"installation\":{\"id\":7},\"issue\":{\"number\":2,\"pull_request\":{}},\"comment\":{\"id\":4,\"created_at\":\"2026-12-16T12:00:00Z\",\"body\":\"@revu review\",\"user\":{\"login\":\"author\",\"type\":\"User\"}}}": "sha256=0bca136282f39398f429e4371ed7ac436301bb2b68a207d2d460011ad8385607",
+    "{\"action\":\"created\",\"repository\":{\"full_name\":\"OWNER/REPO\"},\"installation\":{\"id\":7},\"issue\":{\"number\":3,\"pull_request\":{}},\"comment\":{\"id\":5,\"created_at\":\"2026-12-16T12:00:00Z\",\"body\":\"@revu review\",\"user\":{\"login\":\"author\",\"type\":\"User\"}}}": "sha256=38fb829029e4d3c9144ba9da92c4faf4ccea73190417226beb07bcc07483dafc",
+    "{\"action\":\"created\",\"repository\":{\"full_name\":\"OWNER/REPO\"},\"installation\":{\"id\":12},\"issue\":{\"number\":1,\"pull_request\":{}},\"comment\":{\"id\":2,\"created_at\":\"2026-12-16T12:00:00Z\",\"body\":\"@revu review\",\"user\":{\"login\":\"author\",\"type\":\"User\"}}}": "sha256=78879d5574791b5ed197107735b024fdf322139d4341ebc1943fc6480ba7bf70",
+    "{\"action\":\"created\",\"repository\":{\"full_name\":\"OWNER/REPO\"},\"installation\":{\"id\":7},\"issue\":{\"number\":1,\"pull_request\":{}},\"comment\":{\"id\":2,\"created_at\":\"2026-12-16T12:00:00Z\",\"body\":\"@revu review\",\"user\":{\"login\":\"author\",\"type\":\"Bot\"}}}": "sha256=4f4d577be193e0c9726ca529e9d5cd5af6392cb0a181767a0b0f0774b9708d68",
+    "{\"action\":\"deleted\",\"repository\":{\"full_name\":\"OWNER/REPO\"},\"installation\":{\"id\":7},\"issue\":{\"number\":1,\"pull_request\":{}},\"comment\":{\"id\":2,\"created_at\":\"2026-12-16T12:00:00Z\",\"body\":\"@revu review\",\"user\":{\"login\":\"author\",\"type\":\"User\"}}}": "sha256=e6f56f794dc7e4b148624f178f6fa1c52a5cd25650250369dd988e11ba94d961"
+  },
+  "exact_cap": "sha256=055e07edac19663d2aa877852d927fb4eb065b3252e373de03ebb6451a270619"
+}

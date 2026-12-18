@@ -1,0 +1,90 @@
+{
+  "input": {
+    "repo": "owner/repo",
+    "cwd": "/fixture",
+    "mode": "branch",
+    "base_sha": "1111111111111111111111111111111111111111",
+    "head_sha": "2222222222222222222222222222222222222222",
+    "hunks": [
+      {
+        "file": "src/b.ts",
+        "text": "@@ -1 +1 @@\n-old\n+new",
+        "new_start": 1,
+        "new_lines": 1,
+        "added_lines": [
+          1
+        ]
+      },
+      {
+        "file": "src/a.ts",
+        "text": "@@ -0,0 +1,2 @@\n+export const greeting = '🐈';\n+export const n = 2;",
+        "new_start": 1,
+        "new_lines": 2,
+        "added_lines": [
+          1,
+          2
+        ]
+      }
+    ],
+    "changed_files": [
+      "src/b.ts",
+      "src/a.ts"
+    ]
+  },
+  "limits": {
+    "maxFiles": 1,
+    "maxDiffLines": 500
+  },
+  "boundaries": [
+    {
+      "id": "fc44d475bb689e0a53ce448dbe9f5ffc05d8f353ed7a90f0fa8b8c7582278da1",
+      "files": [
+        "src/a.ts"
+      ]
+    },
+    {
+      "id": "c166cf7bafab28028cccb5d73f17f17fa09d4d58bca8a4d3a1615bc207590070",
+      "files": [
+        "src/b.ts"
+      ]
+    }
+  ],
+  "recorded": "{\"version\":2,\"repo\":\"owner/repo\",\"chunks\":[{\"source\":{\"mode\":\"branch\",\"base_sha\":\"1111111111111111111111111111111111111111\",\"head_sha\":\"2222222222222222222222222222222222222222\",\"changed_files\":[\"src/a.ts\"],\"hunks\":[{\"file\":\"src/a.ts\",\"text\":\"@@ -0,0 +1,2 @@\\n+export const greeting = '🐈';\\n+export const n = 2;\",\"new_start\":1,\"new_lines\":2,\"added_lines\":[1,2]}]},\"chunk\":{\"id\":\"fc44d475bb689e0a53ce448dbe9f5ffc05d8f353ed7a90f0fa8b8c7582278da1\",\"index\":0,\"total\":2,\"files\":[\"src/a.ts\"],\"other_files\":[{\"path\":\"src/b.ts\",\"hunks\":1}]},\"work\":{\"kind\":\"ordinary\",\"semantic_id\":\"fc44d475bb689e0a53ce448dbe9f5ffc05d8f353ed7a90f0fa8b8c7582278da1\"}},{\"source\":{\"mode\":\"branch\",\"base_sha\":\"1111111111111111111111111111111111111111\",\"head_sha\":\"2222222222222222222222222222222222222222\",\"changed_files\":[\"src/b.ts\"],\"hunks\":[{\"file\":\"src/b.ts\",\"text\":\"@@ -1 +1 @@\\n-old\\n+new\",\"new_start\":1,\"new_lines\":1,\"added_lines\":[1]}]},\"chunk\":{\"id\":\"c166cf7bafab28028cccb5d73f17f17fa09d4d58bca8a4d3a1615bc207590070\",\"index\":1,\"total\":2,\"files\":[\"src/b.ts\"],\"other_files\":[{\"path\":\"src/a.ts\",\"hunks\":1}]},\"work\":{\"kind\":\"ordinary\",\"semantic_id\":\"c166cf7bafab28028cccb5d73f17f17fa09d4d58bca8a4d3a1615bc207590070\"}}]}",
+  "digest": "5a122f7a4d5d2ac4e444c624b53c0fffb42182c66199b09013dd404d260c4755",
+  "manifests": [
+    {
+      "version": 3,
+      "input_ref": "5a122f7a4d5d2ac4e444c624b53c0fffb42182c66199b09013dd404d260c4755",
+      "chunk_id": "fc44d475bb689e0a53ce448dbe9f5ffc05d8f353ed7a90f0fa8b8c7582278da1",
+      "digest": "e5f8464f7d08a0fd560865eacd779b7cb462e0b27c5ac7296229a6143fda6fb3"
+    },
+    {
+      "version": 3,
+      "input_ref": "5a122f7a4d5d2ac4e444c624b53c0fffb42182c66199b09013dd404d260c4755",
+      "chunk_id": "c166cf7bafab28028cccb5d73f17f17fa09d4d58bca8a4d3a1615bc207590070",
+      "digest": "d075b1f9f8665d2ba5257027f06798bf3fd26fdb3020562d4ceff14f7cef272a"
+    }
+  ],
+  "reorderedV1": {
+    "payload": "{\"chunks\":[{\"chunk\":{\"other_files\":[{\"path\":\"src/b.ts\",\"hunks\":1}],\"files\":[\"src/a.ts\"],\"total\":2,\"index\":0,\"id\":\"fc44d475bb689e0a53ce448dbe9f5ffc05d8f353ed7a90f0fa8b8c7582278da1\"},\"source\":{\"hunks\":[{\"added_lines\":[1,2],\"file\":\"src/a.ts\",\"text\":\"@@ -0,0 +1,2 @@\\n+export const greeting = '🐈';\\n+export const n = 2;\",\"new_start\":1,\"new_lines\":2}],\"changed_files\":[\"src/a.ts\"],\"head_sha\":\"2222222222222222222222222222222222222222\",\"base_sha\":\"1111111111111111111111111111111111111111\",\"mode\":\"branch\"}}],\"repo\":\"owner/repo\",\"version\":1}",
+    "manifest": {
+      "version": 3,
+      "input_ref": "bfaf4eb82c5e35db4c694fe705f16ef6f5025ec2cb38b25bbb2001912d3b39d2",
+      "chunk_id": "fc44d475bb689e0a53ce448dbe9f5ffc05d8f353ed7a90f0fa8b8c7582278da1",
+      "digest": "dd4494f30a21634c25764890cfbcbce4d45e85285edbc33d13fb771553cd80ac"
+    }
+  },
+  "gfm": {
+    "markdown": "---\ntitle: hidden 🐈\n---\n# Intro\n\nUse **bold** and ~~old~~ syntax.\n\n| command | effect |\n| --- | --- |\n| `x` | Changes state |\n\n- [x] Task content\n\n```sh\necho hidden\n```\n\n# Generated\n\nExcluded body.",
+    "excluded": "generated",
+    "prose": [
+      6
+    ],
+    "omissions": [
+      [
+        "unsupported_list_structure",
+        1
+      ]
+    ]
+  }
+}

@@ -1,0 +1,14 @@
+{
+  "args": [
+    "webhook",
+    "retry",
+    "o/..",
+    "1",
+    "2"
+  ],
+  "status": 1,
+  "stdout": "",
+  "stderr": "usage: revu webhook retry <owner/repo> <pr> <comment-id>\n",
+  "events": [],
+  "artifacts": {}
+}

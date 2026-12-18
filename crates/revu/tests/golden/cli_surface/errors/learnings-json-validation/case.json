@@ -1,0 +1,1 @@
+{"args": ["learnings", "propose-miss", "fixture-run", "--repo", ".", "--file", "example.rs", "--line", "0", "--commit", "fixture-commit", "--source", "manual", "--external-ref", "fixture", "--title", "Fixture", "--reason", "fixture reason", "--evidence", "fixture evidence", "--json"]}

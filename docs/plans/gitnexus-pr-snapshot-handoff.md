@@ -8,7 +8,7 @@ The first-version symlink/gitlink limit was superseded on 2026-10-29 by [DESIGN 
 
 **Architecture Oracle-approved; implementation delivered on the dedicated feature branch.** This handoff records the approved architecture and acceptance requirements for the delivered implementation. The checklists below retain those requirements rather than asserting that every delivery gate is currently satisfied. Live model inference, OAuth, and publication remain governed by repository authorization and guard rules.
 
-This handoff preserves architecture and acceptance requirements, not a branch-specific operational record. Installed-source paths, line numbers and versions below are dependency evidence to revalidate, not machine-specific deployment requirements.
+This handoff preserves architecture and acceptance requirements, not a branch-specific operational record. Repository TypeScript paths refer to the [archived reference](../rust-rewrite/BRIEF.md). Installed-source paths, line numbers and versions are dependency evidence to revalidate, not machine-specific deployment requirements.
 
 ## Problem, evidence, and goal
 
@@ -161,7 +161,7 @@ As an acceptance step within the subsequent coding assignment, use disposable pr
 
 ### 5. Delivery validation and repository workflow
 
-- [ ] Run focused suites and full supported `bun run test`, plus `bun run typecheck`, lint, and build.
+- [ ] Run focused suites with `ci/accept.sh FILTER`, then the Rust workspace checks in [Development checks](../development.md).
 - [ ] Run required graph-change analyses, including comparison against main per repository workflow; results must be complete, non-partial, and non-truncated.
 - [ ] Publish the dedicated PR under repository workflow and authorization rules; no force-push or guard bypass.
 - [ ] Immediately after PR opening and every head-changing push, complete required `revu pr <number> --dry-run` (or checkout equivalent), respecting live-model authorization, cost/run guards, and no `--force`. Record run IDs/results, triage valid findings, fix and rerun. Refused/partial/failed/aborted/timed-out runs are not acceptance and the PR is not ready until the gate is satisfied.

@@ -1,0 +1,1166 @@
+{
+  "Severity": [
+    "critical",
+    "high",
+    "medium",
+    "low"
+  ],
+  "Reviewer": [
+    "correctness",
+    "guidelines",
+    "security",
+    "maintainability"
+  ],
+  "ReviewerSamples": [
+    {
+      "correctness": 2,
+      "guidelines": 1,
+      "security": 3,
+      "maintainability": 1
+    },
+    {
+      "correctness": 1,
+      "guidelines": 1,
+      "security": 1
+    }
+  ],
+  "FindingSource": [
+    "static",
+    "risk",
+    "correctness",
+    "guidelines",
+    "security",
+    "maintainability"
+  ],
+  "FindingKind": [
+    "bug",
+    "rule-violation",
+    "test-gap",
+    "security",
+    "lint"
+  ],
+  "Verdict": [
+    "real",
+    "false",
+    "unsure",
+    "n/a"
+  ],
+  "Outcome": [
+    "open",
+    "accepted",
+    "fixed",
+    "rejected",
+    "instruction",
+    "question"
+  ],
+  "RunMode": [
+    "pr",
+    "branch",
+    "staged",
+    "scan",
+    "commit",
+    "ask"
+  ],
+  "TaskCounts": [
+    {
+      "planned": 10,
+      "completed": 9,
+      "successful": 8,
+      "failed": 1
+    }
+  ],
+  "EffectiveProfile": [
+    {
+      "name": "deep",
+      "source": "cli",
+      "reason": "explicit",
+      "reviewers": [
+        "security"
+      ],
+      "samples": {
+        "correctness": 2,
+        "guidelines": 1,
+        "security": 3,
+        "maintainability": 1
+      },
+      "samples_explicit": false,
+      "chunk_max_files": 3,
+      "chunk_max_lines": 4,
+      "max_tool_reads": 0,
+      "max_tool_reads_explicit": true,
+      "verifier_effort": "medium",
+      "correctness_model": "correctness_tests",
+      "verify": false,
+      "review_tests": "full",
+      "max_parallel": 5,
+      "task_timeout_ms": {
+        "correctness": 2,
+        "guidelines": 1,
+        "security": 3,
+        "maintainability": 1
+      },
+      "max_turns": {
+        "security": 3
+      }
+    }
+  ],
+  "ReviewerTaskLocation": [
+    {
+      "file": "a.ts",
+      "ranges": [
+        {
+          "start": 1,
+          "end": 1
+        }
+      ],
+      "ranges_truncated": false,
+      "owned_added": [
+        {
+          "start": 2,
+          "end": 3
+        }
+      ],
+      "owned_added_truncated": true
+    }
+  ],
+  "ReviewerAttemptProvenance": [
+    {
+      "ordinal": 1,
+      "purpose": "initial",
+      "outcome": "success",
+      "usage": {
+        "input": 10,
+        "cache_read": 2,
+        "cache_write": 3,
+        "output": 4,
+        "reasoning": 5,
+        "turns": 6,
+        "first_turn_cache_read": 2
+      },
+      "usage_complete": true,
+      "usage_detail_complete": false,
+      "session_id": null,
+      "application_prompt": {
+        "bytes": 12,
+        "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+      },
+      "first_step_usage": {
+        "input": 10,
+        "cache_read": 2,
+        "cache_write": 3,
+        "output": 4,
+        "reasoning": 5,
+        "turns": 6,
+        "first_turn_cache_read": 2
+      },
+      "tool_evidence": [
+        {
+          "name": "read_file",
+          "status": "completed",
+          "input_bytes": 1,
+          "input_sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "input": {
+            "path": "a.ts"
+          },
+          "input_omitted": false,
+          "input_truncated": false
+        }
+      ],
+      "tool_evidence_truncated": false,
+      "backend": "direct",
+      "endpoint": "local",
+      "provider": "provider",
+      "billing": "api",
+      "fallback_from": "primary",
+      "cost_reported": 0,
+      "variant_ignored": false,
+      "effective_effort": "medium",
+      "variant_downgraded": false
+    },
+    {
+      "ordinal": 2,
+      "purpose": "format_repair",
+      "outcome": "timeout",
+      "usage_complete": false
+    }
+  ],
+  "ReviewerTaskProvenance": [
+    {
+      "location": {
+        "file": "a.ts",
+        "ranges": [
+          {
+            "start": 1,
+            "end": 1
+          }
+        ],
+        "ranges_truncated": false,
+        "owned_added": [
+          {
+            "start": 2,
+            "end": 3
+          }
+        ],
+        "owned_added_truncated": true
+      },
+      "attempts": [
+        {
+          "ordinal": 1,
+          "purpose": "initial",
+          "outcome": "success",
+          "usage": {
+            "input": 10,
+            "cache_read": 2,
+            "cache_write": 3,
+            "output": 4,
+            "reasoning": 5,
+            "turns": 6,
+            "first_turn_cache_read": 2
+          },
+          "usage_complete": true,
+          "usage_detail_complete": false,
+          "session_id": null,
+          "application_prompt": {
+            "bytes": 12,
+            "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+          },
+          "first_step_usage": {
+            "input": 10,
+            "cache_read": 2,
+            "cache_write": 3,
+            "output": 4,
+            "reasoning": 5,
+            "turns": 6,
+            "first_turn_cache_read": 2
+          },
+          "tool_evidence": [
+            {
+              "name": "read_file",
+              "status": "completed",
+              "input_bytes": 1,
+              "input_sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+              "input": {
+                "path": "a.ts"
+              },
+              "input_omitted": false,
+              "input_truncated": false
+            }
+          ],
+          "tool_evidence_truncated": false,
+          "backend": "direct",
+          "endpoint": "local",
+          "provider": "provider",
+          "billing": "api",
+          "fallback_from": "primary",
+          "cost_reported": 0,
+          "variant_ignored": false,
+          "effective_effort": "medium",
+          "variant_downgraded": false
+        },
+        {
+          "ordinal": 2,
+          "purpose": "format_repair",
+          "outcome": "timeout",
+          "usage_complete": false
+        }
+      ]
+    },
+    {}
+  ],
+  "ReviewerEvidenceStats": [
+    {
+      "status": "partial",
+      "symbols": 1,
+      "sites": 2,
+      "bytes": 3,
+      "truncated": 4,
+      "missing": 5
+    }
+  ],
+  "ReviewerReadTarget": [
+    "caller",
+    "other_changed",
+    "chunk",
+    "unrelated",
+    "unknown"
+  ],
+  "ReviewerInstanceStats": [
+    {
+      "reviewer": "correctness",
+      "chunk": 0,
+      "sample": 1,
+      "kind": "file-level",
+      "chunk_id": "chunk",
+      "task_id": "task",
+      "tokens_est": 42,
+      "cached_input_tokens": 0,
+      "usage": {
+        "input": 10,
+        "cache_read": 2,
+        "cache_write": 3,
+        "output": 4,
+        "reasoning": 5,
+        "turns": 6,
+        "first_turn_cache_read": 2
+      },
+      "usage_complete": true,
+      "usage_detail_complete": false,
+      "cache_read_complete": true,
+      "session_id": "session",
+      "model": "m",
+      "variant": "high",
+      "classification": "source",
+      "classification_mix": [
+        "source",
+        "test"
+      ],
+      "provenance": {
+        "location": {
+          "file": "a.ts",
+          "ranges": [
+            {
+              "start": 1,
+              "end": 1
+            }
+          ],
+          "ranges_truncated": false,
+          "owned_added": [
+            {
+              "start": 2,
+              "end": 3
+            }
+          ],
+          "owned_added_truncated": true
+        },
+        "attempts": [
+          {
+            "ordinal": 1,
+            "purpose": "initial",
+            "outcome": "success",
+            "usage": {
+              "input": 10,
+              "cache_read": 2,
+              "cache_write": 3,
+              "output": 4,
+              "reasoning": 5,
+              "turns": 6,
+              "first_turn_cache_read": 2
+            },
+            "usage_complete": true,
+            "usage_detail_complete": false,
+            "session_id": null,
+            "application_prompt": {
+              "bytes": 12,
+              "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+            },
+            "first_step_usage": {
+              "input": 10,
+              "cache_read": 2,
+              "cache_write": 3,
+              "output": 4,
+              "reasoning": 5,
+              "turns": 6,
+              "first_turn_cache_read": 2
+            },
+            "tool_evidence": [
+              {
+                "name": "read_file",
+                "status": "completed",
+                "input_bytes": 1,
+                "input_sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                "input": {
+                  "path": "a.ts"
+                },
+                "input_omitted": false,
+                "input_truncated": false
+              }
+            ],
+            "tool_evidence_truncated": false,
+            "backend": "direct",
+            "endpoint": "local",
+            "provider": "provider",
+            "billing": "api",
+            "fallback_from": "primary",
+            "cost_reported": 0,
+            "variant_ignored": false,
+            "effective_effort": "medium",
+            "variant_downgraded": false
+          },
+          {
+            "ordinal": 2,
+            "purpose": "format_repair",
+            "outcome": "timeout",
+            "usage_complete": false
+          }
+        ]
+      },
+      "evidence": {
+        "status": "partial",
+        "symbols": 1,
+        "sites": 2,
+        "bytes": 3,
+        "truncated": 4,
+        "missing": 5
+      },
+      "redundant_searches": 2,
+      "read_targets": {
+        "caller": 1,
+        "other_changed": 2,
+        "chunk": 3,
+        "unrelated": 4,
+        "unknown": 5
+      },
+      "read_targets_incomplete": false,
+      "timed_out": false,
+      "finalized_after_cap": true,
+      "variant_ignored": true,
+      "effective_effort": "low",
+      "variant_downgraded": true,
+      "backend": "direct",
+      "endpoint": "x",
+      "provider": "openai",
+      "billing": "subscription",
+      "fallback_from": "y",
+      "cost_reported": 1.25
+    }
+  ],
+  "ReviewerSkippedStats": [
+    {
+      "security": 1
+    }
+  ],
+  "StaticCheckStat": [
+    {
+      "tool": "biome",
+      "status": "failed",
+      "detail": "message",
+      "findings_n": 3
+    }
+  ],
+  "ModelStage": [
+    "correctness",
+    "correctness_tests",
+    "guidelines",
+    "security",
+    "maintainability",
+    "verifier",
+    "classifier",
+    "gate",
+    "ask"
+  ],
+  "ModelStats": [
+    {
+      "correctness": "a",
+      "correctness_tests": "b",
+      "guidelines": "c",
+      "security": "d",
+      "maintainability": "e",
+      "verifier": "f",
+      "classifier": "g",
+      "gate": "h",
+      "ask": "i"
+    }
+  ],
+  "Finding": [
+    {
+      "id": "id",
+      "source": "correctness",
+      "kind": "bug",
+      "severity": "high",
+      "file": "a.ts",
+      "line": 1,
+      "end_line": 2,
+      "rule_id": "yaml:**#x",
+      "title": "title",
+      "body": "body",
+      "suggestion": "safe",
+      "suggestion_base": "old",
+      "confidence": 0.8,
+      "fingerprint": "digit",
+      "custom_agent_name": "custom",
+      "verdict": "n/a",
+      "seen_in": {
+        "count": 1,
+        "total": 2
+      },
+      "verifier_reason": "reason"
+    },
+    {
+      "id": "minimal",
+      "source": "risk",
+      "kind": "test-gap",
+      "severity": "low",
+      "file": "b.ts",
+      "line": 2,
+      "title": "title",
+      "body": "body",
+      "confidence": 0,
+      "verdict": "unsure"
+    }
+  ],
+  "LearningKind": [
+    "exception",
+    "rule",
+    "preference"
+  ],
+  "LearningScope": [
+    "file",
+    "path",
+    "rule",
+    "repo"
+  ],
+  "Learning": [
+    {
+      "id": "L",
+      "kind": "rule",
+      "scope": "repo",
+      "pattern": "**",
+      "rule_id": "yaml:**#x",
+      "aliases": [],
+      "statement": "statement",
+      "source": {
+        "pr": 1,
+        "thread": "x",
+        "author": "anon",
+        "origin": "tui"
+      },
+      "hits": 0,
+      "last_hit": null,
+      "created": "2020-01-01"
+    }
+  ],
+  "RiskEntry": [
+    {
+      "file": "a.ts",
+      "symbol": "f",
+      "fan_in": -1,
+      "flows": [
+        "x"
+      ],
+      "has_test": "unknown",
+      "priority": "high"
+    }
+  ],
+  "RiskReport": [
+    {
+      "entries": [
+        {
+          "file": "a.ts",
+          "symbol": "f",
+          "fan_in": -1,
+          "flows": [
+            "x"
+          ],
+          "has_test": "unknown",
+          "priority": "high"
+        }
+      ],
+      "summary": "summary",
+      "status": "partial",
+      "notes": []
+    }
+  ],
+  "DiffHunk": [
+    {
+      "file": "a.ts",
+      "text": "@@\n+a",
+      "new_start": 1,
+      "new_lines": 1,
+      "added_lines": [
+        1
+      ]
+    }
+  ],
+  "RecordedInputEntry": [
+    {
+      "path": "a.ts",
+      "mode": "100644",
+      "oid": "oid",
+      "deleted": false
+    },
+    {
+      "path": "b.ts",
+      "deleted": true
+    }
+  ],
+  "RecordedInputSnapshot": [
+    {
+      "version": 1,
+      "patch": "diff",
+      "entries": [
+        {
+          "path": "a.ts",
+          "mode": "100644",
+          "oid": "oid",
+          "deleted": false
+        },
+        {
+          "path": "b.ts",
+          "deleted": true
+        }
+      ],
+      "digest": "digest"
+    }
+  ],
+  "ReviewInput": [
+    {
+      "repo": "owner/name",
+      "cwd": "/repo",
+      "mode": "pr",
+      "pr": 1,
+      "base_sha": "a",
+      "head_sha": "b",
+      "hunks": [
+        {
+          "file": "a.ts",
+          "text": "@@\n+a",
+          "new_start": 1,
+          "new_lines": 1,
+          "added_lines": [
+            1
+          ]
+        }
+      ],
+      "changed_files": [
+        "a.ts"
+      ],
+      "author_instructions": "note",
+      "source_snapshot": {
+        "version": 1,
+        "patch": "diff",
+        "entries": [
+          {
+            "path": "a.ts",
+            "mode": "100644",
+            "oid": "oid",
+            "deleted": false
+          },
+          {
+            "path": "b.ts",
+            "deleted": true
+          }
+        ],
+        "digest": "digest"
+      }
+    }
+  ],
+  "MatchedRule": [
+    {
+      "rule_id": "yaml:**#x",
+      "path": "**",
+      "instructions": "test",
+      "source": "/repo/.revu.yaml",
+      "docs": [
+        {
+          "path": "README.md",
+          "text": "docs"
+        }
+      ]
+    }
+  ],
+  "CacheFailure": [
+    {
+      "phase": "signature",
+      "cause": "busy"
+    },
+    {
+      "phase": "signature",
+      "cause": "locked"
+    },
+    {
+      "phase": "signature",
+      "cause": "constraint"
+    },
+    {
+      "phase": "signature",
+      "cause": "corrupt"
+    },
+    {
+      "phase": "signature",
+      "cause": "readonly"
+    },
+    {
+      "phase": "signature",
+      "cause": "io"
+    },
+    {
+      "phase": "signature",
+      "cause": "permission"
+    },
+    {
+      "phase": "signature",
+      "cause": "unavailable"
+    },
+    {
+      "phase": "signature",
+      "cause": "unknown"
+    },
+    {
+      "phase": "group",
+      "cause": "busy"
+    },
+    {
+      "phase": "group",
+      "cause": "locked"
+    },
+    {
+      "phase": "group",
+      "cause": "constraint"
+    },
+    {
+      "phase": "group",
+      "cause": "corrupt"
+    },
+    {
+      "phase": "group",
+      "cause": "readonly"
+    },
+    {
+      "phase": "group",
+      "cause": "io"
+    },
+    {
+      "phase": "group",
+      "cause": "permission"
+    },
+    {
+      "phase": "group",
+      "cause": "unavailable"
+    },
+    {
+      "phase": "group",
+      "cause": "unknown"
+    },
+    {
+      "phase": "pack",
+      "cause": "busy"
+    },
+    {
+      "phase": "pack",
+      "cause": "locked"
+    },
+    {
+      "phase": "pack",
+      "cause": "constraint"
+    },
+    {
+      "phase": "pack",
+      "cause": "corrupt"
+    },
+    {
+      "phase": "pack",
+      "cause": "readonly"
+    },
+    {
+      "phase": "pack",
+      "cause": "io"
+    },
+    {
+      "phase": "pack",
+      "cause": "permission"
+    },
+    {
+      "phase": "pack",
+      "cause": "unavailable"
+    },
+    {
+      "phase": "pack",
+      "cause": "unknown"
+    },
+    {
+      "phase": "key",
+      "cause": "busy"
+    },
+    {
+      "phase": "key",
+      "cause": "locked"
+    },
+    {
+      "phase": "key",
+      "cause": "constraint"
+    },
+    {
+      "phase": "key",
+      "cause": "corrupt"
+    },
+    {
+      "phase": "key",
+      "cause": "readonly"
+    },
+    {
+      "phase": "key",
+      "cause": "io"
+    },
+    {
+      "phase": "key",
+      "cause": "permission"
+    },
+    {
+      "phase": "key",
+      "cause": "unavailable"
+    },
+    {
+      "phase": "key",
+      "cause": "unknown"
+    },
+    {
+      "phase": "lookup",
+      "cause": "busy"
+    },
+    {
+      "phase": "lookup",
+      "cause": "locked"
+    },
+    {
+      "phase": "lookup",
+      "cause": "constraint"
+    },
+    {
+      "phase": "lookup",
+      "cause": "corrupt"
+    },
+    {
+      "phase": "lookup",
+      "cause": "readonly"
+    },
+    {
+      "phase": "lookup",
+      "cause": "io"
+    },
+    {
+      "phase": "lookup",
+      "cause": "permission"
+    },
+    {
+      "phase": "lookup",
+      "cause": "unavailable"
+    },
+    {
+      "phase": "lookup",
+      "cause": "unknown"
+    },
+    {
+      "phase": "rebase",
+      "cause": "busy"
+    },
+    {
+      "phase": "rebase",
+      "cause": "locked"
+    },
+    {
+      "phase": "rebase",
+      "cause": "constraint"
+    },
+    {
+      "phase": "rebase",
+      "cause": "corrupt"
+    },
+    {
+      "phase": "rebase",
+      "cause": "readonly"
+    },
+    {
+      "phase": "rebase",
+      "cause": "io"
+    },
+    {
+      "phase": "rebase",
+      "cause": "permission"
+    },
+    {
+      "phase": "rebase",
+      "cause": "unavailable"
+    },
+    {
+      "phase": "rebase",
+      "cause": "unknown"
+    },
+    {
+      "phase": "write",
+      "cause": "busy"
+    },
+    {
+      "phase": "write",
+      "cause": "locked"
+    },
+    {
+      "phase": "write",
+      "cause": "constraint"
+    },
+    {
+      "phase": "write",
+      "cause": "corrupt"
+    },
+    {
+      "phase": "write",
+      "cause": "readonly"
+    },
+    {
+      "phase": "write",
+      "cause": "io"
+    },
+    {
+      "phase": "write",
+      "cause": "permission"
+    },
+    {
+      "phase": "write",
+      "cause": "unavailable"
+    },
+    {
+      "phase": "write",
+      "cause": "unknown"
+    }
+  ],
+  "CacheSummary": [
+    {
+      "status": "partial",
+      "reason": null,
+      "reused": 2,
+      "total": 3,
+      "miss_components": {
+        "chunk": 1
+      },
+      "rejections": {
+        "bad": 1
+      },
+      "written": 1,
+      "rejected": 0,
+      "failure": {
+        "phase": "signature",
+        "cause": "busy"
+      }
+    }
+  ],
+  "CacheAccounting": [
+    {
+      "cache": {
+        "status": "partial",
+        "reason": null,
+        "reused": 2,
+        "total": 3,
+        "miss_components": {
+          "chunk": 1
+        },
+        "rejections": {
+          "bad": 1
+        },
+        "written": 1,
+        "rejected": 0,
+        "failure": {
+          "phase": "signature",
+          "cause": "busy"
+        }
+      },
+      "tasks_reused": 1,
+      "tasks_total": 2
+    }
+  ],
+  "RunStats": [
+    {
+      "id": "run",
+      "repo": "owner/name",
+      "pr": 2,
+      "mode": "pr",
+      "started_at": "start",
+      "finished_at": "finish",
+      "tokens_est": 23,
+      "cached_input_tokens": 2,
+      "findings_n": 1,
+      "profile": "deep",
+      "chunks": 4,
+      "chunks_reused": 0,
+      "cache": {
+        "status": "partial",
+        "reason": null,
+        "reused": 2,
+        "total": 3,
+        "miss_components": {
+          "chunk": 1
+        },
+        "rejections": {
+          "bad": 1
+        },
+        "written": 1,
+        "rejected": 0,
+        "failure": {
+          "phase": "signature",
+          "cause": "busy"
+        }
+      },
+      "tasks_reused": 1,
+      "tasks_total": 2,
+      "prefix_cache_hits": 0,
+      "prefix_cache_measured": 0,
+      "samples": 1,
+      "instances": [
+        {
+          "reviewer": "correctness",
+          "chunk": 0,
+          "sample": 1,
+          "kind": "file-level",
+          "chunk_id": "chunk",
+          "task_id": "task",
+          "tokens_est": 42,
+          "cached_input_tokens": 0,
+          "usage": {
+            "input": 10,
+            "cache_read": 2,
+            "cache_write": 3,
+            "output": 4,
+            "reasoning": 5,
+            "turns": 6,
+            "first_turn_cache_read": 2
+          },
+          "usage_complete": true,
+          "usage_detail_complete": false,
+          "cache_read_complete": true,
+          "session_id": "session",
+          "model": "m",
+          "variant": "high",
+          "classification": "source",
+          "classification_mix": [
+            "source",
+            "test"
+          ],
+          "provenance": {
+            "location": {
+              "file": "a.ts",
+              "ranges": [
+                {
+                  "start": 1,
+                  "end": 1
+                }
+              ],
+              "ranges_truncated": false,
+              "owned_added": [
+                {
+                  "start": 2,
+                  "end": 3
+                }
+              ],
+              "owned_added_truncated": true
+            },
+            "attempts": [
+              {
+                "ordinal": 1,
+                "purpose": "initial",
+                "outcome": "success",
+                "usage": {
+                  "input": 10,
+                  "cache_read": 2,
+                  "cache_write": 3,
+                  "output": 4,
+                  "reasoning": 5,
+                  "turns": 6,
+                  "first_turn_cache_read": 2
+                },
+                "usage_complete": true,
+                "usage_detail_complete": false,
+                "session_id": null,
+                "application_prompt": {
+                  "bytes": 12,
+                  "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+                },
+                "first_step_usage": {
+                  "input": 10,
+                  "cache_read": 2,
+                  "cache_write": 3,
+                  "output": 4,
+                  "reasoning": 5,
+                  "turns": 6,
+                  "first_turn_cache_read": 2
+                },
+                "tool_evidence": [
+                  {
+                    "name": "read_file",
+                    "status": "completed",
+                    "input_bytes": 1,
+                    "input_sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                    "input": {
+                      "path": "a.ts"
+                    },
+                    "input_omitted": false,
+                    "input_truncated": false
+                  }
+                ],
+                "tool_evidence_truncated": false,
+                "backend": "direct",
+                "endpoint": "local",
+                "provider": "provider",
+                "billing": "api",
+                "fallback_from": "primary",
+                "cost_reported": 0,
+                "variant_ignored": false,
+                "effective_effort": "medium",
+                "variant_downgraded": false
+              },
+              {
+                "ordinal": 2,
+                "purpose": "format_repair",
+                "outcome": "timeout",
+                "usage_complete": false
+              }
+            ]
+          },
+          "evidence": {
+            "status": "partial",
+            "symbols": 1,
+            "sites": 2,
+            "bytes": 3,
+            "truncated": 4,
+            "missing": 5
+          },
+          "redundant_searches": 2,
+          "read_targets": {
+            "caller": 1,
+            "other_changed": 2,
+            "chunk": 3,
+            "unrelated": 4,
+            "unknown": 5
+          },
+          "read_targets_incomplete": false,
+          "timed_out": false,
+          "finalized_after_cap": true,
+          "variant_ignored": true,
+          "effective_effort": "low",
+          "variant_downgraded": true,
+          "backend": "direct",
+          "endpoint": "x",
+          "provider": "openai",
+          "billing": "subscription",
+          "fallback_from": "y",
+          "cost_reported": 1.25
+        }
+      ],
+      "skipped": {
+        "security": 1
+      },
+      "models": {
+        "correctness": "a",
+        "correctness_tests": "b",
+        "guidelines": "c",
+        "security": "d",
+        "maintainability": "e",
+        "verifier": "f",
+        "classifier": "g",
+        "gate": "h",
+        "ask": "i"
+      },
+      "verifier_reused": 5,
+      "fix_checks": 2,
+      "dropped_low": 1,
+      "inline_overflow": 0,
+      "timed_out": 0,
+      "finalized_after_cap": 1,
+      "static_checks": [
+        {
+          "tool": "biome",
+          "status": "failed",
+          "detail": "message",
+          "findings_n": 3
+        }
+      ]
+    }
+  ]
+}

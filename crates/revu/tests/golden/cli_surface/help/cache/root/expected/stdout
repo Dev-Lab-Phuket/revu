@@ -1,0 +1,10 @@
+Usage: revu cache [options] [command]
+
+manage local chunk cache
+
+Options:
+  -h, --help       display help for command
+
+Commands:
+  clear [options]  clear cached chunk results
+  help [command]   display help for command

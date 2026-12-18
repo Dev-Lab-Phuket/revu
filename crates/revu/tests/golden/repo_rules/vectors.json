@@ -1,0 +1,467 @@
+{
+  "identity": [
+    {
+      "repo": "Owner/Repo.Name",
+      "fingerprint": "ABCDEF0123ABCDEF0123ABCDEF0123ABCDEF0123",
+      "marker": "<!-- revu:scan:owner/repo.name:abcdef0123abcdef0123abcdef0123abcdef0123 -->"
+    },
+    {
+      "repo": "OWNER_A/Mixed-Case",
+      "fingerprint": "aBaBaBaBaBaBaBaBaBaBaBaBaBaBaBaBaBaBaBaBaBaBaBaBaBaBaBaBaBaBaBaB",
+      "marker": "<!-- revu:scan:owner_a/mixed-case:abababababababababababababababababababababababababababababababab -->"
+    },
+    {
+      "repo": "one/two/three",
+      "fingerprint": "ABCDEF0123ABCDEF0123ABCDEF0123ABCDEF0123",
+      "error": "invalid repo"
+    },
+    {
+      "repo": "owner/repo\n",
+      "fingerprint": "ABCDEF0123ABCDEF0123ABCDEF0123ABCDEF0123",
+      "error": "invalid repo"
+    },
+    {
+      "repo": "owner/repo",
+      "fingerprint": "gggggggggggggggggggggggggggggggggggggggg",
+      "error": "invalid fingerprint"
+    },
+    {
+      "repo": "owner/repo",
+      "fingerprint": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "error": "invalid fingerprint"
+    },
+    {
+      "repo": "owner/repo",
+      "fingerprint": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n",
+      "error": "invalid fingerprint"
+    }
+  ],
+  "recognition": [
+    {
+      "body": "<!-- revu:scan:owner/repo:abcdef0123abcdef0123abcdef0123abcdef0123 -->",
+      "managed": true
+    },
+    {
+      "body": "prefix <!-- REVU:SCAN:OWNER/REPO:ABCDEF0123ABCDEF0123ABCDEF0123ABCDEF0123 --> suffix",
+      "managed": true
+    },
+    {
+      "body": "<!-- revu:scan:owner/repo:abcdef0123abcdef0123abcdef0123abcdef0123-->",
+      "managed": false
+    },
+    {
+      "body": "<!-- revu:other:owner/repo:abcdef0123abcdef0123abcdef0123abcdef0123 -->",
+      "managed": false
+    },
+    {
+      "body": "<!-- revu:scan:owner//repo:abcdef0123abcdef0123abcdef0123abcdef0123 -->",
+      "managed": false
+    }
+  ],
+  "rule": {
+    "source": "yaml",
+    "path": "src/**",
+    "instructions": "Prefer clear names — use ASCII!\nSecond line",
+    "id": "yaml:src/**#prefer-clear-names-use-ascii"
+  },
+  "extglobs": [
+    {
+      "pattern": "@(a|b)",
+      "paths": [
+        "a",
+        "b",
+        "ab",
+        "c",
+        "a/",
+        "@(a|b)"
+      ],
+      "matches": [
+        true,
+        true,
+        false,
+        false,
+        false,
+        true
+      ]
+    },
+    {
+      "pattern": "src/+(a|b).ts",
+      "paths": [
+        "src/a.ts",
+        "src/abab.ts",
+        "src/.ts",
+        "src/a/b.ts"
+      ],
+      "matches": [
+        true,
+        true,
+        false,
+        false
+      ]
+    },
+    {
+      "pattern": "src/?(a|b).ts",
+      "paths": [
+        "src/a.ts",
+        "src/b.ts",
+        "src/.ts",
+        "src/ab.ts"
+      ],
+      "matches": [
+        true,
+        true,
+        true,
+        false
+      ]
+    },
+    {
+      "pattern": "src/*(a|b).ts",
+      "paths": [
+        "src/.ts",
+        "src/ba.ts",
+        "src/c.ts",
+        "src/a/b.ts"
+      ],
+      "matches": [
+        true,
+        true,
+        false,
+        false
+      ]
+    },
+    {
+      "pattern": "!(a|b)",
+      "paths": [
+        "a",
+        "b",
+        "ab",
+        "c",
+        "a/c",
+        ".env"
+      ],
+      "matches": [
+        false,
+        false,
+        true,
+        true,
+        false,
+        true
+      ]
+    },
+    {
+      "pattern": "!!(a|b)",
+      "paths": [
+        "a",
+        "b",
+        "ab",
+        "c",
+        "a/c",
+        ""
+      ],
+      "matches": [
+        true,
+        true,
+        false,
+        false,
+        true,
+        false
+      ]
+    },
+    {
+      "pattern": "!(a/b)",
+      "paths": [
+        "a/b",
+        "a/bb",
+        "a/c",
+        "a",
+        ".env",
+        "a/../b"
+      ],
+      "matches": [
+        false,
+        true,
+        true,
+        true,
+        true,
+        false
+      ]
+    },
+    {
+      "pattern": "src/!(a|b).ts",
+      "paths": [
+        "src/a.ts",
+        "src/ab.ts",
+        "src/c.ts",
+        "src/.ts"
+      ],
+      "matches": [
+        false,
+        false,
+        true,
+        true
+      ]
+    },
+    {
+      "pattern": "**/!(*.test).@(ts|tsx)",
+      "paths": [
+        "a.ts",
+        "a.test.ts",
+        "src/a.test.tsx",
+        "src/.a.tsx",
+        "src/a.test.more.ts",
+        "src/a.js"
+      ],
+      "matches": [
+        true,
+        false,
+        false,
+        true,
+        true,
+        false
+      ]
+    },
+    {
+      "pattern": "@(src|test)/**/@(a|b).ts",
+      "paths": [
+        "src/a.ts",
+        "src/nested/b.ts",
+        "test/.internal/b.ts",
+        "app/a.ts",
+        "src/../b.ts"
+      ],
+      "matches": [
+        true,
+        true,
+        true,
+        false,
+        false
+      ]
+    },
+    {
+      "pattern": "@(one|two)/!(*.spec).{ts,tsx}",
+      "paths": [
+        "one/a.spec.ts",
+        "two/a.tsx",
+        "two/a.spec.tsx",
+        "one/a.js"
+      ],
+      "matches": [
+        false,
+        true,
+        false,
+        false
+      ]
+    },
+    {
+      "pattern": "@(foo|+(bar|baz)).ts",
+      "paths": [
+        "foo.ts",
+        "barbaz.ts",
+        "bazbarbaz.ts",
+        "foobar.ts"
+      ],
+      "matches": [
+        true,
+        true,
+        true,
+        false
+      ]
+    },
+    {
+      "pattern": "@(a/**)",
+      "paths": [
+        "a",
+        "a/b",
+        "a/.b",
+        "a/..",
+        "b"
+      ],
+      "matches": [
+        true,
+        true,
+        true,
+        false,
+        false
+      ]
+    },
+    {
+      "pattern": "@(a/**|b)/c",
+      "paths": [
+        "a/c",
+        "a/b/c",
+        "a/b/d/c",
+        "b/c"
+      ],
+      "matches": [
+        false,
+        true,
+        false,
+        true
+      ]
+    },
+    {
+      "pattern": "@(b|a/**)",
+      "paths": [
+        "a",
+        "a/b/c",
+        "a/..",
+        "b",
+        "c"
+      ],
+      "matches": [
+        true,
+        true,
+        false,
+        true,
+        false
+      ]
+    },
+    {
+      "pattern": "@(a|!(b))",
+      "paths": [
+        "a",
+        "b",
+        "bar",
+        "c",
+        "x/y"
+      ],
+      "matches": [
+        true,
+        false,
+        true,
+        true,
+        false
+      ]
+    },
+    {
+      "pattern": "@(!(b)|a)",
+      "paths": [
+        "a",
+        "b",
+        "bar",
+        "c",
+        "x/y"
+      ],
+      "matches": [
+        true,
+        false,
+        false,
+        true,
+        false
+      ]
+    },
+    {
+      "pattern": "src/!(a/**)",
+      "paths": [
+        "src/a",
+        "src/a/x",
+        "src/b",
+        "src/b/c",
+        "src/x/../y"
+      ],
+      "matches": [
+        true,
+        false,
+        true,
+        true,
+        false
+      ]
+    },
+    {
+      "pattern": "@(src|test)/**/**/@(a|b).ts",
+      "paths": [
+        "src/a.ts",
+        "src/x/y/b.ts",
+        "test/.x/b.ts",
+        "test/c.ts"
+      ],
+      "matches": [
+        true,
+        true,
+        true,
+        false
+      ]
+    },
+    {
+      "pattern": "@(a|b)/{a..c}",
+      "paths": [
+        "a/a",
+        "b/b",
+        "a/c",
+        "a/d",
+        "a/{a..c}"
+      ],
+      "matches": [
+        true,
+        true,
+        true,
+        false,
+        false
+      ]
+    },
+    {
+      "pattern": "@(src|test)/@([ab]|.env)",
+      "paths": [
+        "src/a",
+        "src/c",
+        "src/[ab]",
+        "test/.env",
+        "test/a/"
+      ],
+      "matches": [
+        true,
+        false,
+        true,
+        true,
+        false
+      ]
+    },
+    {
+      "pattern": "@(foo|bar)?",
+      "paths": [
+        "foo",
+        "foox",
+        "bar",
+        "",
+        "bar/"
+      ],
+      "matches": [
+        true,
+        false,
+        true,
+        false,
+        false
+      ]
+    },
+    {
+      "pattern": "+(a|aa)",
+      "paths": [
+        "a",
+        "aa",
+        "+(a|aa)"
+      ],
+      "matches": [
+        false,
+        false,
+        true
+      ]
+    },
+    {
+      "pattern": "+(*(a)|*(b))",
+      "paths": [
+        "a",
+        "b",
+        "aabbba",
+        "c",
+        "+(*(a)|*(b))"
+      ],
+      "matches": [
+        true,
+        true,
+        true,
+        false,
+        true
+      ]
+    }
+  ]
+}

@@ -1,0 +1,115 @@
+use std::{ffi::OsStr, fs, net::TcpListener, path::Path};
+
+use regex::Regex;
+use revu_core::test_support::{ChildLimits, TestContext};
+use serde::Deserialize;
+
+use super::local::{CONFIG, SETUP};
+
+#[derive(Deserialize)]
+struct Expected {
+    name: String,
+    args: Vec<String>,
+    stdout: String,
+    stderr: String,
+    status: i32,
+}
+
+pub fn run() {
+    let cases: Vec<Expected> =
+        serde_json::from_str(include_str!("../golden/local_review/preflight.json")).unwrap();
+    let fixture = TestContext::new().unwrap();
+    let endpoint = TcpListener::bind("127.0.0.1:0").unwrap();
+    endpoint.set_nonblocking(true).unwrap();
+    let port = endpoint.local_addr().unwrap().port();
+    let config = fixture.root().join("fixture.toml");
+    fs::write(
+        &config,
+        CONFIG.replace("@ENDPOINT@", &format!("http://127.0.0.1:{port}/v1")),
+    )
+    .unwrap();
+    let setup = |argv: &[&str], path: &Path| {
+        let argv: Vec<_> = argv.iter().map(OsStr::new).collect();
+        let output = fixture
+            .spawn_in("/bin/sh", &argv, ChildLimits::default(), path)
+            .unwrap()
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    };
+    setup(&["-c", SETUP], &fixture.repo);
+    let id = Regex::new(r#"("run_id":")[0-9a-f-]{36}"#).unwrap();
+    let ts = Regex::new(r#"("ts":")[^"\n]+"#).unwrap();
+    let local_key = Regex::new(r"local/[0-9a-f]{12}").unwrap();
+    let normalize = |raw: &[u8]| {
+        let text = std::str::from_utf8(raw)
+            .unwrap()
+            .replace(fixture.root().to_str().unwrap(), "<sandbox>");
+        let text = id.replace_all(&text, "${1}<uuid>");
+        let text = ts.replace_all(&text, "${1}<timestamp>");
+        local_key
+            .replace_all(&text, "local/<path-hash>")
+            .into_owned()
+    };
+    let unborn = fixture.root().join("unborn");
+    fs::create_dir(&unborn).unwrap();
+    setup(&["-c", "git init -q --template="], &unborn);
+    let outside = fixture.root().join("outside");
+    fs::create_dir(&outside).unwrap();
+    let mut empty = false;
+    for expected in cases {
+        let mut args = vec![OsStr::new("--config"), config.as_os_str()];
+        args.extend(expected.args.iter().map(OsStr::new));
+        if expected.name.starts_with("empty_") {
+            if !empty {
+                setup(&["-c", "git reset --hard HEAD"], &fixture.repo);
+                empty = true;
+            }
+            args.extend([OsStr::new("--output-format"), OsStr::new("stream-json")]);
+        }
+        let cwd = match expected.name.as_str() {
+            "not_repo" => &outside,
+            "unborn_scan" => &unborn,
+            _ => &fixture.repo,
+        };
+        let mut child = fixture
+            .spawn_in(
+                env!("CARGO_BIN_EXE_revu"),
+                &args,
+                ChildLimits::default(),
+                cwd,
+            )
+            .unwrap();
+        let output = child.wait_output().unwrap();
+        assert_eq!(
+            output.status.code(),
+            Some(expected.status),
+            "{}",
+            expected.name
+        );
+        assert_eq!(
+            normalize(&output.stderr),
+            expected.stderr,
+            "{} stderr",
+            expected.name
+        );
+        assert_eq!(
+            normalize(&output.stdout),
+            expected.stdout,
+            "{} stdout",
+            expected.name
+        );
+        assert!(!fixture.repo.join(".revu/reports").exists());
+        assert!(
+            endpoint
+                .accept()
+                .is_err_and(|error| error.kind() == std::io::ErrorKind::WouldBlock),
+            "{} dispatched",
+            expected.name
+        );
+    }
+}

@@ -1,0 +1,1 @@
+{"args":["skills","install","--to","codex","--config","invalid.toml"],"normalize":["sandbox"]}

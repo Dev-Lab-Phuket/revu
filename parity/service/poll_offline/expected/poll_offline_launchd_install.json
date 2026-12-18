@@ -1,0 +1,14 @@
+{
+  "args": [
+    "poll",
+    "--install"
+  ],
+  "status": 0,
+  "stdout": "installed <sandbox>/Library/LaunchAgents/com.revu.poll.plist\n",
+  "stderr": "",
+  "events": [],
+  "artifacts": {
+    "launchctl.calls": "bootout gui/<uid> <sandbox>/Library/LaunchAgents/com.revu.poll.plist\nbootstrap gui/<uid> <sandbox>/Library/LaunchAgents/com.revu.poll.plist\nkickstart -k gui/<uid>/com.revu.poll\n",
+    "Library/LaunchAgents/com.revu.poll.plist": "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\">\n<dict>\n  <key>Label</key><string>com.revu.poll</string>\n  <key>ProgramArguments</key>\n  <array>\n    <string><bun></string><string><entry></string>\n    <string>poll</string>\n    <string>--once</string>\n    <string>--config</string>\n    <string><sandbox>/config.toml</string>\n  </array>\n  <key>EnvironmentVariables</key>\n  <dict>\n    <key>PATH</key><string><sandbox>/bin:/usr/bin:/bin</string>\n  </dict>\n  <key>StartInterval</key><integer>600</integer>\n  <key>StandardOutPath</key><string><sandbox>/Library/Logs/revu/poll.out.log</string>\n  <key>StandardErrorPath</key><string><sandbox>/Library/Logs/revu/poll.err.log</string>\n</dict>\n</plist>\n"
+  }
+}

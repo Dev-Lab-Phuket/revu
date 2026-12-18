@@ -1,6 +1,0 @@
-{
-  "id": 3101,
-  "original_commit_id": "6666666666666666666666666666666666666666",
-  "original_line": 6,
-  "body": "The statement expects the archived flag before the report text, but the final arguments pass them in reverse order. Swap the final bindings."
-}

@@ -1,0 +1,52 @@
+[workspace]
+members = ["crates/revu-core", "crates/revu-engine", "crates/revu-tui", "crates/revu"]
+resolver = "3"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100"
+
+[workspace.dependencies]
+revu-core = { path = "crates/revu-core" }
+revu-engine = { path = "crates/revu-engine" }
+revu-tui = { path = "crates/revu-tui" }
+anyhow = "1"
+ratatui = { version = "0.30", default-features = false, features = ["crossterm"] }
+crossterm = "0.29"
+portable-pty = "0.9"
+tree-sitter = "0.25"
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+libc = "0.2"
+clap = { version = "4.5", features = ["derive"] }
+regex = "1"
+fancy-regex = "0.17"
+rusqlite = { version = "0.37", features = ["bundled"] }
+rustix = { version = "1", features = ["fs", "process"] }
+serde = { version = "1", features = ["derive", "rc"] }
+serde_json = { version = "1", features = ["preserve_order"] }
+serde_yaml_ng = "0.10"
+sha1 = "0.10"
+sha2 = "0.10"
+tempfile = "3"
+thiserror = "2"
+toml = { version = "1", features = ["preserve_order"] }
+url = "2"
+globset = "0.4"
+markdown = "1"
+jsonschema = { version = "0.33", default-features = false }
+base64 = "0.22"
+getrandom = "0.4"
+jsonwebtoken = { version = "11", default-features = false, features = ["use_pem", "rust_crypto"] }
+reqwest = { version = "0.13", default-features = false, features = ["blocking", "form", "json", "rustls", "stream"] }
+tokio = { version = "1", features = ["io-util", "macros", "net", "process", "rt", "rt-multi-thread", "sync", "time"] }
+tokio-util = { version = "0.7", features = ["rt"] }
+# ort provides maintained ONNX Runtime bindings with opt-in dynamic loading.
+ort = { version = "=2.0.0-rc.15", default-features = false, features = ["load-dynamic", "api-31"] }
+ryu-js = "1"
+icu_collator = "2"
+tokenizers = { version = "0.22", default-features = false, features = ["fancy-regex"] }
+uuid = { version = "1", features = ["v4"] }
+
+[workspace.lints.rust]
+unsafe_code = "forbid"

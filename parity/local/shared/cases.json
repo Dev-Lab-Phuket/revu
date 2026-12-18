@@ -1,0 +1,7 @@
+[
+  {"name":"branch_stream","args":["branch","main","--profile","quick","--quiet","--output-format","stream-json"]},
+  {"name":"staged_json","args":["staged","--profile","quick","--quiet","--json"]},
+  {"name":"commit_text","args":["commit","HEAD","--profile","quick","--quiet"]},
+  {"name":"changes_stream","args":["changes","--profile","quick","--quiet","--output-format","stream-json"]},
+  {"name":"staged_all_json","args":["staged","--all","--profile","quick","--quiet","--json"]}
+]

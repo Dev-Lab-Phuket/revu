@@ -1,0 +1,23 @@
+[
+  {"name":"text","scenario":"normal","format":"text","model":"configured","response":"{\"answer\":\"Pinned answer\",\"citations\":[{\"path\":\"./source.txt\",\"line\":2,\"quote\":\"pinned evidence\"},{\"path\":\"inside\",\"line\":1},{\"path\":\"source.txt\",\"line\":2,\"quote\":\"newer evidence\"},{\"path\":\"escape\",\"line\":1},{\"path\":\"newer.txt\",\"line\":1},{\"path\":\"/etc/passwd\",\"line\":1},{\"path\":\"../source.txt\",\"line\":1},{\"path\":\"source.txt\",\"line\":5},{\"path\":\"source.txt\",\"line\":1,\"unknown\":0}]}","requests":1,"exit":0},
+  {"name":"json","scenario":"normal","format":"json","model":"override","response":"```json\r\n{\"answer\":\"No citations needed\"}\r\n```","requests":1,"exit":0},
+  {"name":"stream","scenario":"max","format":"stream-json","model":"fallback","response":"{\"answer\":\"Exactly 2000\",\"citations\":[{\"path\":\"source.txt\",\"line\":1.0,\"end_line\":2e0,\"quote\":\"start\\npinned evidence\"}]}","requests":1,"exit":0},
+  {"name":"invalid","scenario":"invalid","format":"json","model":"configured","requests":0,"exit":1},
+  {"name":"nonpositive","scenario":"nonpositive","format":"stream-json","model":"configured","requests":0,"exit":1},
+  {"name":"empty","scenario":"empty","format":"stream-json","model":"configured","requests":0,"exit":2},
+  {"name":"whitespace","scenario":"whitespace","format":"text","model":"configured","requests":0,"exit":2},
+  {"name":"too-long","scenario":"too-long","format":"json","model":"configured","requests":0,"exit":2},
+  {"name":"cost","scenario":"cost","format":"stream-json","model":"configured","requests":0,"exit":2},
+  {"name":"unavailable","scenario":"unavailable","format":"stream-json","model":"configured","requests":0,"exit":1},
+  {"name":"invalid-json","scenario":"normal","format":"text","model":"configured","response":"no JSON","requests":1,"exit":1},
+  {"name":"bad-answer","scenario":"normal","format":"json","model":"configured","response":"{\"answer\":42}","requests":1,"exit":1},
+  {"name":"bad-citations","scenario":"normal","format":"stream-json","model":"configured","response":"{\"answer\":\"discarded\",\"citations\":null}","requests":1,"exit":1},
+  {"name":"unknown-response-key","scenario":"normal","format":"json","model":"configured","response":"{\"answer\":\"discarded\",\"extra\":true}","requests":1,"exit":1},
+  {"name":"bounds","scenario":"bounds","format":"stream-json","model":"configured","requests":1,"exit":0},
+  {"name":"bytes","scenario":"bytes","format":"json","model":"configured","requests":1,"exit":0},
+  {"name":"wide","scenario":"wide","format":"stream-json","model":"configured","response":"{\"answer\":\"Bounded\"}","requests":1,"exit":0},
+  {"name":"abort","scenario":"abort","format":"stream-json","model":"configured","requests":2,"exit":130},
+  {"name":"receipt","scenario":"receipt","format":"stream-json","model":"configured","response":"{\"answer\":\"Recorded answer\"}","requests":1,"exit":1},
+  {"name":"cleanup","scenario":"cleanup","format":"stream-json","model":"configured","response":"{\"answer\":\"Recorded answer\"}","requests":1,"exit":1},
+  {"name":"timeout","scenario":"timeout","format":"stream-json","model":"configured","response":"{\"answer\":\"Too late\"}","requests":2,"exit":1}
+]

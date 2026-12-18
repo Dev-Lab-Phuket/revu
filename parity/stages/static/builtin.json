@@ -1,0 +1,11 @@
+{
+  "config": {"bad.json":"{\n  \"a\":\n","bad.yaml":"root: [\n","bad.toml":"[section]\na = [\n"},
+  "results": [
+    {"tool":"config-syntax","status":"ok","findings":[
+      {"source":"static","severity":"high","verdict":"n/a","kind":"lint","file":"bad.json","line":2,"rule_id":"static:config-syntax:json","title":"Configuration syntax is invalid","body":"Configuration syntax could not be parsed.","confidence":1},
+      {"source":"static","severity":"high","verdict":"n/a","kind":"lint","file":"bad.toml","line":3,"rule_id":"static:config-syntax:toml","title":"Configuration syntax is invalid","body":"Configuration syntax could not be parsed.","confidence":1},
+      {"source":"static","severity":"high","verdict":"n/a","kind":"lint","file":"bad.yaml","line":1,"rule_id":"static:config-syntax:yaml","title":"Configuration syntax is invalid","body":"Configuration syntax could not be parsed.","confidence":1}
+    ]},
+    {"tool":"secrets","status":"ok","findings":[{"source":"static","severity":"high","verdict":"n/a","kind":"security","file":"src/example.ts","line":2,"rule_id":"static:secrets:github","title":"Potential secret added","body":"Potential secret detected in added text.","confidence":0.95}]}
+  ]
+}

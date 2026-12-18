@@ -1,0 +1,7 @@
+Usage: revu runs inspect [options] <run-id>
+
+inspect recorded metadata; no source or prompts
+
+Options:
+  --include-output  include retained redacted/capped final reviewer responses
+  -h, --help        display help for command

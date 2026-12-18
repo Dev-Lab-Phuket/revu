@@ -1,0 +1,6 @@
+service_fix service_golden::fix::service_fix_prompt_and_admission
+service_fix service_golden::fix::service_fix_host_settings_and_identities
+service_fix service_golden::fix::service_fix_verifier_bounds_and_literal_arguments
+service_fix service_golden::fix::service_fix_scoped_execution_and_cleanup
+service_fix service_golden::fix::service_fix_publication_receipt_fence_and_recovery
+service_fix service_fix_prepared_ref_recovery_is_immutable_and_fenced

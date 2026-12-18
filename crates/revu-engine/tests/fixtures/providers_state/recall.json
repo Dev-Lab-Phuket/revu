@@ -1,0 +1,13 @@
+[
+  {
+    "id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "text": "Outcome: accepted\nFile: src/main.rs:7\nRule: fixture-rule\nSeverity: medium",
+    "score": 1,
+    "tags": [
+      "file:src/main.rs",
+      "rule:fixture-rule",
+      "outcome:accepted"
+    ],
+    "source": "review"
+  }
+]

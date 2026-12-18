@@ -1,0 +1,18 @@
+{
+  "components": {
+    "valid": {"api":{"cost_usd":0.2,"cost_complete":false},"subscription":{"cost_usd":0,"cost_complete":true},"unknown":{"cost_usd":4,"cost_complete":true}},
+    "invalid": [null, [], {"other":{"cost_usd":0,"cost_complete":true}}, {"api":null}, {"api":{"cost_usd":-0.01,"cost_complete":true}}, {"api":{"cost_usd":0,"cost_complete":"yes"}}, {"api":{"cost_usd":0,"cost_complete":true,"provider":"other"}}]
+  },
+  "stage_attempts": {
+    "valid": [{"stage":"verify:0","model":"route/model","usage":{"input":100,"cache_read":10,"cache_write":0,"output":5,"reasoning":2,"turns":1,"first_turn_cache_read":8},"usage_complete":false,"usage_detail_complete":true,"billing":"api","backend":"openai-compatible","provider":"provider","endpoint":"paid","fallback_from":"codex","cost_reported":0}],
+    "invalid": [null, {}, [null], [{"stage":"verify","model":"route/model"}],
+      [{"stage":"verify","model":"route/model","usage":{"input":-1,"cache_read":0,"cache_write":0,"output":0,"reasoning":0,"turns":0}}],
+      [{"stage":"verify","model":"route/model","usage":{"input":9007199254740992,"cache_read":0,"cache_write":0,"output":0,"reasoning":0,"turns":0}}],
+      [{"stage":"verify","model":"route/model","usage":{"input":0,"cache_read":0,"cache_write":0,"output":0,"reasoning":0,"turns":0,"other":0}}],
+      [{"stage":"verify","model":"route/model","usage":{"input":0,"cache_read":0,"cache_write":0,"output":0,"reasoning":0,"turns":0},"endpoint":"wrong/path"}],
+      [{"stage":"verify","model":"route/model","usage":{"input":0,"cache_read":0,"cache_write":0,"output":0,"reasoning":0,"turns":0},"cost_reported":-1}],
+      [{"stage":"verify","model":"route/model","usage":{"input":0,"cache_read":0,"cache_write":0,"output":0,"reasoning":0,"turns":0},"usage_detail_complete":null}],
+      [{"stage":"verify","model":"route/model","usage":{"input":0,"cache_read":0,"cache_write":0,"output":0,"reasoning":0,"turns":0},"billing":"unknown"}]
+    ]
+  }
+}

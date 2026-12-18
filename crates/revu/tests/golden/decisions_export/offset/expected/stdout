@@ -1,0 +1,8 @@
+{"state":"{\"z\":\"at\",\"a\":\"界\"}","label":"light","label_source":"teacher"}
+{"state":"{\"z\":\"golden\",\"a\":\"界\"}","label":"full","label_source":"golden"}
+{"state":"{\"z\":\"human\",\"a\":\"界\"}","label":"full","label_source":"human"}
+{"state":"{\"z\":\"a-collation\",\"a\":\"界\"}","label":"light","label_source":"teacher"}
+{"state":"{\"z\":\"after\",\"a\":\"界\"}","label":"skip","label_source":"teacher"}
+{"state":"{\"z\":\"tie-z\",\"a\":\"界\"}","label":"skip","label_source":"teacher"}
+{"state":"{\"z\":\"Z-collation\",\"a\":\"界\"}","label":"full","label_source":"teacher"}
+{"state":"{\"z\":\"-tie\",\"a\":\"界\"}","label":"light","label_source":"teacher"}

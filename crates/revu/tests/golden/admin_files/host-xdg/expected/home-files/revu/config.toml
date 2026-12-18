@@ -1,0 +1,55 @@
+# Direct is the sole runner. Uncomment and configure an endpoint before reviewing.
+[engine]
+# default_backend = "direct"
+
+# [engine.direct.endpoints.api]
+# transport = "openai-compatible"
+# base_url = "https://api.openai.com/v1"
+# api_key_env = "OPENAI_API_KEY"
+# prompt_cache_key = true
+# reasoning_effort = true
+# [engine.direct.endpoints.api.model_map]
+# "openai/gpt-5.5" = "gpt-5.5"
+# "openai/gpt-5.4-mini" = "gpt-5.4-mini"
+# "openai/gpt-5.6-luna" = "gpt-5.6-luna"
+# [engine.direct.models]
+# "openai/**" = "api"
+
+# Optional 9Router gateway alternatives (exact IDs from GET /v1/models; no nine/* prefix).
+# [engine.direct.endpoints.ninerouter_api]
+# transport = "openai-compatible"
+# base_url = "http://localhost:20128/v1"
+# api_key_env = "NINEROUTER_KEY"
+# billing = "metered"
+# [engine.direct.endpoints.ninerouter_api.model_map]
+# "gateway/api" = "openai/gpt-5"
+# [engine.direct.endpoints.ninerouter_subscription]
+# transport = "openai-compatible"
+# base_url = "http://localhost:20128/v1"
+# api_key_env = "NINEROUTER_KEY"
+# billing = "subscription"
+# [engine.direct.endpoints.ninerouter_subscription.model_map]
+# "gateway/subscription" = "mycodex"
+# Add to the SINGLE [engine.direct.models] table above:
+# "gateway/api" = "ninerouter_api"
+# "gateway/subscription" = "ninerouter_subscription"
+# These are examples, not guaranteed inventory: select configured upstreams/combos.
+# Set [models] stages to these logical IDs; map EVERY enabled stage.
+# Subscription prices are notional, not $0 or an invoice; excluded from spend guards.
+# A combo containing paid fallback must be metered; revu cannot inspect upstream billing.
+
+[context]
+provider = "git"
+
+[memory]
+provider = "file"
+
+# Set CONTEXT7_API_KEY in your environment, never here.
+[documentation]
+enabled = false
+packages = []
+
+[checks]
+secrets = true
+config_syntax = true
+osv_packages = []

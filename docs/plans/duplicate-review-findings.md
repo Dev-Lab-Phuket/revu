@@ -1,5 +1,7 @@
 # Prevent overlapping duplicate review findings
 
+This historical plan uses TypeScript source paths from the [archived reference](../rust-rewrite/BRIEF.md). Use the current Rust checks below for follow-up work.
+
 [DESIGN §43](../DESIGN.md#43-evidence-backed-duplicate-finding-foundation)
 is authoritative. Delivery separates dormant host foundation, bounded equivalence
 execution and shared PR/local accounting. Independent review-body presentation is
@@ -132,7 +134,7 @@ Validation ownership: focused coordinator/cache/protocol tests and the larger fo
 Required workflow checks:
 
 - GitNexus impact analysis before editing; report HIGH/CRITICAL and resolve UNKNOWN rather than treating it as low risk.
-- Focused tests, then `bun run test`, `bun run typecheck`, `bun run lint`, and `bun run build`.
+- Focused tests with `ci/accept.sh FILTER`, then the Rust workspace checks in [Development checks](../development.md).
 - GitNexus change analysis before committing, with complete/non-truncated evidence.
 - Oracle review.
 - Once a future PR exists, completed Revu dry-run self-review immediately after opening and after every head-changing push. Refused/partial/failed reviews do not satisfy the gate. No --force bypass.

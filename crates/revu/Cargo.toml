@@ -1,0 +1,33 @@
+[package]
+name = "revu"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[lints]
+workspace = true
+
+[features]
+onnx = ["revu-engine/onnx"]
+
+[dependencies]
+chrono.workspace = true
+clap.workspace = true
+ratatui.workspace = true
+revu-core.workspace = true
+revu-engine.workspace = true
+revu-tui.workspace = true
+rustix.workspace = true
+serde_json.workspace = true
+tempfile.workspace = true
+toml.workspace = true
+tokio = { workspace = true, features = ["signal"] }
+tokio-util.workspace = true
+
+[dev-dependencies]
+anyhow.workspace = true
+portable-pty.workspace = true
+regex.workspace = true
+serde.workspace = true
+revu-core = { workspace = true, features = ["test-support"] }
+tokio = { workspace = true, features = ["test-util"] }

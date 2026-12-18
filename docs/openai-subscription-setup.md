@@ -1,6 +1,6 @@
 # OpenAI Codex subscription setup
 
-The `openai-codex` transport runs reviews using the owner’s ChatGPT Plus/Pro subscription. It runs inside DirectRunner. Revu keeps its prompts, tools, sandbox, budgets and finalizer. Pi-ai supplies OAuth and transport, not a coding-agent harness.
+The `openai-codex` transport runs reviews using the owner’s ChatGPT Plus/Pro subscription. The standalone Rust binary implements loopback PKCE OAuth and bounded Responses server-sent events (SSE) natively, without a transport SDK or agent harness. DirectRunner retains its prompts, tools, sandbox, budgets and finalizer.
 
 **unofficial subscription access; may change or stop working**
 
@@ -8,7 +8,7 @@ Use this only on the owner’s machine, for that single user. It is not an offic
 
 ## Prerequisites
 
-- An installed revu with pinned pi-ai 0.73.1 OAuth and transport support.
+- The Rust `revu` binary. From the checkout use `cargo install --path crates/revu --locked`, or build with `cargo build --release --locked -p revu` and use the absolute path to `target/release/revu` in the commands below.
 - The owner’s ChatGPT subscription, a browser for consent and an interactive terminal outside CI for login.
 - Trusted host config and a private credential path outside repositories and Codex/Pi credential locations.
 - Exact model IDs the account can use. Revu does not guess aliases.
@@ -36,7 +36,7 @@ This endpoint has no `base_url` or `api_key_env`. Credentials come only from `au
 
 ### Overlay models
 
-Alongside the pinned SDK catalog, Revu accepts the exact overlay IDs `gpt-6.1-sol`,
+Alongside its built-in model catalog, Revu accepts the exact overlay IDs `gpt-6.1-sol`,
 `gpt-6-astra`, `gpt-5.6-sol`, `gpt-5.6-terra` and `gpt-5.6-luna`. Each requires
 an own exact `model_map` entry, for example
 `model_map = { "openai/gpt-6.1-sol" = "gpt-6.1-sol" }`, plus a matching endpoint
@@ -46,13 +46,12 @@ when `reasoning_effort = true`; unknown neighbouring IDs are refused.
 `gpt-6.1-sol` was added on owner direction (2026-10-17); its catalog visibility
 is not yet confirmed by a live probe outside tests. The other overlay IDs came
 from a retained authenticated catalog receipt. Neither source establishes
-entitlement, tool acceptance, token limits or prices. Overlay zero limits/costs
-are inert SDK sentinels, not provider limits or free usage; Revu’s configured
+entitlement, tool acceptance, token limits or prices. Revu’s configured
 notional prices and guards remain authoritative.
 
 ### Credential location and permissions
 
-Set `auth_file` explicitly. The historical schema default, `~/.config/revu/auth/openai-codex.json`, is reserved for the unlocked G1 checker and refused in production. It is never imported or migrated. Without configured Codex endpoints, auth commands use `~/.config/revu/auth-owner/openai-codex.json`, independent of `XDG_CONFIG_HOME`.
+Set `auth_file` explicitly. The historical schema default, `~/.config/revu/auth/openai-codex.json`, was used by the archived G1 checker and is refused by the Rust binary. It is never imported or migrated. You can keep an existing safe production `auth_file` in place when upgrading. Without configured Codex endpoints, auth commands use `~/.config/revu/auth-owner/openai-codex.json`, independent of `XDG_CONFIG_HOME`.
 
 The file must be current-user-owned, single-link and regular, with mode exactly `0600`. Its leaf directory must be current-user-owned with mode `0700`. Ancestors must be non-symlink directories owned by the current user or root, without group/world write access. Unsafe metadata is refused, not repaired. Login creates private storage. Do not copy tokens from another client or the G1 checker. Tokens are not printed in logs or status output.
 
@@ -73,7 +72,7 @@ Run these steps yourself in an interactive owner terminal, not through an agent 
    revu auth status openai-codex --endpoint chatgpt
    ```
 
-   Status reports login state, expiry and a masked account ID. It does not call the SDK, refresh tokens or make network requests. `revu auth status` lists distinct configured stores. Login/logout require `--endpoint` when multiple stores make selection ambiguous.
+   Status reports login state, expiry and a masked account ID. It does not refresh tokens or make network requests. `revu auth status` lists distinct configured stores. Login/logout require `--endpoint` when multiple stores make selection ambiguous.
 4. To remove local credentials later:
 
    ```sh
@@ -89,7 +88,7 @@ During authorized review requests, credentials refresh within five minutes of ex
 - `max_concurrency` defaults to `2`, with integer range `1`–`32`. Aliases and processes sharing canonical `auth_file` share request slots and durable cooldown, independently of the run state database. Use one trusted store per account; separate stores do not coordinate account-wide quota.
 - Change capacity only when requests are quiescent. Admission wait counts against the task deadline, not turns.
 - `request_timeout_ms` defaults to `300000` (300 seconds). `reasoning_effort` defaults to `false`.
-- HTTP 429 with a short `Retry-After`, server 5xx and network errors use revu’s existing retry policy. There are no hidden SDK retries.
+- HTTP 429 with a short `Retry-After`, server 5xx and network errors use revu’s existing retry policy. There are no hidden HTTP retries.
 - A recognized usage-limit response is fatal for the current run and not retried. The endpoint stays exhausted until its reported reset, or for 30 minutes without a valid reset. `revu poll` skips reviews routed to exhausted endpoints. Unknown quota fails closed.
 
 Subscription cost is **notional**. Configured token prices are not an API invoice, actual subscription dollar spend or a measurement of remaining allowance. `revu runs` shows `notional` beside cost. Missing usage or prices remain incomplete/unknown.
@@ -110,7 +109,7 @@ max_cost_usd = 5
 max_daily_cost_usd = 20
 ```
 
-Prices use USD per million tokens. `input` and `output` are required for an explicit price entry; `cached_input` and `cache_write` are optional. Configured review and daily-cost guards still apply to notional cost. Incomplete usage does not become complete just because prices are configured.
+Prices use USD per million tokens. `input` and `output` are required for an explicit price entry; `cached_input` and `cache_write` are optional. The guards apply to real spend, such as usage on a metered fallback, not to notional subscription dollars. Run, quota, and admission guards still apply. Incomplete usage does not become complete just because prices are configured.
 
 ## Explicit fallback only
 
@@ -133,7 +132,7 @@ There is no active-task switch or tool replay. Auth failures, uncertain quota, t
    revu doctor
    ```
 
-2. Read Codex auth, SDK and endpoint diagnostics. They check credential presence/expiry, private permissions, pinned/importable OAuth and transport SDK, concurrency, instruction policy and durable cooldown. Backend instruction acceptance remains unverified. Normal doctor does not refresh credentials or run inference. Optional auth problems warn without breaking API-only setup.
+2. Read Codex auth and endpoint diagnostics. They check credential presence/expiry, private permissions, native OAuth and transport availability, concurrency, instruction policy and durable cooldown. Backend instruction acceptance remains unverified. Normal doctor does not refresh credentials or run inference. Optional auth problems warn without breaking API-only setup.
 
 A live check is separate and consumes subscription quota. Only an explicitly authorized owner should run it outside CI:
 
@@ -156,4 +155,4 @@ It sends one short no-tool request per selected endpoint with a deadline of at m
 
 For unsafe-storage diagnostics, verify ownership before changing modes. Expected modes are `0700` for the private directory and `0600` for the file. Choose a canonical private path if ancestors, symlinks, hard links or reserved locations are unsafe. Revu does not repair these automatically. Do not delete active locks. For expired or invalid credentials, obtain a fresh owner login rather than copying client tokens.
 
-If doctor reports the OAuth SDK unavailable, rebuild/install revu with pinned pi-ai 0.73.1 and use loopback callback host `127.0.0.1`. Login failures identify stages such as callback-host preflight, browser-handoff or storage-save. Retry in an interactive owner terminal after checking that stage. Never paste tokens or authorization codes into logs or issue reports.
+The native OAuth callback uses `127.0.0.1`. Login failures identify stages such as callback-host preflight, browser-handoff or storage-save. Retry in an interactive owner terminal after checking that stage. Never paste tokens or authorization codes into logs or issue reports.

@@ -1,0 +1,12 @@
+Usage: revu tui [options]
+
+open the review dashboard
+
+Options:
+  --run <id>                  replay a stored run
+  --attach [run]              follow newest running run or attach to run
+                              id/prefix
+  --attach-timeout <seconds>  attach wait timeout (1-3600 seconds)
+  --theme <name>              TUI theme
+  --strict-theme              reject theme contrast repairs
+  -h, --help                  display help for command

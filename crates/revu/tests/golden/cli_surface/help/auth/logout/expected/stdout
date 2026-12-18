@@ -1,0 +1,8 @@
+Usage: revu auth logout [options] <provider>
+
+delete local credentials under the mutation lock
+
+Options:
+  --endpoint <name>  select a trusted Codex endpoint (required for multiple
+                     stores)
+  -h, --help         display help for command

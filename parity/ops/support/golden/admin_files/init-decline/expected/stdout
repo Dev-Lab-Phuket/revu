@@ -1,0 +1,5 @@
+--- <sandbox>/.revu.yaml
++++ <sandbox>/.revu.yaml
++$schema: https://raw.githubusercontent.com/Dev-Lab-Phuket/revu/main/docs/revu.schema.json
++revu: {}
++

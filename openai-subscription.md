@@ -1,9 +1,10 @@
-# Spec: OpenAI (ChatGPT) subscription support via pi-ai
+# Spec: OpenAI (ChatGPT) subscription support
 
-Status: G2 auth and G3 Phase 3 transport shipped (§§4–9/10.2–10.3), 2026-10-14.
-DirectRunner is the sole/default runner. Exactly pinned pi-ai 0.73.1 provides only
-isolated OAuth/transport; revu retains registry prompts/tools, loop, sandbox, budgets,
-evidence, stable-tool finalization with execution disabled, telemetry and guards.
+Status: G2 auth and G3 Phase 3 transport shipped (§§4–9/10.2–10.3), now native in the Rust binary.
+Build with `cargo build --release --locked -p revu`; the default binary includes this transport.
+DirectRunner is the sole/default runner. Native OAuth and Responses SSE run inside it;
+revu retains registry prompts/tools, loop, sandbox, budgets, evidence, stable-tool
+finalization with execution disabled, telemetry and guards.
 G3 includes shared concurrency/cooldown, explicit one-hop admission-only fallback,
 actual endpoint signatures/billing, notional subscription accounting and guarded owner
 diagnostics. The availability tradeoff is deliberate: no active-task switch or replay.
@@ -25,8 +26,8 @@ Historical private evaluation details omitted. No synthetic measurements replace
 those records; benchmark and unknown backend-acceptance caveats remain binding.
 
 This plan replaces the stopped Codex CLI adapter direction without weakening its
-harness-isolation restrictions. G1 remains manual investigation tooling, not live evidence.
-Registered in `docs/DESIGN.md` §33 and `docs/ROADMAP.md`.
+harness-isolation restrictions. The G1 checker is archived with the TypeScript
+reference; it is not live evidence. See `docs/ROADMAP.md`.
 
 ## 1. Goal and approach
 
@@ -35,26 +36,16 @@ per-token API billing. Every runner guarantee stays in force: registry
 prompts, registry tools only, weighted budgets, the sandbox, tool evidence,
 the finalizer, usage accounting and cache identity.
 
-### Use pi-ai as a transport, not Pi as a harness
+### Native transport, not an agent harness
 
-**What pi-ai is.** `@mariozechner/pi-ai` is the LLM library underneath the
-Pi coding agent. It lists OpenAI Codex (ChatGPT Plus/Pro subscription,
-OAuth) as a supported provider. Login and token refresh are exposed through
-`@mariozechner/pi-ai/oauth`, which works in Node but not in browsers.
-Requests go to ChatGPT's own backend in Responses-API form.
-
-**Why not the Pi CLI.** Running the Pi coding agent (`pi`) would bring back
-the Phase 5 problem: the harness sends its own system prompt and tools.
-
-**The design.** Use pi-ai as a new **transport inside the existing
-`DirectRunner`**, beside `openai-compatible` and `anthropic`:
-
-- revu keeps building every request: system prompt from the registry, tools
-  from the tool layer, its own loop, budget and finalizer;
-- pi-ai only supplies authentication and the wire format for the
-  subscription backend.
-
-The runner contract tests then apply unchanged.
+`openai-codex` runs inside `DirectRunner`, beside `openai-compatible` and
+`anthropic`. In `crates/revu-engine/src/runner/`, `codex_auth.rs` and `codex_oauth.rs`
+handle PKCE login with a loopback callback, and `codex_refresh.rs` coordinates
+refresh. `codex_adapter.rs` builds native Responses requests and `codex_sse.rs`
+validates the bounded server-sent event stream. Revu builds every instruction
+and tool definition from its registry and tool layer and owns the loop, budget
+and finalizer. There is no transport SDK, credential discovery or agent harness.
+The same runner contracts apply to all transports.
 
 ### Constraints
 
@@ -66,10 +57,9 @@ The runner contract tests then apply unchanged.
 
 ## 2. Current behaviour this spec builds on
 
-- **`DirectRunner`** (`src/runner/direct.ts`) owns the loop, the
-  tools (`src/tools/`), the budget meter, evidence, the finalizer, retries
-  and usage mapping. Transports are `openai-compatible.ts` and
-  `anthropic.ts`, sharing errors and helpers from `transport.ts`.
+- **`DirectRunner`** (`crates/revu-engine/src/runner/direct.rs`) owns the loop,
+  tools, budget meter, evidence, finalizer, retries and usage mapping. Transports
+  use the common request/outcome contract and sanitized error classes.
 - **Endpoints** are configured under `[engine.direct.endpoints.<name>]`,
   discriminated by `transport`. Models map to endpoints through
   `[engine.direct.models]`.
@@ -79,52 +69,27 @@ The runner contract tests then apply unchanged.
 - **Not usable:** the Codex CLI adapter (Phase 5) is blocked, and Phase 6
   (Claude subscription) is deferred.
 
-## 3. Integration checks (first PR; nothing user-visible)
+## 3. Integration checks and evidence limits
 
-Feasibility is not in question. Pi and several other clients already run
-ChatGPT subscriptions with their own system prompts and their own tools. A
-current example request to the Codex backend carries a custom
-`"instructions"` field and nothing Codex-specific. So this phase does **not**
-decide whether to build. It pins down the details pi-ai and the backend
-expose, so that §4–§7 match reality.
+The TypeScript G1 checker is archival. Its owner-local runtime and backend
+questions remain open wherever there is no recorded live result. Verify the
+native request, OAuth and stream contracts offline, and use only the guarded
+owner diagnostics in §7 for live setup checks. A successful short probe does
+not demonstrate full review acceptance. Never publish request bodies, tokens
+or account details.
 
-Use a script under `scripts/check-openai-codex.ts` and the owner's
-subscription. Record the answers in the PR description. Capture request
-bodies only through pi-ai's own hooks, with tokens redacted.
-
-1. **Runtime.** `@mariozechner/pi-ai`, pinned to an exact version, imports
-   and runs under the Bun version revu uses, including `loginOpenAICodex`
-   and `getOAuthApiKey` (refresh).
-2. **Instructions.** Record what pi-ai sends as `instructions` when given
-   revu's registry prompt, and confirm it carries no extra text.
-   - If this pi-ai version prepends anything (older Codex-backend clients
-     injected Codex's instructions), set the request field directly if
-     pi-ai allows it. Otherwise record the injection and surface it in
-     `revu doctor`.
-   - This is a note-and-handle item, not a stop condition.
-3. **Tools.**
-   - The request carries only the tools revu passes.
-   - Tool calls round-trip: call → revu executes → result → next turn.
-   - A turn can be sent with no tools, for the finalizer.
-4. **Tool schemas.** pi-ai types tool parameters as TypeBox. Can revu pass
-   its existing JSON Schemas directly (TypeBox output is JSON Schema), or
-   does it need a thin adapter?
-5. **Usage.** Which per-request fields exist: input, cached input, output,
-   reasoning.
-6. **Caching.** Turn 2 onwards and a second sample with the same prefix
-   show cached input. Record which pi-ai option (session id or
-   `prompt_cache_key`) is needed.
-7. **Models.** The ids the owner's plan accepts; whether pi-ai's model
-   registry knows them or a custom model descriptor is needed; and whether
-   reasoning effort can be set.
-8. **Limits.** What a rate limit looks like (status, `Retry-After`), and
-   what "usage limit reached for this period" looks like, so they can be
-   told apart (§6.3).
-9. **Refresh-token rotation.** Does a revu refresh sign out the Codex CLI
-   or `pi` CLI on the same account? This decides the warning in §5.2.
-
-The only stop condition: if item 3 shows the backend adding tools revu
-didn't pass, stop and report. Everything else adjusts the implementation.
+1. **Runtime.** Native OAuth login and refresh, with bounded and cancellable HTTP.
+2. **Instructions.** The request contains exactly the registry instructions;
+   backend acceptance remains unverified.
+3. **Tools.** Check that only Revu's supplied tools appear and a call/result
+   round trip works. A no-tools diagnostic is separate from production finalization.
+   Stop and report if the backend adds tools Revu did not pass.
+4. **Tool schemas.** Check the existing JSON Schema shapes in native requests.
+5. **Usage.** Distinguish measured input, cache, output and reasoning from unknowns.
+6. **Caching.** Check measured cached input across stable prefixes; do not infer a hit.
+7. **Models.** Check exact account entitlement and supported reasoning levels independently of catalog presence.
+8. **Limits.** Distinguish a transient `Retry-After` from subscription exhaustion (§6.3).
+9. **Refresh-token rotation.** It remains unverified whether refreshing signs out other clients (§5.2).
 
 ## 4. Transport: `openai-codex`
 
@@ -147,8 +112,8 @@ reasoning_effort = true
 "openai/**" = "chatgpt"
 ```
 
-- The new `transport` variant has no `base_url` or `api_key_env`.
-  pi-ai owns the endpoint and the credentials come from `auth_file`.
+- The `transport` variant has no `base_url` or `api_key_env`. Revu fixes the
+  Codex backend origin and takes credentials only from the trusted `auth_file`.
 - The strict schema retains `auth_file = "~/.config/revu/auth/openai-codex.json"`
   as its default, but production deliberately refuses that unlocked G1 checker
   namespace. Set an explicit private host-owned path, such as the
@@ -166,37 +131,30 @@ reasoning_effort = true
   its catalog visibility remains to be confirmed by a live probe outside tests.
   Only an own exact concrete `model_map` entry enables these exact backend IDs
   (for example `"openai/gpt-5.6-luna" = "gpt-5.6-luna"`); no suffix/family guessing.
-  The pinned SDK catalog stays unchanged; the worker uses the same closed lookup.
-  Descriptors use name=id, fixed Codex provider/API/origin and text-only adapter
-  policy, with opt-in low/medium/high reasoning only. Advertised xhigh stays ignored.
-  Entitlement, backend tool acceptance, token limits and pricing remain unknown.
-  Overlay `contextWindow=0`/`maxTokens=0` are inert UNKNOWN structural SDK
-  sentinels, not provider maxima, local ceilings or actual token bounds: the pinned
-  full-stream path does not use them; no output-limit option is sent. SDK cost zeros
-  neutralize SDK money only; Revu usage/configured prices/incomplete notional guards
-  remain authoritative. Only overlay signatures add version/provenance/text/limit
-  policy; other models' identities are unchanged, without account/auth/timestamp data.
-- `max_concurrency` is enforced by a per-endpoint semaphore in the runner.
-  Subscription limits are per account, so this sits *below*
+  Revu uses a closed native model catalog and overlay, with fixed Codex
+  provider/API/origin, text-only request policy, and opt-in low/medium/high
+  reasoning only. Advertised xhigh stays ignored. Entitlement, backend tool
+  acceptance, token limits and pricing remain unknown. No output-limit option
+  is sent. Revu usage, configured prices and incomplete notional guards remain
+  authoritative. Overlay signatures include their version/provenance/text/limit
+  policy and never contain account/auth/timestamp data.
+- `max_concurrency` is enforced by shared request slots (§6.1), below
   `[review] max_parallel`.
 
 ### 4.2 Requests
 
-- **Message mapping.** revu's message list maps to pi-ai's context:
-  - system prompt = the registry prompt, or per §3.2;
-  - messages = the user pack, assistant turns and tool results;
-  - tools = exactly the tool map for the agent.
+- **Message mapping.** Responses `instructions` are the registry prompt;
+  input carries the user pack, assistant turns and tool results; the tool
+  list is exactly the agent's tool map.
 - **Finalizer.** Production finalization retains stable tool definitions with
-  execution disabled, matching `DirectRunner`. §3.3 deliberately tests a G1
-  no-tools continuation for compatibility, not the production runtime
-  finalizer contract.
-- **Reasoning effort.** `variant` maps to pi-ai's reasoning option when
-  `reasoning_effort = true`. Otherwise `variant_ignored`.
-- **Streaming.** If pi-ai only streams, consume the stream internally and
-  return one response. Enforce the same response-size bound as
-  `transport.ts` (8 MiB) and the same timeouts.
-- **Errors.** Every pi-ai error maps onto the existing `Transport*Error`
-  types, so retry, finalizer and partial-result handling stay as they are.
+  execution disabled. A no-tools owner diagnostic does not replace that contract.
+- **Reasoning effort.** `variant` maps to supported native effort when
+  `reasoning_effort = true`. Otherwise report `variant_ignored`.
+- **Streaming.** Assemble a response from bounded native SSE, with the 8 MiB
+  response bound and existing deadlines. Cancellation stops collection and
+  releases resources. No redirects or hidden retries.
+- **Errors.** Map native failures to the existing sanitized transport outcomes
+  so retry, finalization and partial accounting retain their contracts.
 
 ### 4.3 Usage and cost
 
@@ -226,31 +184,31 @@ reasoning_effort = true
   - computed from `[prices]` when the owner provides them;
   - marked `billing: "subscription"` on the run and reviewer instances.
 
-  `revu runs` shows `notional` beside the cost. Cost guards
-  (`max_cost_usd`, `max_daily_cost_usd`) keep working on notional cost,
-  because they protect quota as well as money. Missing usage fields remain
-  incomplete; configured prices on measured fields still yield a notional
-  lower bound. Completed subscription tasks with a positive, fully priced
-  lower bound contribute to historical run-budget estimates. Local and PR
-  post-review guards include measured spend plus any available remaining-task
-  estimate, and refuse when measured spend alone exceeds the limit even if
-  there is no remaining-task history. Unpriced or unmeasured subscription
-  history does not create an estimate; post-review run guards retain the existing
-  missing-price skip. Completeness flags are never upgraded.
+  `revu runs` shows `notional` beside the cost. Real-spend guards
+  (`max_cost_usd`, `max_daily_cost_usd`) exclude identified subscription dollars;
+  metered routes, including an explicit metered fallback, retain their actual
+  spend treatment. Run, quota, concurrency and cooldown guards still apply.
+  Missing usage fields remain incomplete; configured prices on measured fields
+  still yield a notional lower bound. Cost reporting does not upgrade usage
+  completeness or establish the amount of remaining subscription allowance.
 
 ### 4.4 Signature
 
 The transport's signature contribution is:
 
 - the transport name `openai-codex`;
-- the pinned pi-ai version;
-- the backend model id;
-- capabilities (`reasoning_effort`, whether instructions are injected per
-  §3.2);
+- the revu-owned compatibility revision `revu-codex-responses:1`;
+- the backend model id and capabilities, including `reasoning_effort` and
+  the registry-exact instruction policy;
 - the registry digest and tool layer version, as for other transports.
 
-The account id is **not** included: switching accounts on the same plan
-must not invalidate caches.
+`CODEX_COMPATIBILITY_REVISION` in `crates/revu-engine/src/runner/codex_capabilities.rs`
+replaces the retired transport version in the existing `sdk` signature field.
+The field name is retained for compatibility; it is not an SDK dependency or
+the Cargo package version. The Rust cut accepts one cache miss for Codex routes
+only. Existing cache rows are not migrated or purged; OpenAI-compatible and
+Anthropic signatures stay byte-identical, including when they are configured
+fallback targets. Account IDs and credentials are never included.
 
 ## 5. Authentication
 
@@ -258,11 +216,11 @@ must not invalidate caches.
 
 G2 auth and G3 configured store selection are shipped. Without configured endpoints,
 commands use `~/.config/revu/auth-owner/openai-codex.json`, independent of XDG_CONFIG_HOME.
-Status enumerates distinct configured trusted stores without SDK calls; login/logout
+Status enumerates distinct configured trusted stores without network calls; login/logout
 require `--endpoint <name>` when multiple stores exist. Unknown providers fail clearly.
 Login requires an interactive owner terminal outside CI; logout is serialized/idempotent.
 
-- `revu auth login openai-codex` runs pi-ai's OAuth login (browser PKCE)
+- `revu auth login openai-codex` runs native loopback OAuth login (browser PKCE)
   and writes credentials to `auth_file`.
 - `revu auth status`: per provider, logged in or not, token expiry, and a
   masked account id (last 4 characters). It never prints tokens.
@@ -270,9 +228,11 @@ Login requires an interactive owner terminal outside CI; logout is serialized/id
 
 ### 5.2 Storage
 
-G1 retains its manual-only `~/.config/revu/auth/openai-codex.json` store. Production
-reserves/refuses that unlocked namespace and uses `auth-owner` instead; no automatic
-import or migration occurs. Obtain a fresh owner login, never copy checker tokens.
+The archived G1 checker used `~/.config/revu/auth/openai-codex.json`. The Rust
+binary refuses that unlocked namespace; use a private `auth_file`, such as the
+`auth-owner` path above. An existing safe production credential file can be
+used in place with the same JSON format and permissions; there is no automatic
+import or migration. Never copy checker or other clients' tokens.
 
 - **File.** The credential file is revu's own. It is created with mode
   `0600` inside a `0700` directory. revu refuses to read it when it's
@@ -317,7 +277,7 @@ coalesce account-wide quota.
 - **Retried:** HTTP 429 with a short `Retry-After`, 5xx and network
   errors, handled with the existing retry policy.
 - **Fatal:** auth failures after one reactive refresh attempt (separate from early refresh).
-- Every isolated attempt has a single-use physical fetch fuse; no hidden SDK retries.
+- Every native request attempt dispatches at most once; no hidden HTTP retries.
   Owner deep probes never retry inference, including after auth rejection.
 
 ### 6.3 Usage-limit exhaustion
@@ -352,13 +312,12 @@ Deep doctor probes never use fallback.
 
 ## 7. Doctor
 
-G3 doctor reports the exact/importable OAuth and transport SDK pin, configured auth
-presence/expiry and owned 0700/0600 permissions, max_concurrency, registry-exact
-instruction policy (backend acceptance explicitly unverified), durable cooldown,
-and "unofficial subscription access; may change or stop working". Optional missing,
-expired or unsafe auth warns without breaking API-only setup. Normal doctor/status
-never refresh or infer; SDK inspection is import-only. SIGINT/SIGTERM during import
-inspection drains the worker and cancels doctor (exit 130/143).
+Doctor reports native OAuth/transport availability, configured auth presence/expiry
+and owned 0700/0600 permissions, max_concurrency, registry-exact instruction policy
+(backend acceptance explicitly unverified), durable cooldown, and "unofficial
+subscription access; may change or stop working". Optional missing, expired or
+unsafe auth warns without breaking API-only setup. Normal doctor/status never
+refresh or infer.
 
 A separately authorized owner-local `doctor --deep --endpoint <names...>` outside CI
 requires `REVU_LIVE_OPENAI_CODEX=1`; absent opt-in/selection diagnoses without dispatch.
@@ -370,7 +329,7 @@ Ordinary --model-probe cannot dispatch subscription requests. SIGINT/SIGTERM can
 the whole probe operation (exit 130/143): drain the active lifecycle and release its
 lease before propagating cancellation, with no remaining endpoints or later diagnostics.
 Measured failure usage survives failed reactive refresh or the single-inference fuse
-after successful refresh, without double-counting the original request. Tests use fake SDK only.
+after successful refresh, without double-counting the original request. Tests use fake transports only.
 
 ## 8. Local-only guard
 
@@ -384,17 +343,14 @@ after successful refresh, without double-counting the original request. Tests us
 
 ## 9. Tests
 
-Normal checker and transport behavioral tests use an injected/stubbed pi-ai
-SDK, with no network access and no real credentials. The dedicated offline
-`test/openai-codex-pin.test.ts` instead imports the real installed pinned SDK
-and OAuth exports and inspects package metadata, export resolution, and static
-provider/model registries. It makes no requests, accesses no credentials, and
-invokes no login, refresh, or other authentication operations. Missing or
-mismatched required runtime dependencies or exports fail normally; these
-checks are never skipped or replaced with fake imports.
+Run `cargo test --workspace --locked`, or use `ci/accept.sh codex_sse -p revu-engine`
+for focused stream checks. Native transport and OAuth tests use recorded payloads,
+injected fakes or disposable loopback servers. They use no
+live providers, real credentials or live login, refresh or inference. Catalog
+and route identity tests pin compatibility independently of any owner account.
 
-- **Runner contract.** The transport passes the shared runner contract
-  suite (`test/runner-contract/`): registry prompt, registry tools only,
+- **Runner contract.** The transport shares the Direct runner contract:
+  registry prompt, registry tools only,
   sandbox, budget, evidence names, usage mapping, cap/timeout/abort, a
   finalizer retaining stable tool definitions with execution disabled, matching
   `DirectRunner`, retries, signature stability, and no secrets in
@@ -407,14 +363,15 @@ checks are never skipped or replaced with fake imports.
   - two processes refreshing concurrently refresh once, with a single
     atomic write;
   - a failed refresh gives the fatal message.
-- **Concurrency:** the semaphore caps parallel requests across tasks.
+- **Concurrency:** shared slots cap parallel requests across tasks and processes.
 - **Limits:**
   - 429 is retried;
   - usage-limit exhaustion is fatal, marks the endpoint, and is respected by
     poll;
   - there is no implicit fallback;
   - an explicit fallback is used and labelled.
-- **Cost:** costs are marked notional, and guards still apply.
+- **Cost:** subscription cost is marked notional and excluded from real spend.
+  Run, quota and admission guards still apply.
 - **Manual live integration check (optional, later phase):** runs outside the
   automated test suite and never in CI; requires explicit authorization in the
   owner’s task, `REVU_LIVE_OPENAI_CODEX=1`, and the owner’s saved login. It sends
@@ -423,16 +380,16 @@ checks are never skipped or replaced with fake imports.
 
 ## 10. Phases
 
-1. **Integration checks** (§3): script plus findings in the PR, with no
-   production changes.
+1. **Integration checks** (§3): the original preparatory checker is archived;
+   live observations not established at the time remain unknown.
 2. **Auth (G2 shipped):** the `revu auth` commands, credential storage,
    bounded OAuth/refresh services and locking, and local doctor auth checks.
    Authentication only; no subscription review dispatch or backend acceptance.
 3. **Transport (G3 Phase 3 shipped):** `openai-codex` inside `DirectRunner`, strict
    endpoint/model config, isolated bounded requests, native shared slots/cooldown,
    fatal limit handling, explicit admission-only fallback, actual endpoint identity,
-   persisted usage/notional billing and guarded owner doctor probes. Offline runner
-   contract and compiled stub tests are acceptance, not live §3 evidence.
+   persisted usage/notional billing and guarded owner doctor probes. Offline Rust
+   runner, stream, auth and CLI tests are acceptance, not live §3 evidence.
 4. **Phase 4 benchmark acceptance is not established.** An authorized adjudicated
    golden set should compare the subscription transport with an API endpoint in
    the same model family: recall, precision, turns/task, cached share, failures
@@ -463,28 +420,22 @@ private benchmark logs and operational history are not public acceptance evidenc
 
 ## 11. Out of scope
 
-- **Claude subscriptions.** pi-ai also supports Anthropic OAuth. Anthropic
-  bills third-party harness use of subscriptions as extra usage, so this
-  spec does not add it.
-- **GitHub Copilot and other OAuth providers** in pi-ai.
+- **Claude subscriptions**, GitHub Copilot and other OAuth providers.
 - **Using the Pi CLI as a harness.**
 - **Hosted or multi-user use of subscription auth**, which §8 forbids.
 
 ## 12. Notes for the implementer
 
-- **Pin `@mariozechner/pi-ai` to an exact version.** Its OAuth flows track
-  a private backend, so treat upgrades as deliberate changes. In G3 the
-  version contributes to the Codex transport signature; G2 authentication
-  leaves existing API Direct signatures/cache identity unchanged.
-- **Reuse, don't fork:**
-  - the `DirectRunner` loop, tools, budget, evidence, finalizer and retry
-    logic;
-  - the `transport.ts` error types and `redact`.
+- **Treat private backend changes as deliberate compatibility changes.** Keep
+  the revu-owned Codex revision stable unless request/response behavior changes
+  incompatibly. Do not change API Direct signatures or cache identity.
+- **Reuse, don't fork:** the `DirectRunner` loop, tools, budget, evidence,
+  finalizer, retry logic and sanitized transport error mapping.
 - **No paid or live calls in CI.** The integration checks and the bench use
   subscription quota and require explicit owner task authorization under the policy above.
 - **Phase 2 authorization:** the owner authorized proceeding without live §3
   answers, using conservative correctable defaults (loopback OAuth, separate-session
-  rotation warning, exact SDK pin and fail-closed isolation). Unknown observations
+  rotation warning and fail-closed isolation). Unknown observations
   remain unknown, not backend acceptance; later transport policies must stay
   correctable and Phase 3 retains separate scope/acceptance. Owner evidence may
   refine these defaults; it never relaxes registry/tool/trust boundaries.
@@ -508,7 +459,7 @@ intentionally rejects other JSON forms. Fixtures at 1681–1686 and 2012–2017
 supply string response_id and integer sequence_number (these two fields are
 not declared in the Rust struct). These are bounded Revu checks, not a claim
 that the official client enforces this strict shape.
-Both metadata types are informational only, dropped before the SDK, counted
+Both metadata types are informational only, dropped before response assembly, counted
 against existing limits, and never accepted post-terminal. They cannot change
 calls, terminal state or usage. Custom tool input delta/done and
 `responsesapi.websocket_timing` remain rejected; no tools or WebSocket support
@@ -535,7 +486,7 @@ asserts the returned snapshot is the same object with unchanged contents.
 Revu accepts only `{ type: "keepalive", sequence_number: n }`, with exactly
 those two keys and a required nonnegative safe integer `n`. These bounds are
 Revu's stricter policy, not bounds established by the upstream numeric type.
-The event is informational only: it is dropped before SDK delivery, remains
+The event is informational only: it is dropped before response assembly, remains
 subject to existing stream/frame limits, and is rejected after terminal. It
 cannot change calls, usage, or terminal state. All other unknown events and
 fields remain rejected; tool acceptance and the closed diagnostic vocabulary

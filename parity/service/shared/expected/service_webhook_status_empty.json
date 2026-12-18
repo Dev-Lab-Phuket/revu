@@ -1,0 +1,13 @@
+{
+  "args": [
+    "webhook",
+    "status",
+    "--output-format",
+    "json"
+  ],
+  "status": 0,
+  "stdout": "{\"counts\":{\"observed\":0,\"pending_ack\":0,\"queued\":0,\"running\":0,\"done\":0,\"deferred\":0,\"untrusted\":0,\"cancelled\":0,\"superseded\":0,\"expired\":0},\"recent\":[],\"deferred\":[],\"stuck\":[]}\n",
+  "stderr": "",
+  "events": [],
+  "artifacts": {}
+}

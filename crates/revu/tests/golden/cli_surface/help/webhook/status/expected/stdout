@@ -1,0 +1,7 @@
+Usage: revu webhook status [options]
+
+show local webhook delivery counts and recent metadata
+
+Options:
+  --output-format <format>  text or json (default: "text")
+  -h, --help                display help for command

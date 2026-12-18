@@ -1,0 +1,12 @@
+{
+  "args": [
+    "webhook",
+    "serve",
+    "--ack-only"
+  ],
+  "status": 2,
+  "stdout": "",
+  "stderr": "--ack-only and --execute require [github] auth = \"app\"\n",
+  "events": [],
+  "artifacts": {}
+}

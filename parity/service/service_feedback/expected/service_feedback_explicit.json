@@ -1,0 +1,17 @@
+{
+  "args": [
+    "feedback",
+    "7",
+    "--repo",
+    "selected",
+    "--model",
+    "classifier=offline/model"
+  ],
+  "status": 0,
+  "stdout": "Feedback ok: processed 0, learned 0, acked 0, resolved 0\n",
+  "stderr": "",
+  "events": [],
+  "artifacts": {
+    "gh.calls": "api graphql --input -\npr view 7 --repo owner/name --json number,baseRefName,baseRefOid,headRefName,headRefOid,author,headRepository,headRepositoryOwner,isCrossRepository,isDraft,state\n"
+  }
+}

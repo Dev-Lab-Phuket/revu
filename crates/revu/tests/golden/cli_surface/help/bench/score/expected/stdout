@@ -1,0 +1,11 @@
+Usage: revu bench score [options] <pr>
+
+score a complete full PR snapshot against the current golden
+
+Options:
+  --run <id>     exact run id
+  --repo <path>  repo path (default: cwd)
+  --json         emit JSON
+  -h, --help     display help for command
+
+Uses inline review threads only, not review bodies or issue comments.

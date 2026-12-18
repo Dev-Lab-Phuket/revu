@@ -1,0 +1,526 @@
+use super::{
+    Availability, ContextProvider, PROVIDER_READ_CAP_BYTES, bound_provider_text, process,
+    unavailable,
+};
+use crate::{
+    diff::parse::safe_source_path,
+    input::{
+        chunk::{CallerSite, CallerStatus},
+        git::{
+            Git, GitError, GitOptions,
+            callers::{CallerEvidence, EvidenceRequest},
+            git_options, is_git_object_id,
+        },
+        pr_provider::ProviderError,
+    },
+    output::suggestion_source::read_suggestion_source,
+};
+use regex::Regex;
+use revu_core::{
+    child_env::{ChildEnv, sanitized_child_env},
+    control::locale_cmp,
+    types::{HasTest, ReviewInput, RiskEntry, RiskPriority, RiskReport, Status},
+};
+use std::{
+    collections::BTreeSet, ffi::OsString, io, path::Path, process::Command, sync::LazyLock,
+    time::Duration,
+};
+
+static DECL: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?m)^[+ ](?:export\s+)?(?:async\s+)?(?:function|class|const|let|var)\s+([A-Za-z_$][A-Za-z0-9_$]*)").unwrap()
+});
+pub(super) static EXPORT: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^\+\s*export\s+(?:async\s+)?(?:function|class|const|let|var)\s+([A-Za-z_$][A-Za-z0-9_$]*)").unwrap()
+});
+static EXPORT_ANY: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^\+\s*export\b").unwrap());
+static TEST: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(^|/)(test|tests|spec)(/|$)|[._-](test|spec)\.").unwrap());
+static TEST_SUFFIX: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"[._-](test|spec)\.").unwrap());
+static IDENT: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^[A-Za-z_$][A-Za-z0-9_$]*$").unwrap());
+const MAX_ENTRIES: usize = 100;
+
+pub struct GitContextProvider {
+    git: Git,
+    env: ChildEnv,
+    rg: OsString,
+}
+
+impl Default for GitContextProvider {
+    fn default() -> Self {
+        Self::new(&std::env::vars_os().collect())
+    }
+}
+
+impl GitContextProvider {
+    pub fn new(env: &ChildEnv) -> Self {
+        Self {
+            git: Git::new(env),
+            env: sanitized_child_env(env),
+            rg: "rg".into(),
+        }
+    }
+    pub fn with_executables(mut self, git: impl Into<OsString>, rg: impl Into<OsString>) -> Self {
+        self.git = self.git.with_executable(git);
+        self.rg = rg.into();
+        self
+    }
+
+    fn rg(
+        &self,
+        cwd: &Path,
+        args: &[&str],
+    ) -> io::Result<(std::process::ExitStatus, Vec<u8>, bool)> {
+        process::capture(
+            Command::new(&self.rg)
+                .args(args)
+                .env_clear()
+                .envs(&self.env)
+                .env_remove("RIPGREP_CONFIG_PATH")
+                .current_dir(cwd),
+            Duration::from_secs(5),
+            PROVIDER_READ_CAP_BYTES,
+            None,
+        )
+    }
+}
+
+impl ContextProvider for GitContextProvider {
+    fn name(&self) -> &'static str {
+        "git"
+    }
+    fn tool_hints(&self) -> &'static str {
+        "Git provider hints: cheapest first: signatures, lines:N-M, and search each cost 1 weighted read unit; full-file reads cost 3. Use provider excerpts for changed-file context, read-only git commands for diff/log/blame/show, and keep searches targeted to changed files and symbols."
+    }
+
+    fn risk_report(&self, input: &ReviewInput) -> Result<RiskReport, ProviderError> {
+        let cwd = Path::new(&input.cwd);
+        if !cwd.is_absolute() {
+            return Ok(unavailable(
+                "git context unavailable",
+                "git worktree must be absolute",
+            ));
+        }
+        if !self.check(cwd).ok {
+            return Ok(unavailable("git context unavailable", "git unavailable"));
+        }
+        let mut files = clean_files(input.changed_files.iter().map(String::as_str));
+        let mut notes = Vec::new();
+        if files.is_empty()
+            && input.changed_files.is_empty()
+            && is_git_object_id(&input.base_sha)
+            && is_git_object_id(&input.head_sha)
+        {
+            match self.git.text(
+                cwd,
+                &[
+                    "diff",
+                    "--name-only",
+                    "-z",
+                    &input.base_sha,
+                    &input.head_sha,
+                    "--",
+                ],
+                git_options(PROVIDER_READ_CAP_BYTES),
+            ) {
+                Ok(Some(found)) => files = clean_files(found.split('\0')),
+                _ => notes.push("git diff unavailable".into()),
+            }
+        }
+        if files.len() > MAX_ENTRIES {
+            notes.push("changed file limit reached".into());
+        }
+        let tests = discover_tests(cwd);
+        if tests.is_err() {
+            notes.push("test files unavailable".into());
+        }
+        let mut entries = Vec::new();
+        for file in files.into_iter().take(MAX_ENTRIES) {
+            let symbol = input
+                .hunks
+                .iter()
+                .find(|h| h.file == file)
+                .and_then(|h| DECL.captures(&h.text))
+                .and_then(|m| m.get(1))
+                .map_or_else(|| stem(&file).to_owned(), |m| m.as_str().to_owned());
+            let search = self.rg(
+                cwd,
+                &[
+                    "--fixed-strings",
+                    "--with-filename",
+                    "--no-heading",
+                    "--glob",
+                    "!test/**",
+                    "--glob",
+                    "!tests/**",
+                    "--glob",
+                    "!spec/**",
+                    "--",
+                    &symbol,
+                    ".",
+                ],
+            );
+            let priority = match search {
+                Ok((status, text, false)) if status.success() => {
+                    let rows = String::from_utf8_lossy(&text);
+                    let mut rows = rows.lines().filter(|row| !row.is_empty());
+                    if rows.clone().take(51).count() > 50 {
+                        notes.push(format!("ambiguous name: {symbol}"));
+                        RiskPriority::Medium
+                    } else if rows.any(|row| {
+                        !row.strip_prefix("./")
+                            .unwrap_or(row)
+                            .starts_with(&format!("{file}:"))
+                    }) {
+                        RiskPriority::Medium
+                    } else {
+                        RiskPriority::Low
+                    }
+                }
+                Ok((status, _, false)) if status.code() == Some(1) => RiskPriority::Low,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                    notes.push(bound_provider_text(
+                        format!("caller search unavailable for {symbol}: Executable not found in $PATH: {:?}", self.rg),
+                        200,
+                    ));
+                    RiskPriority::Low
+                }
+                _ => {
+                    notes.push(bound_provider_text(
+                        format!("caller search unavailable for {symbol}"),
+                        200,
+                    ));
+                    RiskPriority::Medium
+                }
+            };
+            let has_test = match &tests {
+                Ok(tests) if has_named_test(&file, tests) => HasTest::Yes,
+                Ok(_) => HasTest::No,
+                Err(_) => HasTest::Unknown,
+            };
+            entries.push(RiskEntry {
+                file,
+                symbol,
+                fan_in: -1,
+                flows: Vec::new(),
+                has_test,
+                priority,
+            });
+        }
+        entries.sort_by(|a, b| {
+            locale_cmp(&a.file, &b.file).then_with(|| locale_cmp(&a.symbol, &b.symbol))
+        });
+        notes.push("priorities are grep heuristics; escalation not eligible".into());
+        Ok(RiskReport {
+            status: Status::Partial,
+            summary: format!(
+                "{} changed files; fan-in unknown without index",
+                entries.len()
+            ),
+            entries,
+            notes: Some(notes),
+        })
+    }
+
+    fn caller_evidence(
+        &self,
+        request: EvidenceRequest<'_>,
+    ) -> Result<CallerEvidence, ProviderError> {
+        let EvidenceRequest {
+            input,
+            files,
+            symbols,
+            symbols_complete,
+            limits,
+            cancelled,
+        } = request;
+        process::check(cancelled)?;
+        let mut selected = Vec::new();
+        let mut seen = BTreeSet::new();
+        let mut add = |file: &str, symbol: &str, line, unsupported| {
+            if files.iter().any(|wanted| wanted == file)
+                && seen.insert((file.to_owned(), symbol.to_owned()))
+            {
+                selected.push((file.to_owned(), symbol.to_owned(), line, unsupported));
+            }
+        };
+        for symbol in symbols {
+            add(&symbol.file, &symbol.symbol, symbol.line, false);
+        }
+        let mut complete = symbols_complete;
+        for hunk in input.hunks.iter().filter(|h| files.contains(&h.file)) {
+            let mut line = hunk.new_start;
+            for row in hunk.text.lines() {
+                if let Some(m) = EXPORT.captures(row) {
+                    add(&hunk.file, &m[1], line, false);
+                } else if row.starts_with(['+', '-']) {
+                    complete = false;
+                    if EXPORT_ANY.is_match(row) {
+                        add(&hunk.file, "<unsupported export>", line, true);
+                    }
+                }
+                if row.starts_with(['+', ' ']) {
+                    line = line.saturating_add(1);
+                }
+            }
+        }
+        {
+            let scoped;
+            let risk_input =
+                if !input.changed_files.is_empty() && input.changed_files.len() <= MAX_ENTRIES {
+                    input
+                } else {
+                    scoped = input.with_changes(
+                        input
+                            .hunks
+                            .iter()
+                            .filter(|h| files.contains(&h.file))
+                            .cloned()
+                            .collect(),
+                        files.to_vec(),
+                    );
+                    &scoped
+                };
+            if let Ok(report) = self.risk_report(risk_input) {
+                let mut entries = report.entries;
+                entries.sort_by_key(|entry| match entry.priority {
+                    RiskPriority::High => 0,
+                    RiskPriority::Medium => 1,
+                    RiskPriority::Low => 2,
+                });
+                for entry in entries {
+                    if IDENT.is_match(&entry.symbol) {
+                        add(&entry.file, &entry.symbol, 0, false);
+                    }
+                }
+            }
+        }
+        if selected.is_empty() {
+            return Ok(CallerEvidence {
+                status: CallerStatus::Unavailable,
+                sites: Vec::new(),
+            });
+        }
+        complete &= selected.len() <= limits.max_symbols;
+        let mut sites = Vec::new();
+        let mut bytes = 0;
+        let cwd = Path::new(&input.cwd);
+        let test_chunk = files.iter().all(|f| TEST.is_match(f));
+        for (file, symbol, declaration, unsupported) in
+            selected.into_iter().take(limits.max_symbols)
+        {
+            process::check(cancelled)?;
+            if unsupported || !IDENT.is_match(&symbol) || !cwd.is_absolute() {
+                complete = false;
+                continue;
+            }
+            if declaration == 0 {
+                complete = false;
+            }
+            let options = GitOptions {
+                cancelled,
+                ..git_options(PROVIDER_READ_CAP_BYTES)
+            };
+            let raw = match self.git.text(
+                cwd,
+                &[
+                    "grep",
+                    "-I",
+                    "--no-recurse-submodules",
+                    "-n",
+                    "-w",
+                    "-F",
+                    "-e",
+                    &symbol,
+                    "--",
+                    ".",
+                ],
+                options,
+            ) {
+                Ok(Some(raw)) => raw,
+                Err(GitError::Exit { code: 1, .. }) => String::new(),
+                Err(err) if err.is_cancelled() => return Err(err.into()),
+                _ => {
+                    complete = false;
+                    continue;
+                }
+            };
+            if raw.lines().take(51).count() > 50 {
+                complete = false;
+                continue;
+            }
+            let mut rows: Vec<_> = raw
+                .lines()
+                .filter_map(search_row)
+                .map(|(path, line, text)| (path.strip_prefix("./").unwrap_or(path), line, text))
+                .filter(|(path, line, _)| {
+                    safe_source_path(path)
+                        && (*path != file || (declaration != 0 && *line != declaration))
+                        && (test_chunk || !TEST.is_match(path))
+                })
+                .collect();
+            rows.sort_by(|a, b| locale_cmp(a.0, b.0).then(a.1.cmp(&b.1)));
+            let start = sites.len();
+            for (path, line, _) in rows {
+                if sites.len() - start >= limits.max_sites_per_symbol {
+                    complete = false;
+                    break;
+                }
+                if let Ok(text) = self.excerpt(cwd, path, line, 8) {
+                    if text.is_empty() {
+                        continue;
+                    }
+                    if text.len() > limits.max_bytes.saturating_sub(bytes) {
+                        complete = false;
+                        break;
+                    }
+                    bytes += text.len();
+                    sites.push(CallerSite {
+                        export_name: symbol.clone(),
+                        file: path.into(),
+                        line,
+                        text,
+                    });
+                }
+            }
+            if start == sites.len() {
+                complete = false;
+            }
+        }
+        process::check(cancelled)?;
+        Ok(CallerEvidence {
+            status: if complete {
+                CallerStatus::Ok
+            } else {
+                CallerStatus::Partial
+            },
+            sites,
+        })
+    }
+
+    fn excerpt(
+        &self,
+        cwd: &Path,
+        file: &str,
+        line: u64,
+        radius: u64,
+    ) -> Result<String, ProviderError> {
+        if !cwd.is_absolute()
+            || !safe_source_path(file)
+            || file
+                .split('/')
+                .any(|part| part.eq_ignore_ascii_case(".git"))
+            || line == 0
+        {
+            return Err("invalid excerpt location".into());
+        }
+        let text = read_suggestion_source(cwd, file, None).ok_or("source excerpt unavailable")?;
+        let start = line.saturating_sub(radius).max(1);
+        let end = line.saturating_add(radius);
+        let mut out = String::new();
+        for (i, text) in text.split('\n').enumerate().skip((start - 1) as usize) {
+            let n = i as u64 + 1;
+            if n > end {
+                break;
+            }
+            if !out.is_empty() {
+                out.push('\n');
+            }
+            out.push_str(&format!("{n}: {}", text.strip_suffix('\r').unwrap_or(text)));
+            if out.len() > PROVIDER_READ_CAP_BYTES {
+                break;
+            }
+        }
+        Ok(bound_provider_text(out, PROVIDER_READ_CAP_BYTES))
+    }
+
+    fn check(&self, cwd: &Path) -> Availability {
+        let (ok, detail) = if !cwd.is_absolute() {
+            (false, "cwd must be absolute")
+        } else if !matches!(self.git.text(cwd, &["rev-parse", "--is-inside-work-tree"], git_options(64)), Ok(Some(text)) if text.trim() == "true")
+        {
+            (false, "git unavailable")
+        } else if matches!(self.rg(cwd, &["--version"]), Ok((status, _, false)) if status.success())
+        {
+            (true, "git and rg available")
+        } else {
+            (true, "git available; rg unavailable")
+        };
+        Availability { ok, detail }
+    }
+}
+
+fn clean_files<'a>(paths: impl Iterator<Item = &'a str>) -> BTreeSet<String> {
+    paths
+        .filter(|p| safe_source_path(p))
+        .map(str::to_owned)
+        .collect()
+}
+
+fn stem(file: &str) -> &str {
+    let basename = file.rsplit('/').next().unwrap_or(file);
+    basename
+        .rsplit_once('.')
+        .filter(|(_, ext)| !ext.is_empty())
+        .map_or(basename, |(stem, _)| stem)
+}
+
+fn discover_tests(cwd: &Path) -> io::Result<Vec<String>> {
+    let mut queue = vec![String::new()];
+    let mut out = Vec::new();
+
+    while let Some(dir) = queue.pop() {
+        for entry in std::fs::read_dir(cwd.join(&dir))? {
+            let entry = entry?;
+            let name = entry.file_name();
+            let Some(name) = name.to_str() else {
+                continue;
+            };
+            if matches!(name, ".git" | "node_modules") {
+                continue;
+            }
+            let rel = if dir.is_empty() {
+                name.to_owned()
+            } else {
+                format!("{dir}/{name}")
+            };
+            let kind = entry.file_type()?;
+            if kind.is_dir() {
+                queue.push(rel);
+            } else if kind.is_file()
+                && (TEST_SUFFIX.is_match(&rel)
+                    || matches!(rel.split('/').next(), Some("test" | "tests" | "spec")))
+            {
+                out.push(rel);
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn has_named_test(file: &str, tests: &[String]) -> bool {
+    let base = stem(file);
+    let dir = file.rsplit_once('/').map(|(dir, _)| format!("{dir}/"));
+    !base.is_empty()
+        && tests.iter().any(|t| {
+            let name = stem(t);
+            name == base
+                || name.strip_suffix(".test") == Some(base)
+                || name.strip_suffix(".spec") == Some(base)
+                || (dir.as_ref().is_some_and(|d| t.starts_with(d)) && TEST_SUFFIX.is_match(t))
+        })
+}
+
+pub(super) fn search_row(row: &str) -> Option<(&str, u64, &str)> {
+    for (i, _) in row.match_indices(':') {
+        let Some((line, text)) = row[i + 1..].split_once(':') else {
+            break;
+        };
+        if let Ok(line) = line.parse::<u64>()
+            && line > 0
+        {
+            return Some((&row[..i], line, text));
+        }
+    }
+    None
+}

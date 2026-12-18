@@ -1,0 +1,8 @@
+Usage: revu decisions export [options]
+
+write labeled decision data as JSONL
+
+Options:
+  --question <id>  gate, second_sample, verify_prefilter, or reply
+  --since <date>   UTC date or ISO timestamp with explicit offset
+  -h, --help       display help for command

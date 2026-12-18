@@ -1,0 +1,31 @@
+{
+  "diff": "diff --git a/src/b.ts b/src/b.ts\n--- a/src/b.ts\n+++ b/src/b.ts\n@@ -1 +1 @@\n-old\n+new\ndiff --git a/src/a.ts b/src/a.ts\nnew file mode 100644\n--- /dev/null\n+++ b/src/a.ts\n@@ -0,0 +1,2 @@\n+export const greeting = '🐈';\n+export const n = 2;\ndiff --git a/deleted.ts b/deleted.ts\ndeleted file mode 100644\n--- a/deleted.ts\n+++ /dev/null\n@@ -1 +0,0 @@\n-gone\ndiff --git a/icon.bin b/icon.bin\nBinary files a/icon.bin and b/icon.bin differ\n",
+  "hunks": [
+    {
+      "file": "src/b.ts",
+      "text": "@@ -1 +1 @@\n-old\n+new",
+      "new_start": 1,
+      "new_lines": 1,
+      "added_lines": [
+        1
+      ]
+    },
+    {
+      "file": "src/a.ts",
+      "text": "@@ -0,0 +1,2 @@\n+export const greeting = '🐈';\n+export const n = 2;",
+      "new_start": 1,
+      "new_lines": 2,
+      "added_lines": [
+        1,
+        2
+      ]
+    },
+    {
+      "file": "deleted.ts",
+      "text": "@@ -1 +0,0 @@\n-gone",
+      "new_start": 0,
+      "new_lines": 0,
+      "added_lines": []
+    }
+  ]
+}

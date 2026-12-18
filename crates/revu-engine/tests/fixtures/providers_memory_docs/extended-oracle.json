@@ -1,0 +1,39 @@
+{
+  "hashes": [
+    "15d2581b94f6d8ff481c42a5353cd4c9e1d60af4cf951f6b280cc5c8a774b616",
+    "289bd80037aa4953e65f19ff10eb7fef4c7bad6412df006ec06942a3fdb8963f"
+  ],
+  "aliasesEdited": "3a216ea6c1fb065d328ab33319dc0b5f3b0917aed1a733644abcb5ed945698af",
+  "result": {
+    "status": "ok",
+    "library_id": "/npm/react",
+    "version": "19.0.0",
+    "evidence": [
+      {
+        "evidence_id": "769cd13a9dee89ef5a84d49fe6f03b0aa77e92df9b884fa90bc5abf34d756ce4",
+        "source_id": "060bce6cc9d128656b3cc4facef5eaeaa50e37100bf51f7542b42583a27cdf63",
+        "library_id": "/npm/react",
+        "version": "19.0.0",
+        "excerpt": "Read [REDACTED:URL] then [REDACTED:SECRET] and [REDACTED:SECRET]",
+        "content_sha256": "8db3ce502842ad19a1848b563102f5ef6c8a76e79b1dbe78b63a72f996c3d48c",
+        "retrieved_at": "2026-01-02T03:04:05.000Z"
+      }
+    ],
+    "links": [
+      {
+        "claim_id": "doctor-documentation-probe",
+        "evidence_id": "769cd13a9dee89ef5a84d49fe6f03b0aa77e92df9b884fa90bc5abf34d756ce4"
+      }
+    ],
+    "omitted": 0,
+    "unusable": 1,
+    "requests": {
+      "attempted": 2,
+      "deduped": 0
+    }
+  },
+  "probes": [
+    ["GET", "/health"],
+    ["GET", "/v1/default/banks/review%3A%3Aexample__project/profile"]
+  ]
+}

@@ -1,9 +1,21 @@
 # TUI syntax languages
 
-Finding filenames select syntax automatically using Linguist 9.5.0 metadata and
-OpenTUI filename conventions. Built-in JavaScript, TypeScript, TSX, Markdown and
-Zig remain offline; `.tsx` selects `typescriptreact`. Other compatible languages
-initially render plain text while their parser loads in the background.
+The Rust viewer uses bundled native grammars and the shipped filename table.
+It renders plain text while a parser loads and when the grammar or query is
+unavailable. It does not download WASM parsers or consume the legacy parser
+cache. See `crates/revu-tui/assets/syntax/` and the `tui_render` acceptance tests.
+
+## Archived TypeScript behavior
+
+The rest of this document records the TypeScript implementation at `9edfdfb`.
+Its source, fixtures and audit commands below apply only to that checkout.
+The unmodified reference parser catalog now also lives at
+`crates/revu-tui/assets/syntax/parser-catalog.json`.
+
+Finding filenames selected syntax automatically using Linguist 9.5.0 metadata
+and OpenTUI filename conventions. Built-in JavaScript, TypeScript, TSX, Markdown
+and Zig were offline; `.tsx` selected `typescriptreact`. Other compatible
+languages initially rendered plain text while their parser loaded.
 
 ```toml
 [tui]

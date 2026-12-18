@@ -1,0 +1,57 @@
+{
+  "changedFiles": [
+    "src/z.ts",
+    "src/a.ts",
+    "src/z.ts"
+  ],
+  "qmdResult": {
+    "results": [
+      {
+        "file": "docs/z.md",
+        "title": "Z",
+        "snippet": "Second",
+        "context": "Guide"
+      },
+      {
+        "file": "qmd://docs/a.md",
+        "title": "A",
+        "snippet": "First"
+      },
+      {
+        "file": "qmd://docs/a.md",
+        "title": "A",
+        "snippet": "First"
+      },
+      {
+        "file": "docs/invalid.md"
+      }
+    ]
+  },
+  "qmdRequests": [
+    [
+      "qmd",
+      "search",
+      "src/a.ts src/z.ts",
+      "--json",
+      "-n",
+      "5"
+    ]
+  ],
+  "evidence": {
+    "hits": [
+      {
+        "uri": "qmd://docs/a.md",
+        "title": "A",
+        "snippet": "First",
+        "context": ""
+      },
+      {
+        "uri": "qmd://docs/z.md",
+        "title": "Z",
+        "snippet": "Second",
+        "context": "Guide"
+      }
+    ],
+    "digest": "64c42f1cb037aa07a1a1eba0ec3b24ba03b727970d93138b9884c686be9c87d4"
+  }
+}

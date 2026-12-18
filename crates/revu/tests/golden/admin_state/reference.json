@@ -1,0 +1,1001 @@
+{
+  "days-0": {
+    "args": [
+      "runs",
+      "--days=0"
+    ],
+    "stdout": "",
+    "stderr": "--days must be a positive integer\n",
+    "status": 1
+  },
+  "days--1": {
+    "args": [
+      "runs",
+      "--days=-1"
+    ],
+    "stdout": "",
+    "stderr": "--days must be a positive integer\n",
+    "status": 1
+  },
+  "days-1.5": {
+    "args": [
+      "runs",
+      "--days=1.5"
+    ],
+    "stdout": "",
+    "stderr": "--days must be a positive integer\n",
+    "status": 1
+  },
+  "days-nonnumeric": {
+    "args": [
+      "runs",
+      "--days=nonnumeric"
+    ],
+    "stdout": "",
+    "stderr": "--days must be a positive integer\n",
+    "status": 1
+  },
+  "runs-json": {
+    "args": [
+      "runs",
+      "--repo",
+      "O/R",
+      "--json"
+    ],
+    "stdout": {
+      "runs": [
+        {
+          "id": "run-new",
+          "started_at": "2099-01-02T00:00:00.000Z",
+          "repo": "o/r",
+          "pr": null,
+          "mode": "branch",
+          "profile": "standard",
+          "planned": 2,
+          "completed": 2,
+          "successful": 1,
+          "failed": 1,
+          "skipped": 2,
+          "chunks_reused": 0,
+          "cache": null,
+          "tasks_reused": 0,
+          "tasks_total": 0,
+          "findings_n": 0,
+          "tokens_input": null,
+          "tokens_cache_read": null,
+          "tokens_output": 3,
+          "cost_usd": 0.12,
+          "cost_complete": false,
+          "usage_detail_complete": false,
+          "cost_note": "Conservative configured-price cost; unknown cache charged at full input rate, not an exact invoice",
+          "prefix_cache_hits": null,
+          "prefix_cache_measured": null,
+          "bench_recall": null,
+          "bench_precision": null,
+          "bench_coverage": null,
+          "bench_status": null,
+          "status": "completed",
+          "reviewers": [
+            {
+              "source": "correctness",
+              "tasks": 1,
+              "turns_mean": null,
+              "turns_n": 0,
+              "tool_reads_mean": null,
+              "tool_reads_n": 0,
+              "redundant_searches": null,
+              "read_targets": {
+                "caller": 2,
+                "other_changed": 0,
+                "chunk": 0,
+                "unrelated": 0,
+                "unknown": 0
+              },
+              "read_target_shares": {
+                "caller": 1,
+                "other_changed": 0,
+                "chunk": 0,
+                "unrelated": 0,
+                "unknown": 0
+              },
+              "read_target_samples": 1,
+              "read_target_incomplete_samples": 0
+            }
+          ],
+          "fallbacks": [
+            {
+              "from": "original",
+              "endpoint": "actual"
+            }
+          ]
+        }
+      ],
+      "decisions": {
+        "window_start": "<clock>",
+        "questions": [
+          {
+            "question": "gate",
+            "calls": 1,
+            "used": 1,
+            "used_fraction": 1,
+            "median_latency_ms": 12
+          },
+          {
+            "question": "second_sample",
+            "calls": 0,
+            "used": 0,
+            "used_fraction": null,
+            "median_latency_ms": null
+          },
+          {
+            "question": "verify_prefilter",
+            "calls": 0,
+            "used": 0,
+            "used_fraction": null,
+            "median_latency_ms": null
+          },
+          {
+            "question": "reply",
+            "calls": 0,
+            "used": 0,
+            "used_fraction": null,
+            "median_latency_ms": null
+          }
+        ]
+      }
+    },
+    "stderr": "Reviewer metrics run-new: correctness tasks=1 turns=null/0 tool_reads=null/0 redundant=null read_targets=caller:2/1.000,other_changed:0/0.000,chunk:0/0.000,unrelated:0/0.000,unknown:0/0.000/1+0 incomplete\n",
+    "status": 0,
+    "persisted": {
+      "runs": [
+        [
+          "run-new"
+        ],
+        [
+          "run-old"
+        ],
+        [
+          "run-other"
+        ]
+      ],
+      "cache": [
+        [
+          "cache-old"
+        ],
+        [
+          "cache-other"
+        ]
+      ],
+      "outputs": [
+        [
+          "old-output"
+        ],
+        [
+          "task"
+        ]
+      ]
+    }
+  },
+  "runs-table": {
+    "args": [
+      "runs",
+      "--repo",
+      "O/R"
+    ],
+    "stdout": "date\trepo\tpr/mode\tprofile\tplanned/completed/successful/failed\tskipped\treused\tcache tasks\tprefix cache\tfindings\tfresh in\tcached\tout\t$\trecall\tprecision\tcoverage\tbench\tstatus\n2099-01-02T00:00:00.000Z\to/r\tbranch\tstandard\t2/2/1/1\t2\t0\tunknown\t-\t0\tunavailable\tunavailable\t3\t≥ $0.12; Explicit fallback: original → actual\t—\t—\t—\t—\tcompleted\n",
+    "stderr": "Reviewer metrics run-new: correctness tasks=1 turns=null/0 tool_reads=null/0 redundant=null read_targets=caller:2/1.000,other_changed:0/0.000,chunk:0/0.000,unrelated:0/0.000,unknown:0/0.000/1+0 incomplete\nDecision accounting (window start: <clock>)\nquestion\tcalls\tused\tused_fraction\tmedian_latency_ms\ngate\t1\t1\t1\t12\nsecond_sample\t0\t0\tnull\tnull\nverify_prefilter\t0\t0\tnull\tnull\nreply\t0\t0\tnull\tnull\n",
+    "status": 0,
+    "persisted": {
+      "runs": [
+        [
+          "run-new"
+        ],
+        [
+          "run-old"
+        ],
+        [
+          "run-other"
+        ]
+      ],
+      "cache": [
+        [
+          "cache-old"
+        ],
+        [
+          "cache-other"
+        ]
+      ],
+      "outputs": [
+        [
+          "old-output"
+        ],
+        [
+          "task"
+        ]
+      ]
+    }
+  },
+  "runs-empty": {
+    "args": [
+      "runs",
+      "--repo",
+      "no/match",
+      "--json"
+    ],
+    "stdout": {
+      "runs": [],
+      "decisions": {
+        "window_start": "<clock>",
+        "questions": [
+          {
+            "question": "gate",
+            "calls": 0,
+            "used": 0,
+            "used_fraction": null,
+            "median_latency_ms": null
+          },
+          {
+            "question": "second_sample",
+            "calls": 0,
+            "used": 0,
+            "used_fraction": null,
+            "median_latency_ms": null
+          },
+          {
+            "question": "verify_prefilter",
+            "calls": 0,
+            "used": 0,
+            "used_fraction": null,
+            "median_latency_ms": null
+          },
+          {
+            "question": "reply",
+            "calls": 0,
+            "used": 0,
+            "used_fraction": null,
+            "median_latency_ms": null
+          }
+        ]
+      }
+    },
+    "stderr": "",
+    "status": 0,
+    "persisted": {
+      "runs": [
+        [
+          "run-new"
+        ],
+        [
+          "run-old"
+        ],
+        [
+          "run-other"
+        ]
+      ],
+      "cache": [
+        [
+          "cache-old"
+        ],
+        [
+          "cache-other"
+        ]
+      ],
+      "outputs": [
+        [
+          "old-output"
+        ],
+        [
+          "task"
+        ]
+      ]
+    }
+  },
+  "inspect": {
+    "args": [
+      "runs",
+      "inspect",
+      "run-new"
+    ],
+    "stdout": {
+      "schema": 1,
+      "run": {
+        "id": "run-new",
+        "repo": "o/r",
+        "pr": null,
+        "mode": "branch",
+        "status": "completed",
+        "profile": "standard",
+        "started_at": "2099-01-02T00:00:00.000Z",
+        "finished_at": "2099-01-02T00:00:00.000Z",
+        "planned": 2,
+        "completed": 2,
+        "successful": 1,
+        "failed": 1,
+        "cache": null,
+        "tasks_reused": 0,
+        "tasks_total": 0
+      },
+      "tasks": [
+        {
+          "task_id": "task",
+          "reviewer": "correctness",
+          "model": "model/[REDACTED]",
+          "sample": 1,
+          "chunk": 0,
+          "status": "unavailable"
+        }
+      ],
+      "tasks_omitted": 0,
+      "failure_diagnostics": {
+        "rows": [],
+        "recorded": 0,
+        "counted": 1,
+        "unavailable": 1,
+        "note": "Only recorded failed tasks are listed. Missing historical details cannot be recovered; static failures may be reported in static checks."
+      },
+      "skipped": {
+        "guidelines": 2
+      },
+      "events": {
+        "status": "available",
+        "capped": false,
+        "rows": [
+          {
+            "sequence": 1,
+            "type": "run.started",
+            "ts": "2099-01-02T00:00:00.000Z",
+            "profile": "standard",
+            "reason": "Bearer [REDACTED]"
+          }
+        ]
+      },
+      "chunks": [
+        {
+          "unavailable": "input-corrupt"
+        },
+        {
+          "chunk_id": "legacy",
+          "files": [
+            "x/[REDACTED].ts"
+          ]
+        }
+      ],
+      "reviewer_outputs": {
+        "included": false,
+        "hint": "Use --include-output for retained redacted responses"
+      },
+      "prompt_artifacts": {
+        "note": "Only explicit PR --debug-artifacts captures private prompts; see the capture path printed by that run. Legacy prompt bodies are unavailable."
+      },
+      "limitations": "Recorded metadata only, not proof of model coverage or recall. No source chunks or prompts included."
+    },
+    "stderr": "",
+    "status": 0,
+    "persisted": {
+      "runs": [
+        [
+          "run-new"
+        ],
+        [
+          "run-old"
+        ],
+        [
+          "run-other"
+        ]
+      ],
+      "cache": [
+        [
+          "cache-old"
+        ],
+        [
+          "cache-other"
+        ]
+      ],
+      "outputs": [
+        [
+          "old-output"
+        ],
+        [
+          "task"
+        ]
+      ]
+    }
+  },
+  "inspect-output": {
+    "args": [
+      "runs",
+      "inspect",
+      "run-new",
+      "--include-output"
+    ],
+    "stdout": {
+      "schema": 1,
+      "run": {
+        "id": "run-new",
+        "repo": "o/r",
+        "pr": null,
+        "mode": "branch",
+        "status": "completed",
+        "profile": "standard",
+        "started_at": "2099-01-02T00:00:00.000Z",
+        "finished_at": "2099-01-02T00:00:00.000Z",
+        "planned": 2,
+        "completed": 2,
+        "successful": 1,
+        "failed": 1,
+        "cache": null,
+        "tasks_reused": 0,
+        "tasks_total": 0
+      },
+      "tasks": [
+        {
+          "task_id": "task",
+          "reviewer": "correctness",
+          "model": "model/[REDACTED]",
+          "sample": 1,
+          "chunk": 0,
+          "status": "unavailable"
+        }
+      ],
+      "tasks_omitted": 0,
+      "failure_diagnostics": {
+        "rows": [],
+        "recorded": 0,
+        "counted": 1,
+        "unavailable": 1,
+        "note": "Only recorded failed tasks are listed. Missing historical details cannot be recovered; static failures may be reported in static checks."
+      },
+      "skipped": {
+        "guidelines": 2
+      },
+      "events": {
+        "status": "available",
+        "capped": false,
+        "rows": [
+          {
+            "sequence": 1,
+            "type": "run.started",
+            "ts": "2099-01-02T00:00:00.000Z",
+            "profile": "standard",
+            "reason": "Bearer [REDACTED]"
+          }
+        ]
+      },
+      "chunks": [
+        {
+          "unavailable": "input-corrupt"
+        },
+        {
+          "chunk_id": "legacy",
+          "files": [
+            "x/[REDACTED].ts"
+          ]
+        }
+      ],
+      "reviewer_outputs": {
+        "rows": [
+          {
+            "task_id": "task",
+            "text": "Bearer [REDACTED] [REDACTED]",
+            "candidate_count": 1,
+            "truncated": false
+          }
+        ],
+        "capped": false,
+        "retention": "redacted; capped at 16 KiB per final response"
+      },
+      "prompt_artifacts": {
+        "note": "Only explicit PR --debug-artifacts captures private prompts; see the capture path printed by that run. Legacy prompt bodies are unavailable."
+      },
+      "limitations": "Recorded metadata only, not proof of model coverage or recall. No source chunks or prompts included."
+    },
+    "stderr": "",
+    "status": 0,
+    "persisted": {
+      "runs": [
+        [
+          "run-new"
+        ],
+        [
+          "run-old"
+        ],
+        [
+          "run-other"
+        ]
+      ],
+      "cache": [
+        [
+          "cache-old"
+        ],
+        [
+          "cache-other"
+        ]
+      ],
+      "outputs": [
+        [
+          "old-output"
+        ],
+        [
+          "task"
+        ]
+      ]
+    }
+  },
+  "inspect-missing": {
+    "args": [
+      "runs",
+      "inspect",
+      "not-found"
+    ],
+    "stdout": {
+      "run_id": "not-found",
+      "unavailable": "run-not-found"
+    },
+    "stderr": "",
+    "status": 1,
+    "persisted": {
+      "runs": [],
+      "cache": [],
+      "outputs": []
+    }
+  },
+  "cache-clear-blank": {
+    "args": [
+      "cache",
+      "clear",
+      "--repo",
+      "  "
+    ],
+    "stdout": "",
+    "stderr": "--repo must not be empty\n",
+    "status": 1
+  },
+  "cache-clear-scope": {
+    "args": [
+      "cache",
+      "clear",
+      "--repo",
+      "."
+    ],
+    "stdout": "cleared 1 cached result\n",
+    "stderr": "",
+    "status": 0,
+    "persisted": {
+      "runs": [
+        [
+          "run-new"
+        ],
+        [
+          "run-old"
+        ],
+        [
+          "run-other"
+        ]
+      ],
+      "cache": [
+        [
+          "cache-other"
+        ]
+      ],
+      "outputs": [
+        [
+          "old-output"
+        ],
+        [
+          "task"
+        ]
+      ]
+    }
+  },
+  "cache-clear-unmatched": {
+    "args": [
+      "cache",
+      "clear",
+      "--repo",
+      "unmatched-nonexistent"
+    ],
+    "stdout": "cleared 0 cached results\n",
+    "stderr": "",
+    "status": 0,
+    "persisted": {
+      "runs": [
+        [
+          "run-new"
+        ],
+        [
+          "run-old"
+        ],
+        [
+          "run-other"
+        ]
+      ],
+      "cache": [
+        [
+          "cache-old"
+        ],
+        [
+          "cache-other"
+        ]
+      ],
+      "outputs": [
+        [
+          "old-output"
+        ],
+        [
+          "task"
+        ]
+      ]
+    }
+  },
+  "cache-clear": {
+    "args": [
+      "cache",
+      "clear"
+    ],
+    "stdout": "cleared 2 cached results\n",
+    "stderr": "",
+    "status": 0,
+    "persisted": {
+      "runs": [
+        [
+          "run-new"
+        ],
+        [
+          "run-old"
+        ],
+        [
+          "run-other"
+        ]
+      ],
+      "cache": [],
+      "outputs": [
+        [
+          "old-output"
+        ],
+        [
+          "task"
+        ]
+      ]
+    }
+  },
+  "prune-preview": {
+    "args": [
+      "prune",
+      "--dry-run"
+    ],
+    "stdout": "would remove <sandbox>/tmp/revu-worktree-stale\n",
+    "stderr": "",
+    "status": 0,
+    "stale_retained": true
+  },
+  "prune-apply": {
+    "args": [
+      "prune"
+    ],
+    "stdout": "removed <sandbox>/tmp/revu-worktree-stale\n",
+    "stderr": "",
+    "status": 0,
+    "stale_retained": false
+  },
+  "db-preview": {
+    "args": [
+      "prune",
+      "--database",
+      "--dry-run"
+    ],
+    "stdout": {
+      "status": "dry-run",
+      "cutoff": "<clock>",
+      "report_scope": "complete",
+      "eligible": {
+        "rows": 1,
+        "payload_bytes": 7
+      },
+      "protected_runs": 0,
+      "deleted": {
+        "rows": 0,
+        "payload_bytes": 0
+      },
+      "remaining": 1,
+      "oversized": {
+        "rows": 0,
+        "payload_bytes": 0
+      },
+      "deferred_rows": 1,
+      "tombstoned_remaining": {
+        "rows": 0,
+        "payload_bytes": 0
+      },
+      "note": "Payload bytes are logical text bytes, not reclaimed disk bytes. Each apply is bounded; repeat to drain deferred rows. Oversized rows above 16 MiB require operator inspection and remain retained. The first removed response row expires the whole logical artifact; tombstoned_remaining counts inaccessible physical remnants, including protected remnants, awaiting reclamation. Pending workflow dependencies are protected. Events, benchmarks, summaries, costs and durable records are retained. Cache keeps its seven-day TTL; dry-run does not prune cache."
+    },
+    "stderr": "",
+    "status": 0,
+    "persisted": {
+      "runs": [
+        [
+          "run-new"
+        ],
+        [
+          "run-old"
+        ],
+        [
+          "run-other"
+        ]
+      ],
+      "cache": [
+        [
+          "cache-old"
+        ],
+        [
+          "cache-other"
+        ]
+      ],
+      "outputs": [
+        [
+          "old-output"
+        ],
+        [
+          "task"
+        ]
+      ]
+    }
+  },
+  "db-apply": {
+    "args": [
+      "prune",
+      "--database"
+    ],
+    "stdout": {
+      "status": "pruned",
+      "cutoff": "<clock>",
+      "report_scope": "complete",
+      "eligible": {
+        "rows": 1,
+        "payload_bytes": 7
+      },
+      "protected_runs": 0,
+      "deleted": {
+        "rows": 1,
+        "payload_bytes": 7
+      },
+      "remaining": 0,
+      "oversized": {
+        "rows": 0,
+        "payload_bytes": 0
+      },
+      "deferred_rows": 0,
+      "tombstoned_remaining": {
+        "rows": 0,
+        "payload_bytes": 0
+      },
+      "cache_pruned": 1,
+      "note": "Payload bytes are logical text bytes, not reclaimed disk bytes. Each apply is bounded; repeat to drain deferred rows. Oversized rows above 16 MiB require operator inspection and remain retained. The first removed response row expires the whole logical artifact; tombstoned_remaining counts inaccessible physical remnants, including protected remnants, awaiting reclamation. Pending workflow dependencies are protected. Events, benchmarks, summaries, costs and durable records are retained. Cache keeps its seven-day TTL; dry-run does not prune cache."
+    },
+    "stderr": "",
+    "status": 0,
+    "persisted": {
+      "runs": [
+        [
+          "run-new"
+        ],
+        [
+          "run-old"
+        ],
+        [
+          "run-other"
+        ]
+      ],
+      "cache": [
+        [
+          "cache-other"
+        ]
+      ],
+      "outputs": [
+        [
+          "task"
+        ]
+      ]
+    }
+  },
+  "invalid-compact-mode": {
+    "args": [
+      "prune",
+      "--compact"
+    ],
+    "stdout": "",
+    "stderr": "--compact/--confirm require --database\n",
+    "status": 1
+  },
+  "invalid-compact-confirm": {
+    "args": [
+      "prune",
+      "--database",
+      "--compact"
+    ],
+    "stdout": "",
+    "stderr": "--compact requires --confirm; stop all Revu processes first\n",
+    "status": 1
+  },
+  "invalid-compact-dry-run": {
+    "args": [
+      "prune",
+      "--database",
+      "--compact",
+      "--confirm",
+      "--dry-run"
+    ],
+    "stdout": "",
+    "stderr": "--compact cannot be combined with --dry-run\n",
+    "status": 1
+  },
+  "compact-idle": {
+    "args": [
+      "prune",
+      "--database",
+      "--compact",
+      "--confirm"
+    ],
+    "stdout": "database compacted\n",
+    "stderr": "",
+    "status": 0,
+    "persisted": {
+      "runs": [
+        [
+          "run-new"
+        ],
+        [
+          "run-old"
+        ],
+        [
+          "run-other"
+        ]
+      ],
+      "cache": [
+        [
+          "cache-old"
+        ],
+        [
+          "cache-other"
+        ]
+      ],
+      "outputs": [
+        [
+          "old-output"
+        ],
+        [
+          "task"
+        ]
+      ]
+    }
+  },
+  "compact-busy": {
+    "args": [
+      "prune",
+      "--database",
+      "--compact",
+      "--confirm"
+    ],
+    "stdout": "",
+    "stderr": "database compaction refused: active runs, workflows or leases; stop Revu and settle work first\n",
+    "status": 1,
+    "persisted": {
+      "runs": [
+        [
+          "progress"
+        ],
+        [
+          "run-new"
+        ],
+        [
+          "run-old"
+        ],
+        [
+          "run-other"
+        ],
+        [
+          "stalled"
+        ]
+      ],
+      "cache": [
+        [
+          "cache-old"
+        ],
+        [
+          "cache-other"
+        ]
+      ],
+      "outputs": [
+        [
+          "old-output"
+        ],
+        [
+          "task"
+        ]
+      ]
+    }
+  },
+  "doctor-healthy": {
+    "args": [
+      "--config",
+      "<root>/doctor.toml",
+      "doctor"
+    ],
+    "stdout": "[warn] auth:openai-codex: openai-codex: not logged in (optional; API reviews are unaffected)\n[pass] sdk:openai-codex: pi-ai 0.73.1; OAuth and transport imports available; subscription transport shipped; instructions=registry-exact v1; backend acceptance unverified; live §3 observations unknown\n[warn] subscription-access: unofficial subscription access; may change or stop working; log in with a separate session; using the same login in Codex CLI may sign one of them out\n[pass] config: loaded 0 repos\n[warn] decision-calibration: <root>/decisions/calibration.json; valid=0; unavailable: ENOENT: no such file or directory, open '<root>/decisions/calibration.json'\n[pass] decisions-onnx: backend=off\n[pass] providers: context=git, memory=file\n[warn] documentation: disabled\n[pass] runner: direct configured\n[pass] gh: gh ok\n[warn] launchd: not installed\n[pass] chunk-cache: pruned 1 expired result\n[pass] accounting: 7d runs: 3, completed: 2, cost: ≥ $0.24, verifier reused: 0\n[warn] in-flight:stalled: o/r branch progress 2/8, age <clock>, updated <clock>; stalled\n[pass] in-flight:progress: o/r branch progress 1/8, age <clock>, updated <clock>\n[warn] orphan-worktrees: candidates: <sandbox>/tmp/revu-pr-orphan; run revu prune --dry-run, then revu prune\nruns 7d: 3 (completed 2), cost ≥ $0.24, findings 0, verifier reused 0\nstate: <sandbox>/state.db\n",
+    "stderr": "",
+    "status": 0,
+    "persisted": {
+      "runs": [
+        [
+          "progress"
+        ],
+        [
+          "run-new"
+        ],
+        [
+          "run-old"
+        ],
+        [
+          "run-other"
+        ],
+        [
+          "stalled"
+        ]
+      ],
+      "cache": [
+        [
+          "cache-other"
+        ]
+      ],
+      "outputs": [
+        [
+          "old-output"
+        ],
+        [
+          "task"
+        ]
+      ]
+    }
+  },
+  "doctor-degraded": {
+    "args": [
+      "--config",
+      "<root>/doctor-bad.toml",
+      "doctor"
+    ],
+    "stdout": "[warn] auth:openai-codex: openai-codex: not logged in (optional; API reviews are unaffected)\n[pass] sdk:openai-codex: pi-ai 0.73.1; OAuth and transport imports available; subscription transport shipped; instructions=registry-exact v1; backend acceptance unverified; live §3 observations unknown\n[warn] subscription-access: unofficial subscription access; may change or stop working; log in with a separate session; using the same login in Codex CLI may sign one of them out\n[pass] config: loaded 0 repos\n[warn] decision-calibration: <root>/decisions/calibration.json; valid=0; unavailable: ENOENT: no such file or directory, open '<root>/decisions/calibration.json'\n[pass] decisions-onnx: backend=off\n[pass] providers: context=git, memory=file\n[warn] documentation: disabled\n[fail] runner: no direct models configured; OpenCode runner configuration is no longer supported. Remove engine.runner, engine.config_dir, and engine.mcp; use Direct only and configure engine.direct.endpoints plus engine.direct.models (see config.example.toml).\n[fail] gh: gh auth status failed\n[warn] launchd: not installed\n[pass] chunk-cache: pruned 1 expired result\n[pass] accounting: 7d runs: 3, completed: 2, cost: ≥ $0.24, verifier reused: 0\n[warn] in-flight:stalled: o/r branch progress 2/8, age <clock>, updated <clock>; stalled\n[pass] in-flight:progress: o/r branch progress 1/8, age <clock>, updated <clock>\n[warn] orphan-worktrees: candidate discovery failed: ENOENT: no such file or directory, scandir '<sandbox>/tmp'\nruns 7d: 3 (completed 2), cost ≥ $0.24, findings 0, verifier reused 0\nstate: <sandbox>/state.db\n",
+    "stderr": "",
+    "status": 1,
+    "persisted": {
+      "runs": [
+        [
+          "progress"
+        ],
+        [
+          "run-new"
+        ],
+        [
+          "run-old"
+        ],
+        [
+          "run-other"
+        ],
+        [
+          "stalled"
+        ]
+      ],
+      "cache": [
+        [
+          "cache-other"
+        ]
+      ],
+      "outputs": [
+        [
+          "old-output"
+        ],
+        [
+          "task"
+        ]
+      ]
+    }
+  }
+}

@@ -1,0 +1,6 @@
+Usage: revu skills install [options]
+
+Options:
+  --to <target>  claude, opencode, codex, or universal (home-wide)
+  --force        replace fixed skill files; preserve siblings
+  -h, --help     display help for command

@@ -1,0 +1,13 @@
+Usage: revu auth [options] [command]
+
+owner-local OpenAI Codex authentication
+
+Options:
+  -h, --help                   display help for command
+
+Commands:
+  status [options] [provider]  inspect distinct trusted stores, expiry and
+                               masked account; no SDK calls
+  login [options] <provider>   explicit interactive owner OAuth login outside CI
+  logout [options] <provider>  delete local credentials under the mutation lock
+  help [command]               display help for command

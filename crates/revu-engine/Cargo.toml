@@ -1,0 +1,54 @@
+[package]
+name = "revu-engine"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[lints]
+workspace = true
+
+[features]
+onnx = ["dep:ort", "dep:tokenizers"]
+test-support = []
+
+[dependencies]
+base64.workspace = true
+chrono.workspace = true
+fancy-regex.workspace = true
+fastrand = "2"
+getrandom.workspace = true
+globset.workspace = true
+icu_collator.workspace = true
+jsonwebtoken.workspace = true
+libc.workspace = true
+markdown.workspace = true
+ort = { workspace = true, optional = true }
+regex.workspace = true
+reqwest.workspace = true
+revu-core.workspace = true
+rusqlite.workspace = true
+rustix = { workspace = true, features = ["termios"] }
+ryu-js.workspace = true
+serde.workspace = true
+serde_json = { workspace = true, features = ["float_roundtrip", "raw_value"] }
+serde_yaml_ng.workspace = true
+sha1.workspace = true
+sha2.workspace = true
+tempfile.workspace = true
+thiserror.workspace = true
+tokenizers = { workspace = true, optional = true }
+tokio = { workspace = true, features = ["signal"] }
+tokio-util.workspace = true
+toml.workspace = true
+url.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+jsonschema.workspace = true
+revu-core = { workspace = true, features = ["test-support"] }
+revu-engine = { path = ".", features = ["test-support"] }
+tokio = { workspace = true, features = ["test-util"] }
+
+[[test]]
+name = "codex_mixed_runtime_child"
+path = "../../parity/codex/mixed-runtime/coordinator-child.rs"

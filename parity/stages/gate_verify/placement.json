@@ -1,0 +1,9 @@
+{
+  "nitpicks": [{"id":"unsure","fingerprint":"1ba940f5afcd8657e1f592f5608a05cfa691264f","verdict":"unsure"}],
+  "outside": [{"id":"outside","fingerprint":"cbf9e300596a768084f151077a0c5a2714e176fd","verdict":"real"}],
+  "batches": [
+    {"ids":["finding-b","finding-a"],"taskId":"f1dddcf1e5d2557fe139e889b3b22cafb0c0f9dda222d0d046b9b42eba4e886f"},
+    {"ids":["a","b","c","d","e"],"taskId":"a5b0a6750031c42e870fb3f43bb437eac833f67ce64d5818b0d978415031fcd5"},
+    {"ids":["f"],"taskId":"498943b46a483c7617243044a45ef3e93eab982d8e2e3bc9020a2520e7118754"}
+  ]
+}

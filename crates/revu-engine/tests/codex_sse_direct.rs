@@ -1,0 +1,402 @@
+mod support {
+    pub mod codex_fixture;
+}
+use support::codex_fixture as fixture;
+
+use std::{
+    sync::atomic::{AtomicUsize, Ordering},
+    time::Duration,
+};
+
+use fixture::{
+    CACHE_KEY, CodexFixture, MODEL, accept, begin_sse, end_sse, frame, http, message, options,
+    reply_sse, runner, seed_runner_credentials, sse_chunk,
+};
+use revu_engine::{
+    runner::{
+        admission::AdmissionGuards,
+        contracts::{BoxFuture, RunError, RunLimit, Runner},
+        http::TransportError,
+    },
+    stages::walkthrough::run_walkthrough,
+    tools::policy::{ToolContext, ToolHandler},
+};
+use serde_json::{Value, json};
+use tokio_util::sync::CancellationToken;
+
+#[tokio::test]
+async fn codex_sse_direct_returns_typed_auth_without_misclassifying_protocol_errors() {
+    let fixture = CodexFixture::new().unwrap();
+    seed_runner_credentials(&fixture);
+    let world = http::Fixture::bind().await;
+    let mut runner = runner(&fixture, &world, 300_000, None);
+    runner.freeze_routes(&[MODEL]).unwrap();
+    let cancel = CancellationToken::new();
+    let serve = async {
+        let (mut socket, request) = accept(&world).await;
+        assert_eq!(request.path, "/backend-api/codex/responses");
+        http::reply(
+            &mut socket,
+            "401 Unauthorized",
+            "content-type: application/json\r\n",
+            br#"{"error":{"message":"arbitrary private provider text"}}"#,
+        )
+        .await
+        .unwrap();
+    };
+    let (failure, ()) = tokio::join!(runner.run(options(&cancel)), serve);
+    let failure = failure.unwrap_err();
+    assert!(matches!(failure.kind, RunError::CodexAuth));
+    assert_eq!(failure.kind.fatal_code(), Some("auth"));
+    assert_eq!(failure.meta.endpoint.as_deref(), Some("codex"));
+    assert!(!failure.meta.usage_complete);
+    assert_eq!(failure.meta.steps, 0);
+    const AUTH_MESSAGE: &str = "ChatGPT login expired; run `revu auth login openai-codex`";
+    assert_eq!(failure.to_string(), AUTH_MESSAGE);
+    assert_eq!(
+        RunError::from(TransportError::Protocol(AUTH_MESSAGE)).fatal_code(),
+        None
+    );
+}
+
+#[tokio::test]
+async fn stages_documentation_equivalence_walkthrough_propagates_auth_from_admitted_direct() {
+    let fixture = CodexFixture::new().unwrap();
+    let world = http::Fixture::bind().await;
+    let dispatched = AtomicUsize::new(0);
+    let on_dispatch = || {
+        dispatched.fetch_add(1, Ordering::Relaxed);
+    };
+    let mut runner = runner(&fixture, &world, 300_000, None).with_admission(AdmissionGuards {
+        on_dispatch: Some(&on_dispatch),
+        ..AdmissionGuards::default()
+    });
+    runner.freeze_routes(&[MODEL]).unwrap();
+    let input = serde_json::from_value(json!({
+        "repo":"fixture/revu", "cwd":fixture.context.repo, "mode":"branch",
+        "base_sha":"a".repeat(40), "head_sha":"b".repeat(40),
+        "changed_files":["file.txt"], "hunks":[]
+    }))
+    .unwrap();
+    let failure = run_walkthrough(
+        &input,
+        &mut runner,
+        MODEL,
+        "pinned comparison",
+        Duration::from_secs(3),
+        &CancellationToken::new(),
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(failure.kind, RunError::CodexAuth));
+    assert_eq!(failure.meta.endpoint.as_deref(), Some("codex"));
+    assert_eq!(failure.meta.steps, 0);
+    assert_eq!(dispatched.load(Ordering::Relaxed), 1);
+}
+
+#[tokio::test]
+async fn codex_sse_direct_native_history_and_affinity() {
+    let fixture = CodexFixture::new().unwrap();
+    seed_runner_credentials(&fixture);
+    std::fs::write(
+        fixture.context.repo.join("file.txt"),
+        "fixture-content-marker\n",
+    )
+    .unwrap();
+    let world = http::Fixture::bind().await;
+    let mut runner = runner(&fixture, &world, 300_000, None);
+    runner.freeze_routes(&[MODEL]).unwrap();
+    let cancel = CancellationToken::new();
+    let serve = async {
+        let (mut first, captured) = accept(&world).await;
+        assert_eq!(captured.method, "POST");
+        let first_body: Value = serde_json::from_slice(&captured.body).unwrap();
+        let session = first_body["prompt_cache_key"].as_str().unwrap();
+        assert_eq!(session, CACHE_KEY);
+        assert_eq!(captured.path, "/backend-api/codex/responses");
+        assert_eq!(
+            captured.headers["authorization"],
+            format!("Bearer {}", "access-canary-123")
+        );
+        assert_eq!(captured.headers["chatgpt-account-id"], "account-canary-789");
+        for (header, expected) in [
+            ("originator", "revu"),
+            ("user-agent", "revu"),
+            ("openai-beta", "responses=experimental"),
+            ("accept", "text/event-stream"),
+            ("content-type", "application/json"),
+            ("session_id", session),
+            ("x-client-request-id", session),
+        ] {
+            assert_eq!(captured.headers[header], expected);
+        }
+        assert_eq!(first_body["model"], "gpt-5.1-codex-mini");
+        assert_eq!(
+            first_body["input"],
+            json!([{"role":"user","content":[{"type":"input_text","text":"review fixture"}]}])
+        );
+        assert_eq!(
+            first_body["reasoning"],
+            json!({"effort":"medium","summary":"auto"})
+        );
+        assert_eq!(
+            first_body["include"],
+            json!(["reasoning.encrypted_content"])
+        );
+        assert_eq!(first_body["store"], false);
+        assert_eq!(first_body["stream"], true);
+        assert_eq!(first_body["tool_choice"], "auto");
+        assert_eq!(first_body["parallel_tool_calls"], true);
+        assert!(
+            first_body["tools"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|t| t["name"] == "read_file"
+                    && t["type"] == "function"
+                    && t.get("strict") == Some(&Value::Null))
+        );
+        let call = json!({"type":"function_call","name":"read_file","id":"item-fixture","call_id":"call-fixture","arguments":"{\"path\":\"file.txt\"}"});
+        let reasoning = json!({"type":"reasoning","id":"reason-fixture","summary":[],"encrypted_content":"opaque-reasoning-fixture"});
+        let mut body = frame(json!({"type":"response.output_item.added","item":call}));
+        body += &frame(json!({"type":"response.output_item.done","item":call}));
+        body += &frame(
+            json!({"type":"response.completed","response":{"output":[reasoning,call],"usage":measured_usage()}}),
+        );
+        begin_sse(&mut first).await.unwrap();
+        let (head, tail) = body.as_bytes().split_at(7);
+        sse_chunk(&mut first, head).await.unwrap();
+        sse_chunk(&mut first, tail).await.unwrap();
+        end_sse(&mut first).await.unwrap();
+        let (mut second, captured) = accept(&world).await;
+        let second_body: Value = serde_json::from_slice(&captured.body).unwrap();
+        assert_eq!(captured.headers["session_id"], session);
+        assert_eq!(captured.headers["x-client-request-id"], session);
+        for key in ["model", "instructions", "tools", "prompt_cache_key"] {
+            assert_eq!(second_body[key], first_body[key]);
+        }
+        assert_eq!(second_body["input"][1], reasoning);
+        assert_eq!(second_body["input"][2], call);
+        let result = &second_body["input"][3];
+        assert_eq!(result["type"], "function_call_output");
+        assert_eq!(result["call_id"], "call-fixture");
+        assert!(
+            result["output"]
+                .as_str()
+                .unwrap()
+                .contains("fixture-content-marker")
+        );
+        let body = frame(
+            json!({"type":"response.completed","response":{"output":[message("review completed")],"usage":{"input_tokens":20,"input_tokens_details":{"cached_tokens":5,"cache_write_tokens":0},"output_tokens":3,"output_tokens_details":{"reasoning_tokens":0}}}}),
+        );
+        http::reply(
+            &mut second,
+            "200 OK",
+            "content-type: text/event-stream\r\n",
+            body.as_bytes(),
+        )
+        .await
+        .unwrap();
+        assert!(
+            tokio::time::timeout(Duration::from_millis(40), world.accept())
+                .await
+                .is_err()
+        );
+    };
+    let result = tokio::try_join!(runner.run(options(&cancel)), async {
+        serve.await;
+        Ok(())
+    });
+    let (result, ()) = result.unwrap();
+    assert_eq!(result.text, "review completed");
+    assert_eq!(result.meta.steps, 2);
+    assert_eq!(result.meta.usage.first_turn_cache_read, Some(3));
+    assert_eq!(result.meta.usage.cache_read, 8);
+    assert!(result.meta.usage_complete);
+    let first_step = result.meta.first_step_usage.unwrap();
+    assert_eq!(first_step.cache_read, 3);
+    assert_eq!(first_step.turns, 1);
+}
+
+fn measured_usage() -> Value {
+    json!({"input_tokens":21,"input_tokens_details":{"cached_tokens":3,"cache_write_tokens":2},
+        "output_tokens":7,"output_tokens_details":{"reasoning_tokens":1}})
+}
+
+fn tool_call() -> Value {
+    json!({"type":"function_call", "id":"item-final", "call_id":"call-final", "name":"read_file", "arguments":"{\"path\":\"file.txt\"}"})
+}
+
+struct ToolSpy(std::sync::Arc<AtomicUsize>);
+
+impl ToolHandler for ToolSpy {
+    fn call<'a>(
+        &'a self,
+        _: &'a str,
+        _: &'a Value,
+        _: &'a ToolContext<'_>,
+    ) -> BoxFuture<'a, Value> {
+        Box::pin(async move {
+            self.0.fetch_add(1, Ordering::Relaxed);
+            json!({"ok":true})
+        })
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn codex_sse_task_timeout_finalizes_with_stable_tools_but_never_dispatches() {
+    let fixture = CodexFixture::new().unwrap();
+    seed_runner_credentials(&fixture);
+    let world = http::Fixture::bind().await;
+    let handled = std::sync::Arc::new(AtomicUsize::new(0));
+    let mut runner = runner(
+        &fixture,
+        &world,
+        300_000,
+        Some(Box::new(ToolSpy(handled.clone()))),
+    );
+    runner.freeze_routes(&[MODEL]).unwrap();
+    let cancel = CancellationToken::new();
+    let task_timeout = Duration::from_millis(350);
+    // Hold the paused clock through admission and socket I/O so the regular
+    // request reaches the server before the task deadline can expire.
+    let (release_clock, hold_clock) = std::sync::mpsc::channel();
+    let clock_guard =
+        tokio::task::spawn_blocking(move || hold_clock.recv_timeout(Duration::from_secs(10)));
+    let serve = async {
+        let (_stalled, first) = accept(&world).await;
+        let first: Value = serde_json::from_slice(&first.body).unwrap();
+        assert_eq!(first["tool_choice"], "auto");
+        tokio::time::advance(task_timeout).await;
+        tokio::time::resume();
+        release_clock.send(()).unwrap();
+        clock_guard.await.unwrap().unwrap();
+        let (mut finalizer, final_request) = accept(&world).await;
+        let final_request: Value = serde_json::from_slice(&final_request.body).unwrap();
+        assert_eq!(final_request["tools"], first["tools"]);
+        assert!(
+            final_request["tools"]
+                .as_array()
+                .is_some_and(|tools| !tools.is_empty())
+        );
+        assert_eq!(final_request["tool_choice"], "none");
+        assert_eq!(final_request["input"].as_array().unwrap().len(), 2);
+        let call = tool_call();
+        let body = frame(json!({"type":"response.output_item.added", "item":call}))
+            + &frame(json!({"type":"response.output_item.done", "item":call}))
+            + &frame(
+                json!({"type":"response.completed", "response":{"output":[call, message("final answer")]}}),
+            );
+        reply_sse(&mut finalizer, &body).await;
+        Ok(())
+    };
+    let (result, ()) = tokio::try_join!(
+        runner.run(revu_engine::runner::contracts::RunOptions {
+            timeout: task_timeout,
+            finalize_on_limit: true,
+            ..options(&cancel)
+        }),
+        serve
+    )
+    .unwrap();
+    assert_eq!(result.text, "final answer");
+    assert_eq!(result.meta.limit, Some(RunLimit::Timeout));
+    assert_eq!(result.meta.steps, 1);
+    assert!(!result.meta.finalizer_timed_out);
+    assert!(result.meta.evidence.entries().is_empty());
+    assert_eq!(handled.load(Ordering::Relaxed), 0);
+}
+
+#[tokio::test]
+async fn codex_sse_endpoint_timeout_is_not_a_task_limit() {
+    let fixture = CodexFixture::new().unwrap();
+    seed_runner_credentials(&fixture);
+    let world = http::Fixture::bind().await;
+    let mut runner = runner(&fixture, &world, 250, None);
+    runner.freeze_routes(&[MODEL]).unwrap();
+    let cancel = CancellationToken::new();
+    let serve = async {
+        let (_stalled, _) = accept(&world).await;
+        assert!(
+            tokio::time::timeout(Duration::from_millis(450), world.accept())
+                .await
+                .is_err()
+        );
+    };
+    let (result, ()) = tokio::join!(
+        runner.run(revu_engine::runner::contracts::RunOptions {
+            finalize_on_limit: true,
+            ..options(&cancel)
+        }),
+        serve
+    );
+    let failure = result.unwrap_err();
+    assert!(matches!(
+        failure.kind,
+        RunError::Transport(TransportError::Timeout)
+    ));
+    assert_eq!(failure.meta.limit, None);
+    assert_eq!(failure.meta.steps, 0);
+}
+
+#[tokio::test]
+async fn codex_sse_cancellation_retains_measured_tokens_without_dispatch_or_completed_turn() {
+    use tokio::io::AsyncReadExt as _;
+
+    let fixture = CodexFixture::new().unwrap();
+    seed_runner_credentials(&fixture);
+    let world = http::Fixture::bind().await;
+    let handled = std::sync::Arc::new(AtomicUsize::new(0));
+    let mut runner = runner(
+        &fixture,
+        &world,
+        300_000,
+        Some(Box::new(ToolSpy(handled.clone()))),
+    );
+    runner.freeze_routes(&[MODEL]).unwrap();
+    let cancel = CancellationToken::new();
+    let serve = async {
+        let (mut socket, _) = accept(&world).await;
+        fixture::begin_sse(&mut socket).await.unwrap();
+        let call = tool_call();
+        let body = frame(json!({"type":"response.output_item.added", "item":call}))
+            + &frame(json!({"type":"response.output_item.done", "item":call}))
+            + &frame(
+                json!({"type":"response.completed", "response":{"output":[call],"usage":measured_usage()}}),
+            );
+        fixture::sse_chunk(&mut socket, body.as_bytes())
+            .await
+            .unwrap();
+        // Keep HTTP open after the terminal SSE frame. Cancellation must stop its reader.
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        cancel.cancel();
+        let mut byte = [0];
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(1), socket.read(&mut byte))
+                .await
+                .unwrap()
+                .unwrap(),
+            0
+        );
+    };
+    let (result, ()) = tokio::join!(runner.run(options(&cancel)), serve);
+    let failure = result.unwrap_err();
+    assert!(matches!(failure.kind, RunError::Aborted));
+    assert_eq!(failure.meta.steps, 0);
+    let usage = &failure.meta.usage;
+    assert_eq!(
+        (
+            usage.input,
+            usage.cache_read,
+            usage.cache_write,
+            usage.output,
+            usage.reasoning
+        ),
+        (16, 3, 2, 6, 1)
+    );
+    assert_eq!(usage.turns, 0);
+    assert_eq!(usage.first_turn_cache_read, None);
+    assert!(!failure.meta.usage_complete);
+    assert!(failure.meta.evidence.entries().is_empty());
+    assert_eq!(handled.load(Ordering::Relaxed), 0);
+}

@@ -1,0 +1,164 @@
+{
+  "fingerprints": [
+    {
+      "input": {
+        "repo": "Owner/Repo",
+        "file": "./src\\sub/file.ts",
+        "kind": "bug",
+        "lineText": " \tf(  1)\r\n  next  "
+      },
+      "result": "94f5ecc5549bf95573c235e6b7063401945d6b72"
+    },
+    {
+      "input": {
+        "repo": "İΣ/Éxample",
+        "file": "./src\\sub/file.ts",
+        "kind": "bug",
+        "lineText": "﻿\t \r\n "
+      },
+      "result": "e46dad2104fe96c2d1abd3e060a877bfb6478325"
+    },
+    {
+      "input": {
+        "repo": "Owner/Repo",
+        "file": "./src\\sub/file.ts",
+        "kind": "bug",
+        "lineText": " \tf(  1)\r\n  next  ",
+        "rule_id": ""
+      },
+      "result": "94f5ecc5549bf95573c235e6b7063401945d6b72"
+    },
+    {
+      "input": {
+        "repo": "Owner/Repo",
+        "file": "./src\\sub/file.ts",
+        "kind": "bug",
+        "lineText": " \tf(  1)\r\n  next  ",
+        "rule_id": "yaml:**#explicit"
+      },
+      "result": "a7b247e64a56d3f7afc7d300e0734e7267c98f5b"
+    },
+    {
+      "input": {
+        "repo": "Owner/Repo",
+        "file": "C:\\path\\name",
+        "kind": "bug",
+        "lineText": " \tf(  1)\r\n  next  "
+      },
+      "result": "e952c840b534072f142c0eae5e4bbe98fc2a78fd"
+    },
+    {
+      "input": {
+        "repo": "Owner/Repo",
+        "file": "../name",
+        "kind": "bug",
+        "lineText": " \tf(  1)\r\n  next  "
+      },
+      "error": "invalid path: ../name"
+    },
+    {
+      "input": {
+        "repo": "Owner/Repo",
+        "file": "./",
+        "kind": "bug",
+        "lineText": " \tf(  1)\r\n  next  "
+      },
+      "error": "invalid path: ./"
+    },
+    {
+      "input": {
+        "repo": "Owner/Repo",
+        "file": "/abs",
+        "kind": "bug",
+        "lineText": " \tf(  1)\r\n  next  "
+      },
+      "error": "invalid path: /abs"
+    },
+    {
+      "input": {
+        "repo": "Owner/Repo",
+        "file": "a\\..\\b",
+        "kind": "bug",
+        "lineText": " \tf(  1)\r\n  next  "
+      },
+      "error": "invalid path: a\\..\\b"
+    },
+    {
+      "input": {
+        "repo": "owner",
+        "file": "./src\\sub/file.ts",
+        "kind": "bug",
+        "lineText": " \tf(  1)\r\n  next  "
+      },
+      "error": "invalid repo: owner"
+    },
+    {
+      "input": {
+        "repo": "owner/name/extra",
+        "file": "./src\\sub/file.ts",
+        "kind": "bug",
+        "lineText": " \tf(  1)\r\n  next  "
+      },
+      "error": "invalid repo: owner/name/extra"
+    },
+    {
+      "input": {
+        "repo": "owner/",
+        "file": "./src\\sub/file.ts",
+        "kind": "bug",
+        "lineText": " \tf(  1)\r\n  next  "
+      },
+      "error": "invalid repo: owner/"
+    }
+  ],
+  "rules": [
+    {
+      "source": "yaml",
+      "path": "src/**",
+      "instructions": "Use types\nIgnore this",
+      "result": "yaml:src/**#use-types"
+    },
+    {
+      "source": "coderabbit",
+      "path": "src/**",
+      "instructions": "Use types\r\nIgnore this",
+      "result": "coderabbit:src/**#use-types"
+    },
+    {
+      "source": "yaml",
+      "path": "src/**",
+      "instructions": "ÖÉΣ K ## Text",
+      "result": "yaml:src/**#k-text"
+    },
+    {
+      "source": "coderabbit",
+      "path": "src/**",
+      "instructions": "",
+      "result": "coderabbit:src/**#rule"
+    },
+    {
+      "source": "yaml",
+      "path": "src/**",
+      "instructions": "!!!\nSecond line",
+      "result": "yaml:src/**#rule"
+    },
+    {
+      "source": "coderabbit",
+      "path": "src/**",
+      "instructions": "\nNext",
+      "result": "coderabbit:src/**#rule"
+    },
+    {
+      "source": "yaml",
+      "path": "src/**",
+      "instructions": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa - b",
+      "result": "yaml:src/**#aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-"
+    },
+    {
+      "source": "coderabbit",
+      "path": "src/**",
+      "instructions": "1234567890123456789012345678901234567890123456789012345678901234567890",
+      "result": "coderabbit:src/**#123456789012345678901234567890123456789012345678901234567890"
+    }
+  ]
+}

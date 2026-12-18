@@ -1,0 +1,15 @@
+{
+  "source": "// heading\r\nimport { dep } from \"./dep\";\r\nexport async function $run(x = \"🦀\") {\r\n  return dep(x);\r\n}\r\nexport interface Shape { n: number }\r\nclass Local {}\r\nenum E { A }\r\ntype T = { x: number };\r\nexport const item = {a: 1, b: 2};",
+  "expected": {
+    "status": "ok",
+    "declarations": [
+      {"id":"fcd1abf4c9f743907a5a0d933b1888956431c30a504fb8fa62869919edec9b7e","kind":"import","name":"./dep","start":2,"end":2,"exported":false,"signature":"import { dep } from \"./dep\";"},
+      {"id":"d0ee57994a3a6d8831f417e06dde7838085eac1ce5b6daf8483f689e95877fba","kind":"function","name":"$run","start":3,"end":5,"exported":true,"signature":"export async function $run(x = \"🦀\")"},
+      {"id":"cf4d7df32d612caf6821c195eb620258a1e135c5a4d2359a328872e0498590ca","kind":"interface","name":"Shape","start":6,"end":6,"exported":true,"signature":"export interface Shape"},
+      {"id":"475d6014154d42afe78ae595560235f7bd07f9604bd0ac03c3d18059ad4777f9","kind":"class","name":"Local","start":7,"end":7,"exported":false,"signature":"class Local"},
+      {"id":"28cc8036023499b90a48d60005d0d506c97bff5b092ccf18959e635de37223b5","kind":"enum","name":"E","start":8,"end":8,"exported":false,"signature":"enum E"},
+      {"id":"ba523c07c613ebfdc1816fe4563a7c8ed6d8fa92eab3a24714da24903776f3cc","kind":"type","name":"T","start":9,"end":9,"exported":false,"signature":"type T = { x: number };"},
+      {"id":"d4fe5b33f672fdda6a204d837f9d245f7590e36169113a7902410f7dda4026d2","kind":"variable","name":"item","start":10,"end":10,"exported":true,"signature":"export const item;"}
+    ]
+  }
+}

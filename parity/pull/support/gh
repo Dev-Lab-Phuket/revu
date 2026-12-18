@@ -1,0 +1,14 @@
+#!/bin/sh
+set -eu
+[ -n "${PULL_FIXTURE:?}" ]
+case "$1:$2" in
+  pr:view)
+    case " $* " in
+      ' pr view 7 --repo owner/repo --json '*) printf '%s\n' 'pr view' >> "$PULL_FIXTURE/reads"
+        printf '%s' 'fixture: PR metadata denied' >&2
+        exit 1 ;;
+    esac ;;
+esac
+printf '%s\n' "$*" >> "$PULL_FIXTURE/unexpected"
+printf 'unexpected gh command: %s\n' "$*" >&2
+exit 125

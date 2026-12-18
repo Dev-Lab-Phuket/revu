@@ -1,0 +1,6 @@
+Usage: revu webhook retry [options] <repo> <pr> <comment-id>
+
+retry terminal reply, acknowledgement and eyes cleanup only
+
+Options:
+  -h, --help  display help for command

@@ -1,0 +1,1 @@
+{"args":["pr","7","--dry-run","--output-format","stream-json"],"normalize":["event_timestamp"]}

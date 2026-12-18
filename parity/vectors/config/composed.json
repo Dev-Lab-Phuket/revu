@@ -1,0 +1,4800 @@
+{
+  "paths": [
+    {
+      "path": ".config/revu/config.toml"
+    },
+    {
+      "home": ".",
+      "path": ".config/revu/config.toml"
+    },
+    {
+      "home": "",
+      "path": "/.config/revu/config.toml"
+    },
+    {
+      "home": "<sandbox>/home",
+      "path": "<sandbox>/home/.config/revu/config.toml"
+    },
+    {
+      "home": "<sandbox>/home",
+      "xdg": "<sandbox>/xdg",
+      "path": "<sandbox>/xdg/revu/config.toml"
+    },
+    {
+      "home": "<sandbox>/home",
+      "xdg": "",
+      "path": "/revu/config.toml"
+    }
+  ],
+  "cases": [
+    {
+      "name": "missing-default",
+      "config": {
+        "engine": {
+          "default_backend": "direct",
+          "routes": {},
+          "task_timeout_ms": 300000
+        },
+        "retention": {
+          "enabled": true,
+          "days": 30
+        },
+        "context": {
+          "provider": "git",
+          "qmd": false
+        },
+        "memory": {
+          "provider": "file"
+        },
+        "documentation": {
+          "enabled": false,
+          "packages": []
+        },
+        "checks": {
+          "secrets": true,
+          "config_syntax": true,
+          "osv_packages": []
+        },
+        "webhook": {
+          "listen": "127.0.0.1:8787",
+          "path": "/github/webhooks",
+          "secret_file": "~/.config/revu/webhook-secret",
+          "max_body_bytes": 1048576,
+          "max_queue": 100,
+          "max_queue_per_pr": 10,
+          "max_command_age_hours": 24
+        },
+        "github": {
+          "auth": "gh",
+          "private_key_path": "~/.config/revu/app.pem",
+          "installations": {}
+        },
+        "output": {
+          "footer": true,
+          "footer_url": "",
+          "footer_label": ""
+        },
+        "tui": {
+          "theme": "default",
+          "variant": "auto",
+          "syntax_downloads": true
+        },
+        "models": {
+          "correctness": "openai/gpt-5.5",
+          "correctness_tests": "openai/gpt-5.6-luna",
+          "guidelines": "openai/gpt-5.4-mini",
+          "security": "openai/gpt-5.5",
+          "verifier": "openai/gpt-5.5",
+          "classifier": "openai/gpt-5.4-mini"
+        },
+        "prices": {
+          "deepseek/deepseek-flash": {
+            "input": 0.3,
+            "cached_input": 0.006,
+            "output": 1.2,
+            "cache_write": 0
+          }
+        },
+        "profiles": {},
+        "review": {
+          "min_severity": "medium",
+          "max_comments": 10,
+          "inline_min_severity": "medium",
+          "security_mode": "separate",
+          "nitpicks": true,
+          "max_inline": 100,
+          "reviewers": [
+            "correctness",
+            "guidelines"
+          ],
+          "max_tool_reads": 25,
+          "caller_evidence": false,
+          "evidence_read_budget": 10,
+          "doc_inline_tokens": 4000,
+          "agents_md_rules": true,
+          "review_tests": "cheap",
+          "second_sample": "all",
+          "gate": "off",
+          "delta_classes": false,
+          "ignore": [
+            "**/*.lock",
+            "**/bun.lockb",
+            "**/package-lock.json",
+            "**/yarn.lock",
+            "**/pnpm-lock.yaml",
+            "**/Gemfile.lock",
+            "**/*.min.*",
+            "**/*.map",
+            "**/__snapshots__/**",
+            "**/*.snap",
+            "**/*.generated.*",
+            "**/generated/**",
+            "**/migrations/.snapshot-?*.json",
+            "**/*.{png,jpg,jpeg,gif,webp,svg,ico,pdf,woff,woff2}"
+          ],
+          "profile": "standard",
+          "escalate_on_risk": true,
+          "max_parallel": 3,
+          "escalate_max_files": 20,
+          "escalate_fan_in": 5,
+          "escalate_max_diff_lines": 1500,
+          "max_planned_runs": 40,
+          "reviewer_effort": {
+            "correctness": "medium",
+            "guidelines": "low",
+            "security": "medium",
+            "maintainability": "medium"
+          },
+          "walkthrough": false
+        },
+        "decisions": {
+          "backend": "off",
+          "timeout_ms": 1500,
+          "onnx": {
+            "model_dir": "~/.cache/revu/laya-onnx/typed-decisions",
+            "load_timeout_ms": 60000,
+            "threads": 4,
+            "worker": "auto"
+          },
+          "gate": {
+            "mode": "off",
+            "threshold": 0.9
+          },
+          "second_sample": {
+            "mode": "off",
+            "threshold": 0.3
+          },
+          "verify_prefilter": {
+            "mode": "off",
+            "drop_below": 0.03
+          },
+          "reply": {
+            "mode": "off",
+            "threshold": 0.9
+          },
+          "url": "http://127.0.0.1:7791"
+        },
+        "fix": {
+          "max_files": 20,
+          "max_diff_bytes": 65536,
+          "timeout_ms": 900000,
+          "verify_timeout_ms": 600000,
+          "max_cost_usd": 2
+        },
+        "poll": {},
+        "hindsight": {
+          "url": "http://localhost:8888",
+          "bank_template": "review::{repo}",
+          "recall_dev_bank": false,
+          "enabled": true,
+          "mutation_timeout_ms": 15000
+        },
+        "repos": [],
+        "review_explicit_overrides": [],
+        "profile_explicit_overrides": {},
+        "legacy_review_keys": [],
+        "review_profile_explicit": false
+      },
+      "runtime": {
+        "overrides": {},
+        "diagnostics": []
+      },
+      "effective": {
+        "repo": null,
+        "diagnostics": []
+      }
+    },
+    {
+      "name": "explicit-missing-no-fallback",
+      "explicit": "missing.toml",
+      "files": {
+        "home/.config/revu/config.toml": "invalid"
+      },
+      "config": {
+        "engine": {
+          "default_backend": "direct",
+          "routes": {},
+          "task_timeout_ms": 300000
+        },
+        "retention": {
+          "enabled": true,
+          "days": 30
+        },
+        "context": {
+          "provider": "git",
+          "qmd": false
+        },
+        "memory": {
+          "provider": "file"
+        },
+        "documentation": {
+          "enabled": false,
+          "packages": []
+        },
+        "checks": {
+          "secrets": true,
+          "config_syntax": true,
+          "osv_packages": []
+        },
+        "webhook": {
+          "listen": "127.0.0.1:8787",
+          "path": "/github/webhooks",
+          "secret_file": "~/.config/revu/webhook-secret",
+          "max_body_bytes": 1048576,
+          "max_queue": 100,
+          "max_queue_per_pr": 10,
+          "max_command_age_hours": 24
+        },
+        "github": {
+          "auth": "gh",
+          "private_key_path": "~/.config/revu/app.pem",
+          "installations": {}
+        },
+        "output": {
+          "footer": true,
+          "footer_url": "",
+          "footer_label": ""
+        },
+        "tui": {
+          "theme": "default",
+          "variant": "auto",
+          "syntax_downloads": true
+        },
+        "models": {
+          "correctness": "openai/gpt-5.5",
+          "correctness_tests": "openai/gpt-5.6-luna",
+          "guidelines": "openai/gpt-5.4-mini",
+          "security": "openai/gpt-5.5",
+          "verifier": "openai/gpt-5.5",
+          "classifier": "openai/gpt-5.4-mini"
+        },
+        "prices": {
+          "deepseek/deepseek-flash": {
+            "input": 0.3,
+            "cached_input": 0.006,
+            "output": 1.2,
+            "cache_write": 0
+          }
+        },
+        "profiles": {},
+        "review": {
+          "min_severity": "medium",
+          "max_comments": 10,
+          "inline_min_severity": "medium",
+          "security_mode": "separate",
+          "nitpicks": true,
+          "max_inline": 100,
+          "reviewers": [
+            "correctness",
+            "guidelines"
+          ],
+          "max_tool_reads": 25,
+          "caller_evidence": false,
+          "evidence_read_budget": 10,
+          "doc_inline_tokens": 4000,
+          "agents_md_rules": true,
+          "review_tests": "cheap",
+          "second_sample": "all",
+          "gate": "off",
+          "delta_classes": false,
+          "ignore": [
+            "**/*.lock",
+            "**/bun.lockb",
+            "**/package-lock.json",
+            "**/yarn.lock",
+            "**/pnpm-lock.yaml",
+            "**/Gemfile.lock",
+            "**/*.min.*",
+            "**/*.map",
+            "**/__snapshots__/**",
+            "**/*.snap",
+            "**/*.generated.*",
+            "**/generated/**",
+            "**/migrations/.snapshot-?*.json",
+            "**/*.{png,jpg,jpeg,gif,webp,svg,ico,pdf,woff,woff2}"
+          ],
+          "profile": "standard",
+          "escalate_on_risk": true,
+          "max_parallel": 3,
+          "escalate_max_files": 20,
+          "escalate_fan_in": 5,
+          "escalate_max_diff_lines": 1500,
+          "max_planned_runs": 40,
+          "reviewer_effort": {
+            "correctness": "medium",
+            "guidelines": "low",
+            "security": "medium",
+            "maintainability": "medium"
+          },
+          "walkthrough": false
+        },
+        "decisions": {
+          "backend": "off",
+          "timeout_ms": 1500,
+          "onnx": {
+            "model_dir": "~/.cache/revu/laya-onnx/typed-decisions",
+            "load_timeout_ms": 60000,
+            "threads": 4,
+            "worker": "auto"
+          },
+          "gate": {
+            "mode": "off",
+            "threshold": 0.9
+          },
+          "second_sample": {
+            "mode": "off",
+            "threshold": 0.3
+          },
+          "verify_prefilter": {
+            "mode": "off",
+            "drop_below": 0.03
+          },
+          "reply": {
+            "mode": "off",
+            "threshold": 0.9
+          },
+          "url": "http://127.0.0.1:7791"
+        },
+        "fix": {
+          "max_files": 20,
+          "max_diff_bytes": 65536,
+          "timeout_ms": 900000,
+          "verify_timeout_ms": 600000,
+          "max_cost_usd": 2
+        },
+        "poll": {},
+        "hindsight": {
+          "url": "http://localhost:8888",
+          "bank_template": "review::{repo}",
+          "recall_dev_bank": false,
+          "enabled": true,
+          "mutation_timeout_ms": 15000
+        },
+        "repos": [],
+        "review_explicit_overrides": [],
+        "profile_explicit_overrides": {},
+        "legacy_review_keys": [],
+        "review_profile_explicit": false
+      },
+      "runtime": {
+        "overrides": {},
+        "diagnostics": []
+      },
+      "effective": {
+        "repo": null,
+        "diagnostics": []
+      }
+    },
+    {
+      "name": "home",
+      "files": {
+        "home/.config/revu/config.toml": "[review]\nmax_inline=7"
+      },
+      "config": {
+        "engine": {
+          "default_backend": "direct",
+          "routes": {},
+          "task_timeout_ms": 300000
+        },
+        "retention": {
+          "enabled": true,
+          "days": 30
+        },
+        "context": {
+          "provider": "git",
+          "qmd": false
+        },
+        "memory": {
+          "provider": "file"
+        },
+        "documentation": {
+          "enabled": false,
+          "packages": []
+        },
+        "checks": {
+          "secrets": true,
+          "config_syntax": true,
+          "osv_packages": []
+        },
+        "webhook": {
+          "listen": "127.0.0.1:8787",
+          "path": "/github/webhooks",
+          "secret_file": "~/.config/revu/webhook-secret",
+          "max_body_bytes": 1048576,
+          "max_queue": 100,
+          "max_queue_per_pr": 10,
+          "max_command_age_hours": 24
+        },
+        "github": {
+          "auth": "gh",
+          "private_key_path": "~/.config/revu/app.pem",
+          "installations": {}
+        },
+        "output": {
+          "footer": true,
+          "footer_url": "",
+          "footer_label": ""
+        },
+        "tui": {
+          "theme": "default",
+          "variant": "auto",
+          "syntax_downloads": true
+        },
+        "models": {
+          "correctness": "openai/gpt-5.5",
+          "correctness_tests": "openai/gpt-5.6-luna",
+          "guidelines": "openai/gpt-5.4-mini",
+          "security": "openai/gpt-5.5",
+          "verifier": "openai/gpt-5.5",
+          "classifier": "openai/gpt-5.4-mini"
+        },
+        "prices": {
+          "deepseek/deepseek-flash": {
+            "input": 0.3,
+            "cached_input": 0.006,
+            "output": 1.2,
+            "cache_write": 0
+          }
+        },
+        "profiles": {},
+        "review": {
+          "min_severity": "medium",
+          "max_comments": 10,
+          "inline_min_severity": "medium",
+          "security_mode": "separate",
+          "nitpicks": true,
+          "max_inline": 7,
+          "reviewers": [
+            "correctness",
+            "guidelines"
+          ],
+          "max_tool_reads": 25,
+          "caller_evidence": false,
+          "evidence_read_budget": 10,
+          "doc_inline_tokens": 4000,
+          "agents_md_rules": true,
+          "review_tests": "cheap",
+          "second_sample": "all",
+          "gate": "off",
+          "delta_classes": false,
+          "ignore": [
+            "**/*.lock",
+            "**/bun.lockb",
+            "**/package-lock.json",
+            "**/yarn.lock",
+            "**/pnpm-lock.yaml",
+            "**/Gemfile.lock",
+            "**/*.min.*",
+            "**/*.map",
+            "**/__snapshots__/**",
+            "**/*.snap",
+            "**/*.generated.*",
+            "**/generated/**",
+            "**/migrations/.snapshot-?*.json",
+            "**/*.{png,jpg,jpeg,gif,webp,svg,ico,pdf,woff,woff2}"
+          ],
+          "profile": "standard",
+          "escalate_on_risk": true,
+          "max_parallel": 3,
+          "escalate_max_files": 20,
+          "escalate_fan_in": 5,
+          "escalate_max_diff_lines": 1500,
+          "max_planned_runs": 40,
+          "reviewer_effort": {
+            "correctness": "medium",
+            "guidelines": "low",
+            "security": "medium",
+            "maintainability": "medium"
+          },
+          "walkthrough": false
+        },
+        "decisions": {
+          "backend": "off",
+          "timeout_ms": 1500,
+          "onnx": {
+            "model_dir": "~/.cache/revu/laya-onnx/typed-decisions",
+            "load_timeout_ms": 60000,
+            "threads": 4,
+            "worker": "auto"
+          },
+          "gate": {
+            "mode": "off",
+            "threshold": 0.9
+          },
+          "second_sample": {
+            "mode": "off",
+            "threshold": 0.3
+          },
+          "verify_prefilter": {
+            "mode": "off",
+            "drop_below": 0.03
+          },
+          "reply": {
+            "mode": "off",
+            "threshold": 0.9
+          },
+          "url": "http://127.0.0.1:7791"
+        },
+        "fix": {
+          "max_files": 20,
+          "max_diff_bytes": 65536,
+          "timeout_ms": 900000,
+          "verify_timeout_ms": 600000,
+          "max_cost_usd": 2
+        },
+        "poll": {},
+        "hindsight": {
+          "url": "http://localhost:8888",
+          "bank_template": "review::{repo}",
+          "recall_dev_bank": false,
+          "enabled": true,
+          "mutation_timeout_ms": 15000
+        },
+        "repos": [],
+        "review_explicit_overrides": [],
+        "profile_explicit_overrides": {},
+        "legacy_review_keys": [],
+        "review_profile_explicit": false
+      },
+      "runtime": {
+        "overrides": {},
+        "diagnostics": []
+      },
+      "effective": {
+        "repo": null,
+        "diagnostics": []
+      }
+    },
+    {
+      "name": "xdg-over-home",
+      "xdg": true,
+      "files": {
+        "home/.config/revu/config.toml": "invalid",
+        "xdg/revu/config.toml": "[review]\nmax_inline=8"
+      },
+      "config": {
+        "engine": {
+          "default_backend": "direct",
+          "routes": {},
+          "task_timeout_ms": 300000
+        },
+        "retention": {
+          "enabled": true,
+          "days": 30
+        },
+        "context": {
+          "provider": "git",
+          "qmd": false
+        },
+        "memory": {
+          "provider": "file"
+        },
+        "documentation": {
+          "enabled": false,
+          "packages": []
+        },
+        "checks": {
+          "secrets": true,
+          "config_syntax": true,
+          "osv_packages": []
+        },
+        "webhook": {
+          "listen": "127.0.0.1:8787",
+          "path": "/github/webhooks",
+          "secret_file": "~/.config/revu/webhook-secret",
+          "max_body_bytes": 1048576,
+          "max_queue": 100,
+          "max_queue_per_pr": 10,
+          "max_command_age_hours": 24
+        },
+        "github": {
+          "auth": "gh",
+          "private_key_path": "~/.config/revu/app.pem",
+          "installations": {}
+        },
+        "output": {
+          "footer": true,
+          "footer_url": "",
+          "footer_label": ""
+        },
+        "tui": {
+          "theme": "default",
+          "variant": "auto",
+          "syntax_downloads": true
+        },
+        "models": {
+          "correctness": "openai/gpt-5.5",
+          "correctness_tests": "openai/gpt-5.6-luna",
+          "guidelines": "openai/gpt-5.4-mini",
+          "security": "openai/gpt-5.5",
+          "verifier": "openai/gpt-5.5",
+          "classifier": "openai/gpt-5.4-mini"
+        },
+        "prices": {
+          "deepseek/deepseek-flash": {
+            "input": 0.3,
+            "cached_input": 0.006,
+            "output": 1.2,
+            "cache_write": 0
+          }
+        },
+        "profiles": {},
+        "review": {
+          "min_severity": "medium",
+          "max_comments": 10,
+          "inline_min_severity": "medium",
+          "security_mode": "separate",
+          "nitpicks": true,
+          "max_inline": 8,
+          "reviewers": [
+            "correctness",
+            "guidelines"
+          ],
+          "max_tool_reads": 25,
+          "caller_evidence": false,
+          "evidence_read_budget": 10,
+          "doc_inline_tokens": 4000,
+          "agents_md_rules": true,
+          "review_tests": "cheap",
+          "second_sample": "all",
+          "gate": "off",
+          "delta_classes": false,
+          "ignore": [
+            "**/*.lock",
+            "**/bun.lockb",
+            "**/package-lock.json",
+            "**/yarn.lock",
+            "**/pnpm-lock.yaml",
+            "**/Gemfile.lock",
+            "**/*.min.*",
+            "**/*.map",
+            "**/__snapshots__/**",
+            "**/*.snap",
+            "**/*.generated.*",
+            "**/generated/**",
+            "**/migrations/.snapshot-?*.json",
+            "**/*.{png,jpg,jpeg,gif,webp,svg,ico,pdf,woff,woff2}"
+          ],
+          "profile": "standard",
+          "escalate_on_risk": true,
+          "max_parallel": 3,
+          "escalate_max_files": 20,
+          "escalate_fan_in": 5,
+          "escalate_max_diff_lines": 1500,
+          "max_planned_runs": 40,
+          "reviewer_effort": {
+            "correctness": "medium",
+            "guidelines": "low",
+            "security": "medium",
+            "maintainability": "medium"
+          },
+          "walkthrough": false
+        },
+        "decisions": {
+          "backend": "off",
+          "timeout_ms": 1500,
+          "onnx": {
+            "model_dir": "~/.cache/revu/laya-onnx/typed-decisions",
+            "load_timeout_ms": 60000,
+            "threads": 4,
+            "worker": "auto"
+          },
+          "gate": {
+            "mode": "off",
+            "threshold": 0.9
+          },
+          "second_sample": {
+            "mode": "off",
+            "threshold": 0.3
+          },
+          "verify_prefilter": {
+            "mode": "off",
+            "drop_below": 0.03
+          },
+          "reply": {
+            "mode": "off",
+            "threshold": 0.9
+          },
+          "url": "http://127.0.0.1:7791"
+        },
+        "fix": {
+          "max_files": 20,
+          "max_diff_bytes": 65536,
+          "timeout_ms": 900000,
+          "verify_timeout_ms": 600000,
+          "max_cost_usd": 2
+        },
+        "poll": {},
+        "hindsight": {
+          "url": "http://localhost:8888",
+          "bank_template": "review::{repo}",
+          "recall_dev_bank": false,
+          "enabled": true,
+          "mutation_timeout_ms": 15000
+        },
+        "repos": [],
+        "review_explicit_overrides": [],
+        "profile_explicit_overrides": {},
+        "legacy_review_keys": [],
+        "review_profile_explicit": false
+      },
+      "runtime": {
+        "overrides": {},
+        "diagnostics": []
+      },
+      "effective": {
+        "repo": null,
+        "diagnostics": []
+      }
+    },
+    {
+      "name": "explicit-over-xdg",
+      "xdg": true,
+      "explicit": "chosen.toml",
+      "files": {
+        "xdg/revu/config.toml": "invalid",
+        "repo/chosen.toml": "[review]\ninline_min_severity='high'\nmin_severity='low'\nnitpicks=false\nmax_inline=18\nmax_comments=7\nignore=[]\nmax_tool_reads=0\nprofile='quick'\nsamples=2\n[profiles.custom]\nchunk_max_files=4\n[output]\nfooter=false"
+      },
+      "config": {
+        "engine": {
+          "default_backend": "direct",
+          "routes": {},
+          "task_timeout_ms": 300000
+        },
+        "retention": {
+          "enabled": true,
+          "days": 30
+        },
+        "context": {
+          "provider": "git",
+          "qmd": false
+        },
+        "memory": {
+          "provider": "file"
+        },
+        "documentation": {
+          "enabled": false,
+          "packages": []
+        },
+        "checks": {
+          "secrets": true,
+          "config_syntax": true,
+          "osv_packages": []
+        },
+        "webhook": {
+          "listen": "127.0.0.1:8787",
+          "path": "/github/webhooks",
+          "secret_file": "~/.config/revu/webhook-secret",
+          "max_body_bytes": 1048576,
+          "max_queue": 100,
+          "max_queue_per_pr": 10,
+          "max_command_age_hours": 24
+        },
+        "github": {
+          "auth": "gh",
+          "private_key_path": "~/.config/revu/app.pem",
+          "installations": {}
+        },
+        "output": {
+          "footer": false,
+          "footer_url": "",
+          "footer_label": ""
+        },
+        "tui": {
+          "theme": "default",
+          "variant": "auto",
+          "syntax_downloads": true
+        },
+        "models": {
+          "correctness": "openai/gpt-5.5",
+          "correctness_tests": "openai/gpt-5.6-luna",
+          "guidelines": "openai/gpt-5.4-mini",
+          "security": "openai/gpt-5.5",
+          "verifier": "openai/gpt-5.5",
+          "classifier": "openai/gpt-5.4-mini"
+        },
+        "prices": {
+          "deepseek/deepseek-flash": {
+            "input": 0.3,
+            "cached_input": 0.006,
+            "output": 1.2,
+            "cache_write": 0
+          }
+        },
+        "profiles": {
+          "custom": {
+            "reviewers": [
+              "correctness",
+              "guidelines"
+            ],
+            "samples": 1,
+            "chunk_max_files": 4,
+            "chunk_max_lines": 800,
+            "max_tool_reads": 25,
+            "verifier_effort": "low",
+            "correctness_model": "correctness",
+            "verify": true
+          }
+        },
+        "review": {
+          "min_severity": "low",
+          "max_comments": 7,
+          "inline_min_severity": "low",
+          "security_mode": "separate",
+          "nitpicks": true,
+          "max_inline": 7,
+          "reviewers": [
+            "correctness",
+            "guidelines"
+          ],
+          "max_tool_reads": 0,
+          "caller_evidence": false,
+          "evidence_read_budget": 10,
+          "doc_inline_tokens": 4000,
+          "agents_md_rules": true,
+          "review_tests": "cheap",
+          "second_sample": "all",
+          "gate": "off",
+          "delta_classes": false,
+          "ignore": [],
+          "profile": "quick",
+          "escalate_on_risk": true,
+          "max_parallel": 3,
+          "escalate_max_files": 20,
+          "escalate_fan_in": 5,
+          "escalate_max_diff_lines": 1500,
+          "max_planned_runs": 40,
+          "reviewer_effort": {
+            "correctness": "medium",
+            "guidelines": "low",
+            "security": "medium",
+            "maintainability": "medium"
+          },
+          "walkthrough": false,
+          "samples": 2
+        },
+        "decisions": {
+          "backend": "off",
+          "timeout_ms": 1500,
+          "onnx": {
+            "model_dir": "~/.cache/revu/laya-onnx/typed-decisions",
+            "load_timeout_ms": 60000,
+            "threads": 4,
+            "worker": "auto"
+          },
+          "gate": {
+            "mode": "off",
+            "threshold": 0.9
+          },
+          "second_sample": {
+            "mode": "off",
+            "threshold": 0.3
+          },
+          "verify_prefilter": {
+            "mode": "off",
+            "drop_below": 0.03
+          },
+          "reply": {
+            "mode": "off",
+            "threshold": 0.9
+          },
+          "url": "http://127.0.0.1:7791"
+        },
+        "fix": {
+          "max_files": 20,
+          "max_diff_bytes": 65536,
+          "timeout_ms": 900000,
+          "verify_timeout_ms": 600000,
+          "max_cost_usd": 2
+        },
+        "poll": {},
+        "hindsight": {
+          "url": "http://localhost:8888",
+          "bank_template": "review::{repo}",
+          "recall_dev_bank": false,
+          "enabled": true,
+          "mutation_timeout_ms": 15000
+        },
+        "repos": [],
+        "review_explicit_overrides": [
+          "samples",
+          "max_tool_reads"
+        ],
+        "profile_explicit_overrides": {
+          "custom": [
+            "chunk_max_files"
+          ]
+        },
+        "legacy_review_keys": [
+          "min_severity",
+          "max_comments"
+        ],
+        "review_profile_explicit": true
+      },
+      "runtime": {
+        "overrides": {},
+        "diagnostics": []
+      },
+      "effective": {
+        "repo": null,
+        "diagnostics": []
+      }
+    },
+    {
+      "name": "configured-host-schema",
+      "files": {
+        "home/.config/revu/config.toml": "[review]\nsecurity_mode = \"lens\"\nreviewers = [\"security\"]\ncaller_evidence = true\nevidence_read_budget = 4\ndoc_inline_tokens = 20\nagents_md_rules = false\nreview_tests = \"full\"\nsecond_sample = \"risk\"\ngate = \"shadow\"\ndelta_classes = true\nescalate_on_risk = false\nmax_parallel = 4\nescalate_max_files = 12\nescalate_fan_in = 3\nescalate_max_diff_lines = 500\nmax_planned_runs = 17\nmax_cost_usd = 0\nwalkthrough = true\nreviewer_effort = { correctness = \"high\" }\ntask_timeout_ms = { correctness = 123 }\nmax_turns = { correctness = 5 }\nsamples = { correctness = 2 }\nchunk_max_files = 5\nchunk_max_lines = 100\n[profiles.custom]\nreviewers = [\"guidelines\"]\nmax_tool_reads = 0\nverifier_effort = \"medium\"\ncorrectness_model = \"correctness_tests\"\nverify = false\n[engine]\ndefault_backend = \"direct\"\nroutes = { correctness = \"direct\" }\ntask_timeout_ms = 1000\nmax_turns = 5\n[[repos]]\npath = \"~/../repo\"\nlinked = [\"~/../linked\"]\npoll = true\nscan = true\nscan_issues = true\nscan_close_resolved = false\nscan_interval_minutes = 120\nscan_fallback_owner = \" Person \"\npost = true\nfix_agent = true\nlearnings = \"repo\"\nteachers = [\"Teacher\"]\nauthors = [\"SomeOne\"]\nfull_hunks = [\"src/**\"]\nsecurity_paths = [\"auth/**\"]\nfix_branch_prefix = \"fix/rust\"\nfix_verify = \"cargo check\"\n[[repos.static]]\nname = \"annotations\"\nrunner = \"ci\"\nsource = \"annotations\"\ncheck = \"check\"\n[[repos.static]]\nname = \"linter\"\nrunner = \"docker\"\ncmd = \"lint\"\nimage = \"parity\"\nartifact = \"report\"\nformat = \"sarif\"\n[[repos]]\npath = \"~/../linked\"\n[retention]\nenabled = false\ndays = 1\n[context]\nprovider = \"gitnexus\"\nqmd = true\n[memory]\nprovider = \"hindsight\"\n[documentation]\nenabled = true\nnpm_packages = [\"revu\", \"revu\"]\n[checks]\nsecrets = false\nconfig_syntax = false\nosv_packages = [\"@scope/name\", \"@scope/name\"]\n[webhook]\nlisten = \"localhost:1234\"\npath = \"/hook\"\nsecret_file = \"secret\"\nmax_body_bytes = 123\nmax_queue = 3\nmax_queue_per_pr = 2\nmax_command_age_hours = 0.5\n[github]\nauth = \"app\"\napp_id = 17\nprivate_key_path = \"app.pem\"\ninstallations = { \"owner/name\" = 9 }\napprove = \"shadow\"\n[output]\nfooter = false\nfooter_url = \"https://example.invalid\"\nfooter_label = \"Parity\"\n[tui]\ntheme = \"fixture\"\nvariant = \"light\"\nsyntax_downloads = false\n[models]\nmaintainability = \"fixture/maintainer\"\ngate = \"fixture/gate\"\nask = \"fixture/ask\"\nfixer = \"fixture/fix\"\n[prices.custom]\ninput = 4\noutput = 5\ncached_input = 2\ncache_write = 6\n[decisions]\nbackend = \"laya-http\"\nurl = \"http://127.0.0.1:9000\"\ntimeout_ms = 123\n[decisions.onnx]\nmodel_dir = \"./models\"\nload_timeout_ms = 120\nthreads = 2\nworker = \"off\"\n[decisions.gate]\nmode = \"shadow\"\n[decisions.second_sample]\nmode = \"active\"\n[decisions.verify_prefilter]\nmode = \"shadow\"\ndrop_below = 0.12\n[decisions.reply]\nmode = \"active\"\n[fix]\nmax_files = 1\nmax_diff_bytes = 500\ntimeout_ms = 1000\nverify_timeout_ms = 500\nmax_cost_usd = 1.25\n[poll]\nmax_daily_cost_usd = 0\n[hindsight]\nurl = \"http://localhost:1234\"\nbank_template = \"review::{repo}\"\nrecall_dev_bank = true\nenabled = false\nmutation_timeout_ms = 1500\n"
+      },
+      "config": {
+        "engine": {
+          "default_backend": "direct",
+          "routes": {
+            "correctness": "direct"
+          },
+          "task_timeout_ms": 1000,
+          "max_turns": 5
+        },
+        "retention": {
+          "enabled": false,
+          "days": 1
+        },
+        "context": {
+          "provider": "gitnexus",
+          "qmd": true
+        },
+        "memory": {
+          "provider": "hindsight"
+        },
+        "documentation": {
+          "enabled": true,
+          "packages": []
+        },
+        "checks": {
+          "secrets": false,
+          "config_syntax": false,
+          "osv_packages": [
+            "@scope/name"
+          ]
+        },
+        "webhook": {
+          "listen": "localhost:1234",
+          "path": "/hook",
+          "secret_file": "secret",
+          "max_body_bytes": 123,
+          "max_queue": 3,
+          "max_queue_per_pr": 2,
+          "max_command_age_hours": 0.5
+        },
+        "github": {
+          "auth": "app",
+          "app_id": 17,
+          "private_key_path": "app.pem",
+          "installations": {
+            "owner/name": 9
+          },
+          "approve": "shadow"
+        },
+        "output": {
+          "footer": false,
+          "footer_url": "https://example.invalid",
+          "footer_label": "Parity"
+        },
+        "tui": {
+          "theme": "fixture",
+          "variant": "light",
+          "syntax_downloads": false
+        },
+        "models": {
+          "correctness": "openai/gpt-5.5",
+          "correctness_tests": "openai/gpt-5.6-luna",
+          "guidelines": "openai/gpt-5.4-mini",
+          "security": "openai/gpt-5.5",
+          "maintainability": "fixture/maintainer",
+          "verifier": "openai/gpt-5.5",
+          "classifier": "openai/gpt-5.4-mini",
+          "gate": "fixture/gate",
+          "ask": "fixture/ask",
+          "fixer": "fixture/fix"
+        },
+        "prices": {
+          "deepseek/deepseek-flash": {
+            "input": 0.3,
+            "cached_input": 0.006,
+            "output": 1.2,
+            "cache_write": 0
+          },
+          "custom": {
+            "input": 4,
+            "cached_input": 2,
+            "output": 5,
+            "cache_write": 6
+          }
+        },
+        "profiles": {
+          "custom": {
+            "reviewers": [
+              "guidelines"
+            ],
+            "samples": 1,
+            "chunk_max_files": 12,
+            "chunk_max_lines": 800,
+            "max_tool_reads": 0,
+            "verifier_effort": "medium",
+            "correctness_model": "correctness_tests",
+            "verify": false
+          }
+        },
+        "review": {
+          "min_severity": "medium",
+          "max_comments": 10,
+          "inline_min_severity": "medium",
+          "security_mode": "lens",
+          "nitpicks": true,
+          "max_inline": 100,
+          "reviewers": [
+            "security"
+          ],
+          "max_tool_reads": 25,
+          "caller_evidence": true,
+          "evidence_read_budget": 4,
+          "doc_inline_tokens": 20,
+          "agents_md_rules": false,
+          "review_tests": "full",
+          "second_sample": "risk",
+          "gate": "shadow",
+          "delta_classes": true,
+          "ignore": [
+            "**/*.lock",
+            "**/bun.lockb",
+            "**/package-lock.json",
+            "**/yarn.lock",
+            "**/pnpm-lock.yaml",
+            "**/Gemfile.lock",
+            "**/*.min.*",
+            "**/*.map",
+            "**/__snapshots__/**",
+            "**/*.snap",
+            "**/*.generated.*",
+            "**/generated/**",
+            "**/migrations/.snapshot-?*.json",
+            "**/*.{png,jpg,jpeg,gif,webp,svg,ico,pdf,woff,woff2}"
+          ],
+          "profile": "standard",
+          "escalate_on_risk": false,
+          "max_parallel": 4,
+          "escalate_max_files": 12,
+          "escalate_fan_in": 3,
+          "escalate_max_diff_lines": 500,
+          "max_planned_runs": 17,
+          "max_cost_usd": 0,
+          "reviewer_effort": {
+            "correctness": "high",
+            "guidelines": "low",
+            "security": "medium",
+            "maintainability": "medium"
+          },
+          "walkthrough": true,
+          "task_timeout_ms": {
+            "correctness": 123
+          },
+          "max_turns": {
+            "correctness": 5
+          },
+          "samples": {
+            "correctness": 2
+          },
+          "chunk_max_files": 5,
+          "chunk_max_lines": 100
+        },
+        "decisions": {
+          "backend": "laya-http",
+          "url": "http://127.0.0.1:9000",
+          "timeout_ms": 123,
+          "onnx": {
+            "model_dir": "./models",
+            "load_timeout_ms": 120,
+            "threads": 2,
+            "worker": "off"
+          },
+          "gate": {
+            "mode": "shadow",
+            "threshold": 0.9
+          },
+          "second_sample": {
+            "mode": "active",
+            "threshold": 0.3
+          },
+          "verify_prefilter": {
+            "mode": "shadow",
+            "drop_below": 0.12
+          },
+          "reply": {
+            "mode": "active",
+            "threshold": 0.9
+          }
+        },
+        "fix": {
+          "max_files": 1,
+          "max_diff_bytes": 500,
+          "timeout_ms": 1000,
+          "verify_timeout_ms": 500,
+          "max_cost_usd": 1.25
+        },
+        "poll": {
+          "max_daily_cost_usd": 0
+        },
+        "hindsight": {
+          "url": "http://localhost:1234",
+          "bank_template": "review::{repo}",
+          "recall_dev_bank": true,
+          "enabled": false,
+          "mutation_timeout_ms": 1500
+        },
+        "repos": [
+          {
+            "path": "<sandbox>/repo",
+            "linked": [
+              "<sandbox>/linked"
+            ],
+            "poll": true,
+            "scan": true,
+            "scan_interval_minutes": 120,
+            "scan_issues": true,
+            "scan_fallback_owner": "Person",
+            "scan_close_resolved": false,
+            "post": true,
+            "learnings": "repo",
+            "static": [
+              {
+                "name": "annotations",
+                "runner": "ci",
+                "source": "annotations",
+                "check": "check"
+              },
+              {
+                "name": "linter",
+                "runner": "docker",
+                "cmd": "lint",
+                "image": "parity",
+                "artifact": "report",
+                "format": "sarif"
+              }
+            ],
+            "teachers": [
+              "Teacher"
+            ],
+            "authors": [
+              "someone"
+            ],
+            "ignore": [],
+            "full_hunks": [
+              "src/**"
+            ],
+            "security_paths": [
+              "auth/**"
+            ],
+            "fix_agent": true,
+            "fix_branch_prefix": "fix/rust",
+            "fix_verify": "cargo check"
+          },
+          {
+            "path": "<sandbox>/linked",
+            "linked": [],
+            "poll": false,
+            "scan": false,
+            "scan_interval_minutes": 1440,
+            "scan_issues": false,
+            "scan_close_resolved": true,
+            "post": false,
+            "learnings": "user",
+            "static": [],
+            "teachers": [],
+            "authors": [],
+            "ignore": [],
+            "full_hunks": [],
+            "security_paths": [],
+            "fix_agent": false,
+            "fix_branch_prefix": "revu/fix",
+            "fix_verify": ""
+          }
+        ],
+        "review_explicit_overrides": [
+          "samples",
+          "chunk_max_files",
+          "chunk_max_lines",
+          "reviewers"
+        ],
+        "profile_explicit_overrides": {
+          "custom": [
+            "max_tool_reads",
+            "reviewers"
+          ]
+        },
+        "legacy_review_keys": [],
+        "review_profile_explicit": false
+      },
+      "runtime": {
+        "overrides": {},
+        "diagnostics": []
+      },
+      "effective": {
+        "repo": {
+          "path": "<sandbox>/repo",
+          "linked": [
+            "<sandbox>/linked"
+          ],
+          "poll": true,
+          "scan": true,
+          "scan_interval_minutes": 120,
+          "scan_issues": true,
+          "scan_fallback_owner": "Person",
+          "scan_close_resolved": false,
+          "post": true,
+          "learnings": "repo",
+          "static": [
+            {
+              "name": "annotations",
+              "runner": "ci",
+              "source": "annotations",
+              "check": "check"
+            },
+            {
+              "name": "linter",
+              "runner": "docker",
+              "cmd": "lint",
+              "image": "parity",
+              "artifact": "report",
+              "format": "sarif"
+            }
+          ],
+          "teachers": [
+            "Teacher"
+          ],
+          "authors": [
+            "someone"
+          ],
+          "ignore": [],
+          "full_hunks": [
+            "src/**"
+          ],
+          "security_paths": [
+            "auth/**"
+          ],
+          "fix_agent": true,
+          "fix_branch_prefix": "fix/rust",
+          "fix_verify": "cargo check"
+        },
+        "diagnostics": []
+      }
+    },
+    {
+      "name": "direct-valid",
+      "files": {
+        "home/.config/revu/config.toml": "[engine.direct.endpoints.owner]\ntransport = \"openai-codex\"\n[engine.direct.endpoints.gateway]\ntransport = \"openai-compatible\"\nbase_url = \"http://127.0.0.1:3000/v1\"\nprovider_pin = { \"fixture/model\" = [\"provider\"] }\n[engine.direct.endpoints.anthropic]\ntransport = \"anthropic\"\nbase_url = \"https://api.example.invalid\"\napi_key_env = \"PARITY_API_KEY\"\nmax_tokens = 20000\nthinking = true\n[engine.direct.models]\n\"m\" = \"owner\"\n[engine.direct.fallback]\nowner = \"gateway\"\n"
+      },
+      "config": {
+        "engine": {
+          "default_backend": "direct",
+          "routes": {},
+          "direct": {
+            "endpoints": {
+              "owner": {
+                "transport": "openai-codex",
+                "auth_file": "~/.config/revu/auth/openai-codex.json",
+                "max_concurrency": 2,
+                "request_timeout_ms": 300000,
+                "reasoning_effort": false
+              },
+              "gateway": {
+                "transport": "openai-compatible",
+                "billing": "metered",
+                "base_url": "http://127.0.0.1:3000/v1",
+                "provider_pin": {
+                  "fixture/model": [
+                    "provider"
+                  ]
+                },
+                "prompt_cache_key": false,
+                "reasoning_effort": false,
+                "provider_routing": false,
+                "request_timeout_ms": 120000
+              },
+              "anthropic": {
+                "transport": "anthropic",
+                "billing": "metered",
+                "base_url": "https://api.example.invalid",
+                "api_key_env": "PARITY_API_KEY",
+                "request_timeout_ms": 120000,
+                "max_tokens": 20000,
+                "thinking": true,
+                "thinking_budgets": {
+                  "low": 1024,
+                  "medium": 4096,
+                  "high": 16384
+                }
+              }
+            },
+            "models": {
+              "m": "owner"
+            },
+            "fallback": {
+              "owner": "gateway"
+            }
+          },
+          "task_timeout_ms": 300000
+        },
+        "retention": {
+          "enabled": true,
+          "days": 30
+        },
+        "context": {
+          "provider": "git",
+          "qmd": false
+        },
+        "memory": {
+          "provider": "file"
+        },
+        "documentation": {
+          "enabled": false,
+          "packages": []
+        },
+        "checks": {
+          "secrets": true,
+          "config_syntax": true,
+          "osv_packages": []
+        },
+        "webhook": {
+          "listen": "127.0.0.1:8787",
+          "path": "/github/webhooks",
+          "secret_file": "~/.config/revu/webhook-secret",
+          "max_body_bytes": 1048576,
+          "max_queue": 100,
+          "max_queue_per_pr": 10,
+          "max_command_age_hours": 24
+        },
+        "github": {
+          "auth": "gh",
+          "private_key_path": "~/.config/revu/app.pem",
+          "installations": {}
+        },
+        "output": {
+          "footer": true,
+          "footer_url": "",
+          "footer_label": ""
+        },
+        "tui": {
+          "theme": "default",
+          "variant": "auto",
+          "syntax_downloads": true
+        },
+        "models": {
+          "correctness": "openai/gpt-5.5",
+          "correctness_tests": "openai/gpt-5.6-luna",
+          "guidelines": "openai/gpt-5.4-mini",
+          "security": "openai/gpt-5.5",
+          "verifier": "openai/gpt-5.5",
+          "classifier": "openai/gpt-5.4-mini"
+        },
+        "prices": {
+          "deepseek/deepseek-flash": {
+            "input": 0.3,
+            "cached_input": 0.006,
+            "output": 1.2,
+            "cache_write": 0
+          }
+        },
+        "profiles": {},
+        "review": {
+          "min_severity": "medium",
+          "max_comments": 10,
+          "inline_min_severity": "medium",
+          "security_mode": "separate",
+          "nitpicks": true,
+          "max_inline": 100,
+          "reviewers": [
+            "correctness",
+            "guidelines"
+          ],
+          "max_tool_reads": 25,
+          "caller_evidence": false,
+          "evidence_read_budget": 10,
+          "doc_inline_tokens": 4000,
+          "agents_md_rules": true,
+          "review_tests": "cheap",
+          "second_sample": "all",
+          "gate": "off",
+          "delta_classes": false,
+          "ignore": [
+            "**/*.lock",
+            "**/bun.lockb",
+            "**/package-lock.json",
+            "**/yarn.lock",
+            "**/pnpm-lock.yaml",
+            "**/Gemfile.lock",
+            "**/*.min.*",
+            "**/*.map",
+            "**/__snapshots__/**",
+            "**/*.snap",
+            "**/*.generated.*",
+            "**/generated/**",
+            "**/migrations/.snapshot-?*.json",
+            "**/*.{png,jpg,jpeg,gif,webp,svg,ico,pdf,woff,woff2}"
+          ],
+          "profile": "standard",
+          "escalate_on_risk": true,
+          "max_parallel": 3,
+          "escalate_max_files": 20,
+          "escalate_fan_in": 5,
+          "escalate_max_diff_lines": 1500,
+          "max_planned_runs": 40,
+          "reviewer_effort": {
+            "correctness": "medium",
+            "guidelines": "low",
+            "security": "medium",
+            "maintainability": "medium"
+          },
+          "walkthrough": false
+        },
+        "decisions": {
+          "backend": "off",
+          "timeout_ms": 1500,
+          "onnx": {
+            "model_dir": "~/.cache/revu/laya-onnx/typed-decisions",
+            "load_timeout_ms": 60000,
+            "threads": 4,
+            "worker": "auto"
+          },
+          "gate": {
+            "mode": "off",
+            "threshold": 0.9
+          },
+          "second_sample": {
+            "mode": "off",
+            "threshold": 0.3
+          },
+          "verify_prefilter": {
+            "mode": "off",
+            "drop_below": 0.03
+          },
+          "reply": {
+            "mode": "off",
+            "threshold": 0.9
+          },
+          "url": "http://127.0.0.1:7791"
+        },
+        "fix": {
+          "max_files": 20,
+          "max_diff_bytes": 65536,
+          "timeout_ms": 900000,
+          "verify_timeout_ms": 600000,
+          "max_cost_usd": 2
+        },
+        "poll": {},
+        "hindsight": {
+          "url": "http://localhost:8888",
+          "bank_template": "review::{repo}",
+          "recall_dev_bank": false,
+          "enabled": true,
+          "mutation_timeout_ms": 15000
+        },
+        "repos": [],
+        "review_explicit_overrides": [],
+        "profile_explicit_overrides": {},
+        "legacy_review_keys": [],
+        "review_profile_explicit": false
+      },
+      "runtime": {
+        "overrides": {},
+        "diagnostics": []
+      },
+      "effective": {
+        "repo": null,
+        "diagnostics": []
+      }
+    },
+    {
+      "name": "direct-unknown-key",
+      "files": {
+        "home/.config/revu/config.toml": "[engine.direct]\nunknown=true"
+      },
+      "hostError": "[\n  {\n    \"code\": \"unrecognized_keys\",\n    \"keys\": [\n      \"unknown\"\n    ],\n    \"path\": [\n      \"engine\",\n      \"direct\"\n    ],\n    \"message\": \"Unrecognized key: \\\"unknown\\\"\"\n  }\n]"
+    },
+    {
+      "name": "direct-legacy-engine",
+      "files": {
+        "home/.config/revu/config.toml": "[engine]\nrunner='opencode'"
+      },
+      "hostError": "[\n  {\n    \"code\": \"custom\",\n    \"message\": \"OpenCode runner configuration is no longer supported. Remove engine.runner, engine.config_dir, and engine.mcp; use Direct only and configure engine.direct.endpoints plus engine.direct.models (see config.example.toml).\",\n    \"path\": [\n      \"engine\"\n    ]\n  }\n]"
+    },
+    {
+      "name": "direct-missing-model-target",
+      "files": {
+        "home/.config/revu/config.toml": "[engine.direct.models]\nm='absent'"
+      },
+      "hostError": "[\n  {\n    \"code\": \"custom\",\n    \"message\": \"direct model m references unknown endpoint absent\",\n    \"path\": [\n      \"engine\",\n      \"direct\",\n      \"models\",\n      \"m\"\n    ]\n  }\n]"
+    },
+    {
+      "name": "bad-toml",
+      "files": {
+        "home/.config/revu/config.toml": "[review\na=true"
+      },
+      "hostError": "Invalid TOML document: illegal character in key\n\n1:  [review\n           ^\n2:  a=true\n"
+    },
+    {
+      "name": "strict-retention",
+      "files": {
+        "home/.config/revu/config.toml": "[retention]\nunknown=true"
+      },
+      "hostError": "[\n  {\n    \"code\": \"unrecognized_keys\",\n    \"keys\": [\n      \"unknown\"\n    ],\n    \"path\": [\n      \"retention\"\n    ],\n    \"message\": \"Unrecognized key: \\\"unknown\\\"\"\n  }\n]"
+    },
+    {
+      "name": "yaml-precedence",
+      "explicit": "settings.toml",
+      "files": {
+        "repo/settings.toml": "[review]\nunknown_review_key = true\nnitpicks = true\nignore = [\"host\"]\n[profiles.custom]\nchunk_max_files = 4\n[[repos]]\npath = \"~/../repo\"\nauthors = [\"SomeOne\"]\nprofile = \"quick\"\nnitpicks = true\nscan = true\nignore = [\"repo\"]\n[prices.\"deepseek/deepseek-flash\"]\ninput = 2\noutput = 3\n[prices.custom]\ninput = 4\noutput = 5\n",
+        "repo/.revu.yaml": "revu: {profile: custom, nitpicks: false, ignore: [], scan: false, engine: {direct: {}}}\n",
+        "repo/.revu.yml": "revu: {profile: deep}\n",
+        "repo/.coderabbit.yaml": "revu: {profile: triage}\n"
+      },
+      "config": {
+        "engine": {
+          "default_backend": "direct",
+          "routes": {},
+          "task_timeout_ms": 300000
+        },
+        "retention": {
+          "enabled": true,
+          "days": 30
+        },
+        "context": {
+          "provider": "git",
+          "qmd": false
+        },
+        "memory": {
+          "provider": "file"
+        },
+        "documentation": {
+          "enabled": false,
+          "packages": []
+        },
+        "checks": {
+          "secrets": true,
+          "config_syntax": true,
+          "osv_packages": []
+        },
+        "webhook": {
+          "listen": "127.0.0.1:8787",
+          "path": "/github/webhooks",
+          "secret_file": "~/.config/revu/webhook-secret",
+          "max_body_bytes": 1048576,
+          "max_queue": 100,
+          "max_queue_per_pr": 10,
+          "max_command_age_hours": 24
+        },
+        "github": {
+          "auth": "gh",
+          "private_key_path": "~/.config/revu/app.pem",
+          "installations": {}
+        },
+        "output": {
+          "footer": true,
+          "footer_url": "",
+          "footer_label": ""
+        },
+        "tui": {
+          "theme": "default",
+          "variant": "auto",
+          "syntax_downloads": true
+        },
+        "models": {
+          "correctness": "openai/gpt-5.5",
+          "correctness_tests": "openai/gpt-5.6-luna",
+          "guidelines": "openai/gpt-5.4-mini",
+          "security": "openai/gpt-5.5",
+          "verifier": "openai/gpt-5.5",
+          "classifier": "openai/gpt-5.4-mini"
+        },
+        "prices": {
+          "deepseek/deepseek-flash": {
+            "input": 2,
+            "output": 3
+          },
+          "custom": {
+            "input": 4,
+            "output": 5
+          }
+        },
+        "profiles": {
+          "custom": {
+            "reviewers": [
+              "correctness",
+              "guidelines"
+            ],
+            "samples": 1,
+            "chunk_max_files": 4,
+            "chunk_max_lines": 800,
+            "max_tool_reads": 25,
+            "verifier_effort": "low",
+            "correctness_model": "correctness",
+            "verify": true
+          }
+        },
+        "review": {
+          "min_severity": "medium",
+          "max_comments": 10,
+          "inline_min_severity": "medium",
+          "security_mode": "separate",
+          "nitpicks": true,
+          "max_inline": 100,
+          "reviewers": [
+            "correctness",
+            "guidelines"
+          ],
+          "max_tool_reads": 25,
+          "caller_evidence": false,
+          "evidence_read_budget": 10,
+          "doc_inline_tokens": 4000,
+          "agents_md_rules": true,
+          "review_tests": "cheap",
+          "second_sample": "all",
+          "gate": "off",
+          "delta_classes": false,
+          "ignore": [
+            "host"
+          ],
+          "profile": "standard",
+          "escalate_on_risk": true,
+          "max_parallel": 3,
+          "escalate_max_files": 20,
+          "escalate_fan_in": 5,
+          "escalate_max_diff_lines": 1500,
+          "max_planned_runs": 40,
+          "reviewer_effort": {
+            "correctness": "medium",
+            "guidelines": "low",
+            "security": "medium",
+            "maintainability": "medium"
+          },
+          "walkthrough": false
+        },
+        "decisions": {
+          "backend": "off",
+          "timeout_ms": 1500,
+          "onnx": {
+            "model_dir": "~/.cache/revu/laya-onnx/typed-decisions",
+            "load_timeout_ms": 60000,
+            "threads": 4,
+            "worker": "auto"
+          },
+          "gate": {
+            "mode": "off",
+            "threshold": 0.9
+          },
+          "second_sample": {
+            "mode": "off",
+            "threshold": 0.3
+          },
+          "verify_prefilter": {
+            "mode": "off",
+            "drop_below": 0.03
+          },
+          "reply": {
+            "mode": "off",
+            "threshold": 0.9
+          },
+          "url": "http://127.0.0.1:7791"
+        },
+        "fix": {
+          "max_files": 20,
+          "max_diff_bytes": 65536,
+          "timeout_ms": 900000,
+          "verify_timeout_ms": 600000,
+          "max_cost_usd": 2
+        },
+        "poll": {},
+        "hindsight": {
+          "url": "http://localhost:8888",
+          "bank_template": "review::{repo}",
+          "recall_dev_bank": false,
+          "enabled": true,
+          "mutation_timeout_ms": 15000
+        },
+        "repos": [
+          {
+            "path": "<sandbox>/repo",
+            "linked": [],
+            "poll": false,
+            "scan": true,
+            "scan_interval_minutes": 1440,
+            "scan_issues": false,
+            "scan_close_resolved": true,
+            "post": false,
+            "learnings": "user",
+            "static": [],
+            "teachers": [],
+            "authors": [
+              "someone"
+            ],
+            "profile": "quick",
+            "ignore": [
+              "repo"
+            ],
+            "full_hunks": [],
+            "security_paths": [],
+            "nitpicks": true,
+            "fix_agent": false,
+            "fix_branch_prefix": "revu/fix",
+            "fix_verify": ""
+          }
+        ],
+        "review_explicit_overrides": [],
+        "profile_explicit_overrides": {
+          "custom": [
+            "chunk_max_files"
+          ]
+        },
+        "legacy_review_keys": [],
+        "review_profile_explicit": false
+      },
+      "runtime": {
+        "overrides": {
+          "profile": "custom",
+          "nitpicks": false,
+          "ignore": [],
+          "scan": false
+        },
+        "diagnostics": [
+          ".revu.yaml: ignored .revu.yml",
+          ".revu.yaml: ignored .coderabbit.yaml"
+        ]
+      },
+      "effective": {
+        "repo": {
+          "path": "<sandbox>/repo",
+          "linked": [],
+          "poll": false,
+          "scan": false,
+          "scan_interval_minutes": 1440,
+          "scan_issues": false,
+          "scan_close_resolved": true,
+          "post": false,
+          "learnings": "user",
+          "static": [],
+          "teachers": [],
+          "authors": [
+            "someone"
+          ],
+          "profile": "custom",
+          "ignore": [],
+          "full_hunks": [],
+          "security_paths": [],
+          "nitpicks": false,
+          "fix_agent": false,
+          "fix_branch_prefix": "revu/fix",
+          "fix_verify": ""
+        },
+        "diagnostics": [
+          ".revu.yaml: ignored .revu.yml",
+          ".revu.yaml: ignored .coderabbit.yaml"
+        ]
+      }
+    },
+    {
+      "name": "yaml-yml-fallback",
+      "files": {
+        "repo/.revu.yml": "revu: {scan: false, ignore: [], scan_fallback_owner: ' Person '}\n",
+        "repo/.coderabbit.yml": "revu: {scan: true}\n"
+      },
+      "config": {
+        "engine": {
+          "default_backend": "direct",
+          "routes": {},
+          "task_timeout_ms": 300000
+        },
+        "retention": {
+          "enabled": true,
+          "days": 30
+        },
+        "context": {
+          "provider": "git",
+          "qmd": false
+        },
+        "memory": {
+          "provider": "file"
+        },
+        "documentation": {
+          "enabled": false,
+          "packages": []
+        },
+        "checks": {
+          "secrets": true,
+          "config_syntax": true,
+          "osv_packages": []
+        },
+        "webhook": {
+          "listen": "127.0.0.1:8787",
+          "path": "/github/webhooks",
+          "secret_file": "~/.config/revu/webhook-secret",
+          "max_body_bytes": 1048576,
+          "max_queue": 100,
+          "max_queue_per_pr": 10,
+          "max_command_age_hours": 24
+        },
+        "github": {
+          "auth": "gh",
+          "private_key_path": "~/.config/revu/app.pem",
+          "installations": {}
+        },
+        "output": {
+          "footer": true,
+          "footer_url": "",
+          "footer_label": ""
+        },
+        "tui": {
+          "theme": "default",
+          "variant": "auto",
+          "syntax_downloads": true
+        },
+        "models": {
+          "correctness": "openai/gpt-5.5",
+          "correctness_tests": "openai/gpt-5.6-luna",
+          "guidelines": "openai/gpt-5.4-mini",
+          "security": "openai/gpt-5.5",
+          "verifier": "openai/gpt-5.5",
+          "classifier": "openai/gpt-5.4-mini"
+        },
+        "prices": {
+          "deepseek/deepseek-flash": {
+            "input": 0.3,
+            "cached_input": 0.006,
+            "output": 1.2,
+            "cache_write": 0
+          }
+        },
+        "profiles": {},
+        "review": {
+          "min_severity": "medium",
+          "max_comments": 10,
+          "inline_min_severity": "medium",
+          "security_mode": "separate",
+          "nitpicks": true,
+          "max_inline": 100,
+          "reviewers": [
+            "correctness",
+            "guidelines"
+          ],
+          "max_tool_reads": 25,
+          "caller_evidence": false,
+          "evidence_read_budget": 10,
+          "doc_inline_tokens": 4000,
+          "agents_md_rules": true,
+          "review_tests": "cheap",
+          "second_sample": "all",
+          "gate": "off",
+          "delta_classes": false,
+          "ignore": [
+            "**/*.lock",
+            "**/bun.lockb",
+            "**/package-lock.json",
+            "**/yarn.lock",
+            "**/pnpm-lock.yaml",
+            "**/Gemfile.lock",
+            "**/*.min.*",
+            "**/*.map",
+            "**/__snapshots__/**",
+            "**/*.snap",
+            "**/*.generated.*",
+            "**/generated/**",
+            "**/migrations/.snapshot-?*.json",
+            "**/*.{png,jpg,jpeg,gif,webp,svg,ico,pdf,woff,woff2}"
+          ],
+          "profile": "standard",
+          "escalate_on_risk": true,
+          "max_parallel": 3,
+          "escalate_max_files": 20,
+          "escalate_fan_in": 5,
+          "escalate_max_diff_lines": 1500,
+          "max_planned_runs": 40,
+          "reviewer_effort": {
+            "correctness": "medium",
+            "guidelines": "low",
+            "security": "medium",
+            "maintainability": "medium"
+          },
+          "walkthrough": false
+        },
+        "decisions": {
+          "backend": "off",
+          "timeout_ms": 1500,
+          "onnx": {
+            "model_dir": "~/.cache/revu/laya-onnx/typed-decisions",
+            "load_timeout_ms": 60000,
+            "threads": 4,
+            "worker": "auto"
+          },
+          "gate": {
+            "mode": "off",
+            "threshold": 0.9
+          },
+          "second_sample": {
+            "mode": "off",
+            "threshold": 0.3
+          },
+          "verify_prefilter": {
+            "mode": "off",
+            "drop_below": 0.03
+          },
+          "reply": {
+            "mode": "off",
+            "threshold": 0.9
+          },
+          "url": "http://127.0.0.1:7791"
+        },
+        "fix": {
+          "max_files": 20,
+          "max_diff_bytes": 65536,
+          "timeout_ms": 900000,
+          "verify_timeout_ms": 600000,
+          "max_cost_usd": 2
+        },
+        "poll": {},
+        "hindsight": {
+          "url": "http://localhost:8888",
+          "bank_template": "review::{repo}",
+          "recall_dev_bank": false,
+          "enabled": true,
+          "mutation_timeout_ms": 15000
+        },
+        "repos": [],
+        "review_explicit_overrides": [],
+        "profile_explicit_overrides": {},
+        "legacy_review_keys": [],
+        "review_profile_explicit": false
+      },
+      "runtime": {
+        "overrides": {
+          "ignore": [],
+          "scan": false,
+          "scan_fallback_owner": "Person"
+        },
+        "diagnostics": [
+          ".revu.yml: ignored .coderabbit.yml"
+        ]
+      },
+      "effective": {
+        "repo": {
+          "path": "<sandbox>/repo",
+          "linked": [],
+          "poll": false,
+          "scan": false,
+          "scan_interval_minutes": 1440,
+          "scan_issues": false,
+          "scan_fallback_owner": "Person",
+          "scan_close_resolved": true,
+          "post": false,
+          "learnings": "user",
+          "static": [],
+          "teachers": [],
+          "authors": [],
+          "ignore": [],
+          "full_hunks": [],
+          "security_paths": [],
+          "fix_agent": false,
+          "fix_branch_prefix": "revu/fix",
+          "fix_verify": ""
+        },
+        "diagnostics": [
+          ".revu.yml: ignored .coderabbit.yml"
+        ]
+      }
+    },
+    {
+      "name": "yaml-coderabbit-only",
+      "files": {
+        "repo/.coderabbit.yaml": "revu: {scan: true}\n"
+      },
+      "config": {
+        "engine": {
+          "default_backend": "direct",
+          "routes": {},
+          "task_timeout_ms": 300000
+        },
+        "retention": {
+          "enabled": true,
+          "days": 30
+        },
+        "context": {
+          "provider": "git",
+          "qmd": false
+        },
+        "memory": {
+          "provider": "file"
+        },
+        "documentation": {
+          "enabled": false,
+          "packages": []
+        },
+        "checks": {
+          "secrets": true,
+          "config_syntax": true,
+          "osv_packages": []
+        },
+        "webhook": {
+          "listen": "127.0.0.1:8787",
+          "path": "/github/webhooks",
+          "secret_file": "~/.config/revu/webhook-secret",
+          "max_body_bytes": 1048576,
+          "max_queue": 100,
+          "max_queue_per_pr": 10,
+          "max_command_age_hours": 24
+        },
+        "github": {
+          "auth": "gh",
+          "private_key_path": "~/.config/revu/app.pem",
+          "installations": {}
+        },
+        "output": {
+          "footer": true,
+          "footer_url": "",
+          "footer_label": ""
+        },
+        "tui": {
+          "theme": "default",
+          "variant": "auto",
+          "syntax_downloads": true
+        },
+        "models": {
+          "correctness": "openai/gpt-5.5",
+          "correctness_tests": "openai/gpt-5.6-luna",
+          "guidelines": "openai/gpt-5.4-mini",
+          "security": "openai/gpt-5.5",
+          "verifier": "openai/gpt-5.5",
+          "classifier": "openai/gpt-5.4-mini"
+        },
+        "prices": {
+          "deepseek/deepseek-flash": {
+            "input": 0.3,
+            "cached_input": 0.006,
+            "output": 1.2,
+            "cache_write": 0
+          }
+        },
+        "profiles": {},
+        "review": {
+          "min_severity": "medium",
+          "max_comments": 10,
+          "inline_min_severity": "medium",
+          "security_mode": "separate",
+          "nitpicks": true,
+          "max_inline": 100,
+          "reviewers": [
+            "correctness",
+            "guidelines"
+          ],
+          "max_tool_reads": 25,
+          "caller_evidence": false,
+          "evidence_read_budget": 10,
+          "doc_inline_tokens": 4000,
+          "agents_md_rules": true,
+          "review_tests": "cheap",
+          "second_sample": "all",
+          "gate": "off",
+          "delta_classes": false,
+          "ignore": [
+            "**/*.lock",
+            "**/bun.lockb",
+            "**/package-lock.json",
+            "**/yarn.lock",
+            "**/pnpm-lock.yaml",
+            "**/Gemfile.lock",
+            "**/*.min.*",
+            "**/*.map",
+            "**/__snapshots__/**",
+            "**/*.snap",
+            "**/*.generated.*",
+            "**/generated/**",
+            "**/migrations/.snapshot-?*.json",
+            "**/*.{png,jpg,jpeg,gif,webp,svg,ico,pdf,woff,woff2}"
+          ],
+          "profile": "standard",
+          "escalate_on_risk": true,
+          "max_parallel": 3,
+          "escalate_max_files": 20,
+          "escalate_fan_in": 5,
+          "escalate_max_diff_lines": 1500,
+          "max_planned_runs": 40,
+          "reviewer_effort": {
+            "correctness": "medium",
+            "guidelines": "low",
+            "security": "medium",
+            "maintainability": "medium"
+          },
+          "walkthrough": false
+        },
+        "decisions": {
+          "backend": "off",
+          "timeout_ms": 1500,
+          "onnx": {
+            "model_dir": "~/.cache/revu/laya-onnx/typed-decisions",
+            "load_timeout_ms": 60000,
+            "threads": 4,
+            "worker": "auto"
+          },
+          "gate": {
+            "mode": "off",
+            "threshold": 0.9
+          },
+          "second_sample": {
+            "mode": "off",
+            "threshold": 0.3
+          },
+          "verify_prefilter": {
+            "mode": "off",
+            "drop_below": 0.03
+          },
+          "reply": {
+            "mode": "off",
+            "threshold": 0.9
+          },
+          "url": "http://127.0.0.1:7791"
+        },
+        "fix": {
+          "max_files": 20,
+          "max_diff_bytes": 65536,
+          "timeout_ms": 900000,
+          "verify_timeout_ms": 600000,
+          "max_cost_usd": 2
+        },
+        "poll": {},
+        "hindsight": {
+          "url": "http://localhost:8888",
+          "bank_template": "review::{repo}",
+          "recall_dev_bank": false,
+          "enabled": true,
+          "mutation_timeout_ms": 15000
+        },
+        "repos": [],
+        "review_explicit_overrides": [],
+        "profile_explicit_overrides": {},
+        "legacy_review_keys": [],
+        "review_profile_explicit": false
+      },
+      "runtime": {
+        "overrides": {},
+        "diagnostics": []
+      },
+      "effective": {
+        "repo": null,
+        "diagnostics": []
+      }
+    },
+    {
+      "name": "yaml-missing-block",
+      "explicit": "settings.toml",
+      "files": {
+        "repo/settings.toml": "[review]\nunknown_review_key = true\nnitpicks = true\nignore = [\"host\"]\n[profiles.custom]\nchunk_max_files = 4\n[[repos]]\npath = \"~/../repo\"\nauthors = [\"SomeOne\"]\nprofile = \"quick\"\nnitpicks = true\nscan = true\nignore = [\"repo\"]\n[prices.\"deepseek/deepseek-flash\"]\ninput = 2\noutput = 3\n[prices.custom]\ninput = 4\noutput = 5\n",
+        "repo/.revu.yaml": "reviews: {}\n"
+      },
+      "config": {
+        "engine": {
+          "default_backend": "direct",
+          "routes": {},
+          "task_timeout_ms": 300000
+        },
+        "retention": {
+          "enabled": true,
+          "days": 30
+        },
+        "context": {
+          "provider": "git",
+          "qmd": false
+        },
+        "memory": {
+          "provider": "file"
+        },
+        "documentation": {
+          "enabled": false,
+          "packages": []
+        },
+        "checks": {
+          "secrets": true,
+          "config_syntax": true,
+          "osv_packages": []
+        },
+        "webhook": {
+          "listen": "127.0.0.1:8787",
+          "path": "/github/webhooks",
+          "secret_file": "~/.config/revu/webhook-secret",
+          "max_body_bytes": 1048576,
+          "max_queue": 100,
+          "max_queue_per_pr": 10,
+          "max_command_age_hours": 24
+        },
+        "github": {
+          "auth": "gh",
+          "private_key_path": "~/.config/revu/app.pem",
+          "installations": {}
+        },
+        "output": {
+          "footer": true,
+          "footer_url": "",
+          "footer_label": ""
+        },
+        "tui": {
+          "theme": "default",
+          "variant": "auto",
+          "syntax_downloads": true
+        },
+        "models": {
+          "correctness": "openai/gpt-5.5",
+          "correctness_tests": "openai/gpt-5.6-luna",
+          "guidelines": "openai/gpt-5.4-mini",
+          "security": "openai/gpt-5.5",
+          "verifier": "openai/gpt-5.5",
+          "classifier": "openai/gpt-5.4-mini"
+        },
+        "prices": {
+          "deepseek/deepseek-flash": {
+            "input": 2,
+            "output": 3
+          },
+          "custom": {
+            "input": 4,
+            "output": 5
+          }
+        },
+        "profiles": {
+          "custom": {
+            "reviewers": [
+              "correctness",
+              "guidelines"
+            ],
+            "samples": 1,
+            "chunk_max_files": 4,
+            "chunk_max_lines": 800,
+            "max_tool_reads": 25,
+            "verifier_effort": "low",
+            "correctness_model": "correctness",
+            "verify": true
+          }
+        },
+        "review": {
+          "min_severity": "medium",
+          "max_comments": 10,
+          "inline_min_severity": "medium",
+          "security_mode": "separate",
+          "nitpicks": true,
+          "max_inline": 100,
+          "reviewers": [
+            "correctness",
+            "guidelines"
+          ],
+          "max_tool_reads": 25,
+          "caller_evidence": false,
+          "evidence_read_budget": 10,
+          "doc_inline_tokens": 4000,
+          "agents_md_rules": true,
+          "review_tests": "cheap",
+          "second_sample": "all",
+          "gate": "off",
+          "delta_classes": false,
+          "ignore": [
+            "host"
+          ],
+          "profile": "standard",
+          "escalate_on_risk": true,
+          "max_parallel": 3,
+          "escalate_max_files": 20,
+          "escalate_fan_in": 5,
+          "escalate_max_diff_lines": 1500,
+          "max_planned_runs": 40,
+          "reviewer_effort": {
+            "correctness": "medium",
+            "guidelines": "low",
+            "security": "medium",
+            "maintainability": "medium"
+          },
+          "walkthrough": false
+        },
+        "decisions": {
+          "backend": "off",
+          "timeout_ms": 1500,
+          "onnx": {
+            "model_dir": "~/.cache/revu/laya-onnx/typed-decisions",
+            "load_timeout_ms": 60000,
+            "threads": 4,
+            "worker": "auto"
+          },
+          "gate": {
+            "mode": "off",
+            "threshold": 0.9
+          },
+          "second_sample": {
+            "mode": "off",
+            "threshold": 0.3
+          },
+          "verify_prefilter": {
+            "mode": "off",
+            "drop_below": 0.03
+          },
+          "reply": {
+            "mode": "off",
+            "threshold": 0.9
+          },
+          "url": "http://127.0.0.1:7791"
+        },
+        "fix": {
+          "max_files": 20,
+          "max_diff_bytes": 65536,
+          "timeout_ms": 900000,
+          "verify_timeout_ms": 600000,
+          "max_cost_usd": 2
+        },
+        "poll": {},
+        "hindsight": {
+          "url": "http://localhost:8888",
+          "bank_template": "review::{repo}",
+          "recall_dev_bank": false,
+          "enabled": true,
+          "mutation_timeout_ms": 15000
+        },
+        "repos": [
+          {
+            "path": "<sandbox>/repo",
+            "linked": [],
+            "poll": false,
+            "scan": true,
+            "scan_interval_minutes": 1440,
+            "scan_issues": false,
+            "scan_close_resolved": true,
+            "post": false,
+            "learnings": "user",
+            "static": [],
+            "teachers": [],
+            "authors": [
+              "someone"
+            ],
+            "profile": "quick",
+            "ignore": [
+              "repo"
+            ],
+            "full_hunks": [],
+            "security_paths": [],
+            "nitpicks": true,
+            "fix_agent": false,
+            "fix_branch_prefix": "revu/fix",
+            "fix_verify": ""
+          }
+        ],
+        "review_explicit_overrides": [],
+        "profile_explicit_overrides": {
+          "custom": [
+            "chunk_max_files"
+          ]
+        },
+        "legacy_review_keys": [],
+        "review_profile_explicit": false
+      },
+      "runtime": {
+        "overrides": {},
+        "diagnostics": []
+      },
+      "effective": {
+        "repo": {
+          "path": "<sandbox>/repo",
+          "linked": [],
+          "poll": false,
+          "scan": true,
+          "scan_interval_minutes": 1440,
+          "scan_issues": false,
+          "scan_close_resolved": true,
+          "post": false,
+          "learnings": "user",
+          "static": [],
+          "teachers": [],
+          "authors": [
+            "someone"
+          ],
+          "profile": "quick",
+          "ignore": [
+            "repo"
+          ],
+          "full_hunks": [],
+          "security_paths": [],
+          "nitpicks": true,
+          "fix_agent": false,
+          "fix_branch_prefix": "revu/fix",
+          "fix_verify": ""
+        },
+        "diagnostics": []
+      }
+    },
+    {
+      "name": "yaml-null",
+      "explicit": "settings.toml",
+      "files": {
+        "repo/settings.toml": "[review]\nunknown_review_key = true\nnitpicks = true\nignore = [\"host\"]\n[profiles.custom]\nchunk_max_files = 4\n[[repos]]\npath = \"~/../repo\"\nauthors = [\"SomeOne\"]\nprofile = \"quick\"\nnitpicks = true\nscan = true\nignore = [\"repo\"]\n[prices.\"deepseek/deepseek-flash\"]\ninput = 2\noutput = 3\n[prices.custom]\ninput = 4\noutput = 5\n",
+        "repo/.revu.yaml": "revu: null\n"
+      },
+      "config": {
+        "engine": {
+          "default_backend": "direct",
+          "routes": {},
+          "task_timeout_ms": 300000
+        },
+        "retention": {
+          "enabled": true,
+          "days": 30
+        },
+        "context": {
+          "provider": "git",
+          "qmd": false
+        },
+        "memory": {
+          "provider": "file"
+        },
+        "documentation": {
+          "enabled": false,
+          "packages": []
+        },
+        "checks": {
+          "secrets": true,
+          "config_syntax": true,
+          "osv_packages": []
+        },
+        "webhook": {
+          "listen": "127.0.0.1:8787",
+          "path": "/github/webhooks",
+          "secret_file": "~/.config/revu/webhook-secret",
+          "max_body_bytes": 1048576,
+          "max_queue": 100,
+          "max_queue_per_pr": 10,
+          "max_command_age_hours": 24
+        },
+        "github": {
+          "auth": "gh",
+          "private_key_path": "~/.config/revu/app.pem",
+          "installations": {}
+        },
+        "output": {
+          "footer": true,
+          "footer_url": "",
+          "footer_label": ""
+        },
+        "tui": {
+          "theme": "default",
+          "variant": "auto",
+          "syntax_downloads": true
+        },
+        "models": {
+          "correctness": "openai/gpt-5.5",
+          "correctness_tests": "openai/gpt-5.6-luna",
+          "guidelines": "openai/gpt-5.4-mini",
+          "security": "openai/gpt-5.5",
+          "verifier": "openai/gpt-5.5",
+          "classifier": "openai/gpt-5.4-mini"
+        },
+        "prices": {
+          "deepseek/deepseek-flash": {
+            "input": 2,
+            "output": 3
+          },
+          "custom": {
+            "input": 4,
+            "output": 5
+          }
+        },
+        "profiles": {
+          "custom": {
+            "reviewers": [
+              "correctness",
+              "guidelines"
+            ],
+            "samples": 1,
+            "chunk_max_files": 4,
+            "chunk_max_lines": 800,
+            "max_tool_reads": 25,
+            "verifier_effort": "low",
+            "correctness_model": "correctness",
+            "verify": true
+          }
+        },
+        "review": {
+          "min_severity": "medium",
+          "max_comments": 10,
+          "inline_min_severity": "medium",
+          "security_mode": "separate",
+          "nitpicks": true,
+          "max_inline": 100,
+          "reviewers": [
+            "correctness",
+            "guidelines"
+          ],
+          "max_tool_reads": 25,
+          "caller_evidence": false,
+          "evidence_read_budget": 10,
+          "doc_inline_tokens": 4000,
+          "agents_md_rules": true,
+          "review_tests": "cheap",
+          "second_sample": "all",
+          "gate": "off",
+          "delta_classes": false,
+          "ignore": [
+            "host"
+          ],
+          "profile": "standard",
+          "escalate_on_risk": true,
+          "max_parallel": 3,
+          "escalate_max_files": 20,
+          "escalate_fan_in": 5,
+          "escalate_max_diff_lines": 1500,
+          "max_planned_runs": 40,
+          "reviewer_effort": {
+            "correctness": "medium",
+            "guidelines": "low",
+            "security": "medium",
+            "maintainability": "medium"
+          },
+          "walkthrough": false
+        },
+        "decisions": {
+          "backend": "off",
+          "timeout_ms": 1500,
+          "onnx": {
+            "model_dir": "~/.cache/revu/laya-onnx/typed-decisions",
+            "load_timeout_ms": 60000,
+            "threads": 4,
+            "worker": "auto"
+          },
+          "gate": {
+            "mode": "off",
+            "threshold": 0.9
+          },
+          "second_sample": {
+            "mode": "off",
+            "threshold": 0.3
+          },
+          "verify_prefilter": {
+            "mode": "off",
+            "drop_below": 0.03
+          },
+          "reply": {
+            "mode": "off",
+            "threshold": 0.9
+          },
+          "url": "http://127.0.0.1:7791"
+        },
+        "fix": {
+          "max_files": 20,
+          "max_diff_bytes": 65536,
+          "timeout_ms": 900000,
+          "verify_timeout_ms": 600000,
+          "max_cost_usd": 2
+        },
+        "poll": {},
+        "hindsight": {
+          "url": "http://localhost:8888",
+          "bank_template": "review::{repo}",
+          "recall_dev_bank": false,
+          "enabled": true,
+          "mutation_timeout_ms": 15000
+        },
+        "repos": [
+          {
+            "path": "<sandbox>/repo",
+            "linked": [],
+            "poll": false,
+            "scan": true,
+            "scan_interval_minutes": 1440,
+            "scan_issues": false,
+            "scan_close_resolved": true,
+            "post": false,
+            "learnings": "user",
+            "static": [],
+            "teachers": [],
+            "authors": [
+              "someone"
+            ],
+            "profile": "quick",
+            "ignore": [
+              "repo"
+            ],
+            "full_hunks": [],
+            "security_paths": [],
+            "nitpicks": true,
+            "fix_agent": false,
+            "fix_branch_prefix": "revu/fix",
+            "fix_verify": ""
+          }
+        ],
+        "review_explicit_overrides": [],
+        "profile_explicit_overrides": {
+          "custom": [
+            "chunk_max_files"
+          ]
+        },
+        "legacy_review_keys": [],
+        "review_profile_explicit": false
+      },
+      "runtime": {
+        "overrides": {},
+        "diagnostics": []
+      },
+      "effective": {
+        "repo": {
+          "path": "<sandbox>/repo",
+          "linked": [],
+          "poll": false,
+          "scan": true,
+          "scan_interval_minutes": 1440,
+          "scan_issues": false,
+          "scan_close_resolved": true,
+          "post": false,
+          "learnings": "user",
+          "static": [],
+          "teachers": [],
+          "authors": [
+            "someone"
+          ],
+          "profile": "quick",
+          "ignore": [
+            "repo"
+          ],
+          "full_hunks": [],
+          "security_paths": [],
+          "nitpicks": true,
+          "fix_agent": false,
+          "fix_branch_prefix": "revu/fix",
+          "fix_verify": ""
+        },
+        "diagnostics": []
+      }
+    },
+    {
+      "name": "yaml-scalar",
+      "explicit": "settings.toml",
+      "files": {
+        "repo/settings.toml": "[review]\nunknown_review_key = true\nnitpicks = true\nignore = [\"host\"]\n[profiles.custom]\nchunk_max_files = 4\n[[repos]]\npath = \"~/../repo\"\nauthors = [\"SomeOne\"]\nprofile = \"quick\"\nnitpicks = true\nscan = true\nignore = [\"repo\"]\n[prices.\"deepseek/deepseek-flash\"]\ninput = 2\noutput = 3\n[prices.custom]\ninput = 4\noutput = 5\n",
+        "repo/.revu.yaml": "revu: false\n"
+      },
+      "config": {
+        "engine": {
+          "default_backend": "direct",
+          "routes": {},
+          "task_timeout_ms": 300000
+        },
+        "retention": {
+          "enabled": true,
+          "days": 30
+        },
+        "context": {
+          "provider": "git",
+          "qmd": false
+        },
+        "memory": {
+          "provider": "file"
+        },
+        "documentation": {
+          "enabled": false,
+          "packages": []
+        },
+        "checks": {
+          "secrets": true,
+          "config_syntax": true,
+          "osv_packages": []
+        },
+        "webhook": {
+          "listen": "127.0.0.1:8787",
+          "path": "/github/webhooks",
+          "secret_file": "~/.config/revu/webhook-secret",
+          "max_body_bytes": 1048576,
+          "max_queue": 100,
+          "max_queue_per_pr": 10,
+          "max_command_age_hours": 24
+        },
+        "github": {
+          "auth": "gh",
+          "private_key_path": "~/.config/revu/app.pem",
+          "installations": {}
+        },
+        "output": {
+          "footer": true,
+          "footer_url": "",
+          "footer_label": ""
+        },
+        "tui": {
+          "theme": "default",
+          "variant": "auto",
+          "syntax_downloads": true
+        },
+        "models": {
+          "correctness": "openai/gpt-5.5",
+          "correctness_tests": "openai/gpt-5.6-luna",
+          "guidelines": "openai/gpt-5.4-mini",
+          "security": "openai/gpt-5.5",
+          "verifier": "openai/gpt-5.5",
+          "classifier": "openai/gpt-5.4-mini"
+        },
+        "prices": {
+          "deepseek/deepseek-flash": {
+            "input": 2,
+            "output": 3
+          },
+          "custom": {
+            "input": 4,
+            "output": 5
+          }
+        },
+        "profiles": {
+          "custom": {
+            "reviewers": [
+              "correctness",
+              "guidelines"
+            ],
+            "samples": 1,
+            "chunk_max_files": 4,
+            "chunk_max_lines": 800,
+            "max_tool_reads": 25,
+            "verifier_effort": "low",
+            "correctness_model": "correctness",
+            "verify": true
+          }
+        },
+        "review": {
+          "min_severity": "medium",
+          "max_comments": 10,
+          "inline_min_severity": "medium",
+          "security_mode": "separate",
+          "nitpicks": true,
+          "max_inline": 100,
+          "reviewers": [
+            "correctness",
+            "guidelines"
+          ],
+          "max_tool_reads": 25,
+          "caller_evidence": false,
+          "evidence_read_budget": 10,
+          "doc_inline_tokens": 4000,
+          "agents_md_rules": true,
+          "review_tests": "cheap",
+          "second_sample": "all",
+          "gate": "off",
+          "delta_classes": false,
+          "ignore": [
+            "host"
+          ],
+          "profile": "standard",
+          "escalate_on_risk": true,
+          "max_parallel": 3,
+          "escalate_max_files": 20,
+          "escalate_fan_in": 5,
+          "escalate_max_diff_lines": 1500,
+          "max_planned_runs": 40,
+          "reviewer_effort": {
+            "correctness": "medium",
+            "guidelines": "low",
+            "security": "medium",
+            "maintainability": "medium"
+          },
+          "walkthrough": false
+        },
+        "decisions": {
+          "backend": "off",
+          "timeout_ms": 1500,
+          "onnx": {
+            "model_dir": "~/.cache/revu/laya-onnx/typed-decisions",
+            "load_timeout_ms": 60000,
+            "threads": 4,
+            "worker": "auto"
+          },
+          "gate": {
+            "mode": "off",
+            "threshold": 0.9
+          },
+          "second_sample": {
+            "mode": "off",
+            "threshold": 0.3
+          },
+          "verify_prefilter": {
+            "mode": "off",
+            "drop_below": 0.03
+          },
+          "reply": {
+            "mode": "off",
+            "threshold": 0.9
+          },
+          "url": "http://127.0.0.1:7791"
+        },
+        "fix": {
+          "max_files": 20,
+          "max_diff_bytes": 65536,
+          "timeout_ms": 900000,
+          "verify_timeout_ms": 600000,
+          "max_cost_usd": 2
+        },
+        "poll": {},
+        "hindsight": {
+          "url": "http://localhost:8888",
+          "bank_template": "review::{repo}",
+          "recall_dev_bank": false,
+          "enabled": true,
+          "mutation_timeout_ms": 15000
+        },
+        "repos": [
+          {
+            "path": "<sandbox>/repo",
+            "linked": [],
+            "poll": false,
+            "scan": true,
+            "scan_interval_minutes": 1440,
+            "scan_issues": false,
+            "scan_close_resolved": true,
+            "post": false,
+            "learnings": "user",
+            "static": [],
+            "teachers": [],
+            "authors": [
+              "someone"
+            ],
+            "profile": "quick",
+            "ignore": [
+              "repo"
+            ],
+            "full_hunks": [],
+            "security_paths": [],
+            "nitpicks": true,
+            "fix_agent": false,
+            "fix_branch_prefix": "revu/fix",
+            "fix_verify": ""
+          }
+        ],
+        "review_explicit_overrides": [],
+        "profile_explicit_overrides": {
+          "custom": [
+            "chunk_max_files"
+          ]
+        },
+        "legacy_review_keys": [],
+        "review_profile_explicit": false
+      },
+      "runtime": {
+        "overrides": {},
+        "diagnostics": []
+      },
+      "effective": {
+        "repo": {
+          "path": "<sandbox>/repo",
+          "linked": [],
+          "poll": false,
+          "scan": true,
+          "scan_interval_minutes": 1440,
+          "scan_issues": false,
+          "scan_close_resolved": true,
+          "post": false,
+          "learnings": "user",
+          "static": [],
+          "teachers": [],
+          "authors": [
+            "someone"
+          ],
+          "profile": "quick",
+          "ignore": [
+            "repo"
+          ],
+          "full_hunks": [],
+          "security_paths": [],
+          "nitpicks": true,
+          "fix_agent": false,
+          "fix_branch_prefix": "revu/fix",
+          "fix_verify": ""
+        },
+        "diagnostics": []
+      }
+    },
+    {
+      "name": "yaml-empty-object",
+      "explicit": "settings.toml",
+      "files": {
+        "repo/settings.toml": "[review]\nunknown_review_key = true\nnitpicks = true\nignore = [\"host\"]\n[profiles.custom]\nchunk_max_files = 4\n[[repos]]\npath = \"~/../repo\"\nauthors = [\"SomeOne\"]\nprofile = \"quick\"\nnitpicks = true\nscan = true\nignore = [\"repo\"]\n[prices.\"deepseek/deepseek-flash\"]\ninput = 2\noutput = 3\n[prices.custom]\ninput = 4\noutput = 5\n",
+        "repo/.revu.yaml": "revu: {}\n"
+      },
+      "config": {
+        "engine": {
+          "default_backend": "direct",
+          "routes": {},
+          "task_timeout_ms": 300000
+        },
+        "retention": {
+          "enabled": true,
+          "days": 30
+        },
+        "context": {
+          "provider": "git",
+          "qmd": false
+        },
+        "memory": {
+          "provider": "file"
+        },
+        "documentation": {
+          "enabled": false,
+          "packages": []
+        },
+        "checks": {
+          "secrets": true,
+          "config_syntax": true,
+          "osv_packages": []
+        },
+        "webhook": {
+          "listen": "127.0.0.1:8787",
+          "path": "/github/webhooks",
+          "secret_file": "~/.config/revu/webhook-secret",
+          "max_body_bytes": 1048576,
+          "max_queue": 100,
+          "max_queue_per_pr": 10,
+          "max_command_age_hours": 24
+        },
+        "github": {
+          "auth": "gh",
+          "private_key_path": "~/.config/revu/app.pem",
+          "installations": {}
+        },
+        "output": {
+          "footer": true,
+          "footer_url": "",
+          "footer_label": ""
+        },
+        "tui": {
+          "theme": "default",
+          "variant": "auto",
+          "syntax_downloads": true
+        },
+        "models": {
+          "correctness": "openai/gpt-5.5",
+          "correctness_tests": "openai/gpt-5.6-luna",
+          "guidelines": "openai/gpt-5.4-mini",
+          "security": "openai/gpt-5.5",
+          "verifier": "openai/gpt-5.5",
+          "classifier": "openai/gpt-5.4-mini"
+        },
+        "prices": {
+          "deepseek/deepseek-flash": {
+            "input": 2,
+            "output": 3
+          },
+          "custom": {
+            "input": 4,
+            "output": 5
+          }
+        },
+        "profiles": {
+          "custom": {
+            "reviewers": [
+              "correctness",
+              "guidelines"
+            ],
+            "samples": 1,
+            "chunk_max_files": 4,
+            "chunk_max_lines": 800,
+            "max_tool_reads": 25,
+            "verifier_effort": "low",
+            "correctness_model": "correctness",
+            "verify": true
+          }
+        },
+        "review": {
+          "min_severity": "medium",
+          "max_comments": 10,
+          "inline_min_severity": "medium",
+          "security_mode": "separate",
+          "nitpicks": true,
+          "max_inline": 100,
+          "reviewers": [
+            "correctness",
+            "guidelines"
+          ],
+          "max_tool_reads": 25,
+          "caller_evidence": false,
+          "evidence_read_budget": 10,
+          "doc_inline_tokens": 4000,
+          "agents_md_rules": true,
+          "review_tests": "cheap",
+          "second_sample": "all",
+          "gate": "off",
+          "delta_classes": false,
+          "ignore": [
+            "host"
+          ],
+          "profile": "standard",
+          "escalate_on_risk": true,
+          "max_parallel": 3,
+          "escalate_max_files": 20,
+          "escalate_fan_in": 5,
+          "escalate_max_diff_lines": 1500,
+          "max_planned_runs": 40,
+          "reviewer_effort": {
+            "correctness": "medium",
+            "guidelines": "low",
+            "security": "medium",
+            "maintainability": "medium"
+          },
+          "walkthrough": false
+        },
+        "decisions": {
+          "backend": "off",
+          "timeout_ms": 1500,
+          "onnx": {
+            "model_dir": "~/.cache/revu/laya-onnx/typed-decisions",
+            "load_timeout_ms": 60000,
+            "threads": 4,
+            "worker": "auto"
+          },
+          "gate": {
+            "mode": "off",
+            "threshold": 0.9
+          },
+          "second_sample": {
+            "mode": "off",
+            "threshold": 0.3
+          },
+          "verify_prefilter": {
+            "mode": "off",
+            "drop_below": 0.03
+          },
+          "reply": {
+            "mode": "off",
+            "threshold": 0.9
+          },
+          "url": "http://127.0.0.1:7791"
+        },
+        "fix": {
+          "max_files": 20,
+          "max_diff_bytes": 65536,
+          "timeout_ms": 900000,
+          "verify_timeout_ms": 600000,
+          "max_cost_usd": 2
+        },
+        "poll": {},
+        "hindsight": {
+          "url": "http://localhost:8888",
+          "bank_template": "review::{repo}",
+          "recall_dev_bank": false,
+          "enabled": true,
+          "mutation_timeout_ms": 15000
+        },
+        "repos": [
+          {
+            "path": "<sandbox>/repo",
+            "linked": [],
+            "poll": false,
+            "scan": true,
+            "scan_interval_minutes": 1440,
+            "scan_issues": false,
+            "scan_close_resolved": true,
+            "post": false,
+            "learnings": "user",
+            "static": [],
+            "teachers": [],
+            "authors": [
+              "someone"
+            ],
+            "profile": "quick",
+            "ignore": [
+              "repo"
+            ],
+            "full_hunks": [],
+            "security_paths": [],
+            "nitpicks": true,
+            "fix_agent": false,
+            "fix_branch_prefix": "revu/fix",
+            "fix_verify": ""
+          }
+        ],
+        "review_explicit_overrides": [],
+        "profile_explicit_overrides": {
+          "custom": [
+            "chunk_max_files"
+          ]
+        },
+        "legacy_review_keys": [],
+        "review_profile_explicit": false
+      },
+      "runtime": {
+        "overrides": {},
+        "diagnostics": []
+      },
+      "effective": {
+        "repo": {
+          "path": "<sandbox>/repo",
+          "linked": [],
+          "poll": false,
+          "scan": true,
+          "scan_interval_minutes": 1440,
+          "scan_issues": false,
+          "scan_close_resolved": true,
+          "post": false,
+          "learnings": "user",
+          "static": [],
+          "teachers": [],
+          "authors": [
+            "someone"
+          ],
+          "profile": "quick",
+          "ignore": [
+            "repo"
+          ],
+          "full_hunks": [],
+          "security_paths": [],
+          "nitpicks": true,
+          "fix_agent": false,
+          "fix_branch_prefix": "revu/fix",
+          "fix_verify": ""
+        },
+        "diagnostics": []
+      }
+    },
+    {
+      "name": "yaml-unknown-only",
+      "explicit": "settings.toml",
+      "files": {
+        "repo/settings.toml": "[review]\nunknown_review_key = true\nnitpicks = true\nignore = [\"host\"]\n[profiles.custom]\nchunk_max_files = 4\n[[repos]]\npath = \"~/../repo\"\nauthors = [\"SomeOne\"]\nprofile = \"quick\"\nnitpicks = true\nscan = true\nignore = [\"repo\"]\n[prices.\"deepseek/deepseek-flash\"]\ninput = 2\noutput = 3\n[prices.custom]\ninput = 4\noutput = 5\n",
+        "repo/.revu.yaml": "revu: {unrecognized: true}\n"
+      },
+      "config": {
+        "engine": {
+          "default_backend": "direct",
+          "routes": {},
+          "task_timeout_ms": 300000
+        },
+        "retention": {
+          "enabled": true,
+          "days": 30
+        },
+        "context": {
+          "provider": "git",
+          "qmd": false
+        },
+        "memory": {
+          "provider": "file"
+        },
+        "documentation": {
+          "enabled": false,
+          "packages": []
+        },
+        "checks": {
+          "secrets": true,
+          "config_syntax": true,
+          "osv_packages": []
+        },
+        "webhook": {
+          "listen": "127.0.0.1:8787",
+          "path": "/github/webhooks",
+          "secret_file": "~/.config/revu/webhook-secret",
+          "max_body_bytes": 1048576,
+          "max_queue": 100,
+          "max_queue_per_pr": 10,
+          "max_command_age_hours": 24
+        },
+        "github": {
+          "auth": "gh",
+          "private_key_path": "~/.config/revu/app.pem",
+          "installations": {}
+        },
+        "output": {
+          "footer": true,
+          "footer_url": "",
+          "footer_label": ""
+        },
+        "tui": {
+          "theme": "default",
+          "variant": "auto",
+          "syntax_downloads": true
+        },
+        "models": {
+          "correctness": "openai/gpt-5.5",
+          "correctness_tests": "openai/gpt-5.6-luna",
+          "guidelines": "openai/gpt-5.4-mini",
+          "security": "openai/gpt-5.5",
+          "verifier": "openai/gpt-5.5",
+          "classifier": "openai/gpt-5.4-mini"
+        },
+        "prices": {
+          "deepseek/deepseek-flash": {
+            "input": 2,
+            "output": 3
+          },
+          "custom": {
+            "input": 4,
+            "output": 5
+          }
+        },
+        "profiles": {
+          "custom": {
+            "reviewers": [
+              "correctness",
+              "guidelines"
+            ],
+            "samples": 1,
+            "chunk_max_files": 4,
+            "chunk_max_lines": 800,
+            "max_tool_reads": 25,
+            "verifier_effort": "low",
+            "correctness_model": "correctness",
+            "verify": true
+          }
+        },
+        "review": {
+          "min_severity": "medium",
+          "max_comments": 10,
+          "inline_min_severity": "medium",
+          "security_mode": "separate",
+          "nitpicks": true,
+          "max_inline": 100,
+          "reviewers": [
+            "correctness",
+            "guidelines"
+          ],
+          "max_tool_reads": 25,
+          "caller_evidence": false,
+          "evidence_read_budget": 10,
+          "doc_inline_tokens": 4000,
+          "agents_md_rules": true,
+          "review_tests": "cheap",
+          "second_sample": "all",
+          "gate": "off",
+          "delta_classes": false,
+          "ignore": [
+            "host"
+          ],
+          "profile": "standard",
+          "escalate_on_risk": true,
+          "max_parallel": 3,
+          "escalate_max_files": 20,
+          "escalate_fan_in": 5,
+          "escalate_max_diff_lines": 1500,
+          "max_planned_runs": 40,
+          "reviewer_effort": {
+            "correctness": "medium",
+            "guidelines": "low",
+            "security": "medium",
+            "maintainability": "medium"
+          },
+          "walkthrough": false
+        },
+        "decisions": {
+          "backend": "off",
+          "timeout_ms": 1500,
+          "onnx": {
+            "model_dir": "~/.cache/revu/laya-onnx/typed-decisions",
+            "load_timeout_ms": 60000,
+            "threads": 4,
+            "worker": "auto"
+          },
+          "gate": {
+            "mode": "off",
+            "threshold": 0.9
+          },
+          "second_sample": {
+            "mode": "off",
+            "threshold": 0.3
+          },
+          "verify_prefilter": {
+            "mode": "off",
+            "drop_below": 0.03
+          },
+          "reply": {
+            "mode": "off",
+            "threshold": 0.9
+          },
+          "url": "http://127.0.0.1:7791"
+        },
+        "fix": {
+          "max_files": 20,
+          "max_diff_bytes": 65536,
+          "timeout_ms": 900000,
+          "verify_timeout_ms": 600000,
+          "max_cost_usd": 2
+        },
+        "poll": {},
+        "hindsight": {
+          "url": "http://localhost:8888",
+          "bank_template": "review::{repo}",
+          "recall_dev_bank": false,
+          "enabled": true,
+          "mutation_timeout_ms": 15000
+        },
+        "repos": [
+          {
+            "path": "<sandbox>/repo",
+            "linked": [],
+            "poll": false,
+            "scan": true,
+            "scan_interval_minutes": 1440,
+            "scan_issues": false,
+            "scan_close_resolved": true,
+            "post": false,
+            "learnings": "user",
+            "static": [],
+            "teachers": [],
+            "authors": [
+              "someone"
+            ],
+            "profile": "quick",
+            "ignore": [
+              "repo"
+            ],
+            "full_hunks": [],
+            "security_paths": [],
+            "nitpicks": true,
+            "fix_agent": false,
+            "fix_branch_prefix": "revu/fix",
+            "fix_verify": ""
+          }
+        ],
+        "review_explicit_overrides": [],
+        "profile_explicit_overrides": {
+          "custom": [
+            "chunk_max_files"
+          ]
+        },
+        "legacy_review_keys": [],
+        "review_profile_explicit": false
+      },
+      "runtime": {
+        "overrides": {},
+        "diagnostics": []
+      },
+      "effective": {
+        "repo": {
+          "path": "<sandbox>/repo",
+          "linked": [],
+          "poll": false,
+          "scan": true,
+          "scan_interval_minutes": 1440,
+          "scan_issues": false,
+          "scan_close_resolved": true,
+          "post": false,
+          "learnings": "user",
+          "static": [],
+          "teachers": [],
+          "authors": [
+            "someone"
+          ],
+          "profile": "quick",
+          "ignore": [
+            "repo"
+          ],
+          "full_hunks": [],
+          "security_paths": [],
+          "nitpicks": true,
+          "fix_agent": false,
+          "fix_branch_prefix": "revu/fix",
+          "fix_verify": ""
+        },
+        "diagnostics": []
+      }
+    },
+    {
+      "name": "yaml-invalid-syntax",
+      "explicit": "settings.toml",
+      "files": {
+        "repo/settings.toml": "[review]\nunknown_review_key = true\nnitpicks = true\nignore = [\"host\"]\n[profiles.custom]\nchunk_max_files = 4\n[[repos]]\npath = \"~/../repo\"\nauthors = [\"SomeOne\"]\nprofile = \"quick\"\nnitpicks = true\nscan = true\nignore = [\"repo\"]\n[prices.\"deepseek/deepseek-flash\"]\ninput = 2\noutput = 3\n[prices.custom]\ninput = 4\noutput = 5\n",
+        "repo/.revu.yaml": "revu: [\n"
+      },
+      "config": {
+        "engine": {
+          "default_backend": "direct",
+          "routes": {},
+          "task_timeout_ms": 300000
+        },
+        "retention": {
+          "enabled": true,
+          "days": 30
+        },
+        "context": {
+          "provider": "git",
+          "qmd": false
+        },
+        "memory": {
+          "provider": "file"
+        },
+        "documentation": {
+          "enabled": false,
+          "packages": []
+        },
+        "checks": {
+          "secrets": true,
+          "config_syntax": true,
+          "osv_packages": []
+        },
+        "webhook": {
+          "listen": "127.0.0.1:8787",
+          "path": "/github/webhooks",
+          "secret_file": "~/.config/revu/webhook-secret",
+          "max_body_bytes": 1048576,
+          "max_queue": 100,
+          "max_queue_per_pr": 10,
+          "max_command_age_hours": 24
+        },
+        "github": {
+          "auth": "gh",
+          "private_key_path": "~/.config/revu/app.pem",
+          "installations": {}
+        },
+        "output": {
+          "footer": true,
+          "footer_url": "",
+          "footer_label": ""
+        },
+        "tui": {
+          "theme": "default",
+          "variant": "auto",
+          "syntax_downloads": true
+        },
+        "models": {
+          "correctness": "openai/gpt-5.5",
+          "correctness_tests": "openai/gpt-5.6-luna",
+          "guidelines": "openai/gpt-5.4-mini",
+          "security": "openai/gpt-5.5",
+          "verifier": "openai/gpt-5.5",
+          "classifier": "openai/gpt-5.4-mini"
+        },
+        "prices": {
+          "deepseek/deepseek-flash": {
+            "input": 2,
+            "output": 3
+          },
+          "custom": {
+            "input": 4,
+            "output": 5
+          }
+        },
+        "profiles": {
+          "custom": {
+            "reviewers": [
+              "correctness",
+              "guidelines"
+            ],
+            "samples": 1,
+            "chunk_max_files": 4,
+            "chunk_max_lines": 800,
+            "max_tool_reads": 25,
+            "verifier_effort": "low",
+            "correctness_model": "correctness",
+            "verify": true
+          }
+        },
+        "review": {
+          "min_severity": "medium",
+          "max_comments": 10,
+          "inline_min_severity": "medium",
+          "security_mode": "separate",
+          "nitpicks": true,
+          "max_inline": 100,
+          "reviewers": [
+            "correctness",
+            "guidelines"
+          ],
+          "max_tool_reads": 25,
+          "caller_evidence": false,
+          "evidence_read_budget": 10,
+          "doc_inline_tokens": 4000,
+          "agents_md_rules": true,
+          "review_tests": "cheap",
+          "second_sample": "all",
+          "gate": "off",
+          "delta_classes": false,
+          "ignore": [
+            "host"
+          ],
+          "profile": "standard",
+          "escalate_on_risk": true,
+          "max_parallel": 3,
+          "escalate_max_files": 20,
+          "escalate_fan_in": 5,
+          "escalate_max_diff_lines": 1500,
+          "max_planned_runs": 40,
+          "reviewer_effort": {
+            "correctness": "medium",
+            "guidelines": "low",
+            "security": "medium",
+            "maintainability": "medium"
+          },
+          "walkthrough": false
+        },
+        "decisions": {
+          "backend": "off",
+          "timeout_ms": 1500,
+          "onnx": {
+            "model_dir": "~/.cache/revu/laya-onnx/typed-decisions",
+            "load_timeout_ms": 60000,
+            "threads": 4,
+            "worker": "auto"
+          },
+          "gate": {
+            "mode": "off",
+            "threshold": 0.9
+          },
+          "second_sample": {
+            "mode": "off",
+            "threshold": 0.3
+          },
+          "verify_prefilter": {
+            "mode": "off",
+            "drop_below": 0.03
+          },
+          "reply": {
+            "mode": "off",
+            "threshold": 0.9
+          },
+          "url": "http://127.0.0.1:7791"
+        },
+        "fix": {
+          "max_files": 20,
+          "max_diff_bytes": 65536,
+          "timeout_ms": 900000,
+          "verify_timeout_ms": 600000,
+          "max_cost_usd": 2
+        },
+        "poll": {},
+        "hindsight": {
+          "url": "http://localhost:8888",
+          "bank_template": "review::{repo}",
+          "recall_dev_bank": false,
+          "enabled": true,
+          "mutation_timeout_ms": 15000
+        },
+        "repos": [
+          {
+            "path": "<sandbox>/repo",
+            "linked": [],
+            "poll": false,
+            "scan": true,
+            "scan_interval_minutes": 1440,
+            "scan_issues": false,
+            "scan_close_resolved": true,
+            "post": false,
+            "learnings": "user",
+            "static": [],
+            "teachers": [],
+            "authors": [
+              "someone"
+            ],
+            "profile": "quick",
+            "ignore": [
+              "repo"
+            ],
+            "full_hunks": [],
+            "security_paths": [],
+            "nitpicks": true,
+            "fix_agent": false,
+            "fix_branch_prefix": "revu/fix",
+            "fix_verify": ""
+          }
+        ],
+        "review_explicit_overrides": [],
+        "profile_explicit_overrides": {
+          "custom": [
+            "chunk_max_files"
+          ]
+        },
+        "legacy_review_keys": [],
+        "review_profile_explicit": false
+      },
+      "runtime": {
+        "overrides": {},
+        "diagnostics": [
+          ".revu.yaml: revu ignored:"
+        ]
+      },
+      "effective": {
+        "repo": {
+          "path": "<sandbox>/repo",
+          "linked": [],
+          "poll": false,
+          "scan": true,
+          "scan_interval_minutes": 1440,
+          "scan_issues": false,
+          "scan_close_resolved": true,
+          "post": false,
+          "learnings": "user",
+          "static": [],
+          "teachers": [],
+          "authors": [
+            "someone"
+          ],
+          "profile": "quick",
+          "ignore": [
+            "repo"
+          ],
+          "full_hunks": [],
+          "security_paths": [],
+          "nitpicks": true,
+          "fix_agent": false,
+          "fix_branch_prefix": "revu/fix",
+          "fix_verify": ""
+        },
+        "diagnostics": [
+          ".revu.yaml: revu ignored:"
+        ]
+      }
+    },
+    {
+      "name": "yaml-invalid-schema",
+      "explicit": "settings.toml",
+      "files": {
+        "repo/settings.toml": "[review]\nunknown_review_key = true\nnitpicks = true\nignore = [\"host\"]\n[profiles.custom]\nchunk_max_files = 4\n[[repos]]\npath = \"~/../repo\"\nauthors = [\"SomeOne\"]\nprofile = \"quick\"\nnitpicks = true\nscan = true\nignore = [\"repo\"]\n[prices.\"deepseek/deepseek-flash\"]\ninput = 2\noutput = 3\n[prices.custom]\ninput = 4\noutput = 5\n",
+        "repo/.revu.yaml": "revu: {nitpicks: 'false'}\n"
+      },
+      "config": {
+        "engine": {
+          "default_backend": "direct",
+          "routes": {},
+          "task_timeout_ms": 300000
+        },
+        "retention": {
+          "enabled": true,
+          "days": 30
+        },
+        "context": {
+          "provider": "git",
+          "qmd": false
+        },
+        "memory": {
+          "provider": "file"
+        },
+        "documentation": {
+          "enabled": false,
+          "packages": []
+        },
+        "checks": {
+          "secrets": true,
+          "config_syntax": true,
+          "osv_packages": []
+        },
+        "webhook": {
+          "listen": "127.0.0.1:8787",
+          "path": "/github/webhooks",
+          "secret_file": "~/.config/revu/webhook-secret",
+          "max_body_bytes": 1048576,
+          "max_queue": 100,
+          "max_queue_per_pr": 10,
+          "max_command_age_hours": 24
+        },
+        "github": {
+          "auth": "gh",
+          "private_key_path": "~/.config/revu/app.pem",
+          "installations": {}
+        },
+        "output": {
+          "footer": true,
+          "footer_url": "",
+          "footer_label": ""
+        },
+        "tui": {
+          "theme": "default",
+          "variant": "auto",
+          "syntax_downloads": true
+        },
+        "models": {
+          "correctness": "openai/gpt-5.5",
+          "correctness_tests": "openai/gpt-5.6-luna",
+          "guidelines": "openai/gpt-5.4-mini",
+          "security": "openai/gpt-5.5",
+          "verifier": "openai/gpt-5.5",
+          "classifier": "openai/gpt-5.4-mini"
+        },
+        "prices": {
+          "deepseek/deepseek-flash": {
+            "input": 2,
+            "output": 3
+          },
+          "custom": {
+            "input": 4,
+            "output": 5
+          }
+        },
+        "profiles": {
+          "custom": {
+            "reviewers": [
+              "correctness",
+              "guidelines"
+            ],
+            "samples": 1,
+            "chunk_max_files": 4,
+            "chunk_max_lines": 800,
+            "max_tool_reads": 25,
+            "verifier_effort": "low",
+            "correctness_model": "correctness",
+            "verify": true
+          }
+        },
+        "review": {
+          "min_severity": "medium",
+          "max_comments": 10,
+          "inline_min_severity": "medium",
+          "security_mode": "separate",
+          "nitpicks": true,
+          "max_inline": 100,
+          "reviewers": [
+            "correctness",
+            "guidelines"
+          ],
+          "max_tool_reads": 25,
+          "caller_evidence": false,
+          "evidence_read_budget": 10,
+          "doc_inline_tokens": 4000,
+          "agents_md_rules": true,
+          "review_tests": "cheap",
+          "second_sample": "all",
+          "gate": "off",
+          "delta_classes": false,
+          "ignore": [
+            "host"
+          ],
+          "profile": "standard",
+          "escalate_on_risk": true,
+          "max_parallel": 3,
+          "escalate_max_files": 20,
+          "escalate_fan_in": 5,
+          "escalate_max_diff_lines": 1500,
+          "max_planned_runs": 40,
+          "reviewer_effort": {
+            "correctness": "medium",
+            "guidelines": "low",
+            "security": "medium",
+            "maintainability": "medium"
+          },
+          "walkthrough": false
+        },
+        "decisions": {
+          "backend": "off",
+          "timeout_ms": 1500,
+          "onnx": {
+            "model_dir": "~/.cache/revu/laya-onnx/typed-decisions",
+            "load_timeout_ms": 60000,
+            "threads": 4,
+            "worker": "auto"
+          },
+          "gate": {
+            "mode": "off",
+            "threshold": 0.9
+          },
+          "second_sample": {
+            "mode": "off",
+            "threshold": 0.3
+          },
+          "verify_prefilter": {
+            "mode": "off",
+            "drop_below": 0.03
+          },
+          "reply": {
+            "mode": "off",
+            "threshold": 0.9
+          },
+          "url": "http://127.0.0.1:7791"
+        },
+        "fix": {
+          "max_files": 20,
+          "max_diff_bytes": 65536,
+          "timeout_ms": 900000,
+          "verify_timeout_ms": 600000,
+          "max_cost_usd": 2
+        },
+        "poll": {},
+        "hindsight": {
+          "url": "http://localhost:8888",
+          "bank_template": "review::{repo}",
+          "recall_dev_bank": false,
+          "enabled": true,
+          "mutation_timeout_ms": 15000
+        },
+        "repos": [
+          {
+            "path": "<sandbox>/repo",
+            "linked": [],
+            "poll": false,
+            "scan": true,
+            "scan_interval_minutes": 1440,
+            "scan_issues": false,
+            "scan_close_resolved": true,
+            "post": false,
+            "learnings": "user",
+            "static": [],
+            "teachers": [],
+            "authors": [
+              "someone"
+            ],
+            "profile": "quick",
+            "ignore": [
+              "repo"
+            ],
+            "full_hunks": [],
+            "security_paths": [],
+            "nitpicks": true,
+            "fix_agent": false,
+            "fix_branch_prefix": "revu/fix",
+            "fix_verify": ""
+          }
+        ],
+        "review_explicit_overrides": [],
+        "profile_explicit_overrides": {
+          "custom": [
+            "chunk_max_files"
+          ]
+        },
+        "legacy_review_keys": [],
+        "review_profile_explicit": false
+      },
+      "runtime": {
+        "overrides": {},
+        "diagnostics": [
+          ".revu.yaml: revu ignored:"
+        ]
+      },
+      "effective": {
+        "repo": {
+          "path": "<sandbox>/repo",
+          "linked": [],
+          "poll": false,
+          "scan": true,
+          "scan_interval_minutes": 1440,
+          "scan_issues": false,
+          "scan_close_resolved": true,
+          "post": false,
+          "learnings": "user",
+          "static": [],
+          "teachers": [],
+          "authors": [
+            "someone"
+          ],
+          "profile": "quick",
+          "ignore": [
+            "repo"
+          ],
+          "full_hunks": [],
+          "security_paths": [],
+          "nitpicks": true,
+          "fix_agent": false,
+          "fix_branch_prefix": "revu/fix",
+          "fix_verify": ""
+        },
+        "diagnostics": [
+          ".revu.yaml: revu ignored:"
+        ]
+      }
+    },
+    {
+      "name": "yaml-agents",
+      "explicit": "settings.toml",
+      "files": {
+        "repo/settings.toml": "[review]\nunknown_review_key = true\nnitpicks = true\nignore = [\"host\"]\n[profiles.custom]\nchunk_max_files = 4\n[[repos]]\npath = \"~/../repo\"\nauthors = [\"SomeOne\"]\nprofile = \"quick\"\nnitpicks = true\nscan = true\nignore = [\"repo\"]\n[prices.\"deepseek/deepseek-flash\"]\ninput = 2\noutput = 3\n[prices.custom]\ninput = 4\noutput = 5\n",
+        "repo/.revu.yaml": "revu: {agents: [{name: ' Local ', instructions: Check, include: ['src/**'], exclude: ['src/test/**']}]}\n"
+      },
+      "config": {
+        "engine": {
+          "default_backend": "direct",
+          "routes": {},
+          "task_timeout_ms": 300000
+        },
+        "retention": {
+          "enabled": true,
+          "days": 30
+        },
+        "context": {
+          "provider": "git",
+          "qmd": false
+        },
+        "memory": {
+          "provider": "file"
+        },
+        "documentation": {
+          "enabled": false,
+          "packages": []
+        },
+        "checks": {
+          "secrets": true,
+          "config_syntax": true,
+          "osv_packages": []
+        },
+        "webhook": {
+          "listen": "127.0.0.1:8787",
+          "path": "/github/webhooks",
+          "secret_file": "~/.config/revu/webhook-secret",
+          "max_body_bytes": 1048576,
+          "max_queue": 100,
+          "max_queue_per_pr": 10,
+          "max_command_age_hours": 24
+        },
+        "github": {
+          "auth": "gh",
+          "private_key_path": "~/.config/revu/app.pem",
+          "installations": {}
+        },
+        "output": {
+          "footer": true,
+          "footer_url": "",
+          "footer_label": ""
+        },
+        "tui": {
+          "theme": "default",
+          "variant": "auto",
+          "syntax_downloads": true
+        },
+        "models": {
+          "correctness": "openai/gpt-5.5",
+          "correctness_tests": "openai/gpt-5.6-luna",
+          "guidelines": "openai/gpt-5.4-mini",
+          "security": "openai/gpt-5.5",
+          "verifier": "openai/gpt-5.5",
+          "classifier": "openai/gpt-5.4-mini"
+        },
+        "prices": {
+          "deepseek/deepseek-flash": {
+            "input": 2,
+            "output": 3
+          },
+          "custom": {
+            "input": 4,
+            "output": 5
+          }
+        },
+        "profiles": {
+          "custom": {
+            "reviewers": [
+              "correctness",
+              "guidelines"
+            ],
+            "samples": 1,
+            "chunk_max_files": 4,
+            "chunk_max_lines": 800,
+            "max_tool_reads": 25,
+            "verifier_effort": "low",
+            "correctness_model": "correctness",
+            "verify": true
+          }
+        },
+        "review": {
+          "min_severity": "medium",
+          "max_comments": 10,
+          "inline_min_severity": "medium",
+          "security_mode": "separate",
+          "nitpicks": true,
+          "max_inline": 100,
+          "reviewers": [
+            "correctness",
+            "guidelines"
+          ],
+          "max_tool_reads": 25,
+          "caller_evidence": false,
+          "evidence_read_budget": 10,
+          "doc_inline_tokens": 4000,
+          "agents_md_rules": true,
+          "review_tests": "cheap",
+          "second_sample": "all",
+          "gate": "off",
+          "delta_classes": false,
+          "ignore": [
+            "host"
+          ],
+          "profile": "standard",
+          "escalate_on_risk": true,
+          "max_parallel": 3,
+          "escalate_max_files": 20,
+          "escalate_fan_in": 5,
+          "escalate_max_diff_lines": 1500,
+          "max_planned_runs": 40,
+          "reviewer_effort": {
+            "correctness": "medium",
+            "guidelines": "low",
+            "security": "medium",
+            "maintainability": "medium"
+          },
+          "walkthrough": false
+        },
+        "decisions": {
+          "backend": "off",
+          "timeout_ms": 1500,
+          "onnx": {
+            "model_dir": "~/.cache/revu/laya-onnx/typed-decisions",
+            "load_timeout_ms": 60000,
+            "threads": 4,
+            "worker": "auto"
+          },
+          "gate": {
+            "mode": "off",
+            "threshold": 0.9
+          },
+          "second_sample": {
+            "mode": "off",
+            "threshold": 0.3
+          },
+          "verify_prefilter": {
+            "mode": "off",
+            "drop_below": 0.03
+          },
+          "reply": {
+            "mode": "off",
+            "threshold": 0.9
+          },
+          "url": "http://127.0.0.1:7791"
+        },
+        "fix": {
+          "max_files": 20,
+          "max_diff_bytes": 65536,
+          "timeout_ms": 900000,
+          "verify_timeout_ms": 600000,
+          "max_cost_usd": 2
+        },
+        "poll": {},
+        "hindsight": {
+          "url": "http://localhost:8888",
+          "bank_template": "review::{repo}",
+          "recall_dev_bank": false,
+          "enabled": true,
+          "mutation_timeout_ms": 15000
+        },
+        "repos": [
+          {
+            "path": "<sandbox>/repo",
+            "linked": [],
+            "poll": false,
+            "scan": true,
+            "scan_interval_minutes": 1440,
+            "scan_issues": false,
+            "scan_close_resolved": true,
+            "post": false,
+            "learnings": "user",
+            "static": [],
+            "teachers": [],
+            "authors": [
+              "someone"
+            ],
+            "profile": "quick",
+            "ignore": [
+              "repo"
+            ],
+            "full_hunks": [],
+            "security_paths": [],
+            "nitpicks": true,
+            "fix_agent": false,
+            "fix_branch_prefix": "revu/fix",
+            "fix_verify": ""
+          }
+        ],
+        "review_explicit_overrides": [],
+        "profile_explicit_overrides": {
+          "custom": [
+            "chunk_max_files"
+          ]
+        },
+        "legacy_review_keys": [],
+        "review_profile_explicit": false
+      },
+      "runtime": {
+        "overrides": {
+          "agents": [
+            {
+              "name": "Local",
+              "instructions": "Check",
+              "include": [
+                "src/**"
+              ],
+              "exclude": [
+                "src/test/**"
+              ]
+            }
+          ]
+        },
+        "diagnostics": []
+      },
+      "effective": {
+        "repo": {
+          "path": "<sandbox>/repo",
+          "linked": [],
+          "poll": false,
+          "scan": true,
+          "scan_interval_minutes": 1440,
+          "scan_issues": false,
+          "scan_close_resolved": true,
+          "post": false,
+          "learnings": "user",
+          "static": [],
+          "teachers": [],
+          "authors": [
+            "someone"
+          ],
+          "profile": "quick",
+          "ignore": [
+            "repo"
+          ],
+          "full_hunks": [],
+          "security_paths": [],
+          "nitpicks": true,
+          "fix_agent": false,
+          "fix_branch_prefix": "revu/fix",
+          "fix_verify": "",
+          "agents": [
+            {
+              "name": "Local",
+              "instructions": "Check",
+              "include": [
+                "src/**"
+              ],
+              "exclude": [
+                "src/test/**"
+              ]
+            }
+          ]
+        },
+        "diagnostics": []
+      }
+    },
+    {
+      "name": "yaml-agents-strict",
+      "explicit": "settings.toml",
+      "files": {
+        "repo/settings.toml": "[review]\nunknown_review_key = true\nnitpicks = true\nignore = [\"host\"]\n[profiles.custom]\nchunk_max_files = 4\n[[repos]]\npath = \"~/../repo\"\nauthors = [\"SomeOne\"]\nprofile = \"quick\"\nnitpicks = true\nscan = true\nignore = [\"repo\"]\n[prices.\"deepseek/deepseek-flash\"]\ninput = 2\noutput = 3\n[prices.custom]\ninput = 4\noutput = 5\n",
+        "repo/.revu.yaml": "revu: {agents: [{name: Local, instructions: Check, unknown: true}]}\n"
+      },
+      "config": {
+        "engine": {
+          "default_backend": "direct",
+          "routes": {},
+          "task_timeout_ms": 300000
+        },
+        "retention": {
+          "enabled": true,
+          "days": 30
+        },
+        "context": {
+          "provider": "git",
+          "qmd": false
+        },
+        "memory": {
+          "provider": "file"
+        },
+        "documentation": {
+          "enabled": false,
+          "packages": []
+        },
+        "checks": {
+          "secrets": true,
+          "config_syntax": true,
+          "osv_packages": []
+        },
+        "webhook": {
+          "listen": "127.0.0.1:8787",
+          "path": "/github/webhooks",
+          "secret_file": "~/.config/revu/webhook-secret",
+          "max_body_bytes": 1048576,
+          "max_queue": 100,
+          "max_queue_per_pr": 10,
+          "max_command_age_hours": 24
+        },
+        "github": {
+          "auth": "gh",
+          "private_key_path": "~/.config/revu/app.pem",
+          "installations": {}
+        },
+        "output": {
+          "footer": true,
+          "footer_url": "",
+          "footer_label": ""
+        },
+        "tui": {
+          "theme": "default",
+          "variant": "auto",
+          "syntax_downloads": true
+        },
+        "models": {
+          "correctness": "openai/gpt-5.5",
+          "correctness_tests": "openai/gpt-5.6-luna",
+          "guidelines": "openai/gpt-5.4-mini",
+          "security": "openai/gpt-5.5",
+          "verifier": "openai/gpt-5.5",
+          "classifier": "openai/gpt-5.4-mini"
+        },
+        "prices": {
+          "deepseek/deepseek-flash": {
+            "input": 2,
+            "output": 3
+          },
+          "custom": {
+            "input": 4,
+            "output": 5
+          }
+        },
+        "profiles": {
+          "custom": {
+            "reviewers": [
+              "correctness",
+              "guidelines"
+            ],
+            "samples": 1,
+            "chunk_max_files": 4,
+            "chunk_max_lines": 800,
+            "max_tool_reads": 25,
+            "verifier_effort": "low",
+            "correctness_model": "correctness",
+            "verify": true
+          }
+        },
+        "review": {
+          "min_severity": "medium",
+          "max_comments": 10,
+          "inline_min_severity": "medium",
+          "security_mode": "separate",
+          "nitpicks": true,
+          "max_inline": 100,
+          "reviewers": [
+            "correctness",
+            "guidelines"
+          ],
+          "max_tool_reads": 25,
+          "caller_evidence": false,
+          "evidence_read_budget": 10,
+          "doc_inline_tokens": 4000,
+          "agents_md_rules": true,
+          "review_tests": "cheap",
+          "second_sample": "all",
+          "gate": "off",
+          "delta_classes": false,
+          "ignore": [
+            "host"
+          ],
+          "profile": "standard",
+          "escalate_on_risk": true,
+          "max_parallel": 3,
+          "escalate_max_files": 20,
+          "escalate_fan_in": 5,
+          "escalate_max_diff_lines": 1500,
+          "max_planned_runs": 40,
+          "reviewer_effort": {
+            "correctness": "medium",
+            "guidelines": "low",
+            "security": "medium",
+            "maintainability": "medium"
+          },
+          "walkthrough": false
+        },
+        "decisions": {
+          "backend": "off",
+          "timeout_ms": 1500,
+          "onnx": {
+            "model_dir": "~/.cache/revu/laya-onnx/typed-decisions",
+            "load_timeout_ms": 60000,
+            "threads": 4,
+            "worker": "auto"
+          },
+          "gate": {
+            "mode": "off",
+            "threshold": 0.9
+          },
+          "second_sample": {
+            "mode": "off",
+            "threshold": 0.3
+          },
+          "verify_prefilter": {
+            "mode": "off",
+            "drop_below": 0.03
+          },
+          "reply": {
+            "mode": "off",
+            "threshold": 0.9
+          },
+          "url": "http://127.0.0.1:7791"
+        },
+        "fix": {
+          "max_files": 20,
+          "max_diff_bytes": 65536,
+          "timeout_ms": 900000,
+          "verify_timeout_ms": 600000,
+          "max_cost_usd": 2
+        },
+        "poll": {},
+        "hindsight": {
+          "url": "http://localhost:8888",
+          "bank_template": "review::{repo}",
+          "recall_dev_bank": false,
+          "enabled": true,
+          "mutation_timeout_ms": 15000
+        },
+        "repos": [
+          {
+            "path": "<sandbox>/repo",
+            "linked": [],
+            "poll": false,
+            "scan": true,
+            "scan_interval_minutes": 1440,
+            "scan_issues": false,
+            "scan_close_resolved": true,
+            "post": false,
+            "learnings": "user",
+            "static": [],
+            "teachers": [],
+            "authors": [
+              "someone"
+            ],
+            "profile": "quick",
+            "ignore": [
+              "repo"
+            ],
+            "full_hunks": [],
+            "security_paths": [],
+            "nitpicks": true,
+            "fix_agent": false,
+            "fix_branch_prefix": "revu/fix",
+            "fix_verify": ""
+          }
+        ],
+        "review_explicit_overrides": [],
+        "profile_explicit_overrides": {
+          "custom": [
+            "chunk_max_files"
+          ]
+        },
+        "legacy_review_keys": [],
+        "review_profile_explicit": false
+      },
+      "runtime": {
+        "overrides": {},
+        "diagnostics": [
+          ".revu.yaml: revu ignored:"
+        ]
+      },
+      "effective": {
+        "repo": {
+          "path": "<sandbox>/repo",
+          "linked": [],
+          "poll": false,
+          "scan": true,
+          "scan_interval_minutes": 1440,
+          "scan_issues": false,
+          "scan_close_resolved": true,
+          "post": false,
+          "learnings": "user",
+          "static": [],
+          "teachers": [],
+          "authors": [
+            "someone"
+          ],
+          "profile": "quick",
+          "ignore": [
+            "repo"
+          ],
+          "full_hunks": [],
+          "security_paths": [],
+          "nitpicks": true,
+          "fix_agent": false,
+          "fix_branch_prefix": "revu/fix",
+          "fix_verify": ""
+        },
+        "diagnostics": [
+          ".revu.yaml: revu ignored:"
+        ]
+      }
+    },
+    {
+      "name": "yaml-unknown-profile",
+      "explicit": "settings.toml",
+      "files": {
+        "repo/settings.toml": "[review]\nunknown_review_key = true\nnitpicks = true\nignore = [\"host\"]\n[profiles.custom]\nchunk_max_files = 4\n[[repos]]\npath = \"~/../repo\"\nauthors = [\"SomeOne\"]\nprofile = \"quick\"\nnitpicks = true\nscan = true\nignore = [\"repo\"]\n[prices.\"deepseek/deepseek-flash\"]\ninput = 2\noutput = 3\n[prices.custom]\ninput = 4\noutput = 5\n",
+        "repo/.revu.yaml": "revu: {profile: not-configured}\n"
+      },
+      "config": {
+        "engine": {
+          "default_backend": "direct",
+          "routes": {},
+          "task_timeout_ms": 300000
+        },
+        "retention": {
+          "enabled": true,
+          "days": 30
+        },
+        "context": {
+          "provider": "git",
+          "qmd": false
+        },
+        "memory": {
+          "provider": "file"
+        },
+        "documentation": {
+          "enabled": false,
+          "packages": []
+        },
+        "checks": {
+          "secrets": true,
+          "config_syntax": true,
+          "osv_packages": []
+        },
+        "webhook": {
+          "listen": "127.0.0.1:8787",
+          "path": "/github/webhooks",
+          "secret_file": "~/.config/revu/webhook-secret",
+          "max_body_bytes": 1048576,
+          "max_queue": 100,
+          "max_queue_per_pr": 10,
+          "max_command_age_hours": 24
+        },
+        "github": {
+          "auth": "gh",
+          "private_key_path": "~/.config/revu/app.pem",
+          "installations": {}
+        },
+        "output": {
+          "footer": true,
+          "footer_url": "",
+          "footer_label": ""
+        },
+        "tui": {
+          "theme": "default",
+          "variant": "auto",
+          "syntax_downloads": true
+        },
+        "models": {
+          "correctness": "openai/gpt-5.5",
+          "correctness_tests": "openai/gpt-5.6-luna",
+          "guidelines": "openai/gpt-5.4-mini",
+          "security": "openai/gpt-5.5",
+          "verifier": "openai/gpt-5.5",
+          "classifier": "openai/gpt-5.4-mini"
+        },
+        "prices": {
+          "deepseek/deepseek-flash": {
+            "input": 2,
+            "output": 3
+          },
+          "custom": {
+            "input": 4,
+            "output": 5
+          }
+        },
+        "profiles": {
+          "custom": {
+            "reviewers": [
+              "correctness",
+              "guidelines"
+            ],
+            "samples": 1,
+            "chunk_max_files": 4,
+            "chunk_max_lines": 800,
+            "max_tool_reads": 25,
+            "verifier_effort": "low",
+            "correctness_model": "correctness",
+            "verify": true
+          }
+        },
+        "review": {
+          "min_severity": "medium",
+          "max_comments": 10,
+          "inline_min_severity": "medium",
+          "security_mode": "separate",
+          "nitpicks": true,
+          "max_inline": 100,
+          "reviewers": [
+            "correctness",
+            "guidelines"
+          ],
+          "max_tool_reads": 25,
+          "caller_evidence": false,
+          "evidence_read_budget": 10,
+          "doc_inline_tokens": 4000,
+          "agents_md_rules": true,
+          "review_tests": "cheap",
+          "second_sample": "all",
+          "gate": "off",
+          "delta_classes": false,
+          "ignore": [
+            "host"
+          ],
+          "profile": "standard",
+          "escalate_on_risk": true,
+          "max_parallel": 3,
+          "escalate_max_files": 20,
+          "escalate_fan_in": 5,
+          "escalate_max_diff_lines": 1500,
+          "max_planned_runs": 40,
+          "reviewer_effort": {
+            "correctness": "medium",
+            "guidelines": "low",
+            "security": "medium",
+            "maintainability": "medium"
+          },
+          "walkthrough": false
+        },
+        "decisions": {
+          "backend": "off",
+          "timeout_ms": 1500,
+          "onnx": {
+            "model_dir": "~/.cache/revu/laya-onnx/typed-decisions",
+            "load_timeout_ms": 60000,
+            "threads": 4,
+            "worker": "auto"
+          },
+          "gate": {
+            "mode": "off",
+            "threshold": 0.9
+          },
+          "second_sample": {
+            "mode": "off",
+            "threshold": 0.3
+          },
+          "verify_prefilter": {
+            "mode": "off",
+            "drop_below": 0.03
+          },
+          "reply": {
+            "mode": "off",
+            "threshold": 0.9
+          },
+          "url": "http://127.0.0.1:7791"
+        },
+        "fix": {
+          "max_files": 20,
+          "max_diff_bytes": 65536,
+          "timeout_ms": 900000,
+          "verify_timeout_ms": 600000,
+          "max_cost_usd": 2
+        },
+        "poll": {},
+        "hindsight": {
+          "url": "http://localhost:8888",
+          "bank_template": "review::{repo}",
+          "recall_dev_bank": false,
+          "enabled": true,
+          "mutation_timeout_ms": 15000
+        },
+        "repos": [
+          {
+            "path": "<sandbox>/repo",
+            "linked": [],
+            "poll": false,
+            "scan": true,
+            "scan_interval_minutes": 1440,
+            "scan_issues": false,
+            "scan_close_resolved": true,
+            "post": false,
+            "learnings": "user",
+            "static": [],
+            "teachers": [],
+            "authors": [
+              "someone"
+            ],
+            "profile": "quick",
+            "ignore": [
+              "repo"
+            ],
+            "full_hunks": [],
+            "security_paths": [],
+            "nitpicks": true,
+            "fix_agent": false,
+            "fix_branch_prefix": "revu/fix",
+            "fix_verify": ""
+          }
+        ],
+        "review_explicit_overrides": [],
+        "profile_explicit_overrides": {
+          "custom": [
+            "chunk_max_files"
+          ]
+        },
+        "legacy_review_keys": [],
+        "review_profile_explicit": false
+      },
+      "runtime": {
+        "overrides": {
+          "profile": "not-configured"
+        },
+        "diagnostics": []
+      },
+      "effectiveError": "unknown profile \"not-configured\" in <sandbox>/repo/.revu.yaml"
+    },
+    {
+      "name": "yaml-read-failure",
+      "directories": [
+        "repo/.revu.yaml"
+      ],
+      "files": {
+        "repo/.revu.yml": "revu: {scan: true}\n"
+      },
+      "config": {
+        "engine": {
+          "default_backend": "direct",
+          "routes": {},
+          "task_timeout_ms": 300000
+        },
+        "retention": {
+          "enabled": true,
+          "days": 30
+        },
+        "context": {
+          "provider": "git",
+          "qmd": false
+        },
+        "memory": {
+          "provider": "file"
+        },
+        "documentation": {
+          "enabled": false,
+          "packages": []
+        },
+        "checks": {
+          "secrets": true,
+          "config_syntax": true,
+          "osv_packages": []
+        },
+        "webhook": {
+          "listen": "127.0.0.1:8787",
+          "path": "/github/webhooks",
+          "secret_file": "~/.config/revu/webhook-secret",
+          "max_body_bytes": 1048576,
+          "max_queue": 100,
+          "max_queue_per_pr": 10,
+          "max_command_age_hours": 24
+        },
+        "github": {
+          "auth": "gh",
+          "private_key_path": "~/.config/revu/app.pem",
+          "installations": {}
+        },
+        "output": {
+          "footer": true,
+          "footer_url": "",
+          "footer_label": ""
+        },
+        "tui": {
+          "theme": "default",
+          "variant": "auto",
+          "syntax_downloads": true
+        },
+        "models": {
+          "correctness": "openai/gpt-5.5",
+          "correctness_tests": "openai/gpt-5.6-luna",
+          "guidelines": "openai/gpt-5.4-mini",
+          "security": "openai/gpt-5.5",
+          "verifier": "openai/gpt-5.5",
+          "classifier": "openai/gpt-5.4-mini"
+        },
+        "prices": {
+          "deepseek/deepseek-flash": {
+            "input": 0.3,
+            "cached_input": 0.006,
+            "output": 1.2,
+            "cache_write": 0
+          }
+        },
+        "profiles": {},
+        "review": {
+          "min_severity": "medium",
+          "max_comments": 10,
+          "inline_min_severity": "medium",
+          "security_mode": "separate",
+          "nitpicks": true,
+          "max_inline": 100,
+          "reviewers": [
+            "correctness",
+            "guidelines"
+          ],
+          "max_tool_reads": 25,
+          "caller_evidence": false,
+          "evidence_read_budget": 10,
+          "doc_inline_tokens": 4000,
+          "agents_md_rules": true,
+          "review_tests": "cheap",
+          "second_sample": "all",
+          "gate": "off",
+          "delta_classes": false,
+          "ignore": [
+            "**/*.lock",
+            "**/bun.lockb",
+            "**/package-lock.json",
+            "**/yarn.lock",
+            "**/pnpm-lock.yaml",
+            "**/Gemfile.lock",
+            "**/*.min.*",
+            "**/*.map",
+            "**/__snapshots__/**",
+            "**/*.snap",
+            "**/*.generated.*",
+            "**/generated/**",
+            "**/migrations/.snapshot-?*.json",
+            "**/*.{png,jpg,jpeg,gif,webp,svg,ico,pdf,woff,woff2}"
+          ],
+          "profile": "standard",
+          "escalate_on_risk": true,
+          "max_parallel": 3,
+          "escalate_max_files": 20,
+          "escalate_fan_in": 5,
+          "escalate_max_diff_lines": 1500,
+          "max_planned_runs": 40,
+          "reviewer_effort": {
+            "correctness": "medium",
+            "guidelines": "low",
+            "security": "medium",
+            "maintainability": "medium"
+          },
+          "walkthrough": false
+        },
+        "decisions": {
+          "backend": "off",
+          "timeout_ms": 1500,
+          "onnx": {
+            "model_dir": "~/.cache/revu/laya-onnx/typed-decisions",
+            "load_timeout_ms": 60000,
+            "threads": 4,
+            "worker": "auto"
+          },
+          "gate": {
+            "mode": "off",
+            "threshold": 0.9
+          },
+          "second_sample": {
+            "mode": "off",
+            "threshold": 0.3
+          },
+          "verify_prefilter": {
+            "mode": "off",
+            "drop_below": 0.03
+          },
+          "reply": {
+            "mode": "off",
+            "threshold": 0.9
+          },
+          "url": "http://127.0.0.1:7791"
+        },
+        "fix": {
+          "max_files": 20,
+          "max_diff_bytes": 65536,
+          "timeout_ms": 900000,
+          "verify_timeout_ms": 600000,
+          "max_cost_usd": 2
+        },
+        "poll": {},
+        "hindsight": {
+          "url": "http://localhost:8888",
+          "bank_template": "review::{repo}",
+          "recall_dev_bank": false,
+          "enabled": true,
+          "mutation_timeout_ms": 15000
+        },
+        "repos": [],
+        "review_explicit_overrides": [],
+        "profile_explicit_overrides": {},
+        "legacy_review_keys": [],
+        "review_profile_explicit": false
+      },
+      "runtime": {
+        "overrides": {},
+        "diagnostics": [
+          "Repo config ignored:"
+        ]
+      },
+      "effective": {
+        "repo": null,
+        "diagnostics": [
+          "Repo config ignored:"
+        ]
+      }
+    }
+  ]
+}

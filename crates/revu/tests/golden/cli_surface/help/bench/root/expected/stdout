@@ -1,0 +1,15 @@
+Usage: revu bench [options] [command]
+
+record and score inline review-thread benchmarks
+
+Options:
+  -h, --help             display help for command
+
+Commands:
+  record [options] <pr>  create a golden from current inline review threads;
+                         never overwrites
+  score [options] <pr>   score a complete full PR snapshot against the current
+                         golden
+  help [command]         display help for command
+
+Uses inline review threads only, not review bodies or issue comments.

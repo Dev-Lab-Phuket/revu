@@ -1,0 +1,14 @@
+{
+  "args": [
+    "feedback",
+    "--repo",
+    "selected"
+  ],
+  "status": 1,
+  "stdout": "",
+  "stderr": "current branch is not associated with a PR\n",
+  "events": [],
+  "artifacts": {
+    "gh.calls": "pr view --json number --jq .number\n"
+  }
+}

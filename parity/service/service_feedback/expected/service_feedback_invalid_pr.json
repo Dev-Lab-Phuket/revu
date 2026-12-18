@@ -1,0 +1,13 @@
+{
+  "args": [
+    "feedback",
+    "0",
+    "--repo",
+    "missing"
+  ],
+  "status": 1,
+  "stdout": "",
+  "stderr": "PR number must be a positive integer\n",
+  "events": [],
+  "artifacts": {}
+}

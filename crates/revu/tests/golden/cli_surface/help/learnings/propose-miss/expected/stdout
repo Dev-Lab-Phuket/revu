@@ -1,0 +1,21 @@
+Usage: revu learnings propose-miss [options] <run-id>
+
+offline operator-confirmed missed-finding feedback
+
+Options:
+  --repo <path>
+  --json                      emit one versioned JSON envelope
+  --file <path>
+  --line <n>
+  --end-line <n>
+  --commit <sha>
+  --source <source>
+  --external-ref <url-or-id>
+  --title <text>
+  --reason <text>
+  --evidence <text>
+  --statement <text>
+  --stage <stage>
+  --distinct <finding-id>     assert overlapping finding is distinct
+                              (repeatable) (default: [])
+  -h, --help                  display help for command

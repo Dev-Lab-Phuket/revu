@@ -1,0 +1,19 @@
+Usage: revu changes [options]
+
+review all tracked uncommitted changes, local report only
+
+Options:
+  --repo <path>
+  --fail-on <severity>
+  --profile <name>          review profile
+  --force                   allow plans over review.max_planned_runs and bypass
+                            trivial skip
+  --fresh                   skip cached chunk results
+  --no-cache                disable chunk cache reads and writes
+  --quiet                   suppress progress output
+  --json                    alias for --output-format json
+  --output-format <format>  text, json, or stream-json
+  --fix-prompt              append fix prompt
+  --prompt <text>           one-run author instructions
+  --model <overrides>       stage=model overrides
+  -h, --help                display help for command

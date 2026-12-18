@@ -1,5 +1,3 @@
-node_modules/
-dist/
 .revu/
 engine/opencode/.xdg-data/
 *.log
@@ -14,3 +12,6 @@ engine/opencode/.xdg-data/
 .worktrees/
 **/.local/
 .opencode/workflows/runs/
+/target
+/node_modules/
+/dist/

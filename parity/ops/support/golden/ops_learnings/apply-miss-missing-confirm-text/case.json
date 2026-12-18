@@ -1,0 +1,3 @@
+{
+  "args": ["learnings", "apply-miss", "proposal.json", "--repo", "."]
+}

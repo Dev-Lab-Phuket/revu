@@ -1,0 +1,11 @@
+{
+  "args": [
+    "feedback",
+    "0"
+  ],
+  "status": 1,
+  "stdout": "",
+  "stderr": "Invalid TOML document: incomplete key-value: cannot find end of key\n\n1:  [invalid\n     ^\n\n",
+  "events": [],
+  "artifacts": {}
+}

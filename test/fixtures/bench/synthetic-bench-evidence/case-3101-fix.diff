@@ -1,8 +1,0 @@
-diff --git a/src/ledger.ts b/src/ledger.ts
---- a/src/ledger.ts
-+++ b/src/ledger.ts
-@@ -5,2 +5,2 @@
--    report,
--    archived,
-+    archived,
-+    report,

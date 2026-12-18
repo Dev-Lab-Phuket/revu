@@ -1,0 +1,12 @@
+#!/bin/sh
+set -eu
+# Skip global options added by the bounded Rust Git wrapper.
+for arg do
+  case "$arg" in
+    fetch|clone|push|submodule)
+      printf '%s\n' "$*" >> "$PULL_FIXTURE/unexpected"
+      exit 125 ;;
+    worktree) printf '%s\n' "$*" >> "$PULL_FIXTURE/worktrees"; break ;;
+  esac
+done
+exec "$(dirname "$0")/git-base" "$@"

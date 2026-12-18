@@ -1,0 +1,10 @@
+[
+  "file {a:200} rejected accepted fixed",
+  "rule a.rule rejected accepted fixed",
+  "changed src/{h:116} {x:260}",
+  "file b.ts rejected accepted fixed",
+  "rule {b:200} rejected accepted fixed",
+  "changed src/v.ts context",
+  "file d.ts rejected accepted fixed",
+  "rule c.rule rejected accepted fixed"
+]

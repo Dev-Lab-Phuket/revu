@@ -1,0 +1,11 @@
+Usage: revu skills [options] [command]
+
+install or remove bundled CLI-only agent skills
+
+Options:
+  -h, --help           display help for command
+
+Commands:
+  install [options]
+  uninstall [options]
+  help [command]       display help for command

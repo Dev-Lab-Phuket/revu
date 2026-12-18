@@ -1,0 +1,11 @@
+{
+  "args": [
+    "decisions",
+    "export",
+    "--question",
+    "gate",
+    "--since",
+    "2026-01-02"
+  ],
+  "state_fixture": "seeded.db"
+}

@@ -1,0 +1,13 @@
+{
+  "args": [
+    "webhook",
+    "serve",
+    "--ack-only",
+    "--execute"
+  ],
+  "status": 2,
+  "stdout": "",
+  "stderr": "--ack-only and --execute are mutually exclusive\n",
+  "events": [],
+  "artifacts": {}
+}

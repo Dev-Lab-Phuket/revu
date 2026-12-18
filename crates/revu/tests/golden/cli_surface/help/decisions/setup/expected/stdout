@@ -1,0 +1,9 @@
+Usage: revu decisions setup [options]
+
+install a local Laya ONNX typed-decisions bundle
+
+Options:
+  --backend <backend>  must be laya-onnx
+  --from <local-path>  local exported Laya bundle directory
+  --model-dir <dir>    destination directory
+  -h, --help           display help for command

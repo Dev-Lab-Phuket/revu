@@ -1,0 +1,11 @@
+Usage: revu learnings propose [options] <run-id> <finding-id>
+
+preview a read-only local false-positive learning
+
+Options:
+  --repo <path>
+  --json              emit one versioned JSON envelope
+  --reason <text>
+  --evidence <text>
+  --statement <text>
+  -h, --help          display help for command

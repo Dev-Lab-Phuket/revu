@@ -1,0 +1,35 @@
+#!/bin/sh
+# Only the fixture's recorded GraphQL operations are allowed.
+set -eu
+if [ "$1:$2" = pr:view ]; then
+  exec /bin/cat "$PULL_FIXTURE/pr.json"
+fi
+[ "$#" -eq 4 ] && [ "$1:$2:$3:$4" = 'api:graphql:--input:-' ] || exit 125
+payload=$(/bin/cat)
+case "$payload" in
+  *addPullRequestReviewThreadReply*)
+    [ -f "$PULL_FIXTURE/allow-effects" ] || exit 125
+    case "$payload" in *'"threadId":"thread-1"'*) ;; *) exit 125 ;; esac
+    printf 'reply\n' >> "$PULL_FIXTURE/writes"
+    if [ -f "$PULL_FIXTURE/advance-on-reply" ]; then
+      /bin/mv "$PULL_FIXTURE/pr-later.json" "$PULL_FIXTURE/pr.json"
+    fi
+    if [ -f "$PULL_FIXTURE/pause-reply" ]; then
+      # The gh transport owns the subprocess deadline and cleanup.
+      until [ -f "$PULL_FIXTURE/continue-reply" ]; do
+        sleep 0.02
+      done
+    fi
+    id=$(printf '%s' "$payload" | /usr/bin/sed -n 's/.*"clientMutationId":"\([^"]*\)".*/\1/p')
+    [ -n "$id" ] || exit 125
+    printf '{"data":{"addPullRequestReviewThreadReply":{"clientMutationId":"%s"}}}' "$id" ;;
+  *resolveReviewThread*)
+    [ -f "$PULL_FIXTURE/allow-effects" ] || exit 125
+    case "$payload" in *'"threadId":"thread-1"'*) ;; *) exit 125 ;; esac
+    printf 'resolve\n' >> "$PULL_FIXTURE/writes"
+    printf '{"data":{"resolveReviewThread":{"thread":{"isResolved":true}}}}' ;;
+  *reviewThreads*)
+    printf 'threads\n' >> "$PULL_FIXTURE/reads"
+    exec /bin/cat "$PULL_FIXTURE/threads.json" ;;
+  *) exit 125 ;;
+esac

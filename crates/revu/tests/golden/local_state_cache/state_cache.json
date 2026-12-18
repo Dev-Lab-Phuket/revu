@@ -1,0 +1,68 @@
+[
+  {
+    "status": 0,
+    "stderr": "",
+    "calls": 1,
+    "chunks_reused": 0,
+    "tasks_reused": 0,
+    "tasks_total": 1,
+    "cache": {
+      "status": "written",
+      "reason": null,
+      "reused": 0,
+      "total": 1,
+      "miss_components": {
+        "no prior row": 1
+      },
+      "written": 1,
+      "rejected": 0,
+      "rejections": {}
+    }
+  },
+  {
+    "status": 0,
+    "stderr": "",
+    "calls": 0,
+    "chunks_reused": 1,
+    "tasks_reused": 1,
+    "tasks_total": 1,
+    "cache": {
+      "status": "active",
+      "reason": null,
+      "reused": 1,
+      "total": 1,
+      "miss_components": {}
+    }
+  },
+  {
+    "status": 0,
+    "stderr": "",
+    "calls": 1,
+    "chunks_reused": 0,
+    "tasks_reused": 0,
+    "tasks_total": 1,
+    "cache": {
+      "status": "written",
+      "reason": null,
+      "reused": 0,
+      "total": 1,
+      "written": 1,
+      "rejected": 0,
+      "rejections": {}
+    }
+  },
+  {
+    "status": 0,
+    "stderr": "",
+    "calls": 1,
+    "chunks_reused": 0,
+    "tasks_reused": 0,
+    "tasks_total": 1,
+    "cache": {
+      "status": "off",
+      "reason": "--no-cache",
+      "reused": 0,
+      "total": 1
+    }
+  }
+]

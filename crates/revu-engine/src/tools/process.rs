@@ -1,0 +1,191 @@
+//! Bounded child I/O, with a supervisor that reaps even when the caller drops its future.
+use std::{ffi::OsStr, io, path::Path, process::Stdio, time::Duration};
+
+use tokio::{
+    io::AsyncReadExt,
+    process::{Child, Command},
+};
+use tokio_util::sync::CancellationToken;
+
+#[derive(Debug, Default)]
+pub struct ProcessResult {
+    pub stdout: String,
+    pub stderr: String,
+    pub exit_code: i32,
+    pub truncated: bool,
+    pub killed_for_output: bool,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum ProcessError {
+    Aborted,
+    Timeout,
+    Io,
+}
+
+#[derive(Clone, Copy)]
+pub struct ProcessOptions<'a> {
+    pub cwd: &'a Path,
+    pub git: bool,
+    pub timeout: Duration,
+    pub max_output_bytes: usize,
+    pub cancel: &'a CancellationToken,
+}
+
+pub trait ProcessRunner: Send + Sync {
+    fn run<'a>(
+        &'a self,
+        argv: &'a [&str],
+        options: ProcessOptions<'a>,
+    ) -> crate::runner::contracts::BoxFuture<'a, Result<ProcessResult, ProcessError>>;
+}
+
+pub struct SystemProcess;
+
+impl ProcessRunner for SystemProcess {
+    fn run<'a>(
+        &'a self,
+        argv: &'a [&str],
+        options: ProcessOptions<'a>,
+    ) -> crate::runner::contracts::BoxFuture<'a, Result<ProcessResult, ProcessError>> {
+        Box::pin(run_process(argv, options))
+    }
+}
+
+pub(super) fn command(executable: impl AsRef<OsStr>, cwd: &Path, git: bool) -> Command {
+    let mut command = Command::new(executable);
+    use revu_core::child_env::{sanitized_child_env, sanitized_git_env};
+    let env = std::env::vars_os().collect();
+    let env = if git {
+        sanitized_git_env(&env)
+    } else {
+        sanitized_child_env(&env)
+    };
+    command
+        .current_dir(cwd)
+        .env_clear()
+        .envs(env)
+        .kill_on_drop(true);
+    command
+}
+
+/// Also stops waiting if a Direct deadline drops the dispatch future.
+pub(super) async fn supervise<T: Send + 'static, F>(
+    mut command: Command,
+    cancel: &CancellationToken,
+    timeout: Duration,
+    work: F,
+) -> Result<T, ProcessError>
+where
+    F: for<'a> FnOnce(
+            &'a mut Child,
+        ) -> crate::runner::contracts::BoxFuture<'a, Result<T, ProcessError>>
+        + Send
+        + 'static,
+{
+    if cancel.is_cancelled() {
+        return Err(ProcessError::Aborted);
+    }
+    let mut child = command.spawn().map_err(|_| ProcessError::Io)?;
+    let dropped = CancellationToken::new();
+    let _guard = dropped.clone().drop_guard();
+    let cancel = cancel.clone();
+    let task = tokio::spawn(async move {
+        let result = tokio::select! {
+            biased;
+            () = cancel.cancelled() => Err(ProcessError::Aborted),
+            () = dropped.cancelled() => Err(ProcessError::Aborted),
+            result = tokio::time::timeout(timeout, work(&mut child)) => result.unwrap_or(Err(ProcessError::Timeout)),
+        };
+        if !matches!(child.try_wait(), Ok(Some(_))) {
+            child.start_kill().ok();
+            child.wait().await.ok();
+        }
+        result
+    });
+    task.await.unwrap_or(Err(ProcessError::Io))
+}
+
+pub async fn run_process(
+    argv: &[&str],
+    options: ProcessOptions<'_>,
+) -> Result<ProcessResult, ProcessError> {
+    let (program, args) = argv.split_first().ok_or(ProcessError::Io)?;
+    let mut command = command(program, options.cwd, options.git);
+    command.args(args);
+    run_command(command, options).await
+}
+
+pub(crate) async fn run_command(
+    mut command: Command,
+    options: ProcessOptions<'_>,
+) -> Result<ProcessResult, ProcessError> {
+    command
+        .kill_on_drop(true)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let cap = options.max_output_bytes;
+    supervise(command, options.cancel, options.timeout, move |child| {
+        Box::pin(collect(child, cap))
+    })
+    .await
+}
+
+async fn collect(child: &mut Child, cap: usize) -> Result<ProcessResult, ProcessError> {
+    let mut stdout = child.stdout.take().ok_or(ProcessError::Io)?;
+    let mut stderr = child.stderr.take().ok_or(ProcessError::Io)?;
+    let mut out = Vec::new();
+    let mut err = Vec::new();
+    let (mut out_done, mut err_done, mut truncated) = (false, false, false);
+    let mut kill_requested = false;
+    while !out_done || !err_done {
+        let (chunk, done) = tokio::select! {
+            read = append(&mut stdout, &mut out, cap), if !out_done => (read, &mut out_done),
+            read = append(&mut stderr, &mut err, cap), if !err_done => (read, &mut err_done),
+        };
+        match chunk.map_err(|_| ProcessError::Io)? {
+            Chunk::More => {}
+            Chunk::End => *done = true,
+            Chunk::Capped => {
+                *done = true;
+                truncated = true;
+                if !kill_requested && child.try_wait().map_err(|_| ProcessError::Io)?.is_none() {
+                    child.start_kill().map_err(|_| ProcessError::Io)?;
+                    kill_requested = true;
+                }
+            }
+        }
+    }
+    let status = child.wait().await.map_err(|_| ProcessError::Io)?;
+    Ok(ProcessResult {
+        stdout: String::from_utf8_lossy(&out).into_owned(),
+        stderr: String::from_utf8_lossy(&err).into_owned(),
+        exit_code: status.code().unwrap_or(1),
+        truncated,
+        killed_for_output: kill_requested && status.code().is_none(),
+    })
+}
+
+enum Chunk {
+    More,
+    End,
+    Capped,
+}
+async fn append(
+    reader: &mut (impl tokio::io::AsyncRead + Unpin),
+    bytes: &mut Vec<u8>,
+    cap: usize,
+) -> io::Result<Chunk> {
+    let mut buffer = [0; 8192];
+    let count = reader.read(&mut buffer).await?;
+    let retained = count.min(cap - bytes.len());
+    bytes.extend_from_slice(&buffer[..retained]);
+    Ok(if count == 0 {
+        Chunk::End
+    } else if count > retained {
+        Chunk::Capped
+    } else {
+        Chunk::More
+    })
+}

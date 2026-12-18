@@ -1,0 +1,11 @@
+Usage: revu rules [options] [command] <files...>
+
+show which .revu.yaml rules, with CodeRabbit fallback, match the given files
+
+Options:
+  --yes              create a repository .revu.yaml without a prompt
+  --repo <path>
+  -h, --help         display help for command
+
+Commands:
+  migrate [options]  migrate CodeRabbit rules into .revu.yaml

@@ -1,0 +1,90 @@
+{
+  "learning": {
+    "version": 1,
+    "status": "proposed",
+    "repo": "/fixture/work",
+    "repoKey": "owner/repo",
+    "runId": "saved-run",
+    "findingId": "saved-finding",
+    "finding": {
+      "title": "Guard",
+      "verdict": "real",
+      "confidence": 1e-7
+    },
+    "fingerprint": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "expectedRevision": 3,
+    "reason": "Existing guard",
+    "evidence": "src/a.ts:2\nFixture evidence",
+    "candidate": {
+      "kind": "preference",
+      "scope": "file",
+      "pattern": "src/a.ts",
+      "statement": "Respect the existing guard 🔒"
+    },
+    "digest": "1f069faf4ec35efeec06f9b7c1df733eca32f3ea6ef0259592c9d1e91ec6a349"
+  },
+  "miss": {
+    "version": 1,
+    "status": "proposed",
+    "type": "missed-finding",
+    "repo": "/fixture/work",
+    "repoKey": "owner/repo",
+    "runId": "saved-run",
+    "run": {
+      "mode": "branch",
+      "pr": null,
+      "head_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "status": "completed"
+    },
+    "external": {
+      "source": "human",
+      "ref": "fixture-1",
+      "title": "Guard"
+    },
+    "location": {
+      "file": "src/a.ts",
+      "line": 2,
+      "end_line": 3
+    },
+    "snapshot": {
+      "blob_oid": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "excerpt": "line 2\nline 3"
+    },
+    "reason": "Existing guard",
+    "evidence": "src/a.ts:2\nFixture evidence",
+    "operator_hypothesis": "reviewer",
+    "distinct_from": [
+      {
+        "id": "saved-finding",
+        "fingerprint": null,
+        "emitted": {
+          "file": "src/a.ts",
+          "line": 2,
+          "end_line": 3
+        },
+        "posted": null
+      }
+    ],
+    "diagnosis": {
+      "indicator": "no-recorded-candidate",
+      "in_recorded_scope": "yes",
+      "cost_complete": true,
+      "matching_task_failures": null,
+      "timed_out": 0,
+      "capped": 0,
+      "skipped": 0,
+      "retained_candidates": 0,
+      "output_mentions_path": false,
+      "limitations": "Synthetic saved evidence"
+    },
+    "candidate": {
+      "kind": "rule",
+      "scope": "file",
+      "pattern": "src/a.ts",
+      "statement": "Respect the existing guard 🔒"
+    },
+    "digest": "6c82e83feb45227a6eef9fbddc52b6dff6f0cdd7b51fb9e8cbdf971bb41a812d"
+  },
+  "record": "{\"version\":1,\"proposal\":{\"version\":1,\"status\":\"proposed\",\"type\":\"missed-finding\",\"repo\":\"/fixture/work\",\"repoKey\":\"owner/repo\",\"runId\":\"saved-run\",\"run\":{\"mode\":\"branch\",\"pr\":null,\"head_sha\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"status\":\"completed\"},\"external\":{\"source\":\"human\",\"ref\":\"fixture-1\",\"title\":\"Guard\"},\"location\":{\"file\":\"src/a.ts\",\"line\":2,\"end_line\":3},\"snapshot\":{\"blob_oid\":\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\",\"excerpt\":\"line 2\\nline 3\"},\"reason\":\"Existing guard\",\"evidence\":\"src/a.ts:2\\nFixture evidence\",\"operator_hypothesis\":\"reviewer\",\"distinct_from\":[{\"id\":\"saved-finding\",\"fingerprint\":null,\"emitted\":{\"file\":\"src/a.ts\",\"line\":2,\"end_line\":3},\"posted\":null}],\"diagnosis\":{\"indicator\":\"no-recorded-candidate\",\"in_recorded_scope\":\"yes\",\"cost_complete\":true,\"matching_task_failures\":null,\"timed_out\":0,\"capped\":0,\"skipped\":0,\"retained_candidates\":0,\"output_mentions_path\":false,\"limitations\":\"Synthetic saved evidence\"},\"candidate\":{\"kind\":\"rule\",\"scope\":\"file\",\"pattern\":\"src/a.ts\",\"statement\":\"Respect the existing guard 🔒\"},\"digest\":\"6c82e83feb45227a6eef9fbddc52b6dff6f0cdd7b51fb9e8cbdf971bb41a812d\"},\"learning_id\":\"L-0123\",\"applied_at\":\"2000-01-01T00:00:00.000Z\"}\n",
+  "reservation": "{\n  \"version\": 1,\n  \"status\": \"pending\",\n  \"proposal\": {\n    \"version\": 1,\n    \"status\": \"proposed\",\n    \"type\": \"missed-finding\",\n    \"repo\": \"/fixture/work\",\n    \"repoKey\": \"owner/repo\",\n    \"runId\": \"saved-run\",\n    \"run\": {\n      \"mode\": \"branch\",\n      \"pr\": null,\n      \"head_sha\": \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\n      \"status\": \"completed\"\n    },\n    \"external\": {\n      \"source\": \"human\",\n      \"ref\": \"fixture-1\",\n      \"title\": \"Guard\"\n    },\n    \"location\": {\n      \"file\": \"src/a.ts\",\n      \"line\": 2,\n      \"end_line\": 3\n    },\n    \"snapshot\": {\n      \"blob_oid\": \"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\",\n      \"excerpt\": \"line 2\\nline 3\"\n    },\n    \"reason\": \"Existing guard\",\n    \"evidence\": \"src/a.ts:2\\nFixture evidence\",\n    \"operator_hypothesis\": \"reviewer\",\n    \"distinct_from\": [\n      {\n        \"id\": \"saved-finding\",\n        \"fingerprint\": null,\n        \"emitted\": {\n          \"file\": \"src/a.ts\",\n          \"line\": 2,\n          \"end_line\": 3\n        },\n        \"posted\": null\n      }\n    ],\n    \"diagnosis\": {\n      \"indicator\": \"no-recorded-candidate\",\n      \"in_recorded_scope\": \"yes\",\n      \"cost_complete\": true,\n      \"matching_task_failures\": null,\n      \"timed_out\": 0,\n      \"capped\": 0,\n      \"skipped\": 0,\n      \"retained_candidates\": 0,\n      \"output_mentions_path\": false,\n      \"limitations\": \"Synthetic saved evidence\"\n    },\n    \"candidate\": {\n      \"kind\": \"rule\",\n      \"scope\": \"file\",\n      \"pattern\": \"src/a.ts\",\n      \"statement\": \"Respect the existing guard 🔒\"\n    },\n    \"digest\": \"6c82e83feb45227a6eef9fbddc52b6dff6f0cdd7b51fb9e8cbdf971bb41a812d\"\n  },\n  \"reserved_at\": \"2000-01-01T00:00:00.000Z\"\n}\n"
+}
