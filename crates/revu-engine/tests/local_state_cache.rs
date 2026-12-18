@@ -1184,7 +1184,6 @@ async fn local_config_risk_discovery_can_be_cancelled_on_current_thread() {
     let cancel = CancellationToken::new();
     let mut output = Vec::new();
     let mut state = StateDb::open(&fixture.context.state).unwrap();
-    let start = std::time::Instant::now();
     let review = run_local(
         &opts,
         CallbackInput {
@@ -1203,9 +1202,13 @@ async fn local_config_risk_discovery_can_be_cancelled_on_current_thread() {
         })
         .await
         .expect("risk search did not start");
+        let cancelled_at = std::time::Instant::now();
         cancel.cancel();
+        cancelled_at
     };
-    let (result, _) = tokio::join!(review, cancel_when_started);
+    let (result, cancelled_at) = tokio::join!(review, cancel_when_started);
+    // Exclude review setup and the assertions below from cancellation latency.
+    let cancellation_latency = cancelled_at.elapsed();
     assert!(matches!(result, Err(CallbackError::Cancelled)));
     let searches = fs::read_to_string(searches).unwrap();
     assert_eq!(searches.lines().count(), 1);
@@ -1220,8 +1223,8 @@ async fn local_config_risk_discovery_can_be_cancelled_on_current_thread() {
         );
     }
     assert!(
-        start.elapsed() < Duration::from_secs(5),
-        "risk discovery waited for its timeout"
+        cancellation_latency < Duration::from_secs(5),
+        "risk discovery cancellation took {cancellation_latency:?}"
     );
     assert!(endpoint.finish().is_empty());
     fixture.assert_clean();
