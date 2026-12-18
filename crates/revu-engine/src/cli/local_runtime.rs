@@ -84,6 +84,7 @@ pub struct LocalRun<'a> {
     pub cancel: &'a CancellationToken,
     state: RefCell<Option<&'a mut StateDb>>,
     reviewer: RefCell<ReviewerCheckpoint>,
+    warn: &'a dyn Fn(&str),
 }
 
 impl LocalRun<'_> {
@@ -183,7 +184,9 @@ impl LocalRun<'_> {
             finish_review_run(state, self.id, finish, stages)?
         } else {
             let status = finish.status;
-            self.reviewer.borrow().apply(&mut finish.metrics);
+            self.reviewer
+                .borrow_mut()
+                .apply(state, self.id, &mut finish.metrics, self.warn);
             state.finish_run(self.id, finish)?;
             status
         };
@@ -213,6 +216,7 @@ pub async fn run_review_callback<T>(
         cancel,
         state: RefCell::new(state),
         reviewer: RefCell::new(ReviewerCheckpoint::default()),
+        warn: &warn,
     };
     run.check_cancelled()?;
     if let Some(state) = run.state.get_mut().as_deref()
@@ -261,7 +265,9 @@ pub async fn run_review_callback<T>(
                 status,
                 ..FinishRun::default()
             };
-            run.reviewer.get_mut().apply(&mut finish.metrics);
+            run.reviewer
+                .get_mut()
+                .apply(state, run_id, &mut finish.metrics, &warn);
             if status == RunStatus::Completed {
                 finish_review_run(state, run_id, finish, &[]).map(|_| ())
             } else {
