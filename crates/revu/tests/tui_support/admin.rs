@@ -123,6 +123,124 @@ fn seed_pr(context: &TestContext, id: &str) -> Result<StateDb> {
 }
 
 #[test]
+fn tui_render_learning_list_follows_selection_in_short_wide_terminal() -> Result<()> {
+    use revu_core::types::{LearningKind, LearningScope, LearningSource};
+    use revu_engine::memory::learnings::{AddLearning, LearningStore};
+    let context = TestContext::new()?;
+    context.git(&["init", "-b", "main"])?;
+    context.git(&[
+        "remote",
+        "add",
+        "origin",
+        "https://github.com/owner/repo.git",
+    ])?;
+    let config = context.root().join("fixture.toml");
+    fs::write(
+        &config,
+        format!(
+            "[[repos]]\npath = {:?}\nlearnings = 'repo'\n",
+            context.repo.to_str().unwrap()
+        ),
+    )?;
+    let store = LearningStore::new(&context.repo.join(".revu/learnings.yaml"))?;
+    for (thread, statement) in [
+        ("first", "a".repeat(180)),
+        ("second", "Second learning".to_owned()),
+    ] {
+        store.add(AddLearning {
+            kind: LearningKind::Rule,
+            scope: LearningScope::File,
+            pattern: "sample.ts".into(),
+            rule_id: None,
+            aliases: None,
+            statement,
+            source: LearningSource {
+                pr: 7,
+                thread: thread.into(),
+                author: "Fixture".into(),
+                origin: None,
+            },
+        })?;
+    }
+    drop(seed_pr(&context, "learning-viewport")?);
+    let size = PtySize {
+        cols: 200,
+        rows: 5,
+        ..PtySize::default()
+    };
+    let shown = |out: &[u8], needle: &str| {
+        super::fixtures::complete_styled_screen(out, size).is_some_and(|cells| {
+            (0..size.rows).any(|y| {
+                (0..size.cols)
+                    .map(|x| cells[(x, y)].symbol())
+                    .collect::<String>()
+                    .contains(needle)
+            })
+        })
+    };
+    let (code, out) = pty_steps(
+        &context,
+        &["--config", config.to_str().unwrap(), "tui"],
+        size,
+        &[
+            (b"l", &|out| Ok(shown(out, "revu — dashboard"))),
+            (b"j", &|out| Ok(shown(out, "▸ File [sample.ts]"))),
+            (b"qq", &|out| {
+                Ok(shown(out, "▸ File [sample.ts] Second learning"))
+            }),
+        ],
+    )?;
+    assert_eq!(code, 0, "{}", screen_text(&out));
+    Ok(())
+}
+
+#[test]
+fn tui_render_picker_details_scroll_without_changing_preview() -> Result<()> {
+    let context = TestContext::new()?;
+    let config = context.root().join("fixture.toml");
+    fs::write(&config, "[tui]\ntheme = 'default'\n")?;
+    let themes = context.root().join("themes");
+    fs::create_dir(&themes)?;
+    fs::write(
+        themes.join("zz-contrast.json"),
+        r##"{"theme":{"text":"#000000","background":"#000000"}}"##,
+    )?;
+    let size = PtySize {
+        cols: 80,
+        rows: 3,
+        ..PtySize::default()
+    };
+    let shown = |out: &[u8], needle: &str| {
+        super::fixtures::complete_styled_screen(out, size).is_some_and(|cells| {
+            (0..size.rows).any(|y| {
+                (0..size.cols)
+                    .map(|x| cells[(x, y)].symbol())
+                    .collect::<String>()
+                    .contains(needle)
+            })
+        })
+    };
+    let (code, out) = pty_steps(
+        &context,
+        &["--config", config.to_str().unwrap(), "tui"],
+        size,
+        &[
+            (b"t", &|out| Ok(shown(out, "revu — dashboard"))),
+            (b"jjjjjjjjjj", &|out| Ok(shown(out, "d details"))),
+            (b"d", &|out| Ok(shown(out, "▸ zz-contrast"))),
+            (b"j", &|out| Ok(shown(out, "close · arrows: scroll"))),
+            (b"\x1b", &|out| {
+                Ok(shown(out, "theme fg requantized for contrast"))
+            }),
+            (b"qq", &|out| Ok(shown(out, "▸ zz-contrast"))),
+        ],
+    )?;
+    assert_eq!(code, 0, "{}", screen_text(&out));
+    assert_eq!(fs::read_to_string(&config)?, "[tui]\ntheme = 'default'\n");
+    Ok(())
+}
+
+#[test]
 fn tui_render_picker_persists_only_after_confirmation_and_ctrl_c_restores() -> Result<()> {
     let context = TestContext::new()?;
     let config = context.root().join("fixture.toml");

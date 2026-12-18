@@ -218,6 +218,42 @@ fn styled_screen(bytes: &[u8], size: PtySize) -> ratatui::buffer::Buffer {
     buffer
 }
 
+// Ratatui's apply_buffer_with_cursor flushes cell updates before hiding
+// the cursor (CSI ?25l). Initial alternate-screen setup also hides it, but
+// cannot satisfy the excerpt-content predicate. Decode only through the last
+// complete boundary, excluding any partial subsequent frame.
+pub(super) fn complete_styled_screen(
+    bytes: &[u8],
+    size: PtySize,
+) -> Option<ratatui::buffer::Buffer> {
+    let boundary = b"\x1b[?25l";
+    let end = bytes
+        .windows(boundary.len())
+        .rposition(|window| window == boundary)?
+        + boundary.len();
+    Some(styled_screen(&bytes[..end], size))
+}
+
+#[test]
+fn tui_render_pty_decoder_waits_for_complete_frame() {
+    use ratatui::style::Modifier;
+    let size = PtySize {
+        rows: 6,
+        cols: 30,
+        pixel_width: 0,
+        pixel_height: 0,
+    };
+    let mut bytes = b"\x1b[?1049h\x1b[?25l\x1b[1;7H// before\x1b[2;7Hlet a = 1;\x1b[3;7Hlet b = 2;\x1b[4;7H\x1b[3m// after\x1b[23m".to_vec();
+    let incomplete = complete_styled_screen(&bytes, size).unwrap();
+    assert_ne!(incomplete[(6, 3)].symbol(), "/");
+    assert!(!incomplete[(6, 3)].modifier.contains(Modifier::ITALIC));
+    bytes.extend_from_slice("\x1b[5;6H▸\x1b[?25l".as_bytes());
+    let complete = complete_styled_screen(&bytes, size).unwrap();
+    assert_eq!(complete[(6, 3)].symbol(), "/");
+    assert!(complete[(6, 3)].modifier.contains(Modifier::ITALIC));
+    assert_eq!(complete[(5, 4)].symbol(), "▸");
+}
+
 #[test]
 fn tui_render_pty_decoder_distinguishes_ansi_rgb_indexed_and_reset() {
     use ratatui::style::Color;
@@ -367,7 +403,7 @@ fn pty_steps_with_colors(
                 }
             }
             if let Some(status) = child.try_wait()? {
-                return Ok(status.exit_code());
+                return Ok((status.exit_code(), sent));
             }
             ensure!(
                 Instant::now() < deadline,
@@ -392,9 +428,42 @@ fn pty_steps_with_colors(
     drop(pair.master);
     drain.join().expect("PTY reader thread");
     let output = std::mem::take(&mut *output.lock().expect("PTY output lock"));
-    let status = result.with_context(|| String::from_utf8_lossy(&output).into_owned())?;
+    let (status, sent) = result.with_context(|| String::from_utf8_lossy(&output).into_owned())?;
+    ensure!(
+        sent == steps.len(),
+        "PTY child exited with {status} after sending {sent}/{} key batches:\n{}",
+        steps.len(),
+        String::from_utf8_lossy(&output)
+    );
     ensure!(status != 125, "{}", String::from_utf8_lossy(&output));
     Ok((status, output))
+}
+
+#[test]
+fn tui_render_pty_rejects_exit_before_required_steps() -> Result<()> {
+    let context = TestContext::new()?;
+    let config = context.root().join("fixture.toml");
+    fs::write(&config, "")?;
+    let result = pty_steps(
+        &context,
+        &["--config", config.to_str().unwrap(), "tui"],
+        PtySize::default(),
+        &[
+            (b"q", &|out| {
+                Ok(screen_text(out).contains("revu — dashboard"))
+            }),
+            (b"q", &|_| Ok(false)),
+        ],
+    );
+    let error = result
+        .expect_err("premature successful exit must not pass scripted validation")
+        .to_string();
+    assert!(
+        error.contains("exited with 0 after sending 1/2 key batches"),
+        "{error}"
+    );
+    assert!(error.contains("\x1b[?1049l"), "{error}");
+    Ok(())
 }
 
 #[test]
@@ -825,7 +894,9 @@ fn tui_render_binary_excerpt_range_emphasis() -> Result<()> {
                     Ok(screen_text(bytes).contains("enter findings"))
                 }),
                 (b"qq", &|bytes| {
-                    let cells = styled_screen(bytes, size);
+                    let Some(cells) = complete_styled_screen(bytes, size) else {
+                        return Ok(false);
+                    };
                     let row = |y| {
                         (0..size.cols)
                             .map(|x| cells[(x, y)].symbol())

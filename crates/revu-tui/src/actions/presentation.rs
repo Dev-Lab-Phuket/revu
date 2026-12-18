@@ -38,14 +38,39 @@ fn tui_render_ask_status_warnings_and_accounting_styles() {
             uncited: true,
             answer_truncated: true,
             limitations: vec!["fixture limit".into()],
-            usage: Default::default(),
+            usage: revu_core::runner::RunUsage {
+                input: 100,
+                cache_write: 1000,
+                ..Default::default()
+            },
             usage_detail_complete: Some(false),
-            cost_usd: 0.,
-            cost_complete: false,
+            cost_usd: 0.123456,
+            cost_complete: matches!(status, AskStatus::Completed),
             message: Some("message".into()),
             exit_code: 0,
         };
         let rows = ask_lines(&result);
+        let usage = rows
+            .iter()
+            .find(|row| row.text.starts_with("usage:"))
+            .unwrap();
+        assert_eq!(
+            usage.text,
+            "usage: prompt 1100 completion 0 (measured subtotals); cache/reasoning detail incomplete"
+        );
+        let cost = rows
+            .iter()
+            .find(|row| row.text.starts_with("cost:"))
+            .unwrap();
+        assert_eq!(
+            cost.text,
+            if result.cost_complete {
+                "cost: $0.123456"
+            } else {
+                "cost: $0.123456 (incomplete)"
+            }
+        );
+        assert!(!rows.iter().any(|row| row.text.contains("conservative")));
         let lines = rows
             .iter()
             .map(|line| line.render(Some(&theme), 160))
@@ -155,8 +180,11 @@ pub fn ask_lines(result: &AskResult) -> Vec<StyledLine> {
     let usage = &result.usage;
     let usage = if result.usage_detail_complete == Some(false) {
         format!(
-            "usage: prompt {} completion {}; cache/reasoning unavailable; cost conservative, not an exact invoice",
-            usage.input.saturating_add(usage.cache_read),
+            "usage: prompt {} completion {} (measured subtotals); cache/reasoning detail incomplete",
+            usage
+                .input
+                .saturating_add(usage.cache_read)
+                .saturating_add(usage.cache_write),
             usage.output.saturating_add(usage.reasoning)
         )
     } else {

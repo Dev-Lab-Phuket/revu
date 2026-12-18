@@ -94,7 +94,7 @@ impl Shortcuts<'_> {
                     .iter()
                     .map(|text| StyledLine::from(format!("{text:?}")).fg("warning")),
             );
-            modal::paint(terminal, &lines)?;
+            modal::paint_selection(terminal, &lines)?;
             let Some(key) = modal::input(terminal)? else {
                 continue;
             };

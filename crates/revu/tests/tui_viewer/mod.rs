@@ -113,13 +113,39 @@ fn tui_render_dashboard_semantic_cells() {
     }
 }
 
+fn wait_for_syntax(mut ready: impl FnMut() -> bool, timeout: std::time::Duration) -> bool {
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        if ready() {
+            return true;
+        }
+        if std::time::Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+}
+
+#[test]
+fn tui_render_syntax_wait_is_bounded() {
+    assert!(!wait_for_syntax(
+        || false,
+        std::time::Duration::from_millis(20)
+    ));
+}
+
 #[test]
 fn tui_render_excerpt_marked_cells_and_syntax() {
     use ratatui::style::Modifier;
     use revu_tui::{
+        syntax::{Grammar, Loaded, Session},
         theme::{Capability, Resolver},
         viewer::Excerpt,
     };
+    fn delayed_loader(grammar: &Grammar) -> Result<Loaded, String> {
+        std::thread::sleep(std::time::Duration::from_millis(1200));
+        Loaded::new(grammar)
+    }
     for capability in [
         Capability::Truecolor,
         Capability::Ansi256,
@@ -132,7 +158,11 @@ fn tui_render_excerpt_marked_cells_and_syntax() {
         }
         .load("catppuccin")
         .unwrap();
-        let mut viewer = Viewer::default();
+        let mut viewer = if capability == Capability::Truecolor {
+            Viewer::with_syntax(Session::with_loader(delayed_loader))
+        } else {
+            Viewer::default()
+        };
         viewer.set_theme(theme.clone());
         let mut f = finding("range", "a.rs", Severity::High);
         f.line = 95;
@@ -151,16 +181,17 @@ fn tui_render_excerpt_marked_cells_and_syntax() {
                 )
             }))
         ));
-        // Wait for the packaged parser, not just a fixed sleep. The colored token
-        // assertion below must fail if the syntax fallback never becomes ready.
-        let mut buffer = styled_frame(&mut viewer, 145, 42);
-        for _ in 0..200 {
-            if viewer.poll_syntax() {
-                buffer = styled_frame(&mut viewer, 145, 42);
-                break;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(5));
-        }
+        // Trigger lazy loading, then require successful readiness before making
+        // syntax-style assertions (the first render can only be plaintext).
+        styled_frame(&mut viewer, 145, 42);
+        assert!(
+            wait_for_syntax(
+                || viewer.poll_syntax(),
+                revu_core::test_support::TEST_WATCHDOG
+            ),
+            "packaged parser did not become ready"
+        );
+        let buffer = styled_frame(&mut viewer, 145, 42);
         let row = |n: u16| {
             (46..145)
                 .map(|x| buffer[(x, n)].symbol())

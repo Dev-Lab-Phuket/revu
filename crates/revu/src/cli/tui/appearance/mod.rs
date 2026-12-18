@@ -82,7 +82,24 @@ impl Appearance {
                 row
             }
         }));
-        for diagnostic in self.theme.diagnostics.iter().take(3) {
+        lines
+    }
+
+    pub fn picker_status_lines(&self, detailed: bool) -> Vec<StyledLine> {
+        let mut lines = vec![
+            StyledLine::from(if detailed {
+                "Preview diagnostics · Esc: return to theme picker"
+            } else {
+                "d details  j/k move  enter apply  esc cancel"
+            })
+            .fg("muted"),
+        ];
+        let limit = if detailed {
+            self.theme.diagnostics.len()
+        } else {
+            3
+        };
+        for diagnostic in self.theme.diagnostics.iter().take(limit) {
             let kind = match diagnostic.kind {
                 DiagnosticKind::Adjusted => "adjusted",
                 DiagnosticKind::Warning => "warning",
@@ -90,13 +107,15 @@ impl Appearance {
             };
             lines.push(StyledLine::from(format!("{kind}: {}", diagnostic.message)).fg("muted"));
         }
-        if self.theme.diagnostics.len() > 3 {
+        if self.theme.diagnostics.len() > limit {
             lines.push(
-                StyledLine::from(format!("…and {} more", self.theme.diagnostics.len() - 3))
-                    .fg("muted"),
+                StyledLine::from(format!(
+                    "…and {} more",
+                    self.theme.diagnostics.len() - limit
+                ))
+                .fg("muted"),
             );
         }
-        lines.push(StyledLine::from("j/k move  enter apply  esc cancel").fg("muted"));
         lines
     }
     pub fn begin_picker(&mut self) {

@@ -212,13 +212,13 @@ mod tests {
         ] {
             preview(&mut appearance, delta).unwrap();
             let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
-            let (next, buffer) = frame(
-                &mut terminal,
-                &appearance.picker_lines(),
-                Scroll::Selection(offset),
-                &appearance.theme,
-            );
-            offset = next;
+            let buffer = terminal
+                .draw(|frame| {
+                    offset = render_picker(frame, &appearance, offset);
+                })
+                .unwrap()
+                .buffer
+                .clone();
             let name = &appearance.theme.name;
             let x = (width - width.min(160)) / 2;
             let first = (0..height)
@@ -226,8 +226,9 @@ mod tests {
                 .expect("selected marker in viewport");
             let selected = StyledLine::from(format!("▸ {name} (active)")).selected();
             let expected = selected.wrap(usize::from(width.min(160)));
-            assert!(first + (expected.len() as u16).min(height) <= height);
-            for (i, expected) in expected.iter().take(usize::from(height)).enumerate() {
+            let visible = expected.len().min(usize::from(height));
+            assert!(first + visible as u16 <= height);
+            for (i, expected) in expected.iter().take(visible).enumerate() {
                 let y = first + i as u16;
                 assert!(
                     row(&buffer, y)
@@ -240,6 +241,171 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn tui_render_picker_diagnostics_and_instructions_are_reachable() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("config.toml");
+        let config = revu_core::config::parse_config("", None, temp.path()).unwrap();
+        let dir = temp.path().join("themes");
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::write(
+            dir.join("zz-contrast.json"),
+            r##"{"theme":{"text":"#000000","background":"#000000"}}"##,
+        )
+        .unwrap();
+        let mut appearance = Appearance::launch(
+            &config,
+            &path,
+            temp.path(),
+            None,
+            false,
+            |key| (key == "COLORTERM").then(|| "truecolor".into()),
+            &mut |_| {},
+        )
+        .unwrap();
+        appearance.begin_picker();
+        preview(&mut appearance, 100).unwrap();
+        assert_eq!(appearance.theme.name, "zz-contrast");
+        assert!(
+            appearance
+                .theme
+                .diagnostics
+                .iter()
+                .any(|d| d.message == "theme fg adjusted for contrast")
+        );
+        let mut offset = 0;
+        for (width, height) in [(80, 10), (40, 5), (80, 10)] {
+            let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+            let buffer = terminal
+                .draw(|frame| offset = render_picker(frame, &appearance, offset))
+                .unwrap()
+                .buffer;
+            assert!((0..height).any(|y| row(buffer, y).contains("▸ zz-contrast (active)")));
+            assert!((0..height).any(|y| row(buffer, y).contains("d details")));
+            if width == 80 {
+                assert!(
+                    (0..height).any(
+                        |y| row(buffer, y).contains("adjusted: theme fg adjusted for contrast")
+                    )
+                );
+                assert!((0..height).any(|y| row(buffer, y).contains("enter apply  esc cancel")));
+            }
+        }
+        // A narrow viewport wraps the known contrast warning. Exercise the
+        // same independently scrollable message used by the details command.
+        let status = appearance.picker_status_lines(true);
+        assert_eq!(status.len(), appearance.theme.diagnostics.len() + 1);
+        let mut terminal = Terminal::new(TestBackend::new(20, 2)).unwrap();
+        let mut seen = std::collections::BTreeSet::new();
+        let mut step = 0;
+        let expected = styled_rows(&status, 20);
+        assert!(expected.len() > status.len());
+        scroll_rows(
+            &mut terminal,
+            &status,
+            false,
+            |terminal, lines, scroll| {
+                let (offset, buffer) = frame(terminal, lines, scroll, &appearance.theme);
+                for y in 0..2 {
+                    seen.insert(row(&buffer, y).trim_end().to_owned());
+                }
+                Ok(offset)
+            },
+            |_| {
+                step += 1;
+                Ok(Some(KeyEvent::from(if step <= expected.len() + 5 {
+                    KeyCode::Down
+                } else {
+                    KeyCode::Esc
+                })))
+            },
+        )
+        .unwrap();
+        for line in expected {
+            assert!(
+                seen.contains(line.text.trim_end()),
+                "missing detail row: {}",
+                line.text
+            );
+        }
+        assert_eq!(appearance.theme.name, "zz-contrast");
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn tui_render_learning_selection_visible_after_wrapping_and_resize() {
+        let theme = test_theme();
+        let mut lines = vec![
+            "Learnings".into(),
+            "j/k move · e edit".into(),
+            "".into(),
+            StyledLine::from(format!("  {}", "a".repeat(178))),
+            StyledLine::from("▸ second learning").selected().bold(true),
+        ];
+        for (width, height) in [(200, 5), (80, 4)] {
+            let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+            let (_, buffer) = frame(&mut terminal, &lines, Scroll::Selection(0), &theme);
+            let y = (0..height)
+                .find(|&y| row(&buffer, y).contains("▸ second learning"))
+                .unwrap();
+            let x = (width - width.min(160)) / 2;
+            assert_eq!(buffer[(x, y)].fg, theme.terminal("selection_fg"));
+            assert!(
+                (x..x + width.min(160))
+                    .all(|x| buffer[(x, y)].bg == theme.terminal("selection_bg"))
+            );
+        }
+        lines[3] = lines[3].clone().selected();
+        lines[4] = "  second learning".into();
+        let mut terminal = Terminal::new(TestBackend::new(80, 4)).unwrap();
+        let (_, buffer) = frame(&mut terminal, &lines, Scroll::Selection(0), &theme);
+        assert!((0..4).any(|y| buffer[(0, y)].bg == theme.terminal("selection_bg")));
+    }
+
+    #[test]
+    fn tui_render_text_input_visible_while_editing_and_resizing() {
+        let theme = test_theme();
+        let mut terminal = Terminal::new(TestBackend::new(80, 3)).unwrap();
+        let mut step = 0;
+        let last = std::cell::RefCell::new(None);
+        let submitted = text_rows(
+            &mut terminal,
+            "Ask a question",
+            "why",
+            |terminal, lines, scroll| {
+                let (offset, buffer) = frame(terminal, lines, scroll, &theme);
+                last.replace(Some(buffer));
+                Ok(offset)
+            },
+            |terminal| {
+                // The input callback observes the frame immediately following each edit.
+                let (expected, key) = match step {
+                    0 => ("why", Some(KeyCode::Char('?'))),
+                    1 => ("why?", Some(KeyCode::Char('x'))),
+                    2 => ("why?x", Some(KeyCode::Backspace)),
+                    3 => ("why?", None),
+                    4 => ("y?", Some(KeyCode::Char('!'))),
+                    5 => ("!", Some(KeyCode::Enter)),
+                    _ => unreachable!(),
+                };
+                let last = last.borrow();
+                let buffer = last.as_ref().unwrap();
+                assert!(
+                    (0..buffer.area.height).any(|y| row(buffer, y).trim_end() == expected
+                        && buffer[(0, y)].fg == theme.terminal("accent")),
+                    "expected input {expected:?}"
+                );
+                if step == 3 {
+                    *terminal = Terminal::new(TestBackend::new(2, 1)).unwrap();
+                }
+                step += 1;
+                Ok(key.map(KeyEvent::from))
+            },
+        )
+        .unwrap();
+        assert_eq!(submitted.as_deref(), Some("why?!"));
     }
 
     #[test]
@@ -323,6 +489,38 @@ fn render(
     scroll: Scroll,
     theme: Option<&revu_tui::theme::Theme>,
 ) -> usize {
+    let rows = styled_rows(lines, frame.area().width.min(160).into());
+    let height = usize::from(frame.area().height);
+    let offset = visible_offset(&rows, height, scroll);
+    render_physical(frame, &rows[offset..rows.len().min(offset + height)], theme);
+    offset
+}
+
+fn visible_offset(rows: &[StyledLine], height: usize, scroll: Scroll) -> usize {
+    let offset = match scroll {
+        Scroll::Offset(offset) => offset,
+        Scroll::Selection(offset) => match selected_bounds(rows) {
+            Some((start, end)) => offset.max(end.saturating_sub(height)).min(start),
+            None => offset,
+        },
+    };
+    offset.min(rows.len().saturating_sub(height))
+}
+
+// Every continuation of a selected entry retains its background.
+fn selected_bounds(rows: &[StyledLine]) -> Option<(usize, usize)> {
+    let selected = |line: &StyledLine| line.bg == Some("selection_bg");
+    Some((
+        rows.iter().position(selected)?,
+        rows.iter().rposition(selected)? + 1,
+    ))
+}
+
+fn render_physical(
+    frame: &mut ratatui::Frame<'_>,
+    rows: &[StyledLine],
+    theme: Option<&revu_tui::theme::Theme>,
+) {
     let full = frame.area();
     let style = theme.map_or(Style::default(), |theme| {
         Style::default()
@@ -336,24 +534,7 @@ fn render(
         width,
         ..full
     };
-    let rows = styled_rows(lines, width.into());
-    let height = usize::from(area.height);
-    let offset = match scroll {
-        Scroll::Offset(offset) => offset,
-        Scroll::Selection(offset) => {
-            // Every continuation of a selected entry retains its background.
-            let selected = |line: &StyledLine| line.bg == Some("selection_bg");
-            match (
-                rows.iter().position(selected),
-                rows.iter().rposition(selected),
-            ) {
-                (Some(start), Some(end)) => offset.max((end + 1).saturating_sub(height)).min(start),
-                _ => offset,
-            }
-        }
-    }
-    .min(rows.len().saturating_sub(height));
-    let rows = &rows[offset..rows.len().min(offset + height)];
+    let rows = &rows[..rows.len().min(usize::from(area.height))];
     let rendered = rows
         .iter()
         .map(|line| line.render(theme, width.into()))
@@ -371,12 +552,32 @@ fn render(
             );
         }
     }
-    offset
 }
 
-pub(super) fn paint(terminal: &mut TerminalView, lines: &[StyledLine]) -> Result<(), Error> {
-    draw(terminal, lines, Scroll::Offset(0))?;
+pub(super) fn paint_selection(
+    terminal: &mut TerminalView,
+    lines: &[StyledLine],
+) -> Result<(), Error> {
+    draw(terminal, lines, Scroll::Selection(0))?;
     Ok(())
+}
+
+fn render_picker(frame: &mut ratatui::Frame<'_>, appearance: &Appearance, offset: usize) -> usize {
+    let width = usize::from(frame.area().width.min(160));
+    let height = usize::from(frame.area().height);
+    let names = styled_rows(&appearance.picker_lines(), width);
+    let status = styled_rows(&appearance.picker_status_lines(false), width);
+    // Reserve the whole selected entry when possible, then use spare rows for
+    // preview status. The separate details modal stays usable even when there
+    // is no room for status alongside the selected name.
+    let selected = selected_bounds(&names).map_or(1, |(start, end)| end - start);
+    let status_height = status.len().min(height.saturating_sub(selected));
+    let name_height = height - status_height;
+    let offset = visible_offset(&names, name_height, Scroll::Selection(offset));
+    let mut rows = names[offset..names.len().min(offset + name_height)].to_vec();
+    rows.extend_from_slice(&status[..status_height]);
+    render_physical(frame, &rows, Some(&appearance.theme));
+    offset
 }
 
 pub(super) fn message(terminal: &mut TerminalView, message: &str) -> Result<(), Error> {
@@ -453,6 +654,16 @@ pub(super) fn text(
     label: &str,
     initial: &str,
 ) -> Result<Option<String>, Error> {
+    text_rows(terminal, label, initial, draw, input)
+}
+
+fn text_rows<T>(
+    terminal: &mut T,
+    label: &str,
+    initial: &str,
+    mut draw: impl FnMut(&mut T, &[StyledLine], Scroll) -> Result<usize, Error>,
+    mut input: impl FnMut(&mut T) -> Result<Option<KeyEvent>, Error>,
+) -> Result<Option<String>, Error> {
     let mut input_text = Question::default();
     for ch in initial.chars() {
         input_text.push(ch);
@@ -463,10 +674,9 @@ pub(super) fn text(
             &[
                 StyledLine::from(label).fg("heading").bold(true),
                 StyledLine::from("Enter: submit · Esc: cancel").fg("muted"),
-                "".into(),
                 StyledLine::from(input_text.text()).fg("accent"),
             ],
-            Scroll::Offset(0),
+            Scroll::Offset(usize::MAX),
         )?;
         let Some(key) = input(terminal)? else {
             continue;
@@ -499,8 +709,7 @@ pub(super) fn pick_theme(
         let mut scroll = 0;
         while appearance.picker.is_open() {
             terminal.set_theme(appearance.theme.clone());
-            let lines = appearance.picker_lines();
-            scroll = draw(terminal, &lines, Scroll::Selection(scroll))?;
+            terminal.draw(|frame| scroll = render_picker(frame, appearance, scroll))?;
             let Some(key) = input(terminal)? else {
                 continue;
             };
@@ -510,6 +719,9 @@ pub(super) fn pick_theme(
             match key.code {
                 KeyCode::Up | KeyCode::Char('k') => preview(appearance, -1)?,
                 KeyCode::Down | KeyCode::Char('j') => preview(appearance, 1)?,
+                KeyCode::Char('d') => {
+                    message_rows(terminal, &appearance.picker_status_lines(true))?;
+                }
                 KeyCode::Enter => {
                     if let Some(generation) = appearance.picker.confirm() {
                         appearance.save_preview(generation)?;

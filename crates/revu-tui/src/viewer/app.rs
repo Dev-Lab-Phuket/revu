@@ -108,6 +108,14 @@ pub struct Viewer {
 }
 
 impl Viewer {
+    /// Construct a viewer with an explicitly owned syntax session.
+    pub fn with_syntax(syntax: crate::syntax::Session) -> Self {
+        Self {
+            syntax,
+            ..Self::default()
+        }
+    }
+
     pub fn set_theme(&mut self, theme: Theme) {
         self.theme = Some(theme);
     }
