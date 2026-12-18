@@ -135,3 +135,120 @@ async fn ops_learnings_conflicts_reports_unknown_and_preserves_established_parti
     }
     assert_eq!(std::fs::read(store.path()).unwrap(), bytes);
 }
+
+#[tokio::test]
+async fn ops_learnings_conflicts_distinguishes_load_failures_from_empty_stores() {
+    use revu_engine::memory::learning_conflicts::unclassified;
+    let fixture = TestContext::new().unwrap();
+    let store = LearningStore::new(&fixture.repo.join("learnings.yaml")).unwrap();
+    let cancel = CancellationToken::new();
+    for (contents, status, reason) in [
+        (None, "ok", None),
+        (Some("[]"), "ok", None),
+        (Some("["), "unknown", Some("malformed learning YAML")),
+        (Some("not: list"), "unknown", Some("top-level YAML")),
+        (Some("- invalid"), "unknown", Some("entry 0")),
+        (Some("directory"), "unknown", Some("not a regular file")),
+    ] {
+        if let Some(contents) = contents {
+            if contents == "directory" {
+                std::fs::create_dir(store.path()).unwrap();
+            } else {
+                std::fs::write(store.path(), contents).unwrap();
+            }
+        }
+        let mut fake = Classifier(vec![]);
+        let assessed = assess_learning_conflicts(
+            &store,
+            Ok((vec![rule("alias")], false)),
+            Some(ConflictClassifier {
+                runner: &mut fake,
+                model: "fake",
+                changed_files: &[],
+                timeout: Duration::from_secs(1),
+                cancel: &cancel,
+            }),
+        )
+        .await;
+        for result in [
+            assessed,
+            unclassified(&store, Ok((vec![rule("alias")], false))),
+        ] {
+            assert_eq!(
+                (result.status, result.total, result.examined),
+                (status, 0, 0)
+            );
+            assert!(result.conflicts.is_empty());
+            assert!(!result.truncated);
+            match reason {
+                Some(reason) => assert!(result.reason.unwrap().contains(reason)),
+                None => assert!(result.reason.is_none()),
+            }
+        }
+        if store.path().is_dir() {
+            std::fs::remove_dir(store.path()).unwrap();
+        } else if store.path().exists() {
+            std::fs::remove_file(store.path()).unwrap();
+        }
+    }
+    store
+        .add(AddLearning {
+            kind: LearningKind::Rule,
+            scope: LearningScope::Repo,
+            pattern: "**".into(),
+            rule_id: Some("alias".into()),
+            aliases: None,
+            statement: "Keep the existing guard".into(),
+            source: LearningSource {
+                author: "test".into(),
+                thread: "test".into(),
+                pr: 0,
+                origin: None,
+            },
+        })
+        .unwrap();
+    let mixed = format!(
+        "{}\n- invalid\n",
+        std::fs::read_to_string(store.path()).unwrap()
+    );
+    std::fs::write(store.path(), &mixed).unwrap();
+    let yes = Some("```json\n{\"conflict\":true,\"reason\":\"Incompatible\"}\n```");
+    let mut fake = Classifier(vec![yes]);
+    let result = assess_learning_conflicts(
+        &store,
+        Ok((vec![rule("alias")], false)),
+        Some(ConflictClassifier {
+            runner: &mut fake,
+            model: "fake",
+            changed_files: &[],
+            timeout: Duration::from_secs(1),
+            cancel: &cancel,
+        }),
+    )
+    .await;
+    assert_eq!(
+        (result.status, result.total, result.examined),
+        ("partial", 1, 1)
+    );
+    assert!(result.truncated);
+    assert!(result.reason.unwrap().contains("entry 1"));
+    assert_eq!(result.conflicts.len(), 1);
+    assert_eq!(
+        (
+            result.conflicts[0].id.as_str(),
+            result.conflicts[0].rule_id.as_str()
+        ),
+        ("L-0001", "alias")
+    );
+    let unclassified = unclassified(&store, Ok((vec![rule("alias")], false)));
+    assert_eq!(
+        (
+            unclassified.status,
+            unclassified.total,
+            unclassified.examined
+        ),
+        ("partial", 1, 0)
+    );
+    assert!(unclassified.reason.unwrap().contains("entry 1"));
+    assert_eq!(std::fs::read_to_string(store.path()).unwrap(), mixed);
+}

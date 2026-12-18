@@ -12,7 +12,18 @@ use revu_engine::{
 };
 use serde_json::json;
 
-use super::fixtures::{pty_steps, screen_text};
+use super::fixtures::{complete_styled_screen, pty_steps, pty_steps_with_colors, screen_text};
+
+fn frame_contains(out: &[u8], size: PtySize, needle: &str) -> bool {
+    complete_styled_screen(out, size).is_some_and(|cells| {
+        (0..size.rows).any(|y| {
+            (0..size.cols)
+                .map(|x| cells[(x, y)].symbol())
+                .collect::<String>()
+                .contains(needle)
+        })
+    })
+}
 
 #[test]
 fn tui_actions_triage_undo_and_learning_promotion_follow_authoritative_receipts() -> Result<()> {
@@ -120,6 +131,244 @@ fn seed_pr(context: &TestContext, id: &str) -> Result<StateDb> {
         },
     )?;
     Ok(db)
+}
+
+#[test]
+fn tui_render_learning_list_follows_selection_in_short_wide_terminal() -> Result<()> {
+    use revu_core::types::{LearningKind, LearningScope, LearningSource};
+    use revu_engine::memory::learnings::{AddLearning, LearningStore};
+    let context = TestContext::new()?;
+    context.git(&["init", "-b", "main"])?;
+    context.git(&[
+        "remote",
+        "add",
+        "origin",
+        "https://github.com/owner/repo.git",
+    ])?;
+    let config = context.root().join("fixture.toml");
+    fs::write(
+        &config,
+        format!(
+            "[[repos]]\npath = {:?}\nlearnings = 'repo'\n",
+            context.repo.to_str().unwrap()
+        ),
+    )?;
+    let store = LearningStore::new(&context.repo.join(".revu/learnings.yaml"))?;
+    let long_pattern = format!("sample/{}pattern-end.ts", "p".repeat(162));
+    for (thread, pattern, statement) in [
+        (
+            "first",
+            long_pattern.as_str(),
+            format!("{} trailing detail", "a".repeat(284)),
+        ),
+        ("second", "sample.ts", "Second learning".to_owned()),
+    ] {
+        store.add(AddLearning {
+            kind: LearningKind::Rule,
+            scope: LearningScope::File,
+            pattern: pattern.into(),
+            rule_id: None,
+            aliases: None,
+            statement,
+            source: LearningSource {
+                pr: 7,
+                thread: thread.into(),
+                author: "Fixture".into(),
+                origin: None,
+            },
+        })?;
+    }
+    drop(seed_pr(&context, "learning-viewport")?);
+    let before = fs::read(store.path())?;
+    for cols in [80, 200] {
+        for colors in [&[][..], &[("NO_COLOR", "1")][..]] {
+            let size = PtySize {
+                cols,
+                rows: 4,
+                ..PtySize::default()
+            };
+            let shown = |out: &[u8], needle: &str| frame_contains(out, size, needle);
+            let first_selected = |out: &[u8]| {
+                shown(out, "▸ File")
+                    && shown(out, "[sample/")
+                    && !shown(out, "▸ File [sample.ts]")
+                    && shown(out, "d details")
+            };
+            let (code, out) = pty_steps_with_colors(
+                &context,
+                &["--config", config.to_str().unwrap(), "tui"],
+                size,
+                &[
+                    (b"l", &|out| Ok(shown(out, "revu — dashboard"))),
+                    (b"d", &|out| {
+                        Ok(first_selected(out) && !shown(out, "trailing detail"))
+                    }),
+                    (b"jjjj", &|out| {
+                        Ok(shown(out, "Learning details") && shown(out, "Scope: File"))
+                    }),
+                    (b"jjjjjjjjjj", &|out| {
+                        Ok(shown(out, "Pattern:") && shown(out, "pattern-end.ts"))
+                    }),
+                    (b"\x1b", &|out| Ok(shown(out, "trailing detail"))),
+                    (b"j", &|out| Ok(first_selected(out))),
+                    (b"k", &|out| {
+                        Ok(shown(out, "▸ File [sample.ts] Second learning")
+                            && shown(out, "d details"))
+                    }),
+                    (b"qq", &|out| Ok(first_selected(out))),
+                ],
+                colors,
+            )?;
+            assert_eq!(code, 0, "{}", screen_text(&out));
+            assert_eq!(fs::read(store.path())?, before);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn tui_render_learning_load_diagnostics_reachable_without_mutation() -> Result<()> {
+    use revu_core::types::{LearningKind, LearningScope, LearningSource};
+    use revu_engine::memory::learnings::{AddLearning, LearningStore};
+    use revu_tui::theme::{Capability, Resolver};
+    let context = TestContext::new()?;
+    context.git(&["init", "-b", "main"])?;
+    context.git(&[
+        "remote",
+        "add",
+        "origin",
+        "https://github.com/owner/repo.git",
+    ])?;
+    let config = context.root().join("fixture.toml");
+    fs::write(
+        &config,
+        format!(
+            "[[repos]]\npath = {:?}\nlearnings = 'repo'\n[tui]\ntheme = 'catppuccin'\n",
+            context.repo.to_str().unwrap()
+        ),
+    )?;
+    let store = LearningStore::new(&context.repo.join(".revu/learnings.yaml"))?;
+    store.add(AddLearning {
+        kind: LearningKind::Rule,
+        scope: LearningScope::File,
+        pattern: "sample.ts".into(),
+        rule_id: None,
+        aliases: None,
+        statement: "Valid rule".into(),
+        source: LearningSource {
+            pr: 7,
+            thread: "valid".into(),
+            author: "Fixture".into(),
+            origin: None,
+        },
+    })?;
+    drop(seed_pr(&context, "learning-diagnostics")?);
+    let valid = fs::read_to_string(store.path())?;
+    let size = PtySize {
+        cols: 80,
+        rows: 4,
+        ..PtySize::default()
+    };
+    let shown = |out: &[u8], needle: &str| frame_contains(out, size, needle);
+    for (prefix, selected) in [
+        (valid.as_str(), "▸ File [sample.ts] Valid rule"),
+        ("", "No learnings"),
+    ] {
+        let before = format!("{prefix}- bad\n- bad\n- bad\n- bad\n- bad\n- bad\n");
+        fs::write(store.path(), &before)?;
+        let loaded = store.load();
+        assert_eq!(loaded.learnings.len(), usize::from(!prefix.is_empty()));
+        assert_eq!(loaded.diagnostics.len(), 6);
+        let final_diagnostic = loaded.diagnostics.last().unwrap();
+        for (capability, colors) in [
+            (Capability::Ansi256, &[][..]),
+            (Capability::Monochrome, &[("NO_COLOR", "1")][..]),
+        ] {
+            let theme = Resolver {
+                capability,
+                no_color: capability == Capability::Monochrome,
+                ..Default::default()
+            }
+            .load("catppuccin")
+            .unwrap();
+            let list_ready = |out: &[u8]| {
+                shown(out, selected)
+                    && complete_styled_screen(out, size).is_some_and(|cells| {
+                        (0..size.rows).any(|y| {
+                            let row = (0..size.cols)
+                                .map(|x| cells[(x, y)].symbol())
+                                .collect::<String>();
+                            row.starts_with("Incomplete · d details")
+                                && cells[(0, y)].fg == theme.terminal("warning")
+                        })
+                    })
+            };
+            let (code, out) = pty_steps_with_colors(
+                &context,
+                &["--config", config.to_str().unwrap(), "tui"],
+                size,
+                &[
+                    (b"l", &|out| Ok(shown(out, "revu — dashboard"))),
+                    (b"d", &|out| Ok(list_ready(out))),
+                    (b"jjjjjjjjjjjjjjjj", &|out| {
+                        Ok(shown(out, "Learning details") && shown(out, "close · arrows: scroll"))
+                    }),
+                    (b"\x1b", &|out| Ok(shown(out, final_diagnostic))),
+                    (b"qq", &|out| Ok(list_ready(out))),
+                ],
+                colors,
+            )?;
+            assert_eq!(code, 0, "{}", screen_text(&out));
+            assert_eq!(fs::read(store.path())?, before.as_bytes());
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn tui_render_picker_details_scroll_without_changing_preview() -> Result<()> {
+    let context = TestContext::new()?;
+    let config = context.root().join("fixture.toml");
+    fs::write(&config, "[tui]\ntheme = 'default'\n")?;
+    let themes = context.root().join("themes");
+    fs::create_dir(&themes)?;
+    fs::write(
+        themes.join("zz-contrast.json"),
+        r##"{"theme":{"text":"#000000","background":"#000000"}}"##,
+    )?;
+    let size = PtySize {
+        cols: 80,
+        rows: 3,
+        ..PtySize::default()
+    };
+    let shown = |out: &[u8], needle: &str| {
+        super::fixtures::complete_styled_screen(out, size).is_some_and(|cells| {
+            (0..size.rows).any(|y| {
+                (0..size.cols)
+                    .map(|x| cells[(x, y)].symbol())
+                    .collect::<String>()
+                    .contains(needle)
+            })
+        })
+    };
+    let (code, out) = pty_steps(
+        &context,
+        &["--config", config.to_str().unwrap(), "tui"],
+        size,
+        &[
+            (b"t", &|out| Ok(shown(out, "revu — dashboard"))),
+            (b"jjjjjjjjjj", &|out| Ok(shown(out, "d details"))),
+            (b"d", &|out| Ok(shown(out, "▸ zz-contrast"))),
+            (b"j", &|out| Ok(shown(out, "close · arrows: scroll"))),
+            (b"\x1b", &|out| {
+                Ok(shown(out, "theme fg requantized for contrast"))
+            }),
+            (b"qq", &|out| Ok(shown(out, "▸ zz-contrast"))),
+        ],
+    )?;
+    assert_eq!(code, 0, "{}", screen_text(&out));
+    assert_eq!(fs::read_to_string(&config)?, "[tui]\ntheme = 'default'\n");
+    Ok(())
 }
 
 #[test]

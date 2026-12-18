@@ -12,6 +12,7 @@ use revu_engine::{
     input::git::Git,
     memory::{
         file::FileMemory,
+        learning_conflicts::Conflicts,
         learning_context::{LearningContext, LearningContextOptions, resolve_learning_context},
         learnings::LearningEdit,
     },
@@ -22,7 +23,7 @@ use revu_engine::{
 };
 use revu_tui::{
     actions::{FindingRef, Refresh},
-    viewer::{KeyCode, TerminalView, Viewer, is_interrupt},
+    viewer::{KeyCode, StyledLine, TerminalView, Viewer, is_interrupt},
 };
 use tokio_util::sync::CancellationToken;
 
@@ -62,24 +63,34 @@ impl Shortcuts<'_> {
             selected = selected.min(rows.len().saturating_sub(1));
             let first = selected.saturating_sub(1);
             let mut lines = vec![
-                format!("Learnings · {}", context.repo_key),
-                "j/k move · e edit · x remove · p promote · c conflicts · Esc back".into(),
-                String::new(),
+                StyledLine::from(format!("Learnings · {}", context.repo_key))
+                    .fg("heading")
+                    .bold(true),
+                "".into(),
             ];
             lines.extend(rows.iter().enumerate().skip(first).take(8).map(|(i, row)| {
-                format!(
+                let line = StyledLine::from(format!(
                     "{} {:?} [{}] {}",
                     if i == selected { "▸" } else { " " },
                     row.scope,
                     row.pattern,
                     row.statement
-                )
+                ));
+                if i == selected {
+                    line.selected().bold(true)
+                } else {
+                    line
+                }
             }));
             if rows.is_empty() {
                 lines.push("No learnings".into());
             }
-            lines.extend(loaded.diagnostics.iter().map(|text| format!("{text:?}")));
-            modal::paint(terminal, &lines.join("\n"))?;
+            lines.push(if loaded.diagnostics.is_empty() {
+                StyledLine::from("d details · j/k move · e edit · x remove · p promote · c conflicts · Esc back").fg("muted")
+            } else {
+                StyledLine::from("Incomplete · d details · j/k · e edit · x remove · p promote · c conflicts · Esc").fg("warning")
+            });
+            modal::paint_selection(terminal, &lines)?;
             let Some(key) = modal::input(terminal)? else {
                 continue;
             };
@@ -89,6 +100,33 @@ impl Shortcuts<'_> {
             match key.code {
                 KeyCode::Up | KeyCode::Char('k') => selected = selected.saturating_sub(1),
                 KeyCode::Down | KeyCode::Char('j') => selected = selected.saturating_add(1),
+                KeyCode::Char('d') => {
+                    let mut details = vec![
+                        StyledLine::from("Learning details")
+                            .fg("heading")
+                            .bold(true),
+                    ];
+                    if let Some(row) = rows.get(selected) {
+                        details.extend([
+                            format!("Scope: {:?}", row.scope).into(),
+                            "Pattern:".into(),
+                            StyledLine::from(row.pattern.clone()).preserve_whitespace(),
+                            "Statement:".into(),
+                            StyledLine::from(row.statement.clone()).preserve_whitespace(),
+                        ]);
+                    } else {
+                        details.push("No learnings".into());
+                    }
+                    if !loaded.diagnostics.is_empty() {
+                        details.push(StyledLine::from("Incomplete load").fg("warning").bold(true));
+                        details.extend(loaded.diagnostics.iter().map(|text| {
+                            StyledLine::from(format!("{text:?}"))
+                                .preserve_whitespace()
+                                .fg("warning")
+                        }));
+                    }
+                    modal::message_rows(terminal, &details)?;
+                }
                 KeyCode::Char('c') => {
                     let configured = &settings.config;
                     let report = modal::run(
@@ -101,7 +139,9 @@ impl Shortcuts<'_> {
                             let git = &git;
                             async move {
                                 if cancel.is_cancelled() {
-                                    return Ok("Assessment cancelled".into());
+                                    return Ok(vec![
+                                        StyledLine::from("Assessment cancelled").fg("warning"),
+                                    ]);
                                 }
                                 let model = classifier_model(configured);
                                 let sandbox = model.map(|_| tempfile::tempdir()).transpose()?;
@@ -115,11 +155,11 @@ impl Shortcuts<'_> {
                                     runner, model, changed_files: &[], timeout: std::time::Duration::from_secs(30), cancel: &cancel,
                                 });
                                 let report = service.assess(git, classifier).await;
-                                Ok(serde_json::to_string_pretty(&report)?)
+                                Ok(vec![conflict_line(&report)?])
                             }
                         },
                     )?;
-                    modal::message(terminal, &report)?;
+                    modal::message_rows(terminal, &report)?;
                 }
                 KeyCode::Char(action @ ('e' | 'x' | 'p')) => {
                     let Some(row) = rows.get(selected) else {
@@ -172,19 +212,34 @@ impl Shortcuts<'_> {
                         }
                         'x' => service.remove(
                             row,
-                            modal::confirm(
+                            modal::confirm_rows(
                                 terminal,
-                                &format!("Remove learning?\n{}", row.statement),
+                                &[
+                                    StyledLine::from("Remove learning?").fg("error").bold(true),
+                                    row.statement.clone().into(),
+                                ],
                             )?,
                         ),
                         'p' => {
                             let preview = service.preview(row)?;
-                            let prompt = format!(
-                                "Promote learning to .revu.yaml?\n{}\n{}",
-                                preview.warning.unwrap_or_default(),
-                                preview.diff(),
-                            );
-                            if !modal::confirm(terminal, &prompt)? {
+                            let mut prompt = vec![
+                                StyledLine::from("Promote learning to .revu.yaml?")
+                                    .fg("heading")
+                                    .bold(true),
+                            ];
+                            if let Some(warning) = &preview.warning {
+                                prompt.push(StyledLine::from(*warning).fg("warning").bold(true));
+                            }
+                            prompt.extend(preview.diff().lines().map(|line| {
+                                StyledLine::from(line).preserve_whitespace().fg(
+                                    match line.chars().next() {
+                                        Some('+') => "diff_add",
+                                        Some('-') => "diff_del",
+                                        _ => "diff_ctx",
+                                    },
+                                )
+                            }));
+                            if !modal::confirm_rows(terminal, &prompt)? {
                                 continue;
                             }
                             service.promote(preview)
@@ -197,9 +252,9 @@ impl Shortcuts<'_> {
                             .learning_counts
                             .insert(repo.clone(), service.list().learnings.len());
                     }
-                    modal::message(
+                    modal::message_rows(
                         terminal,
-                        &receipt_text(receipt, |()| "Learning saved".into()),
+                        &[receipt_text(receipt, |()| "Learning saved".into())],
                     )?;
                 }
                 _ => (),
@@ -346,7 +401,7 @@ impl Shortcuts<'_> {
                 .map_or("Triage: open".into(), |value| format!("Triage: {value:?}"));
             viewer.set_finding_outcome(&affected.run_id, &affected.finding_id, saved.outcome);
         }
-        modal::message(terminal, &receipt_text(receipt, |_| message))
+        modal::message_rows(terminal, &[receipt_text(receipt, |_| message)])
     }
 }
 
@@ -432,6 +487,17 @@ fn learning_context(
             git_root_patterns: true,
         },
     )?)
+}
+
+pub(super) fn conflict_line(report: &Conflicts) -> Result<StyledLine, Error> {
+    let token = if report.status != "ok" {
+        "warning"
+    } else if report.conflicts.is_empty() {
+        "success"
+    } else {
+        "error"
+    };
+    Ok(StyledLine::from(serde_json::to_string_pretty(report)?).fg(token))
 }
 
 fn scope_name(scope: LearningScope) -> &'static str {

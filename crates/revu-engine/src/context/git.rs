@@ -98,15 +98,17 @@ impl GitContextProvider {
                 "git worktree must be absolute",
             ));
         }
-        if !self.check_cancellable(cwd, cancelled)?.ok {
-            return Ok(unavailable("git context unavailable", "git unavailable"));
-        }
+        let availability = self.check_cancellable(cwd, cancelled)?;
         let options = GitOptions {
             cancelled,
             ..git_options(PROVIDER_READ_CAP_BYTES)
         };
         let mut files = clean_files(input.changed_files.iter().map(String::as_str));
         let mut notes = Vec::new();
+        // Known changed files need only local search and test discovery, not Git.
+        if !availability.ok {
+            notes.push(availability.detail.into());
+        }
         if files.is_empty()
             && input.changed_files.is_empty()
             && is_git_object_id(&input.base_sha)
@@ -239,14 +241,30 @@ impl GitContextProvider {
         };
         let (ok, detail) = if !cwd.is_absolute() {
             (false, "cwd must be absolute")
-        } else if !matches!(self.git.text(cwd, &["rev-parse", "--is-inside-work-tree"], options), Ok(Some(text)) if text.trim() == "true")
-        {
-            (false, "git unavailable")
-        } else if matches!(self.rg(cwd, &["--version"], cancelled), Ok((status, _, false)) if status.success())
-        {
-            (true, "git and rg available")
         } else {
-            (true, "git available; rg unavailable")
+            match self
+                .git
+                .text(cwd, &["rev-parse", "--is-inside-work-tree"], options)
+            {
+                Ok(Some(text)) if text.trim() == "true" => {
+                    if matches!(self.rg(cwd, &["--version"], cancelled), Ok((status, _, false)) if status.success())
+                    {
+                        (true, "git and rg available")
+                    } else {
+                        (true, "git available; rg unavailable")
+                    }
+                }
+                Ok(_) => (false, "git probe unexpected output"),
+                Err(GitError::Timeout { .. }) => (false, "git probe timed out"),
+                Err(GitError::Exit { .. }) => (false, "git probe unsuccessful exit"),
+                Err(GitError::Cancelled) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::Interrupted,
+                        "context lookup cancelled",
+                    ));
+                }
+                Err(_) => (false, "git probe execution failed"),
+            }
         };
         process::check(cancelled)?;
         Ok(Availability { ok, detail })

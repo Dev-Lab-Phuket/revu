@@ -3,7 +3,9 @@ use revu_engine::output::{
     cost_cache::render_cache_diagnostic,
     protocol::{EventKind, OutputEvent},
 };
-use revu_tui::viewer::{Outcome, Progress, ProgressState, RunStart, Stage, Task, TerminalEvent};
+use revu_tui::viewer::{
+    Outcome, Progress, ProgressState, Refusal, RunStart, Stage, Task, TerminalEvent,
+};
 use serde_json::Value;
 
 use super::Error;
@@ -152,7 +154,14 @@ impl Update {
                         });
                 Self::Terminal(TerminalEvent {
                     outcome,
+                    refusal: stats["refusal"].as_object().map(|refusal| Refusal {
+                        reason: refusal
+                            .get("reason")
+                            .and_then(Value::as_str)
+                            .map(str::to_owned),
+                    }),
                     counts,
+                    cache_status: cache.as_ref().map(|cache| cache.status),
                     cache: render_cache_diagnostic(
                         cache.as_ref(),
                         number(&stats["tasks_reused"]),

@@ -45,6 +45,359 @@ fn frame(viewer: &mut Viewer, width: u16, height: u16) -> String {
         .join("\n")
 }
 
+fn styled_frame(viewer: &mut Viewer, width: u16, height: u16) -> ratatui::buffer::Buffer {
+    let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+    // CompletedFrame is the actual renderer buffer. TestBackend's terminal
+    // diff intentionally omits hidden cells of wide graphemes.
+    terminal
+        .draw(|frame| viewer.render(frame))
+        .unwrap()
+        .buffer
+        .clone()
+}
+
+#[test]
+fn tui_render_dashboard_semantic_cells() {
+    use ratatui::style::Modifier;
+    use revu_tui::{
+        theme::{Capability, Resolver},
+        viewer::RunRow,
+    };
+    for name in ["catppuccin", "default"] {
+        let theme = Resolver {
+            capability: Capability::Truecolor,
+            ..Default::default()
+        }
+        .load(name)
+        .unwrap();
+        let mut viewer = Viewer::default();
+        viewer.set_theme(theme.clone());
+        let statuses = [
+            ("running", "warning"),
+            ("partial", "warning"),
+            ("completed", "success"),
+            ("failed", "error"),
+            ("aborted", "warning"),
+            ("refused", "warning"),
+        ];
+        viewer.dashboard.rows = statuses
+            .iter()
+            .map(|(status, _)| RunRow {
+                status: (*status).into(),
+                id: (*status).into(),
+                ..Default::default()
+            })
+            .collect();
+        for width in [70, 100] {
+            let buffer = styled_frame(&mut viewer, width, 20);
+            assert_eq!(buffer[(0, 0)].fg, theme.terminal("heading"));
+            assert!(buffer[(0, 0)].modifier.contains(Modifier::BOLD));
+            assert_eq!(buffer[(0, 1)].fg, theme.terminal("muted"));
+            for (i, (_, token)) in statuses.iter().enumerate() {
+                let y = 4 + i as u16;
+                for x in 2..10 {
+                    assert_eq!(
+                        buffer[(x, y)].fg,
+                        theme.terminal(if i == 0 { "selection_fg" } else { token })
+                    );
+                }
+            }
+            assert_eq!(buffer[(width - 1, 4)].bg, theme.terminal("selection_bg"));
+            key(&mut viewer, KeyCode::Down);
+            let buffer = styled_frame(&mut viewer, width, 20);
+            assert_eq!(buffer[(2, 4)].fg, theme.terminal("warning"));
+            assert_eq!(buffer[(2, 4)].bg, theme.terminal("bg"));
+            assert_eq!(buffer[(width - 1, 5)].bg, theme.terminal("selection_bg"));
+            key(&mut viewer, KeyCode::Up);
+        }
+    }
+}
+
+fn wait_for_syntax(mut ready: impl FnMut() -> bool, timeout: std::time::Duration) -> bool {
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        if ready() {
+            return true;
+        }
+        if std::time::Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+}
+
+#[test]
+fn tui_render_syntax_wait_is_bounded() {
+    assert!(!wait_for_syntax(
+        || false,
+        std::time::Duration::from_millis(20)
+    ));
+}
+
+#[test]
+fn tui_render_excerpt_marked_cells_and_syntax() {
+    use ratatui::style::Modifier;
+    use revu_tui::{
+        syntax::{Grammar, Loaded, Session},
+        theme::{Capability, Resolver},
+        viewer::Excerpt,
+    };
+    fn delayed_loader(grammar: &Grammar) -> Result<Loaded, String> {
+        std::thread::sleep(std::time::Duration::from_millis(1200));
+        Loaded::new(grammar)
+    }
+    for capability in [
+        Capability::Truecolor,
+        Capability::Ansi256,
+        Capability::Ansi16,
+        Capability::Monochrome,
+    ] {
+        let theme = Resolver {
+            capability,
+            ..Default::default()
+        }
+        .load("catppuccin")
+        .unwrap();
+        let mut viewer = if capability == Capability::Truecolor {
+            Viewer::with_syntax(Session::with_loader(delayed_loader))
+        } else {
+            Viewer::default()
+        };
+        viewer.set_theme(theme.clone());
+        let mut f = finding("range", "a.rs", Severity::High);
+        f.line = 95;
+        f.end_line = Some(97);
+        let mut progress = ProgressState::default();
+        progress.finding(f, None);
+        viewer.open("run".into(), progress, false);
+        key(&mut viewer, KeyCode::Enter);
+        assert!(viewer.apply_excerpt(
+            viewer.detail_request().unwrap(),
+            Ok(Some(Excerpt {
+                start_line: 94,
+                text: format!(
+                    "// before\nlet x = \"a\"; // comment\n\n// 界{}\n// after",
+                    "wrapped ".repeat(24)
+                )
+            }))
+        ));
+        // Trigger lazy loading, then require successful readiness before making
+        // syntax-style assertions (the first render can only be plaintext).
+        styled_frame(&mut viewer, 145, 42);
+        assert!(
+            wait_for_syntax(
+                || viewer.poll_syntax(),
+                revu_core::test_support::TEST_WATCHDOG
+            ),
+            "packaged parser did not become ready"
+        );
+        let buffer = styled_frame(&mut viewer, 145, 42);
+        let row = |n: u16| {
+            (46..145)
+                .map(|x| buffer[(x, n)].symbol())
+                .collect::<String>()
+        };
+        let before = (0..42).find(|&y| row(y).starts_with("94")).unwrap();
+        let after = (before + 1..42)
+            .find(|&y| row(y).starts_with("98"))
+            .unwrap();
+        assert!(after > before + 4, "expected wrapped range");
+        for y in before..=after {
+            let marked = y > before && y < after;
+            for x in 46..145 {
+                assert_eq!(
+                    buffer[(x, y)].bg,
+                    theme.terminal(if marked { "finding_bg" } else { "bg" }),
+                    "cell {x},{y}"
+                );
+            }
+            assert_eq!(row(y).contains('▸'), theme.range_cue() && marked);
+        }
+        assert_eq!(buffer[(52, before + 1)].fg, theme.terminal("accent"));
+        assert!(buffer[(52, before + 1)].modifier.contains(Modifier::BOLD));
+        assert_eq!(buffer[(60, before + 1)].fg, theme.terminal("success"));
+        assert!(buffer[(65, before + 1)].modifier.contains(Modifier::ITALIC));
+        assert_eq!(buffer[(65, before + 1)].fg, theme.terminal("muted"));
+        assert_eq!(buffer[(56, before + 1)].fg, theme.terminal("fg"));
+        assert_eq!(buffer[(46, before + 1)].fg, theme.terminal("muted"));
+    }
+}
+
+#[test]
+fn tui_render_plaintext_range_survives_wrap_resize_and_scroll() {
+    use revu_tui::{
+        theme::{Capability, Resolver, Variant},
+        viewer::Excerpt,
+    };
+    for (variant, capability) in [
+        (Variant::Dark, Capability::Truecolor),
+        (Variant::Light, Capability::Truecolor),
+        (Variant::Dark, Capability::Monochrome),
+    ] {
+        let theme = Resolver {
+            variant,
+            capability,
+            ..Default::default()
+        }
+        .load("default")
+        .unwrap();
+        let mut viewer = Viewer::default();
+        viewer.set_theme(theme.clone());
+        let mut progress = ProgressState::default();
+        progress.finding(finding("plain", "data.unknown", Severity::High), None);
+        viewer.open("run".into(), progress, false);
+        key(&mut viewer, KeyCode::Enter);
+        assert!(viewer.apply_excerpt(
+            viewer.detail_request().unwrap(),
+            Ok(Some(Excerpt {
+                start_line: 1,
+                text: format!("before\n{}\n\nafter", "界 plain ".repeat(150))
+            }))
+        ));
+        key(&mut viewer, KeyCode::Tab);
+        key(&mut viewer, KeyCode::Tab);
+        for width in [145, 70] {
+            let x = if width >= 140 { 46 } else { 0 };
+            let buffer = styled_frame(&mut viewer, width, 30);
+            let row = |y| {
+                (x..width)
+                    .map(|col| buffer[(col, y)].symbol())
+                    .collect::<String>()
+            };
+            let marked = (0..30).find(|&y| row(y).starts_with("2    ")).unwrap();
+            assert!(row(marked - 1).starts_with("1    "));
+            assert!(!row(marked - 1).contains('▸'));
+            for y in marked..marked + 2 {
+                assert_eq!(row(y).contains('▸'), theme.range_cue());
+                assert!((x..width).all(|col| buffer[(col, y)].bg == theme.terminal("finding_bg")));
+            }
+            key(&mut viewer, KeyCode::Down);
+            let scrolled = styled_frame(&mut viewer, width, 30);
+            let scrolled_row = |y| {
+                (x..width)
+                    .map(|col| scrolled[(col, y)].symbol())
+                    .collect::<String>()
+            };
+            assert!(scrolled_row(marked - 1).starts_with("2    "));
+            assert!(!(0..30).any(|y| scrolled_row(y).starts_with("1    ")));
+            for y in marked - 1..=marked + 1 {
+                assert!(
+                    (x..width).all(|col| scrolled[(col, y)].bg == theme.terminal("finding_bg"))
+                );
+            }
+            key(&mut viewer, KeyCode::Up);
+            assert_eq!(styled_frame(&mut viewer, width, 30), buffer);
+
+            // Scroll until the first marked source row is offscreen. The
+            // continuation and adjacent unmarked row must remain distinct.
+            for _ in 0..100 {
+                key(&mut viewer, KeyCode::Down);
+            }
+            let end = styled_frame(&mut viewer, width, 30);
+            let end_row = |y| {
+                (x..width)
+                    .map(|col| end[(col, y)].symbol())
+                    .collect::<String>()
+            };
+            assert!(!(0..30).any(|y| end_row(y).starts_with("2    ")));
+            let after = (0..30).find(|&y| end_row(y).starts_with("4    ")).unwrap();
+            assert!(!end_row(after).contains('▸'));
+            assert!(end_row(after - 1).starts_with("3    "));
+            assert!(end_row(after - 2).contains("plain"));
+            for y in [after - 2, after - 1] {
+                assert_eq!(end_row(y).contains('▸'), theme.range_cue());
+                assert!((x..width).all(|col| end[(col, y)].bg == theme.terminal("finding_bg")));
+            }
+            for _ in 0..100 {
+                key(&mut viewer, KeyCode::Up);
+            }
+        }
+    }
+}
+
+#[test]
+fn tui_render_findings_severity_filter_and_detail_styles() {
+    use ratatui::style::Modifier;
+    let theme = revu_tui::theme::Resolver {
+        capability: revu_tui::theme::Capability::Truecolor,
+        ..Default::default()
+    }
+    .load("catppuccin")
+    .unwrap();
+    let mut viewer = Viewer::default();
+    viewer.set_theme(theme.clone());
+    let mut progress = ProgressState::default();
+    for severity in [
+        Severity::Critical,
+        Severity::High,
+        Severity::Medium,
+        Severity::Low,
+    ] {
+        progress.finding(
+            finding(&format!("{severity:?}"), "a.rs", severity),
+            Some("rule explanation".into()),
+        );
+    }
+    viewer.open("run".into(), progress, false);
+    key(&mut viewer, KeyCode::Enter);
+    let cells = styled_frame(&mut viewer, 145, 42);
+    for (row, token) in [(3, "selection_fg"), (4, "high"), (5, "medium"), (6, "low")] {
+        assert_eq!(cells[(2, row)].fg, theme.terminal(token));
+        assert_eq!(cells[(2, row)].modifier.contains(Modifier::BOLD), row <= 4);
+    }
+    assert_eq!(cells[(43, 3)].bg, theme.terminal("selection_bg"));
+    assert_eq!(cells[(46, 4)].fg, theme.terminal("critical"));
+    assert!(cells[(46, 3)].modifier.contains(Modifier::BOLD));
+    let text = frame(&mut viewer, 145, 42);
+    for (needle, token) in [
+        ("rule explanation", "muted"),
+        ("+ replacement", "diff_add"),
+        ("Verifier: verified source", "info"),
+        ("Loading excerpt", "muted"),
+    ] {
+        let row = text.lines().position(|line| line.contains(needle)).unwrap() as u16;
+        let column = if needle == "rule explanation" { 48 } else { 46 };
+        assert_eq!(cells[(column, row)].fg, theme.terminal(token));
+    }
+    key(&mut viewer, KeyCode::Char('/'));
+    assert_eq!(
+        styled_frame(&mut viewer, 145, 42)[(0, 1)].fg,
+        theme.terminal("accent")
+    );
+    key(&mut viewer, KeyCode::Esc);
+    key(&mut viewer, KeyCode::Char('?'));
+    let cells = styled_frame(&mut viewer, 145, 42);
+    assert_eq!(cells[(0, 0)].fg, theme.terminal("heading"));
+    assert!(cells[(0, 0)].modifier.contains(Modifier::BOLD));
+}
+
+#[test]
+fn tui_render_suggestion_wrap_preserves_boundary_spaces() {
+    let theme = revu_tui::theme::Resolver {
+        capability: revu_tui::theme::Capability::Truecolor,
+        ..Default::default()
+    }
+    .load("catppuccin")
+    .unwrap();
+    let mut viewer = Viewer::default();
+    viewer.set_theme(theme.clone());
+    let mut progress = ProgressState::default();
+    let mut item = finding("one", "a.rs", Severity::High);
+    let code = "x".repeat(58);
+    item.suggestion = Some(format!("{code}    sentinel"));
+    progress.finding(item, None);
+    viewer.open("run".into(), progress, false);
+    key(&mut viewer, KeyCode::Enter);
+    // The stacked layout uses the full 60-column width for detail rows.
+    let cells = styled_frame(&mut viewer, 60, 42);
+    let row = |y| (0..60).map(|x| cells[(x, y)].symbol()).collect::<String>();
+    let first = (0..41).find(|&y| row(y) == format!("+ {code}")).unwrap();
+    assert!(row(first + 1).starts_with("    sentinel"));
+    for (y, end) in [(first, 60), (first + 1, 12)] {
+        assert!((0..end).all(|x| cells[(x, y)].fg == theme.terminal("diff_add")));
+    }
+}
+
 #[test]
 fn tui_render_findings_keys_keep_selection_and_scope_late_details() {
     let mut viewer = Viewer::default();
@@ -149,7 +502,7 @@ fn tui_render_unicode_keeps_graphemes_whole() {
 #[test]
 fn tui_render_run_statuses_and_clipped_terminal_counts() {
     use revu_core::types::TaskCounts;
-    use revu_tui::viewer::{Outcome, Task, TerminalEvent};
+    use revu_tui::viewer::{Outcome, Refusal, Task, TerminalEvent};
     let mut state = ProgressState::default();
     state.start(RunStart {
         id: "run".into(),
@@ -190,10 +543,28 @@ fn tui_render_run_statuses_and_clipped_terminal_counts() {
     viewer.open("run".into(), state, false);
     key(&mut viewer, KeyCode::Enter);
     assert_eq!(viewer.page(), Page::Progress);
+    let theme = revu_tui::theme::Resolver {
+        capability: revu_tui::theme::Capability::Truecolor,
+        ..Default::default()
+    }
+    .load("catppuccin")
+    .unwrap();
+    viewer.set_theme(theme.clone());
+    viewer.progress.stage(
+        "done".into(),
+        revu_tui::viewer::Stage {
+            done: true,
+            ..Default::default()
+        },
+    );
+    viewer.progress.stage("active".into(), Default::default());
+    let cells = styled_frame(&mut viewer, 110, 30);
+    assert_eq!(cells[(2, 5)].fg, theme.terminal("success"));
+    assert_eq!(cells[(2, 6)].fg, theme.terminal("warning"));
     let lines = frame(&mut viewer, 110, 30);
     assert!(lines.contains("mean task time: 1.0s   ETA: 2.0s"));
     assert!(lines.contains("tokens: 22   cost: $0.2500 (partial, unpriced model present)"));
-    for (outcome, skip, status) in [
+    for (outcome, skip, status, counts, tasks_token) in [
         (
             Outcome::Completed {
                 partial: false,
@@ -201,6 +572,74 @@ fn tui_render_run_statuses_and_clipped_terminal_counts() {
             },
             None,
             "completed",
+            TaskCounts {
+                planned: 3,
+                completed: 3,
+                successful: 3,
+                failed: 0,
+            },
+            "success",
+        ),
+        (
+            // A guard refusal is terminal but did not run the planned review.
+            Outcome::Completed {
+                partial: false,
+                code: 2,
+            },
+            None,
+            "refused (cost)",
+            TaskCounts {
+                planned: 3,
+                completed: 0,
+                successful: 0,
+                failed: 0,
+            },
+            "warning",
+        ),
+        (
+            Outcome::Completed {
+                partial: false,
+                code: 2,
+            },
+            None,
+            "refused (cost)",
+            TaskCounts {
+                planned: 3,
+                completed: 2,
+                successful: 1,
+                failed: 1,
+            },
+            "error",
+        ),
+        (
+            Outcome::Completed {
+                partial: false,
+                code: 0,
+            },
+            None,
+            "completed",
+            TaskCounts {
+                planned: 3,
+                completed: 2,
+                successful: 2,
+                failed: 0,
+            },
+            "warning",
+        ),
+        (
+            Outcome::Completed {
+                partial: false,
+                code: 0,
+            },
+            None,
+            "completed",
+            TaskCounts {
+                planned: 3,
+                completed: 3,
+                successful: 2,
+                failed: 1,
+            },
+            "error",
         ),
         (
             Outcome::Completed {
@@ -209,6 +648,13 @@ fn tui_render_run_statuses_and_clipped_terminal_counts() {
             },
             Some("small change"),
             "skipped: small change",
+            TaskCounts {
+                planned: 0,
+                completed: 0,
+                successful: 0,
+                failed: 0,
+            },
+            "warning",
         ),
         (
             Outcome::Completed {
@@ -217,6 +663,13 @@ fn tui_render_run_statuses_and_clipped_terminal_counts() {
             },
             None,
             "partial",
+            TaskCounts {
+                planned: 3,
+                completed: 2,
+                successful: 2,
+                failed: 0,
+            },
+            "warning",
         ),
         (
             Outcome::Failed {
@@ -225,6 +678,13 @@ fn tui_render_run_statuses_and_clipped_terminal_counts() {
             },
             None,
             "failed: bad route",
+            TaskCounts {
+                planned: 3,
+                completed: 2,
+                successful: 1,
+                failed: 1,
+            },
+            "error",
         ),
         (
             Outcome::Failed {
@@ -233,27 +693,77 @@ fn tui_render_run_statuses_and_clipped_terminal_counts() {
             },
             None,
             "aborted: cancelled",
+            TaskCounts {
+                planned: 3,
+                completed: 1,
+                successful: 1,
+                failed: 0,
+            },
+            "warning",
         ),
     ] {
+        let tasks = format!(
+            "tasks: planned {}  completed {}  successful {}  failed {}",
+            counts.planned, counts.completed, counts.successful, counts.failed
+        );
         viewer.progress.terminal = Some(TerminalEvent {
             outcome,
-            counts: Some(TaskCounts {
-                planned: 3,
-                completed: 2,
-                successful: 1,
-                failed: 1,
+            refusal: (status == "refused (cost)").then(|| Refusal {
+                reason: Some("cost".into()),
             }),
+            counts: Some(counts),
             cache: Some("local cache: off (fixture)".into()),
+            cache_status: Some(revu_core::types::CacheStatus::Off),
             tokens: Some(22),
             cost: Some(0.25),
         });
         viewer.progress.skipped = skip.map(str::to_owned);
         let lines = frame(&mut viewer, 110, 30);
         assert!(lines.contains(&format!("status: {status}")));
-        assert!(lines.contains("tasks: planned 3  completed 2  successful 1  failed 1"));
+        assert!(lines.contains(&tasks));
         assert!(lines.contains("local cache: off (fixture)"));
+        let cells = styled_frame(&mut viewer, 110, 30);
+        let status_row = lines
+            .lines()
+            .position(|line| line.starts_with("status: "))
+            .unwrap() as u16;
+        let expected = match status {
+            "completed" => "success",
+            "refused (cost)" | "partial" | "skipped: small change" => "warning",
+            _ => "error",
+        };
+        assert_eq!(cells[(0, status_row)].fg, theme.terminal(expected));
+        let tasks_row = lines
+            .lines()
+            .position(|line| line.starts_with(&tasks))
+            .unwrap() as u16;
+        assert!(
+            (0..tasks.len() as u16)
+                .all(|x| cells[(x, tasks_row)].fg == theme.terminal(tasks_token)),
+            "{status}: {tasks}"
+        );
+        assert!(
+            cells[(0, status_row)]
+                .modifier
+                .contains(ratatui::style::Modifier::BOLD)
+        );
+        let cache_row = lines
+            .lines()
+            .position(|line| line.starts_with("local cache: "))
+            .unwrap() as u16;
+        assert_eq!(cells[(0, cache_row)].fg, theme.terminal("warning"));
+        viewer.progress.terminal.as_mut().unwrap().cache_status =
+            Some(revu_core::types::CacheStatus::Written);
+        let cells = styled_frame(&mut viewer, 110, 30);
+        assert_eq!(cells[(0, cache_row)].fg, theme.terminal("success"));
         let clipped = frame(&mut viewer, 60, 8);
         assert!(clipped.contains(&format!("status: {status}")));
+        let clipped_status_row = clipped
+            .lines()
+            .position(|line| line.starts_with("status: "))
+            .unwrap() as u16;
+        let cells = styled_frame(&mut viewer, 60, 8);
+        assert_eq!(cells[(0, clipped_status_row)].fg, theme.terminal(expected));
         assert!(!clipped.contains("local cache: off"));
     }
 }

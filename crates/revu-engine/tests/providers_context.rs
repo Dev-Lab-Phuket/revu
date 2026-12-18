@@ -178,8 +178,69 @@ fn providers_context_git() {
     let failed =
         GitContextProvider::new(&env(&sandbox)).with_executables(sandbox.path("missing-git"), "rg");
     let report = run_risk_stage(&input, &failed, None);
-    assert_eq!(report.report.status, Status::Unavailable);
+    assert_eq!(report.report.status, Status::Partial);
+    assert_eq!(report.report.entries.len(), 1);
+    assert_eq!(report.report.entries[0].fan_in, -1);
     assert!(report.findings.is_empty());
+}
+
+#[test]
+fn providers_context_git_risk_keeps_known_files_when_probe_fails() {
+    let sandbox = Sandbox::new();
+    let cwd = sandbox.checkout();
+    init(&sandbox, &cwd);
+    fs::write(cwd.join("api.ts"), "export function changed() {}\n").unwrap();
+    fs::write(cwd.join("api.test.ts"), "test('api')\n").unwrap();
+    let head = commit(&sandbox, &cwd, "reviewed");
+    let mut input = input(&cwd, &head, &head, &["api.ts", "../outside.ts"]);
+    input
+        .hunks
+        .push(hunk("api.ts", "+export function changed() {}", 1));
+    let rg = sandbox.fake("rg-none", "exit 1");
+    let failed = sandbox.fake("git-failed", "printf 'private diagnostic' >&2; exit 2");
+    let unexpected = sandbox.fake("git-unexpected", "printf 'private output'");
+    let overflow = sandbox.fake("git-overflow", "printf '%65s' x");
+    for (git, note) in [
+        (failed, "git probe unsuccessful exit"),
+        (sandbox.path("missing-git"), "git probe execution failed"),
+        (unexpected, "git probe unexpected output"),
+        (overflow, "git probe unexpected output"),
+    ] {
+        let provider = GitContextProvider::new(&env(&sandbox)).with_executables(git, &rg);
+        let report = provider.risk_report(&input).unwrap();
+        assert_eq!(report.status, Status::Partial, "{note}: {report:?}");
+        assert_eq!(report.entries.len(), 1, "{note}: {report:?}");
+        let entry = &report.entries[0];
+        assert_eq!(entry.file, "api.ts", "{note}: {report:?}");
+        assert_eq!(entry.symbol, "changed", "{note}: {report:?}");
+        assert_eq!(entry.fan_in, -1, "{note}: {report:?}");
+        assert!(entry.flows.is_empty(), "{note}: {report:?}");
+        assert_eq!(entry.priority, RiskPriority::Low, "{note}: {report:?}");
+        assert_eq!(entry.has_test, HasTest::Yes, "{note}: {report:?}");
+        assert_eq!(
+            report.notes.as_ref().unwrap(),
+            &[
+                note,
+                "priorities are grep heuristics; escalation not eligible"
+            ],
+            "{note}: {report:?}"
+        );
+    }
+    input.changed_files.clear();
+    let provider =
+        GitContextProvider::new(&env(&sandbox)).with_executables(sandbox.path("missing-git"), &rg);
+    let report = provider.risk_report(&input).unwrap();
+    assert_eq!(report.status, Status::Partial, "{report:?}");
+    assert!(report.entries.is_empty(), "{report:?}");
+    assert!(
+        report
+            .notes
+            .as_ref()
+            .unwrap()
+            .iter()
+            .any(|note| note == "git diff unavailable"),
+        "{report:?}"
+    );
 }
 
 #[test]
@@ -243,18 +304,28 @@ fn providers_context_git_search_no_match_failure_and_ambiguity() {
         let provider = GitContextProvider::new(&env(&sandbox))
             .with_executables(&fake, if behavior == "none" { &no } else { &fail });
         let report = provider.risk_report(&input).unwrap();
-        assert_eq!(report.entries[0].fan_in, -1);
+        assert_eq!(report.status, Status::Partial, "{behavior}: {report:?}");
+        assert_eq!(report.entries.len(), 1, "{behavior}: {report:?}");
+        assert_eq!(report.entries[0].fan_in, -1, "{behavior}: {report:?}");
         assert_eq!(
             report.entries[0].priority,
             if behavior == "none" {
                 RiskPriority::Low
             } else {
                 RiskPriority::Medium
-            }
+            },
+            "{behavior}: {report:?}"
         );
         let callers = provider.caller_evidence(callers(&input)).unwrap();
-        assert_eq!(callers.status, CallerStatus::Partial);
-        assert!(callers.sites.is_empty());
+        assert_eq!(
+            callers.status,
+            CallerStatus::Partial,
+            "{behavior}: {report:?}; {callers:?}"
+        );
+        assert!(
+            callers.sites.is_empty(),
+            "{behavior}: {report:?}; {callers:?}"
+        );
     }
 }
 
