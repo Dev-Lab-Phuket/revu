@@ -126,7 +126,7 @@ mod tests {
     fn tui_render_modal_ask_preserves_indented_answer_and_quote() {
         use revu_core::output::wire::{AskCitation, AskResult, AskStatus};
         let answer = format!("{}    y", "a".repeat(80));
-        let quote = format!("b.rs:2\n{}    y\n    z", "q".repeat(78));
+        let quote = format!("b.rs:2\n{}    y\n    z\n界中文👩‍💻", "q".repeat(78));
         let result = AskResult {
             status: AskStatus::Completed,
             repo: None,
@@ -182,6 +182,37 @@ mod tests {
             }
             let answer_start = actual.iter().position(|r| r == &"a".repeat(80)).unwrap();
             assert_eq!(actual[answer_start + 1], "    y");
+
+            // Scroll the actual wrapped modal, not just the logical citation.
+            let expected = ["界", "中", "文", "👩‍💻"];
+            let mut narrow = Terminal::new(TestBackend::new(2, 1)).unwrap();
+            let mut seen = Vec::new();
+            let mut offset = 0;
+            for requested in 0..=styled_rows(&lines, 2).len() {
+                let (actual, buffer) =
+                    frame(&mut narrow, &lines, Scroll::Offset(requested), &theme);
+                offset = actual;
+                if actual != requested {
+                    break;
+                }
+                let cell = &buffer[(0, 0)];
+                if expected.contains(&cell.symbol()) {
+                    assert_eq!(cell.fg, theme.terminal("muted"));
+                    seen.push(cell.symbol().to_owned());
+                }
+            }
+            assert_eq!(seen, expected);
+
+            // The stored narrow scroll offset must clamp after resizing, and
+            // the same complete quote must remain visible and styled.
+            let (offset, resized) = frame(&mut terminal, &lines, Scroll::Offset(offset), &theme);
+            assert_eq!(offset, 0);
+            let quote_row = location as u16 + 5;
+            for (i, symbol) in expected.iter().enumerate() {
+                let cell = &resized[(2 + i as u16 * 2, quote_row)];
+                assert_eq!(cell.symbol(), *symbol);
+                assert_eq!(cell.fg, theme.terminal("muted"));
+            }
         }
         // Promotion diff rows use the same preserving wrapper.
         let mut terminal = Terminal::new(TestBackend::new(80, 2)).unwrap();
@@ -425,19 +456,28 @@ mod tests {
                 if index == 1 {
                     preview(&mut appearance, 1).unwrap();
                 }
+                for height in [2, 3] {
+                    let mut terminal = Terminal::new(TestBackend::new(80, height)).unwrap();
+                    let buffer = terminal
+                        .draw(|frame| {
+                            picker_offset = render_picker(frame, &appearance, picker_offset)
+                        })
+                        .unwrap()
+                        .buffer;
+                    assert!(
+                        row(buffer, 0).starts_with("▸ zz-"),
+                        "{}; names={:?}; no_color={no_color}",
+                        row(buffer, 0),
+                        appearance.names
+                    );
+                    assert!(
+                        row(buffer, height - 1).contains("d details"),
+                        "height={height}"
+                    );
+                }
                 let mut terminal = Terminal::new(TestBackend::new(80, 2)).unwrap();
-                let buffer = terminal
-                    .draw(|frame| picker_offset = render_picker(frame, &appearance, picker_offset))
-                    .unwrap()
-                    .buffer;
-                assert!(
-                    row(buffer, 0).starts_with("▸ zz-"),
-                    "{}; names={:?}; no_color={no_color}",
-                    row(buffer, 0),
-                    appearance.names
-                );
-                assert!(row(buffer, 1).contains("d details"));
                 let status = appearance.picker_status_lines(true);
+                let preview_name = appearance.theme.name.clone();
                 let seen = std::cell::Cell::new(false);
                 let steps = std::cell::Cell::new(0);
                 let suffix = if index == 0 { "-first" } else { "-second" };
@@ -488,6 +528,7 @@ mod tests {
                     row(buffer, 0),
                     appearance.names
                 );
+                assert_eq!(appearance.theme.name, preview_name);
                 assert!(!path.exists());
             }
             let generation = appearance.picker.confirm().unwrap();
@@ -841,16 +882,12 @@ fn render_picker(frame: &mut ratatui::Frame<'_>, appearance: &Appearance, offset
     let height = usize::from(frame.area().height);
     let names = styled_rows(&appearance.picker_lines(), width);
     let status = styled_rows(&appearance.picker_status_lines(false), width);
-    // Reserve the whole selected entry when possible, then use spare rows for
-    // preview status. The separate details modal stays usable even when there
-    // is no room for status alongside the selected name.
+    // Keep one shortcut row whenever possible, even if the selection alone
+    // fills the viewport. The details modal can reveal the rest of its name.
     let selected = selected_bounds(&names).map_or(1, |(start, end)| end - start);
-    let status_budget = if selected > height {
-        // The entry cannot fit anyway; advertise the way to inspect its tail.
-        height.saturating_sub(1).min(1)
-    } else {
-        height.saturating_sub(selected)
-    };
+    let status_budget = height
+        .saturating_sub(selected)
+        .max(usize::from(height >= 2));
     let status_height = status.len().min(status_budget);
     let name_height = height - status_height;
     let (offset, visible) = physical_window(&names, name_height, Scroll::Selection(offset));

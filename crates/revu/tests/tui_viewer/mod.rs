@@ -211,10 +211,7 @@ fn tui_render_excerpt_marked_cells_and_syntax() {
                     "cell {x},{y}"
                 );
             }
-            assert_eq!(
-                row(y).contains('▸'),
-                theme.range_cue() && marked && row(y).starts_with(['9'])
-            );
+            assert_eq!(row(y).contains('▸'), theme.range_cue() && marked);
         }
         assert_eq!(buffer[(52, before + 1)].fg, theme.terminal("accent"));
         assert!(buffer[(52, before + 1)].modifier.contains(Modifier::BOLD));
@@ -232,10 +229,14 @@ fn tui_render_plaintext_range_survives_wrap_resize_and_scroll() {
         theme::{Capability, Resolver, Variant},
         viewer::Excerpt,
     };
-    for variant in [Variant::Dark, Variant::Light] {
+    for (variant, capability) in [
+        (Variant::Dark, Capability::Truecolor),
+        (Variant::Light, Capability::Truecolor),
+        (Variant::Dark, Capability::Monochrome),
+    ] {
         let theme = Resolver {
             variant,
-            capability: Capability::Truecolor,
+            capability,
             ..Default::default()
         }
         .load("default")
@@ -265,8 +266,9 @@ fn tui_render_plaintext_range_survives_wrap_resize_and_scroll() {
             };
             let marked = (0..30).find(|&y| row(y).starts_with("2    ")).unwrap();
             assert!(row(marked - 1).starts_with("1    "));
+            assert!(!row(marked - 1).contains('▸'));
             for y in marked..marked + 2 {
-                assert!(!row(y).contains('▸'));
+                assert_eq!(row(y).contains('▸'), theme.range_cue());
                 assert!((x..width).all(|col| buffer[(col, y)].bg == theme.terminal("finding_bg")));
             }
             key(&mut viewer, KeyCode::Down);
@@ -285,6 +287,30 @@ fn tui_render_plaintext_range_survives_wrap_resize_and_scroll() {
             }
             key(&mut viewer, KeyCode::Up);
             assert_eq!(styled_frame(&mut viewer, width, 30), buffer);
+
+            // Scroll until the first marked source row is offscreen. The
+            // continuation and adjacent unmarked row must remain distinct.
+            for _ in 0..100 {
+                key(&mut viewer, KeyCode::Down);
+            }
+            let end = styled_frame(&mut viewer, width, 30);
+            let end_row = |y| {
+                (x..width)
+                    .map(|col| end[(col, y)].symbol())
+                    .collect::<String>()
+            };
+            assert!(!(0..30).any(|y| end_row(y).starts_with("2    ")));
+            let after = (0..30).find(|&y| end_row(y).starts_with("4    ")).unwrap();
+            assert!(!end_row(after).contains('▸'));
+            assert!(end_row(after - 1).starts_with("3    "));
+            assert!(end_row(after - 2).contains("plain"));
+            for y in [after - 2, after - 1] {
+                assert_eq!(end_row(y).contains('▸'), theme.range_cue());
+                assert!((x..width).all(|col| end[(col, y)].bg == theme.terminal("finding_bg")));
+            }
+            for _ in 0..100 {
+                key(&mut viewer, KeyCode::Up);
+            }
         }
     }
 }
@@ -526,6 +552,23 @@ fn tui_render_run_statuses_and_clipped_terminal_counts() {
                 failed: 0,
             },
             "success",
+        ),
+        (
+            // A guard refusal is a completed terminal event with exit 2,
+            // not a partial event. Match the TypeScript progress label.
+            Outcome::Completed {
+                partial: false,
+                code: 2,
+            },
+            None,
+            "completed",
+            TaskCounts {
+                planned: 3,
+                completed: 0,
+                successful: 0,
+                failed: 0,
+            },
+            "warning",
         ),
         (
             Outcome::Completed {

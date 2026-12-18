@@ -56,7 +56,7 @@ impl StyledLine {
         self.wrapping = Wrapping::Preserve;
         self
     }
-    /// Mark every physical quote row, even when colour is unavailable.
+    /// Mark quote rows, even when colour is unavailable.
     pub fn quoted(mut self) -> Self {
         self.wrapping = Wrapping::Quote;
         self
@@ -191,7 +191,8 @@ pub fn wrap(text: &str, limit: usize) -> Vec<String> {
 }
 
 // Unlike prose wrapping, split evidence only at grapheme boundaries. Each
-// continuation gets the same structural prefix (if any) and semantic style.
+// continuation keeps the structural prefix (if any) and semantic style,
+// separating the prefix when a grapheme needs the full viewport.
 fn wrap_preserving(text: &str, limit: usize, prefix: &str) -> Vec<String> {
     let budget = limit.saturating_sub(width(prefix));
     if budget == 0 {
@@ -207,11 +208,22 @@ fn wrap_preserving(text: &str, limit: usize, prefix: &str) -> Vec<String> {
             .chars()
             .filter(|ch| !ch.is_control())
             .collect();
+        let before = out.len();
         let mut line = prefix.to_owned();
         let mut cells = 0;
         for cell in Span::raw(safe).styled_graphemes(Style::default()) {
             let w = width(cell.symbol);
+            if w > limit {
+                continue;
+            }
             if w > budget {
+                // The grapheme fits the viewport, but not alongside the marker.
+                if line != prefix {
+                    out.push(std::mem::replace(&mut line, prefix.to_owned()));
+                }
+                out.push(prefix.to_owned());
+                out.push(cell.symbol.to_owned());
+                cells = 0;
                 continue;
             }
             if cells + w > budget {
@@ -221,7 +233,9 @@ fn wrap_preserving(text: &str, limit: usize, prefix: &str) -> Vec<String> {
             line.push_str(cell.symbol);
             cells += w;
         }
-        out.push(line);
+        if line != prefix || out.len() == before {
+            out.push(line);
+        }
     }
     out
 }
@@ -301,6 +315,42 @@ fn tui_render_evidence_wrap_preserves_whitespace_and_graphemes() {
             rows.iter()
                 .all(|r| width(&r.text) <= limit && r.fg == Some("diff_add") && r.bold)
         );
+    }
+    for (text, limit, expected) in [
+        ("中文", 2, vec![">", "中", ">", "文"]),
+        ("中文", 3, vec![">中", ">文"]),
+        (
+            "a 界e\u{301}👩‍💻  ",
+            2,
+            vec![">a", "> ", ">", "界", ">e\u{301}", ">", "👩‍💻", "> ", "> "],
+        ),
+        (
+            "a 界e\u{301}👩‍💻  ",
+            3,
+            vec![">a ", ">界", ">e\u{301}", ">👩‍💻", ">  "],
+        ),
+        ("界\r\n\r文\n", 2, vec![">", "界", ">", ">", "文", ">"]),
+        ("界\r\n\r文\n", 3, vec![">界", ">", ">文", ">"]),
+        ("界e\u{301}👩‍💻", 1, vec!["e\u{301}"]),
+    ] {
+        let line = StyledLine::from(text).quoted().fg("muted").bold(true);
+        let rows = line.wrap(limit);
+        assert_eq!(
+            rows.iter().map(|row| row.text.as_str()).collect::<Vec<_>>(),
+            expected,
+            "quote at width {limit}: {text:?}"
+        );
+        assert!(
+            rows.iter()
+                .all(|row| { width(&row.text) <= limit && row.fg == Some("muted") && row.bold })
+        );
+        if limit > 1 {
+            let payload: String = rows
+                .iter()
+                .map(|row| row.text.strip_prefix('>').unwrap_or(&row.text))
+                .collect();
+            assert_eq!(payload, text.replace(['\r', '\n'], ""));
+        }
     }
     // Ordinary prose still wraps at word boundaries.
     assert_eq!(wrap("one two three", 7), vec!["one two", "three"]);

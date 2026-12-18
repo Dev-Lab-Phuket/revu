@@ -904,12 +904,15 @@ fn excerpt_lines(
                     styled_line(&source, offset + start..offset + end, spans, theme)
                 })
                 .unwrap_or_else(|| Line::raw(&text[start..end]));
-            if first {
-                line.spans.insert(0, sign.clone());
-                line.spans.insert(0, gutter.clone());
-            } else {
-                line.spans.insert(0, Span::raw(" ".repeat(gutter_width)));
-            }
+            line.spans.insert(0, sign.clone());
+            line.spans.insert(
+                0,
+                if first {
+                    gutter.clone()
+                } else {
+                    Span::raw(" ".repeat(gutter_width - 1))
+                },
+            );
             let mut owned = Line::from(
                 line.spans
                     .into_iter()
