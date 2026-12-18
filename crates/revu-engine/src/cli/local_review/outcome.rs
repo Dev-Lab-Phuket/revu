@@ -455,7 +455,16 @@ pub(crate) fn review_task_events(
         );
         if let Some(row) = observed.filter(|row| !row.successful) {
             event["failed"] = json!(true);
-            let reason = if instance.timed_out == Some(true) {
+            let last_outcome = instance
+                .provenance
+                .as_ref()
+                .and_then(|p| p.attempts.as_ref())
+                .and_then(|attempts| attempts.last())
+                .map(|attempt| attempt.outcome);
+            let reason = if last_outcome == Some(revu_core::types::AttemptOutcome::InvalidResponse)
+            {
+                "invalid_response"
+            } else if instance.timed_out == Some(true) {
                 "timeout"
             } else {
                 "runner_error"

@@ -383,6 +383,71 @@ fn pipeline_pr_cli_incremental_dispatch_includes_pinned_graph_and_linked_evidenc
 }
 
 #[test]
+fn pipeline_pr_cli_invalid_repair_reports_specific_failure() {
+    let fixture = Fixture::new();
+    let listener = listener();
+    let mut child = launch(&fixture, &listener, "", &["--dry-run"]);
+    let root = child.root().to_owned();
+    seed_previous_review(&fixture, &root);
+    fs::write(root.join("fixture-ready"), "").unwrap();
+    let mut finding = json!({
+        "id": "d247d7da-a690-4446-a599-d9e61c83ddcb", "source": "guidelines",
+        "kind": "bug", "severity": "high", "file": "api.ts", "line": 1,
+        "title": "Title", "body": "Body", "confidence": 0.9, "verdict": "n/a"
+    });
+    model_turn(&listener, &mut child, |_| {
+        format!("{LENSES}\n```json\n{}\n```", json!([finding]))
+    });
+    finding["source"] = json!("correctness");
+    finding["id"] = json!("model-controlled-sentinel");
+    let repair = model_turn(&listener, &mut child, |_| {
+        format!("{LENSES}\n```json\n{}\n```", json!([finding]))
+    });
+    assert!(
+        messages(&repair).contains("finding[0].source: must match reviewer source correctness")
+    );
+    let output = child.wait_output().unwrap();
+    assert_eq!(
+        output.status.code(),
+        Some(2),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let records = events(&output.stdout);
+    let tasks: Vec<_> = records
+        .iter()
+        .filter(|event| event["type"] == "task.completed")
+        .collect();
+    assert_eq!(tasks.len(), 1);
+    assert_eq!(tasks[0]["failure"]["reason_code"], "invalid_response");
+    assert_eq!(tasks[0]["failed"], true);
+    assert_eq!(tasks[0]["findings_n"], 0);
+    assert_eq!(
+        tasks[0]["provenance"]["attempts"].as_array().unwrap().len(),
+        2
+    );
+    let terminal = records.last().unwrap();
+    assert_eq!(terminal["type"], "run.completed");
+    assert_eq!(
+        terminal["stats"]["failures"],
+        json!([
+            {"stage": "review:correctness", "message": "finding[0].id: expected UUIDv4"}
+        ])
+    );
+    let db = StateDb::open(root.join("state.db")).unwrap();
+    let persisted = db
+        .list_output_events(terminal["run_id"].as_str().unwrap(), Default::default())
+        .unwrap();
+    let stored: Vec<Value> = persisted
+        .iter()
+        .map(|row| serde_json::from_str(&row.event.to_json()).unwrap())
+        .collect();
+    assert!(stored.contains(tasks[0]));
+    assert!(stored.contains(terminal));
+    assert!(!root.join("writes").exists());
+}
+
+#[test]
 fn pipeline_pr_cli_cancel_during_leased_identity_lookup_before_any_write() {
     let mut fixture = Fixture::new();
     // Start this fresh PR from a base that authorizes blocking reviews.
