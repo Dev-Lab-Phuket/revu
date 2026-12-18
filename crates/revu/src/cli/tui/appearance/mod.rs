@@ -6,6 +6,7 @@ mod tests;
 
 use revu_core::config::Config;
 use revu_tui::theme::{Capability, DiagnosticKind, Resolver, Theme, Variant};
+use revu_tui::viewer::StyledLine;
 use std::path::{Path, PathBuf};
 
 pub(crate) struct Appearance {
@@ -61,11 +62,11 @@ impl Appearance {
             path: path.to_owned(),
         })
     }
-    pub fn picker_lines(&self) -> Vec<String> {
+    pub fn picker_lines(&self) -> Vec<StyledLine> {
         let selected = self.picker.selection.as_deref().unwrap_or(&self.theme.name);
-        let mut lines = vec!["Theme".into()];
+        let mut lines = vec![StyledLine::from("Theme").fg("heading").bold(true)];
         lines.extend(self.names.iter().map(|name| {
-            format!(
+            let row = StyledLine::from(format!(
                 "{}{}{}",
                 if name == selected { "▸ " } else { "  " },
                 name,
@@ -74,7 +75,12 @@ impl Appearance {
                 } else {
                     ""
                 }
-            )
+            ));
+            if name == selected {
+                row.selected()
+            } else {
+                row
+            }
         }));
         for diagnostic in self.theme.diagnostics.iter().take(3) {
             let kind = match diagnostic.kind {
@@ -82,12 +88,15 @@ impl Appearance {
                 DiagnosticKind::Warning => "warning",
                 DiagnosticKind::Unverifiable => "unverifiable",
             };
-            lines.push(format!("{kind}: {}", diagnostic.message));
+            lines.push(StyledLine::from(format!("{kind}: {}", diagnostic.message)).fg("muted"));
         }
         if self.theme.diagnostics.len() > 3 {
-            lines.push(format!("…and {} more", self.theme.diagnostics.len() - 3));
+            lines.push(
+                StyledLine::from(format!("…and {} more", self.theme.diagnostics.len() - 3))
+                    .fg("muted"),
+            );
         }
-        lines.push("j/k move  enter apply  esc cancel".into());
+        lines.push(StyledLine::from("j/k move  enter apply  esc cancel").fg("muted"));
         lines
     }
     pub fn begin_picker(&mut self) {

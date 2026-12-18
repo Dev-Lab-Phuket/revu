@@ -1,4 +1,84 @@
-use ratatui::{style::Style, text::Span};
+use crate::theme::Theme;
+use ratatui::{
+    style::{Modifier, Style},
+    text::{Line, Span},
+};
+
+/// A logical presentation row; wrap and clip without losing semantic styling.
+#[derive(Clone, Debug, Default)]
+pub struct StyledLine {
+    pub text: String,
+    pub fg: Option<&'static str>,
+    pub bg: Option<&'static str>,
+    pub bold: bool,
+}
+
+impl From<String> for StyledLine {
+    fn from(text: String) -> Self {
+        Self {
+            text,
+            ..Self::default()
+        }
+    }
+}
+
+impl From<&str> for StyledLine {
+    fn from(text: &str) -> Self {
+        text.to_owned().into()
+    }
+}
+
+impl StyledLine {
+    pub fn fg(mut self, token: &'static str) -> Self {
+        self.fg = Some(token);
+        self
+    }
+    pub fn selected(mut self) -> Self {
+        self.fg = Some("selection_fg");
+        self.bg = Some("selection_bg");
+        self
+    }
+    pub fn bold(mut self, bold: bool) -> Self {
+        self.bold = bold;
+        self
+    }
+    pub fn wrap(&self, limit: usize) -> Vec<Self> {
+        wrap(&self.text, limit)
+            .into_iter()
+            .map(|text| Self {
+                text,
+                ..self.clone()
+            })
+            .collect()
+    }
+    pub fn render(&self, theme: Option<&Theme>, limit: usize) -> Line<'static> {
+        let mut text = clip(
+            &self
+                .text
+                .chars()
+                .filter(|ch| !ch.is_control())
+                .collect::<String>(),
+            limit,
+            false,
+        );
+        let mut style = Style::default();
+        if let Some(theme) = theme {
+            style = style.fg(theme.terminal(self.fg.unwrap_or("fg")));
+            if let Some(bg) = self.bg {
+                style = style.bg(theme.terminal(bg));
+                text = pad(&text, limit);
+            }
+        }
+        if self.bold {
+            style = style.add_modifier(Modifier::BOLD);
+        }
+        Line::from(Span::styled(text, style))
+    }
+}
+
+pub fn styled_rows(lines: &[StyledLine], limit: usize) -> Vec<StyledLine> {
+    lines.iter().flat_map(|line| line.wrap(limit)).collect()
+}
 
 pub fn width(text: &str) -> usize {
     Span::raw(text).width()
@@ -69,16 +149,6 @@ pub fn wrap(text: &str, limit: usize) -> Vec<String> {
         }
     }
     out
-}
-
-pub(super) fn physical(
-    lines: impl IntoIterator<Item = impl AsRef<str>>,
-    width: usize,
-) -> Vec<String> {
-    lines
-        .into_iter()
-        .flat_map(|line| wrap(line.as_ref(), width))
-        .collect()
 }
 
 pub(super) fn pad(text: &str, min: usize) -> String {

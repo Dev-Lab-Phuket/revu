@@ -104,7 +104,7 @@ fn tui_actions_selected_ask_uses_the_stored_pr_and_finding() -> anyhow::Result<(
                 Ok(String::from_utf8_lossy(out).contains("Fixture evidence"))
             }),
             (b"What changed?\r", &|out| {
-                Ok(String::from_utf8_lossy(out).contains("Ask about the selected finding"))
+                Ok(screen_text(out).contains("Ask about the selected finding"))
             }),
             (b"\rqq", &|out| Ok(screen_text(out).contains(answer))),
         ],

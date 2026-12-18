@@ -116,6 +116,86 @@ pub(crate) fn screen_text(bytes: &[u8]) -> String {
     result
 }
 
+// Decode the cursor addressing and SGR emitted by Ratatui's backend. Keep
+// physical colors (including Reset), rather than inferring them from text.
+fn styled_screen(bytes: &[u8], size: PtySize) -> ratatui::buffer::Buffer {
+    use ratatui::{
+        buffer::Buffer,
+        layout::Rect,
+        style::{Color, Modifier, Style},
+    };
+    use std::sync::LazyLock;
+    static CSI: LazyLock<regex::Regex> =
+        LazyLock::new(|| regex::Regex::new(r"\x1b\[([0-9;?]*)([A-Za-z])").unwrap());
+    let text = String::from_utf8_lossy(bytes);
+    let mut buffer = Buffer::empty(Rect::new(0, 0, size.cols, size.rows));
+    let (mut x, mut y, mut last) = (0u16, 0u16, 0usize);
+    let mut style = Style::default().fg(Color::Reset).bg(Color::Reset);
+    for capture in CSI.captures_iter(&text) {
+        let command = capture.get(0).unwrap();
+        for ch in text[last..command.start()].chars() {
+            if ch == '\r' {
+                x = 0;
+            } else if ch == '\n' {
+                y = y.saturating_add(1);
+                x = 0;
+            } else if !ch.is_control() && x < size.cols && y < size.rows {
+                (x, _) =
+                    buffer.set_stringn(x, y, ch.to_string(), usize::from(size.cols - x), style);
+            }
+        }
+        if &capture[1] == "?1049" && &capture[2] == "h" {
+            buffer.reset();
+            x = 0;
+            y = 0;
+        }
+        if &capture[2] == "H" {
+            let mut fields = capture[1]
+                .split(';')
+                .map(|part| part.parse::<u16>().unwrap_or(1).saturating_sub(1));
+            y = fields.next().unwrap_or(0);
+            x = fields.next().unwrap_or(0);
+        }
+        if &capture[2] == "m" {
+            let mut fields = capture[1]
+                .split(';')
+                .map(|part| part.parse::<u8>().unwrap_or(0));
+            while let Some(code) = fields.next() {
+                match code {
+                    0 => style = Style::reset(),
+                    1 => style = style.add_modifier(Modifier::BOLD),
+                    3 => style = style.add_modifier(Modifier::ITALIC),
+                    22 => style = style.remove_modifier(Modifier::BOLD | Modifier::DIM),
+                    23 => style = style.remove_modifier(Modifier::ITALIC),
+                    39 => style = style.fg(Color::Reset),
+                    49 => style = style.bg(Color::Reset),
+                    38 | 48 => {
+                        let color = match fields.next() {
+                            Some(2) => fields
+                                .next()
+                                .zip(fields.next())
+                                .zip(fields.next())
+                                .map(|((r, g), b)| Color::Rgb(r, g, b)),
+                            Some(5) => fields.next().map(Color::Indexed),
+                            _ => None,
+                        };
+                        if let Some(color) = color {
+                            style = if code == 38 {
+                                style.fg(color)
+                            } else {
+                                style.bg(color)
+                            };
+                        }
+                    }
+                    _ => (),
+                }
+            }
+        }
+        last = command.end();
+    }
+    buffer
+}
+
 pub(crate) type PtyStep<'a> = (&'a [u8], &'a dyn Fn(&[u8]) -> Result<bool>);
 
 pub(crate) fn pty_steps(
@@ -123,6 +203,16 @@ pub(crate) fn pty_steps(
     args: &[&str],
     size: PtySize,
     steps: &[PtyStep<'_>],
+) -> Result<(u32, Vec<u8>)> {
+    pty_steps_with_colors(context, args, size, steps, &[])
+}
+
+fn pty_steps_with_colors(
+    context: &TestContext,
+    args: &[&str],
+    size: PtySize,
+    steps: &[PtyStep<'_>],
+    colors: &[(&str, &str)],
 ) -> Result<(u32, Vec<u8>)> {
     let pair = native_pty_system().openpty(size)?;
     let mut reader = pair.master.try_clone_reader()?;
@@ -168,6 +258,13 @@ pub(crate) fn pty_steps(
     );
     command.env("PULL_FIXTURE", context.root());
     command.env("TERM", "xterm-256color");
+    for &(key, value) in colors {
+        ensure!(matches!(
+            key,
+            "TERM" | "COLORTERM" | "TERM_PROGRAM" | "CLICOLOR" | "NO_COLOR"
+        ));
+        command.env(key, value);
+    }
     command.env("EDITOR", "fixture-editor");
     command.env("TUI_FIXTURE_ROUTE", "synthetic-route-credential");
     command.env("HOME", &context.home);
@@ -400,7 +497,8 @@ fn tui_replay_tui_actions_tui_render_stored_excerpt_editor_clipboard_and_error_r
     let config = config.to_str().unwrap();
     let id = "fixture-review";
     let mut db = StateDb::open(&context.state)?;
-    let stamp = "2026-09-06T00:00:00.000Z";
+    let stamp = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+    let stamp = stamp.as_str();
     db.start_run(StartRun {
         id,
         repo: "owner/repo",
@@ -502,6 +600,91 @@ fn tui_replay_tui_actions_tui_render_stored_excerpt_editor_clipboard_and_error_r
         !text.contains("\x1b[6n"),
         "editor resume must not wait for a cursor-position reply: {text}"
     );
+    // Exercise the exact reported terminal environment against the real binary,
+    // plus reduced-color and NO_COLOR counterparts, before corrupting the fixture.
+    use revu_tui::theme::{Capability, Resolver};
+    let color_config = context.root().join("colors.toml");
+    fs::write(
+        &color_config,
+        format!(
+            "{}\n[tui]\ntheme = 'catppuccin'\n",
+            fs::read_to_string(config)?
+        ),
+    )?;
+    let color_args = ["--config", color_config.to_str().unwrap(), "tui"];
+    let ghostty = [
+        ("TERM", "xterm-ghostty"),
+        ("COLORTERM", "truecolor"),
+        ("TERM_PROGRAM", "ghostty"),
+        ("CLICOLOR", "true"),
+    ];
+    let no_color = [
+        ("TERM", "xterm-ghostty"),
+        ("COLORTERM", "truecolor"),
+        ("NO_COLOR", ""),
+    ];
+    let colors_size = PtySize {
+        rows: 40,
+        cols: 100,
+        pixel_width: 0,
+        pixel_height: 0,
+    };
+    for (capability, colors) in [
+        (Capability::Truecolor, ghostty.as_slice()),
+        (Capability::Ansi256, &[][..]),
+        (Capability::Monochrome, no_color.as_slice()),
+    ] {
+        let theme = Resolver {
+            capability,
+            no_color: capability == Capability::Monochrome,
+            ..Default::default()
+        }
+        .load("catppuccin")
+        .unwrap();
+        let (code, output) = pty_steps_with_colors(
+            &context,
+            &color_args,
+            colors_size,
+            &[
+                (b"\r", &|bytes| {
+                    let cells = styled_screen(bytes, colors_size);
+                    let text: String = (0..colors_size.cols)
+                        .map(|x| cells[(x, 4)].symbol())
+                        .collect();
+                    Ok(text.contains("completed")
+                        && cells[(2, 4)].fg == theme.terminal("selection_fg")
+                        && cells[(2, 4)].bg == theme.terminal("selection_bg"))
+                }),
+                (b"\r", &|bytes| {
+                    Ok(screen_text(bytes).contains("revu — progress"))
+                }),
+                (b"qqq", &|bytes| {
+                    let cells = styled_screen(bytes, colors_size);
+                    Ok((0..colors_size.rows).any(|y| {
+                        let text: String = (0..colors_size.cols)
+                            .map(|x| cells[(x, y)].symbol())
+                            .collect();
+                        text.contains("excerptMarker")
+                            && (0..colors_size.cols)
+                                .all(|x| cells[(x, y)].bg == theme.terminal("finding_bg"))
+                            && cells[(6, y)].fg == theme.terminal("accent")
+                            && cells[(6, y)]
+                                .modifier
+                                .contains(ratatui::style::Modifier::BOLD)
+                            && text.contains('▸') == theme.range_cue()
+                    }))
+                }),
+            ],
+            colors,
+        )?;
+        assert_eq!(
+            code,
+            0,
+            "{capability:?}: {}",
+            String::from_utf8_lossy(&output)
+        );
+        assert!(String::from_utf8_lossy(&output).contains("\x1b[?1049l"));
+    }
     assert_eq!(
         db.connection().execute(
             "DELETE FROM run_events WHERE run_id = ?1 AND sequence = 2",

@@ -153,6 +153,7 @@ impl Update {
                 Self::Terminal(TerminalEvent {
                     outcome,
                     counts,
+                    cache_status: cache.as_ref().map(|cache| cache.status),
                     cache: render_cache_diagnostic(
                         cache.as_ref(),
                         number(&stats["tasks_reused"]),

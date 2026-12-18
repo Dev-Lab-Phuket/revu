@@ -45,6 +45,264 @@ fn frame(viewer: &mut Viewer, width: u16, height: u16) -> String {
         .join("\n")
 }
 
+fn styled_frame(viewer: &mut Viewer, width: u16, height: u16) -> ratatui::buffer::Buffer {
+    let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+    // CompletedFrame is the actual renderer buffer. TestBackend's terminal
+    // diff intentionally omits hidden cells of wide graphemes.
+    terminal
+        .draw(|frame| viewer.render(frame))
+        .unwrap()
+        .buffer
+        .clone()
+}
+
+#[test]
+fn tui_render_dashboard_semantic_cells() {
+    use ratatui::style::Modifier;
+    use revu_tui::{
+        theme::{Capability, Resolver},
+        viewer::RunRow,
+    };
+    for name in ["catppuccin", "default"] {
+        let theme = Resolver {
+            capability: Capability::Truecolor,
+            ..Default::default()
+        }
+        .load(name)
+        .unwrap();
+        let mut viewer = Viewer::default();
+        viewer.set_theme(theme.clone());
+        let statuses = [
+            ("running", "warning"),
+            ("partial", "warning"),
+            ("completed", "success"),
+            ("failed", "error"),
+            ("aborted", "warning"),
+            ("refused", "warning"),
+        ];
+        viewer.dashboard.rows = statuses
+            .iter()
+            .map(|(status, _)| RunRow {
+                status: (*status).into(),
+                id: (*status).into(),
+                ..Default::default()
+            })
+            .collect();
+        for width in [70, 100] {
+            let buffer = styled_frame(&mut viewer, width, 20);
+            assert_eq!(buffer[(0, 0)].fg, theme.terminal("heading"));
+            assert!(buffer[(0, 0)].modifier.contains(Modifier::BOLD));
+            assert_eq!(buffer[(0, 1)].fg, theme.terminal("muted"));
+            for (i, (_, token)) in statuses.iter().enumerate() {
+                let y = 4 + i as u16;
+                for x in 2..10 {
+                    assert_eq!(
+                        buffer[(x, y)].fg,
+                        theme.terminal(if i == 0 { "selection_fg" } else { token })
+                    );
+                }
+            }
+            assert_eq!(buffer[(width - 1, 4)].bg, theme.terminal("selection_bg"));
+            key(&mut viewer, KeyCode::Down);
+            let buffer = styled_frame(&mut viewer, width, 20);
+            assert_eq!(buffer[(2, 4)].fg, theme.terminal("warning"));
+            assert_eq!(buffer[(2, 4)].bg, theme.terminal("bg"));
+            assert_eq!(buffer[(width - 1, 5)].bg, theme.terminal("selection_bg"));
+            key(&mut viewer, KeyCode::Up);
+        }
+    }
+}
+
+#[test]
+fn tui_render_excerpt_marked_cells_and_syntax() {
+    use ratatui::style::Modifier;
+    use revu_tui::{
+        theme::{Capability, Resolver},
+        viewer::Excerpt,
+    };
+    for capability in [
+        Capability::Truecolor,
+        Capability::Ansi256,
+        Capability::Ansi16,
+        Capability::Monochrome,
+    ] {
+        let theme = Resolver {
+            capability,
+            ..Default::default()
+        }
+        .load("catppuccin")
+        .unwrap();
+        let mut viewer = Viewer::default();
+        viewer.set_theme(theme.clone());
+        let mut f = finding("range", "a.rs", Severity::High);
+        f.line = 95;
+        f.end_line = Some(97);
+        let mut progress = ProgressState::default();
+        progress.finding(f, None);
+        viewer.open("run".into(), progress, false);
+        key(&mut viewer, KeyCode::Enter);
+        assert!(viewer.apply_excerpt(
+            viewer.detail_request().unwrap(),
+            Ok(Some(Excerpt {
+                start_line: 94,
+                text: format!(
+                    "// before\nlet x = \"a\"; // comment\n\n// 界{}\n// after",
+                    "wrapped ".repeat(24)
+                )
+            }))
+        ));
+        // Wait for the packaged parser, not just a fixed sleep. The colored token
+        // assertion below must fail if the syntax fallback never becomes ready.
+        let mut buffer = styled_frame(&mut viewer, 145, 42);
+        for _ in 0..200 {
+            if viewer.poll_syntax() {
+                buffer = styled_frame(&mut viewer, 145, 42);
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let row = |n: u16| {
+            (46..145)
+                .map(|x| buffer[(x, n)].symbol())
+                .collect::<String>()
+        };
+        let before = (0..42).find(|&y| row(y).starts_with("94")).unwrap();
+        let after = (before + 1..42)
+            .find(|&y| row(y).starts_with("98"))
+            .unwrap();
+        assert!(after > before + 4, "expected wrapped range");
+        for y in before..=after {
+            let marked = y > before && y < after;
+            for x in 46..145 {
+                assert_eq!(
+                    buffer[(x, y)].bg,
+                    theme.terminal(if marked { "finding_bg" } else { "bg" }),
+                    "cell {x},{y}"
+                );
+            }
+            assert_eq!(
+                row(y).contains('▸'),
+                theme.range_cue() && marked && row(y).starts_with(['9'])
+            );
+        }
+        assert_eq!(buffer[(52, before + 1)].fg, theme.terminal("accent"));
+        assert!(buffer[(52, before + 1)].modifier.contains(Modifier::BOLD));
+        assert_eq!(buffer[(60, before + 1)].fg, theme.terminal("success"));
+        assert!(buffer[(65, before + 1)].modifier.contains(Modifier::ITALIC));
+        assert_eq!(buffer[(65, before + 1)].fg, theme.terminal("muted"));
+        assert_eq!(buffer[(56, before + 1)].fg, theme.terminal("fg"));
+        assert_eq!(buffer[(46, before + 1)].fg, theme.terminal("muted"));
+    }
+}
+
+#[test]
+fn tui_render_plaintext_range_survives_wrap_resize_and_scroll() {
+    use revu_tui::{
+        theme::{Capability, Resolver, Variant},
+        viewer::Excerpt,
+    };
+    for variant in [Variant::Dark, Variant::Light] {
+        let theme = Resolver {
+            variant,
+            capability: Capability::Truecolor,
+            ..Default::default()
+        }
+        .load("default")
+        .unwrap();
+        let mut viewer = Viewer::default();
+        viewer.set_theme(theme.clone());
+        let mut progress = ProgressState::default();
+        progress.finding(finding("plain", "data.unknown", Severity::High), None);
+        viewer.open("run".into(), progress, false);
+        key(&mut viewer, KeyCode::Enter);
+        assert!(viewer.apply_excerpt(
+            viewer.detail_request().unwrap(),
+            Ok(Some(Excerpt {
+                start_line: 1,
+                text: format!("before\n{}\n\nafter", "界 plain ".repeat(45))
+            }))
+        ));
+        key(&mut viewer, KeyCode::Tab);
+        key(&mut viewer, KeyCode::Tab);
+        for width in [145, 70] {
+            let x = if width >= 140 { 46 } else { 0 };
+            let buffer = styled_frame(&mut viewer, width, 30);
+            let row = |y| {
+                (x..width)
+                    .map(|col| buffer[(col, y)].symbol())
+                    .collect::<String>()
+            };
+            let marked = (0..30).find(|&y| row(y).starts_with("2    ")).unwrap();
+            for y in marked..marked + 2 {
+                assert!(!row(y).contains('▸'));
+                assert!((x..width).all(|col| buffer[(col, y)].bg == theme.terminal("finding_bg")));
+            }
+            key(&mut viewer, KeyCode::Down);
+            let scrolled = styled_frame(&mut viewer, width, 30);
+            assert!(
+                (x..width).all(|col| scrolled[(col, marked)].bg == theme.terminal("finding_bg"))
+            );
+            key(&mut viewer, KeyCode::Up);
+        }
+    }
+}
+
+#[test]
+fn tui_render_findings_severity_filter_and_detail_styles() {
+    use ratatui::style::Modifier;
+    let theme = revu_tui::theme::Resolver {
+        capability: revu_tui::theme::Capability::Truecolor,
+        ..Default::default()
+    }
+    .load("catppuccin")
+    .unwrap();
+    let mut viewer = Viewer::default();
+    viewer.set_theme(theme.clone());
+    let mut progress = ProgressState::default();
+    for severity in [
+        Severity::Critical,
+        Severity::High,
+        Severity::Medium,
+        Severity::Low,
+    ] {
+        progress.finding(
+            finding(&format!("{severity:?}"), "a.rs", severity),
+            Some("rule explanation".into()),
+        );
+    }
+    viewer.open("run".into(), progress, false);
+    key(&mut viewer, KeyCode::Enter);
+    let cells = styled_frame(&mut viewer, 145, 42);
+    for (row, token) in [(3, "selection_fg"), (4, "high"), (5, "medium"), (6, "low")] {
+        assert_eq!(cells[(2, row)].fg, theme.terminal(token));
+        assert_eq!(cells[(2, row)].modifier.contains(Modifier::BOLD), row <= 4);
+    }
+    assert_eq!(cells[(43, 3)].bg, theme.terminal("selection_bg"));
+    assert_eq!(cells[(46, 4)].fg, theme.terminal("critical"));
+    assert!(cells[(46, 3)].modifier.contains(Modifier::BOLD));
+    let text = frame(&mut viewer, 145, 42);
+    for (needle, token) in [
+        ("rule explanation", "muted"),
+        ("+ replacement", "diff_add"),
+        ("Verifier: verified source", "info"),
+        ("Loading excerpt", "muted"),
+    ] {
+        let row = text.lines().position(|line| line.contains(needle)).unwrap() as u16;
+        let column = if needle == "rule explanation" { 48 } else { 46 };
+        assert_eq!(cells[(column, row)].fg, theme.terminal(token));
+    }
+    key(&mut viewer, KeyCode::Char('/'));
+    assert_eq!(
+        styled_frame(&mut viewer, 145, 42)[(0, 1)].fg,
+        theme.terminal("accent")
+    );
+    key(&mut viewer, KeyCode::Esc);
+    key(&mut viewer, KeyCode::Char('?'));
+    let cells = styled_frame(&mut viewer, 145, 42);
+    assert_eq!(cells[(0, 0)].fg, theme.terminal("heading"));
+    assert!(cells[(0, 0)].modifier.contains(Modifier::BOLD));
+}
+
 #[test]
 fn tui_render_findings_keys_keep_selection_and_scope_late_details() {
     let mut viewer = Viewer::default();
@@ -190,6 +448,24 @@ fn tui_render_run_statuses_and_clipped_terminal_counts() {
     viewer.open("run".into(), state, false);
     key(&mut viewer, KeyCode::Enter);
     assert_eq!(viewer.page(), Page::Progress);
+    let theme = revu_tui::theme::Resolver {
+        capability: revu_tui::theme::Capability::Truecolor,
+        ..Default::default()
+    }
+    .load("catppuccin")
+    .unwrap();
+    viewer.set_theme(theme.clone());
+    viewer.progress.stage(
+        "done".into(),
+        revu_tui::viewer::Stage {
+            done: true,
+            ..Default::default()
+        },
+    );
+    viewer.progress.stage("active".into(), Default::default());
+    let cells = styled_frame(&mut viewer, 110, 30);
+    assert_eq!(cells[(2, 5)].fg, theme.terminal("success"));
+    assert_eq!(cells[(2, 6)].fg, theme.terminal("warning"));
     let lines = frame(&mut viewer, 110, 30);
     assert!(lines.contains("mean task time: 1.0s   ETA: 2.0s"));
     assert!(lines.contains("tokens: 22   cost: $0.2500 (partial, unpriced model present)"));
@@ -244,6 +520,7 @@ fn tui_render_run_statuses_and_clipped_terminal_counts() {
                 failed: 1,
             }),
             cache: Some("local cache: off (fixture)".into()),
+            cache_status: Some(revu_core::types::CacheStatus::Off),
             tokens: Some(22),
             cost: Some(0.25),
         });
@@ -252,6 +529,31 @@ fn tui_render_run_statuses_and_clipped_terminal_counts() {
         assert!(lines.contains(&format!("status: {status}")));
         assert!(lines.contains("tasks: planned 3  completed 2  successful 1  failed 1"));
         assert!(lines.contains("local cache: off (fixture)"));
+        let cells = styled_frame(&mut viewer, 110, 30);
+        let status_row = lines
+            .lines()
+            .position(|line| line.starts_with("status: "))
+            .unwrap() as u16;
+        let expected = match status {
+            "completed" => "success",
+            "partial" | "skipped: small change" => "warning",
+            _ => "error",
+        };
+        assert_eq!(cells[(0, status_row)].fg, theme.terminal(expected));
+        assert!(
+            cells[(0, status_row)]
+                .modifier
+                .contains(ratatui::style::Modifier::BOLD)
+        );
+        let cache_row = lines
+            .lines()
+            .position(|line| line.starts_with("local cache: "))
+            .unwrap() as u16;
+        assert_eq!(cells[(0, cache_row)].fg, theme.terminal("warning"));
+        viewer.progress.terminal.as_mut().unwrap().cache_status =
+            Some(revu_core::types::CacheStatus::Written);
+        let cells = styled_frame(&mut viewer, 110, 30);
+        assert_eq!(cells[(0, cache_row)].fg, theme.terminal("success"));
         let clipped = frame(&mut viewer, 60, 8);
         assert!(clipped.contains(&format!("status: {status}")));
         assert!(!clipped.contains("local cache: off"));

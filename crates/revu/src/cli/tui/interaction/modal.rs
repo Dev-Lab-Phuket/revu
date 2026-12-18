@@ -2,11 +2,14 @@ use std::time::Duration;
 
 use ratatui::{
     style::Style,
-    widgets::{Paragraph, Wrap},
+    widgets::{Block, Paragraph},
 };
 use revu_tui::{
     actions::Question,
-    viewer::{Input, KeyCode, KeyEvent, TerminalView, interrupt_key, is_interrupt},
+    viewer::{
+        Input, KeyCode, KeyEvent, StyledLine, TerminalView, interrupt_key, is_interrupt,
+        styled_rows,
+    },
 };
 use tokio_util::sync::CancellationToken;
 
@@ -14,32 +17,143 @@ use super::{Appearance, Error};
 
 const TICK: Duration = Duration::from_millis(30);
 
-fn draw(terminal: &mut TerminalView, text: &str, scroll: u16, style: Style) -> Result<(), Error> {
-    let safe: String = text
-        .chars()
-        .filter(|ch| *ch == '\n' || !ch.is_control())
-        .collect();
-    terminal.draw(|frame| {
-        frame.render_widget(
-            Paragraph::new(safe)
-                .style(style)
-                .wrap(Wrap { trim: false })
-                .scroll((scroll, 0)),
-            frame.area(),
-        )
-    })?;
+#[cfg(test)]
+#[test]
+fn tui_render_modal_receipts_inputs_and_palette_reset() {
+    use super::receipt_text;
+    use ratatui::{Terminal, backend::TestBackend, style::Modifier};
+    use revu_tui::{
+        actions::Receipt,
+        theme::{Capability, Resolver},
+    };
+    let rows = [
+        StyledLine::from("Theme").fg("heading").bold(true),
+        StyledLine::from("▸ selected").selected(),
+        StyledLine::from("+ add").fg("diff_add"),
+        StyledLine::from("- remove").fg("diff_del"),
+        receipt_text(
+            Receipt::Committed {
+                value: (),
+                refresh: None,
+            },
+            |_| "saved".into(),
+        ),
+        receipt_text(Receipt::<()>::Pending, |_| unreachable!()),
+        receipt_text(Receipt::<()>::Failed("failed".into()), |_| unreachable!()),
+        StyledLine::from("input").fg("accent"),
+        StyledLine::from("esc cancel").fg("muted"),
+    ];
+    let mut terminal = Terminal::new(TestBackend::new(80, 12)).unwrap();
+    for capability in [
+        Capability::Truecolor,
+        Capability::Monochrome,
+        Capability::Truecolor,
+    ] {
+        let theme = Resolver {
+            capability,
+            ..Default::default()
+        }
+        .load("catppuccin")
+        .unwrap();
+        let buffer = terminal
+            .draw(|frame| render(frame, &rows, 0, Some(&theme)))
+            .unwrap()
+            .buffer;
+        for (y, token) in [
+            "heading",
+            "selection_fg",
+            "diff_add",
+            "diff_del",
+            "success",
+            "warning",
+            "error",
+            "accent",
+            "muted",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            assert_eq!(buffer[(0, y as u16)].fg, theme.terminal(token));
+            assert_eq!(
+                buffer[(79, y as u16)].bg,
+                theme.terminal(if y == 1 { "selection_bg" } else { "bg" })
+            );
+        }
+        assert!(buffer[(0, 0)].modifier.contains(Modifier::BOLD));
+        assert!(buffer[(0, 4)].modifier.contains(Modifier::BOLD));
+    }
+}
+
+fn draw(terminal: &mut TerminalView, lines: &[StyledLine], scroll: u16) -> Result<(), Error> {
+    let theme = terminal.theme().cloned();
+    terminal.draw(|frame| render(frame, lines, scroll, theme.as_ref()))?;
     Ok(())
 }
 
-pub(super) fn paint(terminal: &mut TerminalView, text: &str) -> Result<(), Error> {
-    draw(terminal, text, 0, Style::default())
+fn render(
+    frame: &mut ratatui::Frame<'_>,
+    lines: &[StyledLine],
+    scroll: u16,
+    theme: Option<&revu_tui::theme::Theme>,
+) {
+    let full = frame.area();
+    let style = theme.map_or(Style::default(), |theme| {
+        Style::default()
+            .fg(theme.terminal("fg"))
+            .bg(theme.terminal("bg"))
+    });
+    frame.render_widget(Block::default().style(style), full);
+    let width = full.width.min(160);
+    let area = ratatui::layout::Rect {
+        x: full.x + (full.width - width) / 2,
+        width,
+        ..full
+    };
+    let rows = styled_rows(lines, width.into());
+    let scroll = usize::from(scroll).min(rows.len().saturating_sub(area.height.into()));
+    let rows = &rows[scroll..rows.len().min(scroll + usize::from(area.height))];
+    let rendered = rows
+        .iter()
+        .map(|line| line.render(theme, width.into()))
+        .collect::<Vec<_>>();
+    frame.render_widget(Paragraph::new(rendered), area);
+    if let Some(theme) = theme {
+        for (y, line) in rows.iter().enumerate() {
+            frame.buffer_mut().set_style(
+                ratatui::layout::Rect {
+                    y: area.y + y as u16,
+                    height: 1,
+                    ..area
+                },
+                Style::default().bg(theme.terminal(line.bg.unwrap_or("bg"))),
+            );
+        }
+    }
+}
+
+pub(super) fn paint(terminal: &mut TerminalView, lines: &[StyledLine]) -> Result<(), Error> {
+    draw(terminal, lines, 0)
 }
 
 pub(super) fn message(terminal: &mut TerminalView, message: &str) -> Result<(), Error> {
-    let text = format!("Enter/Esc: close · arrows: scroll\n\n{message}");
+    message_rows(
+        terminal,
+        &[StyledLine::from(message).fg("error").bold(true)],
+    )
+}
+
+pub(super) fn message_rows(
+    terminal: &mut TerminalView,
+    message: &[StyledLine],
+) -> Result<(), Error> {
+    let mut text = vec![
+        StyledLine::from("Enter/Esc: close · arrows: scroll").fg("muted"),
+        "".into(),
+    ];
+    text.extend_from_slice(message);
     let mut scroll = 0u16;
     loop {
-        draw(terminal, &text, scroll, Style::default())?;
+        draw(terminal, &text, scroll)?;
         match input(terminal)? {
             None => (),
             Some(key)
@@ -62,10 +176,21 @@ pub(super) fn message(terminal: &mut TerminalView, message: &str) -> Result<(), 
 }
 
 pub(super) fn confirm(terminal: &mut TerminalView, prompt: &str) -> Result<bool, Error> {
-    let text = format!("Enter: confirm · Esc: cancel\n\n{prompt}");
+    confirm_rows(terminal, &[StyledLine::from(prompt).fg("warning")])
+}
+
+pub(super) fn confirm_rows(
+    terminal: &mut TerminalView,
+    prompt: &[StyledLine],
+) -> Result<bool, Error> {
+    let mut text = vec![
+        StyledLine::from("Enter: confirm · Esc: cancel").fg("muted"),
+        "".into(),
+    ];
+    text.extend_from_slice(prompt);
     let mut scroll = 0u16;
     loop {
-        draw(terminal, &text, scroll, Style::default())?;
+        draw(terminal, &text, scroll)?;
         match input(terminal)? {
             Some(key)
                 if is_interrupt(key)
@@ -102,12 +227,13 @@ pub(super) fn text(
     loop {
         draw(
             terminal,
-            &format!(
-                "{label} (Enter: submit · Esc: cancel)\n\n{}",
-                input_text.text()
-            ),
+            &[
+                StyledLine::from(label).fg("heading").bold(true),
+                StyledLine::from("Enter: submit · Esc: cancel").fg("muted"),
+                "".into(),
+                StyledLine::from(input_text.text()).fg("accent"),
+            ],
             0,
-            Style::default(),
         )?;
         let Some(key) = input(terminal)? else {
             continue;
@@ -138,16 +264,14 @@ pub(super) fn pick_theme(
     let result: Result<(), Error> = (|| {
         preview(appearance, 0)?;
         while appearance.picker.is_open() {
-            let style = Style::default()
-                .fg(appearance.theme.terminal("text"))
-                .bg(appearance.theme.terminal("bg"));
+            terminal.set_theme(appearance.theme.clone());
             let lines = appearance.picker_lines();
             let scroll = lines
                 .iter()
-                .position(|line| line.starts_with("▸ "))
+                .position(|line| line.bg == Some("selection_bg"))
                 .unwrap_or(0)
                 .saturating_sub(3) as u16;
-            draw(terminal, &lines.join("\n"), scroll, style)?;
+            draw(terminal, &lines, scroll)?;
             let Some(key) = input(terminal)? else {
                 continue;
             };
@@ -170,6 +294,7 @@ pub(super) fn pick_theme(
     if appearance.picker.is_open() {
         appearance.cancel_picker();
     }
+    terminal.set_theme(appearance.theme.clone());
     match result {
         Ok(()) => Ok(()),
         Err(error) if !terminal.interrupted() => message(terminal, &error.to_string()),
@@ -217,7 +342,9 @@ pub(super) fn run<T: Send, F: Future<Output = Result<T, Error>>>(
     } else {
         label.to_owned()
     };
-    draw(terminal, &text, 0, Style::default())?;
+    let rows = [StyledLine::from(text).fg("info").bold(true)];
+    let cancelling = [StyledLine::from("Cancelling…").fg("muted")];
+    draw(terminal, &rows, 0)?;
     std::thread::scope(|scope| {
         let token = cancel.clone();
         let worker = scope.spawn(move || -> Result<T, String> {
@@ -243,12 +370,11 @@ pub(super) fn run<T: Send, F: Future<Output = Result<T, Error>>>(
                 draw(
                     terminal,
                     if cancel.is_cancelled() {
-                        "Cancelling…"
+                        &cancelling
                     } else {
-                        &text
+                        &rows
                     },
                     0,
-                    Style::default(),
                 )?;
             }
         }

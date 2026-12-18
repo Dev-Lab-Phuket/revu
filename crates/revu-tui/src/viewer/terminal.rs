@@ -21,6 +21,7 @@ pub struct TerminalView {
     terminal: Terminal<CrosstermBackend<io::Stdout>>,
     restore: Option<Restore>,
     interrupted: bool,
+    theme: Option<crate::theme::Theme>,
     signal: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
 }
 
@@ -61,8 +62,17 @@ impl TerminalView {
             terminal,
             restore: Some(restore),
             interrupted: false,
+            theme: None,
             signal: None,
         })
+    }
+
+    pub fn set_theme(&mut self, theme: crate::theme::Theme) {
+        self.theme = Some(theme);
+    }
+
+    pub fn theme(&self) -> Option<&crate::theme::Theme> {
+        self.theme.as_ref()
     }
 
     pub fn watch_interrupt(&mut self, signal: std::sync::Arc<std::sync::atomic::AtomicBool>) {

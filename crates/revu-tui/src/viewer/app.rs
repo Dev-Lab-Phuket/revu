@@ -4,7 +4,7 @@ use crate::theme::Theme;
 use ratatui::{
     Frame,
     layout::Rect,
-    style::Style,
+    style::{Modifier, Style},
     widgets::{Block, Paragraph},
 };
 use revu_core::types::{
@@ -12,10 +12,9 @@ use revu_core::types::{
 };
 
 use super::{
-    KeyCode, KeyEvent, Progress, ProgressState, clip, progress_rows,
+    KeyCode, KeyEvent, Progress, ProgressState, StyledLine, clip, progress_rows, styled_rows,
     terminal::{is_interrupt, plain},
-    text::{pad, physical, width},
-    wrap,
+    text::pad,
 };
 
 const HINTS: &str = "j/k move  enter open  ?  help  t  theme  q  back/quit";
@@ -346,6 +345,12 @@ impl Viewer {
             ..area
         };
         let hint = self.hint(width, usize::from(body.height));
+        let hint = clip(&hint, width, false);
+        let hint = format!(
+            "{}{}",
+            " ".repeat(width.saturating_sub(super::text::width(&hint)) / 2),
+            hint
+        );
         paint(
             frame,
             Rect {
@@ -353,13 +358,18 @@ impl Viewer {
                 height: 1,
                 ..area
             },
-            &[clip(&hint, width, false)],
+            &[StyledLine::from(hint).fg("muted")],
+            self.theme.as_ref(),
         );
         if width < 60 {
             paint(
                 frame,
                 body,
-                &["Terminal too narrow (min 60 cols). Resize to continue.".into()],
+                &[
+                    StyledLine::from("Terminal too narrow (min 60 cols). Resize to continue.")
+                        .fg("warning"),
+                ],
+                self.theme.as_ref(),
             );
             return;
         }
@@ -367,18 +377,20 @@ impl Viewer {
             paint(
                 frame,
                 body,
-                &physical(
-                    [
-                        "revu — help",
-                        "j/k or arrows: move",
-                        "enter: open",
-                        "tab: focus list/detail/excerpt",
-                        "/: filter findings",
-                        "e: compact/full",
-                        "?: help   q: back/quit",
+                &styled_rows(
+                    &[
+                        StyledLine::from("revu — help").fg("heading").bold(true),
+                        StyledLine::from("Navigation").bold(true),
+                        "j/k or arrows: move".into(),
+                        "enter: open".into(),
+                        "tab: focus list/detail/excerpt".into(),
+                        "/: filter findings".into(),
+                        "e: compact/full".into(),
+                        StyledLine::from("?: help   q: back/quit").fg("muted"),
                     ],
                     width,
                 ),
+                self.theme.as_ref(),
             );
             return;
         }
@@ -387,7 +399,10 @@ impl Viewer {
             Page::Progress => {
                 let rows = usize::from(body.height);
                 let mut lines = self.diagnostic.as_ref().map_or_else(Vec::new, |error| {
-                    wrap(&format!("Run error: {error}"), width)
+                    StyledLine::from(format!("Run error: {error}"))
+                        .fg("error")
+                        .bold(true)
+                        .wrap(width)
                 });
                 lines.truncate(rows.min(rows.saturating_sub(3).max(1)));
                 lines.extend(progress_rows(
@@ -395,7 +410,7 @@ impl Viewer {
                     width,
                     rows.saturating_sub(lines.len()),
                 ));
-                paint(frame, body, &lines);
+                paint(frame, body, &lines, self.theme.as_ref());
             }
             Page::Findings => self.render_findings(frame, body),
         }
@@ -438,12 +453,22 @@ impl Viewer {
         }
     }
 
-    fn findings_header(&self, width: usize) -> Vec<String> {
+    fn findings_header(&self, width: usize) -> Vec<StyledLine> {
         let filter = self
             .filter_input
             .as_ref()
             .map_or_else(|| self.filter.label(), |s| format!("/{s}"));
-        physical(["revu — findings", &filter], width)
+        styled_rows(
+            &[
+                StyledLine::from("revu — findings").fg("heading").bold(true),
+                StyledLine::from(filter).fg(if self.filter_input.is_some() {
+                    "accent"
+                } else {
+                    "muted"
+                }),
+            ],
+            width,
+        )
     }
 
     fn render_dashboard(&mut self, frame: &mut Frame<'_>, area: Rect) {
@@ -460,15 +485,28 @@ impl Viewer {
             "Runs (recent + in-flight)"
         };
         let mut lines = self.diagnostic.as_ref().map_or_else(Vec::new, |error| {
-            wrap(&format!("Dashboard error: {error}"), width)
+            StyledLine::from(format!("Dashboard error: {error}"))
+                .fg("error")
+                .bold(true)
+                .wrap(width)
         });
-        lines.extend(physical(["revu — dashboard", doctor, "", heading], width));
-        let mut footer = vec![String::new(), "Learnings by repo".into()];
+        lines.extend(styled_rows(
+            &[
+                StyledLine::from("revu — dashboard")
+                    .fg("heading")
+                    .bold(true),
+                StyledLine::from(doctor).fg("muted"),
+                "".into(),
+                StyledLine::from(heading).bold(!no_rows),
+            ],
+            width,
+        ));
+        let mut footer = vec!["".into(), StyledLine::from("Learnings by repo").bold(true)];
         if self.dashboard.learning_counts.is_empty() {
             footer.push("  none recorded".into());
         }
         for (repo, n) in &self.dashboard.learning_counts {
-            footer.push(format!("  {repo}: {n}"));
+            footer.push(format!("  {repo}: {n}").into());
         }
         let remaining = usize::from(area.height).saturating_sub(lines.len());
         footer.truncate(remaining.saturating_sub(usize::from(!no_rows)));
@@ -491,7 +529,7 @@ impl Viewer {
             lines.push(run_row(row, i == self.row, width));
         }
         lines.extend(footer);
-        paint(frame, area, &lines);
+        paint(frame, area, &lines, self.theme.as_ref());
     }
 
     fn render_findings(&mut self, frame: &mut Frame<'_>, area: Rect) {
@@ -505,12 +543,13 @@ impl Viewer {
         let wide = w >= 140;
         let available = usize::from(body.height);
         if available < if wide { 2 } else { 4 } {
-            let mut lines = vec!["Terminal too short. Resize to continue.".into()];
+            let mut lines =
+                vec![StyledLine::from("Terminal too short. Resize to continue.").fg("warning")];
             lines.extend(header);
-            paint(frame, area, &lines);
+            paint(frame, area, &lines, self.theme.as_ref());
             return;
         }
-        paint(frame, area, &header);
+        paint(frame, area, &header, self.theme.as_ref());
         let area = body;
         let short = available < if wide { 17 } else { 18 };
         let visible = self.progress.visible_findings(&self.filter);
@@ -525,12 +564,15 @@ impl Viewer {
         };
         self.finding = self.finding.min(count.saturating_sub(1));
         self.finding_scroll = keep(self.finding_scroll, self.finding, count, list_rows);
-        let mut list = vec![format!(
-            "{} · {}/{}",
-            focus_label("Findings", self.focus == Focus::List),
-            if count == 0 { 0 } else { self.finding + 1 },
-            count
-        )];
+        let mut list = vec![
+            StyledLine::from(format!(
+                "{} · {}/{}",
+                focus_label("Findings", self.focus == Focus::List),
+                if count == 0 { 0 } else { self.finding + 1 },
+                count
+            ))
+            .bold(self.focus == Focus::List),
+        ];
         let list_w = if wide { 44 } else { w };
         if count == 0 {
             list.push("No findings match.".into());
@@ -545,11 +587,20 @@ impl Viewer {
             let severity = severity(finding.severity);
             let marker = if self.finding == i { "▸ " } else { "  " };
             let chip = severity[..1].to_ascii_uppercase();
-            list.push(clip(
+            let line = StyledLine::from(clip(
                 &format!("{marker}[{chip}] {}{}", pad(severity, 9), finding.title),
                 list_w,
                 true,
+            ))
+            .bold(matches!(
+                finding.severity,
+                Severity::Critical | Severity::High
             ));
+            list.push(if self.finding == i {
+                line.selected()
+            } else {
+                line.fg(severity)
+            });
         }
         paint(
             frame,
@@ -559,6 +610,7 @@ impl Viewer {
                 ..area
             },
             &list,
+            self.theme.as_ref(),
         );
         let Some(&index) = visible.get(self.finding) else {
             return;
@@ -577,49 +629,69 @@ impl Viewer {
         let text_width = usize::from(reader.width);
         let rule = self.progress.rules.get(&f.id);
         let mut detail = vec![
-            f.title.clone(),
-            format!(
+            StyledLine::from(f.title.clone()).bold(true),
+            StyledLine::from(format!(
                 "{} · {} · {} · verdict:{}",
                 severity(f.severity),
                 source(f.source),
                 kind(f.kind),
                 verdict(f.verdict)
-            ),
+            ))
+            .fg(severity(f.severity)),
             format!(
                 "{}:{}{}",
                 f.file,
                 f.line,
                 f.end_line.map_or_else(String::new, |end| format!("-{end}"))
-            ),
+            )
+            .into(),
         ];
         if let Some(outcome) = self
             .run
             .as_ref()
             .and_then(|run| self.outcomes.get(&(run.clone(), f.id.clone())))
         {
-            detail.push(outcome.map_or("Triage: open".into(), |outcome| {
-                format!("Triage: {outcome:?}")
-            }));
+            detail.push(
+                StyledLine::from(outcome.map_or("Triage: open".into(), |outcome| {
+                    format!("Triage: {outcome:?}")
+                }))
+                .fg(match outcome {
+                    Some(FindingOutcome::Accepted) => "success",
+                    Some(FindingOutcome::Rejected) => "error",
+                    Some(FindingOutcome::Question) => "warning",
+                    _ => "muted",
+                }),
+            );
         }
         if let Some(rule_id) = &f.rule_id {
-            detail.push(format!("rule: {rule_id}"));
+            detail.push(format!("rule: {rule_id}").into());
         }
         if let Some(rule) = rule {
-            detail.push(format!("  {rule}"));
+            detail.push(StyledLine::from(format!("  {rule}")).fg("muted"));
         }
-        detail.extend([String::new(), f.body.clone()]);
+        detail.extend(["".into(), f.body.clone().into()]);
         if !self.compact {
             if let Some(s) = &f.suggestion {
-                detail.extend([String::new(), "Suggestion".into()]);
-                detail.extend(s.split('\n').map(|line| format!("+ {line}")));
+                detail.extend(["".into(), StyledLine::from("Suggestion").bold(true)]);
+                detail.extend(
+                    s.split('\n')
+                        .map(|line| StyledLine::from(format!("+ {line}")).fg("diff_add")),
+                );
             }
             if let Some(reason) = &f.verifier_reason {
-                detail.extend([String::new(), format!("Verifier: {reason}")]);
+                detail.extend([
+                    "".into(),
+                    StyledLine::from(format!("Verifier: {reason}")).fg("info"),
+                ]);
             }
             if let Some(seen) = &f.seen_in {
                 detail.extend([
-                    String::new(),
-                    format!("Seen in {}/{} review passes", seen.count, seen.total),
+                    "".into(),
+                    StyledLine::from(format!(
+                        "Seen in {}/{} review passes",
+                        seen.count, seen.total
+                    ))
+                    .fg("muted"),
                 ]);
             }
         }
@@ -629,9 +701,22 @@ impl Viewer {
             .filter(|(key, _)| self.detail_request().as_ref() == Some(key))
             .map(|(_, result)| result)
         {
-            None => vec!["Loading excerpt…".into()],
-            Some(Err(message)) => vec![format!("Excerpt error: {message}").into()],
-            Some(Ok(None)) => vec!["No excerpt available.".into()],
+            None => vec![
+                StyledLine::from("Loading excerpt…")
+                    .fg("muted")
+                    .render(self.theme.as_ref(), text_width),
+            ],
+            Some(Err(message)) => vec![
+                StyledLine::from(format!("Excerpt error: {message}"))
+                    .fg("error")
+                    .bold(true)
+                    .render(self.theme.as_ref(), text_width),
+            ],
+            Some(Ok(None)) => vec![
+                StyledLine::from("No excerpt available.")
+                    .fg("muted")
+                    .render(self.theme.as_ref(), text_width),
+            ],
             Some(Ok(Some(data))) => {
                 excerpt_lines(data, f, text_width, &mut self.syntax, self.theme.as_ref())
             }
@@ -651,10 +736,12 @@ impl Viewer {
             pane(
                 frame,
                 reader,
-                focus_label("Detail", self.focus == Focus::Detail),
-                physical(detail.iter().map(String::as_str), text_width),
+                StyledLine::from(focus_label("Detail", self.focus == Focus::Detail))
+                    .bold(self.focus == Focus::Detail),
+                styled_rows(&detail, text_width),
                 &mut self.detail_scroll,
                 detail_rows,
+                self.theme.as_ref(),
             );
         }
         if !short || self.focus == Focus::Excerpt {
@@ -664,20 +751,37 @@ impl Viewer {
                 below(reader, detail_rows + 1)
             };
             let heading = focus_label("Excerpt", self.focus == Focus::Excerpt);
-            paint(frame, rect, &[heading]);
+            paint(
+                frame,
+                rect,
+                &[StyledLine::from(heading).bold(self.focus == Focus::Excerpt)],
+                self.theme.as_ref(),
+            );
             self.excerpt_scroll = self
                 .excerpt_scroll
                 .min(excerpt.len().saturating_sub(ex_rows));
-            frame.render_widget(
-                Paragraph::new(
-                    excerpt
-                        .into_iter()
-                        .skip(self.excerpt_scroll)
-                        .take(ex_rows)
-                        .collect::<Vec<_>>(),
-                ),
-                below(rect, 1),
-            );
+            let rect = below(rect, 1);
+            let lines = excerpt
+                .into_iter()
+                .skip(self.excerpt_scroll)
+                .take(ex_rows)
+                .collect::<Vec<_>>();
+            frame.render_widget(Paragraph::new(lines.clone()), rect);
+            // Ratatui resets the hidden cell of a wide grapheme. Reapply only
+            // the surface to the complete physical row, not its token style.
+            if let Some(theme) = &self.theme {
+                for (row, line) in lines.iter().take(rect.height.into()).enumerate() {
+                    let bg = line.style.bg.unwrap_or_else(|| theme.terminal("bg"));
+                    frame.buffer_mut().set_style(
+                        Rect {
+                            y: rect.y + row as u16,
+                            height: 1,
+                            ..rect
+                        },
+                        Style::default().bg(bg),
+                    );
+                }
+            }
         }
     }
 }
@@ -756,27 +860,27 @@ fn excerpt_lines(
     for (i, raw) in source.split('\n').enumerate() {
         let n = data.start_line + i as u64;
         let marked = (finding.line..=finding.end_line.unwrap_or(finding.line)).contains(&n);
-        let prefix = format!("{n:<5}{}", if marked { '▸' } else { ' ' });
-        let text = raw.trim_end_matches('\r');
-        let cue = Style::default().add_modifier(ratatui::style::Modifier::BOLD);
-        let gutter = Span::styled(
-            prefix,
-            if marked {
-                theme
-                    .filter(|theme| !theme.range_cue())
-                    .map_or(cue, |theme| cue.fg(theme.terminal("accent")))
-            } else {
-                Style::default()
-            },
-        );
+        let cue = marked && theme.is_none_or(Theme::range_cue);
+        let text = raw;
+        let gutter_style = theme.map_or(Style::default(), |theme| {
+            Style::default().fg(theme.terminal("muted"))
+        });
+        let mut cue_style = theme.map_or(Style::default(), |theme| {
+            Style::default().fg(theme.terminal("fg"))
+        });
+        if cue {
+            cue_style = cue_style.add_modifier(Modifier::BOLD);
+        }
+        let gutter = Span::styled(format!("{n:<5}"), gutter_style);
+        let sign = Span::styled(if cue { "▸" } else { " " }, cue_style);
+        let gutter_width = gutter.width() + 1;
+        let background = theme
+            .filter(|_| marked)
+            .map(|theme| theme.terminal("finding_bg"));
         let mut first = true;
         let mut start = 0;
         while start < text.len() || first {
-            let space = if first {
-                limit.saturating_sub(gutter.width())
-            } else {
-                limit
-            };
+            let space = limit.saturating_sub(gutter_width);
             if space == 0 {
                 break;
             }
@@ -793,14 +897,21 @@ fn excerpt_lines(
                 })
                 .unwrap_or_else(|| Line::raw(&text[start..end]));
             if first {
+                line.spans.insert(0, sign.clone());
                 line.spans.insert(0, gutter.clone());
+            } else {
+                line.spans.insert(0, Span::raw(" ".repeat(gutter_width)));
             }
-            out.push(Line::from(
+            let mut owned = Line::from(
                 line.spans
                     .into_iter()
                     .map(|span| Span::styled(span.content.into_owned(), span.style))
                     .collect::<Vec<_>>(),
-            ));
+            );
+            if let Some(bg) = background {
+                owned.style = Style::default().bg(bg);
+            }
+            out.push(owned);
             first = false;
             start = end;
         }
@@ -809,7 +920,7 @@ fn excerpt_lines(
     out
 }
 
-fn run_row(row: &RunRow, selected: bool, w: usize) -> String {
+fn run_row(row: &RunRow, selected: bool, w: usize) -> StyledLine {
     let marker = if selected { "▸ " } else { "  " };
     let counts = row.counts.as_ref().map_or_else(String::new, |c| {
         format!(" done {}/{} failed {}", c.completed, c.planned, c.failed)
@@ -851,27 +962,41 @@ fn run_row(row: &RunRow, selected: bool, w: usize) -> String {
             row.findings
         )
     };
-    clip(&line, w, false)
+    let line = StyledLine::from(clip(&line, w, false));
+    if selected {
+        line.selected()
+    } else {
+        line.fg(match row.status.as_str() {
+            "completed" => "success",
+            "failed" => "error",
+            "running" | "partial" | "aborted" | "refused" => "warning",
+            _ => "fg",
+        })
+    }
 }
 
-fn paint(frame: &mut Frame<'_>, rect: Rect, lines: &[String]) {
+fn paint(frame: &mut Frame<'_>, rect: Rect, lines: &[StyledLine], theme: Option<&Theme>) {
     if rect.is_empty() {
         return;
     }
     let text = lines
         .iter()
         .take(rect.height.into())
-        .map(|s| {
-            let text: String = s.chars().filter(|ch| !ch.is_control()).collect();
-            if width(&text) > usize::from(rect.width) {
-                clip(&text, rect.width.into(), false)
-            } else {
-                text
-            }
-        })
-        .collect::<Vec<_>>()
-        .join("\n");
+        .map(|line| line.render(theme, rect.width.into()))
+        .collect::<Vec<_>>();
     frame.render_widget(Paragraph::new(text), rect);
+    if let Some(theme) = theme {
+        for (row, line) in lines.iter().take(rect.height.into()).enumerate() {
+            frame.buffer_mut().set_style(
+                Rect {
+                    y: rect.y + row as u16,
+                    height: 1,
+                    ..rect
+                },
+                Style::default().bg(theme.terminal(line.bg.unwrap_or("bg"))),
+            );
+        }
+    }
 }
 
 fn below(area: Rect, rows: usize) -> Rect {
@@ -885,10 +1010,11 @@ fn below(area: Rect, rows: usize) -> Rect {
 fn pane(
     frame: &mut Frame<'_>,
     area: Rect,
-    heading: String,
-    content: Vec<String>,
+    heading: StyledLine,
+    content: Vec<StyledLine>,
     scroll: &mut usize,
     rows: usize,
+    theme: Option<&Theme>,
 ) {
     *scroll = (*scroll).min(content.len().saturating_sub(rows));
     paint(
@@ -900,6 +1026,7 @@ fn pane(
         &std::iter::once(heading)
             .chain(content.into_iter().skip(*scroll).take(rows))
             .collect::<Vec<_>>(),
+        theme,
     );
 }
 fn focus_label(label: &str, focused: bool) -> String {
