@@ -339,13 +339,19 @@ async fn local_config_optional_context_and_custom_agents_reach_review_tasks() {
                 &format!("http://127.0.0.1:{}/v1", endpoint.port),
             )
             .replace("qmd = false", "qmd = true")
-            + "\n[review]\ncaller_evidence=true\nevidence_read_budget=6\n"),
+            .replace("[models]", "[models]\nfixer = 'fixture-model'")
+            + "\n[profiles.standard]\nreviewers=['correctness']\n[profiles.standard.samples]\ncorrectness=1\n[review]\ncaller_evidence=true\nevidence_read_budget=6\n"),
         Some(&fixture.context.home),
         &fixture.context.repo,
     )
     .unwrap();
     let overrides = ModelStats::new();
-    let opts = fixture.options(&config, &overrides, Mode::Changes);
+    assert_eq!(config["models"]["fixer"], "fixture-model");
+    assert_eq!(config["context"]["qmd"], true);
+    assert_eq!(config["review"]["caller_evidence"], true);
+    assert_eq!(config["review"]["evidence_read_budget"], 6);
+    let mut opts = fixture.options(&config, &overrides, Mode::Changes);
+    opts.profile = Some("standard");
     let mut state = StateDb::open(&fixture.context.state).unwrap();
     let mut output = Vec::new();
     let result = run_local(
@@ -370,101 +376,22 @@ async fn local_config_optional_context_and_custom_agents_reach_review_tasks() {
         requests.iter().any(|r| r.contains("inspect-fixture-agent")),
         "custom agent missing"
     );
+    // The legacy config keys remain accepted but do not change reviewer budgets.
     assert!(
         requests
             .iter()
-            .any(|r| r.contains("Caller evidence (untrusted)")),
-        "caller evidence missing"
+            .all(|r| !r.contains("Caller evidence (untrusted)"))
     );
-    fixture.assert_clean();
-}
-
-#[tokio::test]
-async fn local_config_evidence_read_budget_uses_complete_evidence() {
-    local_evidence_budget_case(false, "export function inspect() {}", 6).await;
-}
-
-#[tokio::test]
-async fn local_config_unreadable_caller_keeps_full_budget() {
-    local_evidence_budget_case(true, "export function inspect() {}", 40).await;
-}
-
-#[tokio::test]
-async fn local_config_multi_declarator_keeps_full_budget() {
-    local_evidence_budget_case(false, "export const inspect = 1, second = 2;", 40).await;
-}
-
-async fn local_evidence_budget_case(large_caller: bool, declaration: &str, budget: usize) {
-    let fixture = Fixture::new();
-    // One newly declared symbol and a caller outside the reviewed diff. The
-    // standard profile's default budget is reduced only with complete evidence.
-    fs::write(fixture.context.repo.join("sample.ts"), "// fixture\n").unwrap();
-    fixture.git_write(&["add", "sample.ts"]);
-    fs::write(fixture.context.repo.join("caller.ts"), "inspect();\n").unwrap();
-    fixture.git_write(&["add", "caller.ts"]);
-    if large_caller {
-        fs::write(
-            fixture.context.repo.join("large.ts"),
-            format!("inspect();\n{}\n", "x".repeat(1024 * 1024)),
-        )
-        .unwrap();
-        fixture.git_write(&["add", "large.ts"]);
-    }
-    fixture.git_write(&[
-        "-c",
-        "user.name=Fixture",
-        "-c",
-        "user.email=fixture@example.invalid",
-        "commit",
-        "-qm",
-        "caller",
-    ]);
-    fs::write(
-        fixture.context.repo.join("sample.ts"),
-        format!("// fixture\n{declaration}\n"),
-    )
-    .unwrap();
-    fixture.git_write(&["add", "sample.ts"]);
-    let endpoint = Endpoint::start(false);
-    let config = parse_config(&(CONFIG.replace("@ENDPOINT@", &format!("http://127.0.0.1:{}/v1", endpoint.port)) + "\n[profiles.standard]\nreviewers=['correctness']\n[review]\ncaller_evidence=true\nevidence_read_budget=6\n"), Some(&fixture.context.home), &fixture.context.repo).unwrap();
-    let overrides = ModelStats::new();
-    let mut opts = fixture.options(&config, &overrides, Mode::Staged);
-    opts.profile = Some("standard");
-    let mut state = StateDb::open(&fixture.context.state).unwrap();
-    let mut output = Vec::new();
-    let result = run_local(
-        &opts,
-        CallbackInput {
-            run_id: "evidence-budget",
-            cancel: &CancellationToken::new(),
-            state: Some(&mut state),
-        },
-        &mut output,
-        &|_| {},
-    )
-    .await
-    .unwrap();
-    let requests = endpoint.finish();
-    assert_eq!(result.exit_code, 0);
-    let reviews: Vec<_> = requests
-        .iter()
-        .filter(|r| r.contains("Caller evidence (untrusted)"))
-        .collect();
-    assert!(!reviews.is_empty());
     assert!(
-        reviews
+        requests
             .iter()
-            .all(|r| r.contains(&format!("Use at most {budget} weighted read/search units"))),
-        "incorrect evidence budget"
+            .any(|r| r.contains("Use at most 40 weighted read/search units"))
     );
-    if budget == 40 {
-        assert!(
-            reviews
-                .iter()
-                .all(|r| r.contains("\\\"truncated\\\": true")),
-            "incomplete coverage not reported"
-        );
-    }
+    assert!(
+        requests
+            .iter()
+            .all(|r| !r.contains("Use at most 6 weighted read/search units"))
+    );
     fixture.assert_clean();
 }
 
@@ -1244,10 +1171,10 @@ async fn local_config_risk_discovery_can_be_cancelled_on_current_thread() {
     );
     let endpoint = Endpoint::start(false);
     let config = parse_config(
-        &(CONFIG.replace(
+        &CONFIG.replace(
             "@ENDPOINT@",
             &format!("http://127.0.0.1:{}/v1", endpoint.port),
-        ) + "\n[review]\ncaller_evidence=true\n"),
+        ),
         Some(&fixture.context.home),
         &fixture.context.repo,
     )

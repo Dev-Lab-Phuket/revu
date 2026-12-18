@@ -4,32 +4,18 @@ use super::local::PreparedInput;
 use super::{Git, GitError, GitOptions, bounded, check_cancelled, tree_fields};
 use crate::diff::parse::safe_source_path;
 use crate::input::chunk::{
-    CallerContext, CallerSite, CallerStatus, ChunkWork, DiffRowKind, ReviewChunk, hunk_rows,
-    js_cmp, locale_cmp,
+    CallerContext, CallerSite, CallerStatus, ChunkWork, ReviewChunk, js_cmp, locale_cmp,
 };
 use crate::input::reviewed_source::{REVIEWED_SOURCE_BYTES, TREE_LIST_BYTES};
-use revu_core::input::{
-    ReviewInput,
-    declarations::{DeclarationParse, parse_declarations},
-};
-use std::{
-    collections::{BTreeMap, BTreeSet},
-    sync::LazyLock,
-    time::Duration,
-};
-
-pub(crate) static EXPORT: LazyLock<regex::Regex> = LazyLock::new(|| {
-    regex::Regex::new(
-        r"^\+\s*export\s+(?:async\s+)?(function|class|const|let|var)\s+([A-Za-z_$][A-Za-z0-9_$]*)",
-    )
-    .unwrap()
-});
+use revu_core::input::ReviewInput;
+use std::collections::{BTreeMap, BTreeSet};
+use std::time::Duration;
 
 const SEARCH_TIMEOUT: Duration = Duration::from_secs(10);
 const TOTAL_LIMIT: usize = 40;
 const PER_EXPORT_PER_FILE: usize = 10;
 
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CallerSymbol {
     pub file: String,
     pub symbol: String,
@@ -47,82 +33,6 @@ pub struct EvidenceLimits {
 pub struct CallerEvidence {
     pub status: CallerStatus,
     pub sites: Vec<CallerSite>,
-    /// Per-symbol coverage is required for prompt evidence and budget reduction.
-    pub symbols: Vec<crate::input::pack::PackCallerSymbol>,
-    pub omitted_symbols: usize,
-    /// Present only for a host-derived chunk inventory, not provider discovery.
-    pub inventory: Option<DeclarationInventory>,
-    pub suppressed: bool,
-}
-
-impl CallerEvidence {
-    pub fn into_pack(self) -> crate::input::pack::PackCallerEvidence {
-        crate::input::pack::PackCallerEvidence {
-            status: match self.status {
-                CallerStatus::Ok => revu_core::types::Status::Ok,
-                CallerStatus::Partial => revu_core::types::Status::Partial,
-                CallerStatus::Unavailable => revu_core::types::Status::Unavailable,
-            },
-            symbols: self.symbols,
-            omitted_symbols: self.omitted_symbols,
-            inventory: self.inventory,
-            suppressed: self.suppressed,
-        }
-    }
-
-    /// Bound the actual pretty-printed prompt block, not just the raw excerpts.
-    /// Remove tail sites before whole records, preserving deterministic ordering.
-    pub(crate) fn bound(mut self, limits: EvidenceLimits) -> Self {
-        use crate::input::pack::{PackCallerEvidence, render_callers};
-        use revu_core::types::Status;
-        let mut pack = PackCallerEvidence {
-            status: match self.status {
-                CallerStatus::Ok => Status::Ok,
-                CallerStatus::Partial => Status::Partial,
-                CallerStatus::Unavailable => Status::Unavailable,
-            },
-            symbols: std::mem::take(&mut self.symbols),
-            omitted_symbols: self.omitted_symbols,
-            inventory: None,
-            suppressed: self.suppressed,
-        };
-        while render_callers(Some(&pack)).len() > limits.max_bytes {
-            let Some(last) = pack.symbols.last_mut() else {
-                pack.suppressed = true;
-                pack.status = Status::Partial;
-                break;
-            };
-            pack.status = Status::Partial;
-            if last.sites.pop().is_some() {
-                last.truncated = true;
-                last.missing |= last.sites.is_empty();
-            } else {
-                pack.symbols.pop();
-                pack.omitted_symbols += 1;
-            }
-        }
-        self.symbols = pack.symbols;
-        self.suppressed = pack.suppressed;
-        self.omitted_symbols = pack.omitted_symbols;
-        self.status = if pack.status == Status::Partial || self.omitted_symbols > 0 {
-            CallerStatus::Partial
-        } else {
-            self.status
-        };
-        self.sites = self
-            .symbols
-            .iter()
-            .flat_map(|symbol| {
-                symbol.sites.iter().map(|site| CallerSite {
-                    export_name: symbol.symbol.clone(),
-                    file: site.file.clone(),
-                    line: site.line,
-                    text: site.excerpt.clone(),
-                })
-            })
-            .collect();
-        self
-    }
 }
 
 pub type CallerLookup<'a> = dyn Fn(EvidenceRequest<'_>) -> Result<CallerEvidence, GitError> + 'a;
@@ -131,12 +41,8 @@ pub struct EvidenceRequest<'a> {
     pub files: &'a [String],
     pub symbols: &'a [CallerSymbol],
     pub symbols_complete: bool,
-    /// The actual scoped work, when collecting evidence for a review chunk.
-    pub chunk: Option<&'a ReviewChunk>,
     pub limits: EvidenceLimits,
     pub cancelled: Option<&'a dyn Fn() -> bool>,
-    /// Risk evidence for exactly `input`, if already collected by this provider.
-    pub risk_report: Option<&'a revu_core::types::RiskReport>,
 }
 
 /// Inline evidence stays in file-level work; optional provider evidence is returned
@@ -148,28 +54,9 @@ pub fn enrich_caller_context(
     options: GitOptions<'_>,
     provider: Option<&CallerLookup<'_>>,
 ) -> Result<Vec<Option<CallerEvidence>>, GitError> {
-    enrich_caller_context_for_input(
-        git,
-        &prepared.input,
-        &prepared.reviewed_tree,
-        chunks,
-        options,
-        provider,
-    )
-}
-
-pub fn enrich_caller_context_for_input(
-    git: &Git,
-    input: &ReviewInput,
-    reviewed_tree: &str,
-    chunks: &mut [ReviewChunk],
-    options: GitOptions<'_>,
-    provider: Option<&CallerLookup<'_>>,
-) -> Result<Vec<Option<CallerEvidence>>, GitError> {
     if let Some(provider) = provider {
-        return provider_evidence(input, chunks, options, provider);
+        return provider_evidence(prepared, chunks, options, provider);
     }
-    let cwd = std::path::Path::new(&input.cwd);
     if !chunks
         .iter()
         .any(|chunk| matches!(chunk.work, ChunkWork::FileLevel { .. }))
@@ -178,8 +65,8 @@ pub fn enrich_caller_context_for_input(
     }
     check_cancelled(options.cancelled)?;
     let list = match git.text(
-        cwd,
-        &["ls-tree", "-r", "-z", reviewed_tree],
+        prepared.cwd(),
+        &["ls-tree", "-r", "-z", &prepared.reviewed_tree],
         GitOptions {
             timeout: Some(
                 options
@@ -239,7 +126,7 @@ pub fn enrich_caller_context_for_input(
             check_cancelled(options.cancelled)?;
             if !cached.contains_key(path) {
                 let source = match oid {
-                    Some(oid) => read_source(git, cwd, oid, options)?,
+                    Some(oid) => read_source(git, prepared, oid, options)?,
                     None => None,
                 };
                 cached.insert(path, source);
@@ -307,12 +194,12 @@ pub fn enrich_caller_context_for_input(
 
 fn read_source(
     git: &Git,
-    cwd: &std::path::Path,
+    prepared: &PreparedInput,
     oid: &str,
     options: GitOptions<'_>,
 ) -> Result<Option<String>, GitError> {
     match git.bytes(
-        cwd,
+        prepared.cwd(),
         &["cat-file", "blob", oid],
         GitOptions {
             stdout_limit: Some(
@@ -352,7 +239,7 @@ fn contains_identifier(line: &str, symbol: &str) -> bool {
 }
 
 fn provider_evidence(
-    input: &ReviewInput,
+    prepared: &PreparedInput,
     chunks: &mut [ReviewChunk],
     options: GitOptions<'_>,
     provider: &CallerLookup<'_>,
@@ -360,25 +247,22 @@ fn provider_evidence(
     let mut evidence = Vec::with_capacity(chunks.len());
     for index in 0..chunks.len() {
         check_cancelled(options.cancelled)?;
-        let inventory = declaration_symbols(chunks, &chunks[index]);
+        let (symbols, symbols_complete) = declaration_symbols(chunks, &chunks[index]);
         let chunk = &mut chunks[index];
-        let limits = EvidenceLimits {
-            max_symbols: 12,
-            max_sites_per_symbol: 3,
-            max_bytes: 24 * 1024,
-        };
         let result = provider(EvidenceRequest {
-            input,
-            risk_report: None,
+            input: &prepared.input,
             files: &chunk.chunk.wire.files,
-            symbols: &inventory.symbols,
-            symbols_complete: inventory.complete,
-            chunk: Some(chunk),
-            limits,
+            symbols: &symbols,
+            symbols_complete,
+            limits: EvidenceLimits {
+                max_symbols: 12,
+                max_sites_per_symbol: 3,
+                max_bytes: 24 * 1024,
+            },
             cancelled: options.cancelled,
         });
         check_cancelled(options.cancelled)?;
-        let mut result = match result {
+        let result = match result {
             Ok(result) => {
                 if let ChunkWork::FileLevel {
                     exports, callers, ..
@@ -405,240 +289,55 @@ fn provider_evidence(
             Err(_) => CallerEvidence {
                 status: CallerStatus::Unavailable,
                 sites: vec![],
-                symbols: vec![],
-                omitted_symbols: 0,
-                inventory: None,
-                suppressed: false,
-            }
-            .bound(limits),
+            },
         };
-        result.inventory = Some(inventory);
         evidence.push(Some(result));
     }
     Ok(evidence)
 }
 
-/// Independent inventory: graph discovery and lexical caller search are not proof
-/// that every changed declaration was identified. Only scoped diff ownership is.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct DeclarationInventory {
-    pub(crate) chunk_id: String,
-    pub(crate) scope_digest: String,
-    pub(crate) symbols: Vec<CallerSymbol>,
-    pub(crate) complete: bool,
-}
-
-/// Ordinary chunks have no validated declaration ranges. Require each changed
-/// row to be a single supported, complete export declaration, as opposed to
-/// inferring completeness from a name or file-level match.
-pub(crate) fn hunk_symbols(input: &ReviewInput, files: &[String]) -> (Vec<CallerSymbol>, bool) {
-    let mut symbols = BTreeSet::new();
-    let mut complete = !files.is_empty();
-    for file in files {
-        let mut found = false;
-        let mut added = BTreeSet::new();
-        for hunk in input.hunks.iter().filter(|h| &h.file == file) {
-            let Some(rows) = hunk_rows(hunk) else {
-                complete = false;
-                continue;
-            };
-            let mut hunk_added = BTreeSet::new();
-            for row in rows {
-                if row.kind == DiffRowKind::Context {
-                    continue;
-                }
-                found = true;
-                if row.kind != DiffRowKind::Added {
-                    complete = false;
-                    continue;
-                }
-                let line = row.new_line;
-                if !hunk_added.insert(line) || !added.insert(line) {
-                    complete = false;
-                }
-                let text = format!("+{}", row.text);
-                if let Some(m) = EXPORT.captures(&text) {
-                    let symbol = &m[2];
-                    complete &= matches!(parse_declarations(file, row.text),
-                        DeclarationParse::Ok { declarations }
-                            if declarations.len() == 1 && declarations[0].exported
-                                && declarations[0].name == symbol);
-                    complete &= symbols.insert(CallerSymbol {
-                        file: file.clone(),
-                        symbol: symbol.into(),
-                        line,
-                    });
-                } else {
-                    complete = false;
-                    if row.text.trim_start().starts_with("export ") {
-                        symbols.insert(CallerSymbol {
-                            file: file.clone(),
-                            symbol: "<unsupported export>".into(),
-                            line,
-                        });
-                    }
-                }
-            }
-            let declared: BTreeSet<_> = hunk.added_lines.iter().copied().collect();
-            complete &= declared.len() == hunk.added_lines.len() && declared == hunk_added;
-        }
-        complete &= found;
-    }
-    let symbols: Vec<_> = symbols.into_iter().collect();
-    (symbols, complete)
-}
-
-pub(crate) fn declaration_scope_digest(chunk: &ReviewChunk) -> String {
-    // File-level caller context is populated after the inventory is built.
-    // Exclude that mutable evidence, but bind to the exact hunks, work and gate.
-    let mut work = chunk.work.clone();
-    if let ChunkWork::FileLevel { callers, .. } = &mut work {
-        *callers = CallerContext {
-            status: CallerStatus::Unavailable,
-            callers: vec![],
+fn declaration_symbols(chunks: &[ReviewChunk], target: &ReviewChunk) -> (Vec<CallerSymbol>, bool) {
+    let ChunkWork::FileLevel { file, .. } = &target.work else {
+        return (vec![], true);
+    };
+    let mut symbols = BTreeMap::new();
+    for chunk in chunks {
+        let ChunkWork::Body {
+            file: body_file,
+            declarations,
+            owned_added,
+            ..
+        } = &chunk.work
+        else {
+            continue;
         };
-    }
-    super::super::chunk::sha256(
-        serde_json::to_vec(&(
-            &chunk.input.repo,
-            &chunk.input.base_sha,
-            &chunk.input.head_sha,
-            &chunk.input.source_snapshot,
-            &chunk.input.hunks,
-            &chunk.chunk.wire.files,
-            chunk.chunk.gate_treatment,
-            work,
-        ))
-        .expect("serializable declaration scope"),
-    )
-}
-
-fn declaration_symbols(chunks: &[ReviewChunk], target: &ReviewChunk) -> DeclarationInventory {
-    let (symbols, complete) = match &target.work {
-        ChunkWork::Ordinary { fallback, .. } => {
-            let (symbols, complete) = hunk_symbols(&target.input, &target.chunk.wire.files);
-            (symbols, complete && fallback.is_none())
+        if body_file != file {
+            continue;
         }
-        ChunkWork::Body { .. } => owned_symbols(target, std::slice::from_ref(target)),
-        ChunkWork::FileLevel { .. } => owned_symbols(target, chunks),
-    };
-    DeclarationInventory {
-        chunk_id: target.chunk.wire.id.clone(),
-        scope_digest: declaration_scope_digest(target),
-        complete: complete && !symbols.is_empty(),
-        symbols,
-    }
-}
-
-fn owned_symbols(target: &ReviewChunk, chunks: &[ReviewChunk]) -> (Vec<CallerSymbol>, bool) {
-    let (file, scope) = match &target.work {
-        ChunkWork::Body { file, ranges, .. } => (file, Some(ranges)),
-        ChunkWork::FileLevel { file, .. } => (file, None),
-        _ => unreachable!(),
-    };
-    let bodies: Vec<_> = chunks
-        .iter()
-        .filter_map(|chunk| {
-            let ChunkWork::Body {
-                file: body_file,
-                declarations,
-                owned_added,
-                ..
-            } = &chunk.work
-            else {
-                return None;
-            };
-            (body_file == file
-                && chunk.chunk.gate_treatment == target.chunk.gate_treatment
-                && chunk
-                    .input
-                    .hunks
+        for item in declarations {
+            let decl = &item.declaration;
+            let (start, end) = (decl.start as u64, decl.end as u64);
+            if decl.exported
+                && owned_added
                     .iter()
-                    .all(|hunk| target.input.hunks.contains(hunk)))
-            .then_some((declarations, owned_added))
+                    .any(|range| range.start <= end && start <= range.end)
+            {
+                symbols.insert(
+                    decl.name.clone(),
+                    (start, owned_added.iter().any(|range| range.contains(start))),
+                );
+            }
+        }
+    }
+    let complete = symbols.values().all(|(_, is_added)| *is_added);
+    let mut symbols: Vec<_> = symbols
+        .into_iter()
+        .map(|(symbol, (line, _))| CallerSymbol {
+            file: file.clone(),
+            symbol,
+            line,
         })
         .collect();
-    let mut symbols = BTreeSet::new();
-    let mut added = BTreeSet::new();
-    let mut complete = !bodies.is_empty();
-    for hunk in &target.input.hunks {
-        let Some(rows) = hunk_rows(hunk) else {
-            complete = false;
-            continue;
-        };
-        if &hunk.file != file {
-            complete = false;
-            continue;
-        }
-        let mut hunk_added = BTreeSet::new();
-        for row in rows {
-            if row.kind == DiffRowKind::Context {
-                continue;
-            }
-            // Deletions cannot prove which declaration existed on the old side.
-            if row.kind == DiffRowKind::Deletion {
-                complete = false;
-                continue;
-            }
-            let line = row.new_line;
-            if scope.is_some_and(|ranges| !ranges.iter().any(|r| r.contains(line))) {
-                continue;
-            }
-            if !hunk_added.insert(line) || !added.insert(line) {
-                complete = false;
-            }
-            let mut owners = bodies
-                .iter()
-                .filter(|(_, ranges)| ranges.iter().any(|r| r.contains(line)));
-            let Some((declarations, owned)) = owners.next() else {
-                complete = false;
-                continue;
-            };
-            complete &= owners.next().is_none();
-            let mut declarations = declarations.iter().filter(|item| {
-                item.file == *file
-                    && (item.declaration.start as u64..=item.declaration.end as u64).contains(&line)
-            });
-            let Some(item) = declarations.next() else {
-                complete = false;
-                continue;
-            };
-            let decl = &item.declaration;
-            complete &= declarations.next().is_none()
-                && decl.exported
-                && owned.iter().any(|r| r.contains(decl.start as u64));
-            symbols.insert(CallerSymbol {
-                file: file.clone(),
-                symbol: decl.name.clone(),
-                line: decl.start as u64,
-            });
-        }
-        let declared: Vec<_> = hunk
-            .added_lines
-            .iter()
-            .copied()
-            .filter(|line| scope.is_none_or(|ranges| ranges.iter().any(|r| r.contains(*line))))
-            .collect();
-        complete &= declared.len() == hunk_added.len()
-            && declared.into_iter().collect::<BTreeSet<_>>() == hunk_added;
-    }
-    // Reject incomplete or duplicated sibling ownership, including ranges that
-    // claim changes not represented by the target's actual hunks.
-    let mut owned = BTreeSet::new();
-    for (_, ranges) in bodies {
-        for range in ranges {
-            if range.start == 0
-                || range.start > range.end
-                || range.end - range.start >= added.len() as u64
-            {
-                complete = false;
-                continue;
-            }
-            for line in range.start..=range.end {
-                complete &= owned.insert(line);
-            }
-        }
-    }
-    complete &= owned == added;
-    (symbols.into_iter().collect(), complete)
+    symbols.sort_by(|a, b| locale_cmp(&a.symbol, &b.symbol));
+    (symbols, complete)
 }

@@ -896,53 +896,7 @@ async fn review_pinned(
             }),
         )
     };
-    let caller_context = (review_cfg["caller_evidence"] == true).then(|| {
-        use crate::context::{
-            ContextProvider, GitContextProvider, gitnexus::GitNexusContextProvider,
-        };
-        let local = GitContextProvider::new(env);
-        let provider: std::sync::Arc<dyn ContextProvider> =
-            if options.config["context"]["provider"] == "gitnexus" {
-                let (binding, unavailable) = match &snapshot {
-                    Some(SnapshotPreparation::Ready(binding)) => (Some(binding.clone()), None),
-                    Some(
-                        SnapshotPreparation::Unavailable(reason)
-                        | SnapshotPreparation::NotApplicable(reason),
-                    ) => (None, Some(*reason)),
-                    None => (None, Some("snapshot preparation unavailable")),
-                };
-                std::sync::Arc::new(
-                    GitNexusContextProvider::new(
-                        local,
-                        binding,
-                        unavailable,
-                        review_cfg["escalate_fan_in"].as_i64().unwrap_or(5),
-                        Default::default(),
-                    )
-                    .with_cancellation(options.cancel.clone()),
-                )
-            } else {
-                std::sync::Arc::new(local)
-            };
-        provider
-    });
-    let caller_input = pinned.context_input(input)?;
-    let caller_risk = risk.as_ref().map(|risk| &risk.report);
-    let mut baseline_chunks = make_chunks(&GateChunkTreatments::default());
-    let caller_evidence = if exact.is_none() && !snapshot_options.admission_refused {
-        config_context::callers(
-            git,
-            &pinned.prepared,
-            &caller_input,
-            &mut baseline_chunks,
-            caller_context.as_ref(),
-            caller_risk,
-            options.cancel,
-        )
-        .await?
-    } else {
-        Default::default()
-    };
+    let baseline_chunks = make_chunks(&GateChunkTreatments::default());
     let baseline_docs = docs::chunks(
         profile.reviewers.contains(&Reviewer::Guidelines),
         git,
@@ -1093,25 +1047,7 @@ async fn review_pinned(
         .collect();
     let treatment = GateChunkTreatments::new(input, &gate, gate_mode, delta.as_ref());
     let changed_roster = exact.is_none() && !treatment.is_empty();
-    let mut treated_chunks = changed_roster.then(|| make_chunks(&treatment));
-    let treated_evidence = if let Some(chunks) = &mut treated_chunks
-        && !snapshot_options.admission_refused
-    {
-        Some(
-            config_context::callers(
-                git,
-                &pinned.prepared,
-                &caller_input,
-                chunks,
-                caller_context.as_ref(),
-                caller_risk,
-                options.cancel,
-            )
-            .await?,
-        )
-    } else {
-        None
-    };
+    let treated_chunks = changed_roster.then(|| make_chunks(&treatment));
     let chunks = treated_chunks.as_ref().unwrap_or(&baseline_chunks);
     let treated_docs = if changed_roster {
         docs::chunks(
@@ -1149,11 +1085,12 @@ async fn review_pinned(
     } else {
         GitContextProvider::new(env).tool_hints()
     };
+    let qmd_input = pinned.context_input(input)?;
     let qmd = config_context::qmd(
         skipped.is_none()
             && !snapshot_options.admission_refused
             && options.config["context"]["qmd"] == true,
-        &caller_input,
+        &qmd_input,
         env,
         options.cancel,
         warn,
@@ -1161,13 +1098,6 @@ async fn review_pinned(
     .await?;
     let pack = InputPackContext {
         qmd: qmd.as_ref(),
-        caller_evidence_by_chunk: caller_context
-            .as_ref()
-            .map(|_| treated_evidence.as_ref().unwrap_or(&caller_evidence)),
-        evidence_read_budget: caller_context
-            .as_ref()
-            .and_then(|_| review_cfg["evidence_read_budget"].as_u64())
-            .map(|n| n as usize),
         tool_hints: Some(tool_hints),
         classifications: Some(&classifications),
         full_hunks: Some(&selected.full_hunks),

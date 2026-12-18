@@ -1,10 +1,7 @@
 //! Optional review context selected by the validated host and repository configuration.
 use std::{collections::BTreeMap, ffi::OsStr, io, path::Path, sync::Arc};
 
-use revu_core::{
-    child_env::ChildEnv,
-    types::{ReviewInput, RiskReport},
-};
+use revu_core::{child_env::ChildEnv, types::ReviewInput};
 use serde_json::Value;
 use tokio_util::sync::CancellationToken;
 
@@ -12,15 +9,6 @@ use crate::{
     context::{
         ContextProvider,
         qmd::{QMD_TIMEOUT, QmdEvidence, QmdOptions, qmd_evidence},
-    },
-    input::{
-        chunk::ReviewChunk,
-        git::{
-            Git, GitError, GitOptions,
-            callers::{EvidenceRequest, enrich_caller_context_for_input},
-            local::PreparedInput,
-        },
-        pack::PackCallerEvidence,
     },
     rules::custom_agents::{
         CustomAgent, CustomAgentDiagnosticCode, ResolvedCustomAgents, resolve_custom_agents,
@@ -78,75 +66,6 @@ pub(crate) async fn risk(
         ))
     })
     .await
-}
-
-pub(crate) async fn callers(
-    git: &Git,
-    prepared: &PreparedInput,
-    input: &ReviewInput,
-    chunks: &mut [ReviewChunk],
-    provider: Option<&Arc<dyn ContextProvider>>,
-    risk_report: Option<&RiskReport>,
-    cancel: &CancellationToken,
-) -> Result<BTreeMap<String, PackCallerEvidence>, GitError> {
-    let git = git.clone();
-    let input = input.clone();
-    let reviewed_tree = prepared.reviewed_tree.clone();
-    let provider = provider.cloned();
-    let risk_report = risk_report.cloned();
-    let mut collected = chunks.to_vec();
-    let (collected, evidence) = super::cancellation::context_worker(cancel, move |token| {
-        let lookup = |request: EvidenceRequest<'_>| {
-            provider
-                .as_ref()
-                .expect("enabled provider")
-                .caller_evidence(EvidenceRequest {
-                    risk_report: risk_report.as_ref(),
-                    ..request
-                })
-                .map_err(|_| {
-                    if token.is_cancelled() {
-                        GitError::Cancelled
-                    } else {
-                        io::Error::other("caller evidence unavailable").into()
-                    }
-                })
-        };
-        let evidence = enrich_caller_context_for_input(
-            &git,
-            &input,
-            &reviewed_tree,
-            &mut collected,
-            GitOptions {
-                cancelled: Some(&|| token.is_cancelled()),
-                ..Default::default()
-            },
-            provider
-                .as_ref()
-                .map(|_| &lookup as &crate::input::git::callers::CallerLookup<'_>),
-        )
-        .map_err(io::Error::other)?;
-        Ok((collected, evidence))
-    })
-    .await
-    .map_err(|error| {
-        if cancel.is_cancelled() {
-            GitError::Cancelled
-        } else {
-            error.into()
-        }
-    })?;
-    for (chunk, collected) in chunks.iter_mut().zip(collected) {
-        *chunk = collected;
-    }
-    Ok(chunks
-        .iter()
-        .zip(evidence)
-        .filter_map(|(chunk, evidence)| {
-            let evidence = evidence?;
-            Some((chunk.chunk.wire.id.clone(), evidence.into_pack()))
-        })
-        .collect())
 }
 
 pub(crate) fn custom_agents(

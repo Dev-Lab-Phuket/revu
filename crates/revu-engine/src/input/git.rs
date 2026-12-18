@@ -78,7 +78,6 @@ pub(crate) fn git_options(stdout_limit: usize) -> GitOptions<'static> {
     }
 }
 
-#[derive(Clone)]
 pub struct Git {
     env: ChildEnv,
     executable: OsString,

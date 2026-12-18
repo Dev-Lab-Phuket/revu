@@ -548,30 +548,7 @@ pub(super) async fn review(
     };
     persist_gate(initial_gate)?;
     let treatment = GateChunkTreatments::new(input, initial_gate, gate_mode, None);
-    let caller_provider = (config["review"]["caller_evidence"] == true).then_some(&context);
-    let caller_risk = (trivial.reason.is_none() && !input.hunks.is_empty()).then_some(&risk.report);
-    let mut chunks = make_chunks(&treatment);
-    let caller_evidence = if scan.is_none() && exact.is_none() {
-        config_context::callers(
-            opts.git,
-            prepared,
-            input,
-            &mut chunks,
-            caller_provider,
-            caller_risk,
-            run.cancel,
-        )
-        .await
-        .map_err(|error| {
-            if error.is_cancelled() {
-                CallbackError::Cancelled
-            } else {
-                review_error(error)
-            }
-        })?
-    } else {
-        Default::default()
-    };
+    let chunks = make_chunks(&treatment);
     let chunk_docs = docs::chunks(
         profile.reviewers.contains(&Reviewer::Guidelines),
         opts.git,
@@ -705,35 +682,10 @@ pub(super) async fn review(
     if gate_mode == GateMode::On {
         persist_gate(&gate_run.gate)?;
     }
-    let mut treated_chunks = treated
+    let treated_chunks = treated
         .as_ref()
         .filter(|t| exact.is_none() && !t.is_empty())
         .map(make_chunks);
-    let treated_evidence = if let Some(chunks) = &mut treated_chunks
-        && scan.is_none()
-    {
-        Some(
-            config_context::callers(
-                opts.git,
-                prepared,
-                input,
-                chunks,
-                caller_provider,
-                caller_risk,
-                run.cancel,
-            )
-            .await
-            .map_err(|error| {
-                if error.is_cancelled() {
-                    CallbackError::Cancelled
-                } else {
-                    review_error(error)
-                }
-            })?,
-        )
-    } else {
-        None
-    };
     let treated_docs = if let Some(chunks) = &treated_chunks {
         docs::chunks(
             profile.reviewers.contains(&Reviewer::Guidelines),
@@ -873,11 +825,6 @@ pub(super) async fn review(
     .map_err(|_| CallbackError::Cancelled)?;
     let pack = InputPackContext {
         qmd: qmd.as_ref(),
-        caller_evidence_by_chunk: caller_provider
-            .map(|_| treated_evidence.as_ref().unwrap_or(&caller_evidence)),
-        evidence_read_budget: caller_provider
-            .and_then(|_| config["review"]["evidence_read_budget"].as_u64())
-            .map(|n| n as usize),
         classifications: Some(&classes),
         full_hunks: Some(&selected.full_hunks),
         risk: Some(&risk.report),
