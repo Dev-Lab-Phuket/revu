@@ -125,7 +125,7 @@ pub(super) fn run(args: &ArgMatches) -> Outcome {
         let provider = repos
             .iter()
             .any(|repo| enabled(repo, "poll"))
-            .then(|| provider(&settings.config, &environment, &settings.cwd, None, &path))
+            .then(|| provider(&settings.config, &environment, None, &path))
             .transpose()
             .map_err(callback_error)?;
         let poll = Poll {

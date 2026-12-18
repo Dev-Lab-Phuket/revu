@@ -311,7 +311,6 @@ fn providers_vcs_selects_gh_or_app_from_trusted_config() {
             &config,
             "unused-gh",
             &ChildEnv::new(),
-            cwd,
             Some("invalid-repo"),
             None,
         )

@@ -73,7 +73,6 @@ fn run_record(settings: &Configured, target: &Target) -> Result<String, String> 
         &settings.config,
         "gh",
         &env,
-        &target.root,
         Some(&target.reference.repo),
         Some(state),
     )

@@ -35,7 +35,7 @@ impl Fake {
             .collect();
         env.insert("FIXTURE".into(), dir.path().as_os_str().into());
         let config = revu_core::config::parse_config("", Some(dir.path()), dir.path()).unwrap();
-        let gh = github_provider(&config, bin, &env, dir.path(), None, None).unwrap();
+        let gh = github_provider(&config, bin, &env, None, None).unwrap();
         Self { dir, gh }
     }
     fn path(&self, name: &str) -> std::path::PathBuf {

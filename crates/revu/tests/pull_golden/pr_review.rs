@@ -109,6 +109,58 @@ fn pr_review_app_key_failure_uses_invocation_directory_and_finalizes_run() {
 }
 
 #[test]
+fn app_key_failure_uses_invocation_directory_for_feedback_and_ask() {
+    let _slot = super::fixture_slot();
+    let fixture = TestContext::new().unwrap();
+    fixture.git(&["init", "-q"]).unwrap();
+    fixture
+        .git(&[
+            "remote",
+            "add",
+            "origin",
+            "https://github.com/owner/repo.git",
+        ])
+        .unwrap();
+    let subdir = fixture.repo.join("subdir");
+    fs::create_dir(&subdir).unwrap();
+    let launcher = r#"
+        mkdir -p "$XDG_CONFIG_HOME/revu" "$HOME/bin"
+        printf '%s\n' '#!/bin/sh' 'exit 94' > "$HOME/bin/gh"
+        chmod 700 "$HOME/bin/gh"
+        export PATH="$HOME/bin:$PATH"
+        printf '%s\n' '[github]' 'auth = "app"' 'app_id = 99' 'private_key_path = "app.pem"' > "$XDG_CONFIG_HOME/revu/config.toml"
+        exec "$@"
+    "#;
+    for directory in [&fixture.home, &subdir] {
+        fs::write(directory.join("app.pem"), "invalid-key-sentinel").unwrap();
+        // Omit the feedback PR number so the inferred-PR lookup surfaces the
+        // safe authentication error instead of the generic identity diagnostic.
+        for command in [vec!["feedback"], vec!["ask", "7", "Why?"]] {
+            let mut args = vec!["-c", launcher, "fixture", env!("CARGO_BIN_EXE_revu")];
+            args.extend(command.iter().copied());
+            args.extend(["--repo", fixture.repo.to_str().unwrap()]);
+            let args: Vec<_> = args.iter().map(OsStr::new).collect();
+            let output = fixture
+                .spawn_in("/bin/sh", &args, ChildLimits::default(), directory)
+                .unwrap()
+                .output()
+                .unwrap();
+            let text = format!(
+                "{}{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert_eq!(output.status.code(), Some(1), "{command:?}: {text}");
+            assert!(
+                text.contains("invalid GitHub App private key"),
+                "{command:?}: {text}"
+            );
+            assert!(!text.contains("sentinel"));
+        }
+    }
+}
+
+#[test]
 fn pr_review_router_rejections_match_typescript() {
     for spec in vectors().into_iter().filter(|spec| spec["status"] == 1) {
         let (output, requests) = run(&spec);

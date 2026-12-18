@@ -293,6 +293,244 @@ fn providers_vcs_app_auth_denials_preserve_safe_diagnostics_without_dispatch() {
 }
 
 #[test]
+fn providers_vcs_app_key_paths_are_bound_to_trusted_config_directory() {
+    let fake = Fake::new("exit 94");
+    let invocation = fake.path("invocation");
+    let checkout = fake.path("checkout");
+    let subdir = checkout.join("subdir");
+    let home = fake.path("home");
+    for directory in [&invocation, &checkout, &subdir, &home] {
+        fs::create_dir(directory).unwrap();
+    }
+    let key = invocation.join("app.pem");
+    fs::write(&key, "invalid-key-sentinel").unwrap();
+    fs::write(home.join("app.pem"), "invalid-key-sentinel").unwrap();
+    let env = [("HOME".into(), home.as_os_str().to_owned())]
+        .into_iter()
+        .collect();
+    fs::write(subdir.join("app.pem"), "invalid-key-sentinel").unwrap();
+    for (directory, path) in [
+        (invocation.as_path(), "app.pem"),
+        (subdir.as_path(), "app.pem"),
+        (checkout.as_path(), key.to_str().unwrap()),
+        (checkout.as_path(), "~/app.pem"),
+    ] {
+        let settings = format!(
+            "[github]\nauth='app'\napp_id=99\nprivate_key_path={}\n",
+            json!(path)
+        );
+        let config = revu_core::config::parse_config(&settings, Some(&home), directory).unwrap();
+        // The public config representation remains the original setting.
+        assert_eq!(config["github"]["private_key_path"], path);
+        assert_eq!(serde_json::to_value(&config).unwrap(), *config.as_value());
+        let provider = github_provider(&config, fake.path("gh"), &env, None, None).unwrap();
+        let error =
+            run(provider.current_pr_number(&checkout, Some("example/project"))).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "invalid GitHub App private key",
+            "{path}"
+        );
+    }
+    assert!(fake.calls().is_empty());
+}
+
+#[test]
+fn providers_vcs_app_feedback_retries_resolution_after_token_refresh_denial() {
+    use revu_engine::{
+        feedback::run::{FeedbackOptions, run_feedback},
+        memory::learnings::LearningStore,
+    };
+
+    for status in [401, 403] {
+        // Once the acknowledgement has returned, expire the first installation
+        // token. The file written by the subprocess is the clock's trigger.
+        let mut fake = Fake::new(
+            r#"
+case "$*" in
+  'pr view '*) /bin/cat pull.json;;
+  'api graphql '*)
+    request=$(/bin/cat)
+    case "$request" in
+      *addPullRequestReviewThreadReply*)
+        printf 'ack\n' >> effects
+        /bin/cp acked.json thread.json
+        /bin/cat ack-response.json;;
+      *resolveReviewThread*)
+        printf 'resolve\n' >> effects
+        printf '%s' '{"data":{"resolveReviewThread":{"thread":{"isResolved":true}}}}';;
+      *RevuReviewThreads*) /bin/cat thread.json;;
+      *) exit 94;;
+    esac;;
+  *) exit 94;;
+esac"#,
+        );
+        let fp = "a".repeat(40);
+        let comment = |id, body: &str, author, kind, sec| {
+            json!({
+                "id":id,"body":body,"author":{"login":author,"__typename":kind},
+                "path":"sample.rs","originalLine":1,
+                "createdAt":format!("2026-01-01T00:00:0{sec}Z")
+            })
+        };
+        let mut comments = vec![
+            comment(
+                "original",
+                &format!("Finding\n<!-- revu:{fp} -->"),
+                "revu[bot]",
+                "Bot",
+                0,
+            ),
+            comment("human", "Good catch", "author", "User", 1),
+        ];
+        let graph = |comments: &[Value]| {
+            json!({"data":{"repository":{"pullRequest":{"reviewThreads":{
+            "pageInfo":{"hasNextPage":false},"nodes":[{"id":"thread","path":"sample.rs","line":1,
+            "isResolved":false,"viewerCanResolve":true,"comments":{"nodes":comments,"pageInfo":{"hasNextPage":false}}}]
+        }}}}}).to_string()
+        };
+        fs::write(fake.path("thread.json"), graph(&comments)).unwrap();
+        comments.push(comment("ack", ACK_MARKER, "revu[bot]", "Bot", 2));
+        fs::write(fake.path("acked.json"), graph(&comments)).unwrap();
+        let ack_body = format!(
+            "{ACK_MARKER}\nNoted. Recorded accepted.\nResolve manually if automatic resolution is unavailable or rejected."
+        );
+        fs::write(
+            fake.path("ack-response.json"),
+            json!({"data":{"addPullRequestReviewThreadReply":{
+                "clientMutationId":mutation_id("reply", "thread", &ack_body)
+            }}})
+            .to_string(),
+        )
+        .unwrap();
+        fs::write(
+            fake.path("pull.json"),
+            json!({"number":12,"baseRefName":"main","headRefName":"branch",
+            "baseRefOid":"1".repeat(40),"headRefOid":"2".repeat(40),"author":{"login":"author"}})
+            .to_string(),
+        )
+        .unwrap();
+
+        let server = http::Server::bind();
+        let key = fake.path("fixture.pem");
+        fs::write(&key, KEY).unwrap();
+        let effects = fake.path("effects");
+        let app = AppAuth::with_options(
+            99,
+            key,
+            BTreeMap::from([("example/project".into(), 41)]),
+            None,
+            &server.origin(),
+            Duration::from_secs(2),
+            Arc::new({
+                let effects = effects.clone();
+                move || {
+                    if effects.exists() {
+                        clock() + 56 * 60_000
+                    } else {
+                        clock()
+                    }
+                }
+            }),
+        )
+        .unwrap();
+        fake.gh = fake.gh.app(Arc::new(app), None).unwrap();
+        let state_path = fake.path("state.db");
+        let db = state::db::StateDb::open(&state_path).unwrap();
+        db.connection().execute_batch("INSERT INTO prs(repo,number,updated_at) VALUES ('example/project',12,'2026-01-01T00:00:00.000Z')").unwrap();
+        db.connection().execute("INSERT INTO findings(repo,pr,fingerprint,file,line,severity,comment_id,posted_at,last_seen_comment_id,last_seen_at) VALUES ('example/project',12,?1,'sample.rs',1,'medium','original','2026-01-01T00:00:00.000Z','original','2026-01-01T00:00:00.000Z')",[&fp]).unwrap();
+        let config =
+            revu_core::config::parse_config("", Some(fake.dir.path()), fake.dir.path()).unwrap();
+        let store = LearningStore::new(&fake.path("learnings.yaml")).unwrap();
+        let sync = || {
+            run(run_feedback(FeedbackOptions {
+                checkout: fake.dir.path(),
+                tmp: fake.dir.path(),
+                home: Some(fake.dir.path()),
+                config_dir: fake.dir.path(),
+                config: &config,
+                reference: &reference(),
+                provider: &fake.gh,
+                state: &db,
+                state_path: &state_path,
+                store: &store,
+                teachers: &Default::default(),
+                expected_bot: Some("revu[bot]"),
+                overrides: &Default::default(),
+                allow_models: &|| false,
+                env: &Default::default(),
+                cancel: &Default::default(),
+            }))
+            .unwrap()
+        };
+        let cursor = || {
+            let row = db
+                .lookup_feedback_state("example/project", 12, &fp)
+                .unwrap()
+                .unwrap();
+            (row.last_seen_comment_id, row.last_seen_at)
+        };
+        let before = cursor();
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                let endpoint = "/app/installations/41/access_tokens";
+                assert_eq!(
+                    server
+                        .reply(
+                            201,
+                            &json!({"token":"fixture-first","expires_at":EXPIRES}).to_string()
+                        )
+                        .unwrap()
+                        .target,
+                    endpoint
+                );
+                assert_eq!(
+                    server.reply(status, "body-sentinel").unwrap().target,
+                    endpoint
+                );
+                assert_eq!(
+                    server
+                        .reply(
+                            201,
+                            &json!({"token":"fixture-second","expires_at":"2026-01-02T05:04:05Z"})
+                                .to_string()
+                        )
+                        .unwrap()
+                        .target,
+                    endpoint
+                );
+            });
+            let first = sync();
+            let after_failure = cursor();
+            let first_effects = fs::read_to_string(&effects).unwrap();
+            let second = sync();
+            assert!(first.partial);
+            assert_eq!((first.acked, first.resolved), (1, 0));
+            assert_eq!(first_effects, "ack\n");
+            assert_eq!(after_failure, before, "HTTP {status} consumed feedback");
+            assert!(first.diagnostics.iter().any(|diagnostic| diagnostic.contains(&format!("GitHub write not dispatched: GitHub App POST /app/installations/41/access_tokens failed: HTTP {status}"))), "{:?}", first.diagnostics);
+            assert!(
+                first
+                    .diagnostics
+                    .iter()
+                    .all(|diagnostic| !diagnostic.contains("sentinel")
+                        && !diagnostic.contains("resolve manually"))
+            );
+            assert!(!second.partial, "{:?}", second.diagnostics);
+            assert_eq!((second.acked, second.resolved), (0, 1));
+            assert_eq!(fs::read_to_string(&effects).unwrap(), "ack\nresolve\n");
+            assert_eq!(
+                cursor(),
+                (
+                    Some("human".into()),
+                    Some("2026-01-01T00:00:01.000Z".into())
+                )
+            );
+        });
+    }
+}
+
+#[test]
 fn providers_vcs_app_refreshes_cached_token_inside_expiry_window() {
     use std::sync::atomic::{AtomicI64, Ordering};
 
@@ -640,7 +878,7 @@ esac"#;
     let env = ambient.map(|(name, value)| (name.into(), value.into()));
     let mut env: revu_core::child_env::ChildEnv = env.into_iter().collect();
     env.insert("FIXTURE".into(), fake.dir.path().into());
-    fake.gh = github_provider(&config, fake.path("gh"), &env, fake.dir.path(), None, None).unwrap();
+    fake.gh = github_provider(&config, fake.path("gh"), &env, None, None).unwrap();
     run(async {
         assert_eq!(fake.gh.current_user().await.unwrap(), "ordinary-user");
         assert_eq!(fake.gh.check().await.unwrap(), "gh ok");

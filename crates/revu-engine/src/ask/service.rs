@@ -519,7 +519,6 @@ impl AskRun {
             options.config,
             "gh",
             options.env,
-            options.cwd,
             Some(&repo),
             None, // Ask must not persist provider installation cache entries.
         )

@@ -21,18 +21,17 @@ use crate::{
 };
 use revu_core::{child_env::ChildEnv, config::Config};
 use std::{
-    ffi::{OsStr, OsString},
-    path::Path,
+    ffi::OsString,
     sync::{Arc, Mutex, atomic::AtomicBool},
     time::Duration,
 };
 
 /// Ordinary and App-backed GitHub routes share the checkout adapter.
+/// App key paths are already resolved by the trusted host config, not by a checkout.
 pub fn build_github_vcs_provider(
     config: &Config,
     bin: impl Into<OsString>,
     env: &ChildEnv,
-    cwd: &Path,
     default_repo: Option<&str>,
     state: Option<Arc<Mutex<StateDb>>>,
 ) -> Result<Gh, GhError> {
@@ -40,8 +39,7 @@ pub fn build_github_vcs_provider(
     if config["github"]["auth"] != "app" {
         return Ok(gh);
     }
-    let home = env.get(OsStr::new("HOME")).map(Path::new);
-    let auth = AppAuth::from_config(config, home, cwd, state)?;
+    let auth = AppAuth::from_config(config, state)?;
     gh.app(Arc::new(auth), default_repo)
 }
 

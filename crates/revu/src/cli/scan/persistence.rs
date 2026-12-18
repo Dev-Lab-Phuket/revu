@@ -141,14 +141,8 @@ impl Handler<'_> {
                 .any(|name| key.eq_ignore_ascii_case(name))
         });
         env.insert("GH_HOST".into(), "github.com".into());
-        let provider = build_github_vcs_provider(
-            self.options.config,
-            "gh",
-            &env,
-            self.options.repo,
-            Some(&identity),
-            None,
-        );
+        let provider =
+            build_github_vcs_provider(self.options.config, "gh", &env, Some(&identity), None);
         match provider {
             Ok(provider) => (Some(identity), Some(provider)),
             Err(err) => {
@@ -167,5 +161,101 @@ fn bounded(text: &str) -> String {
         text.to_owned()
     } else {
         format!("{}…", utf16_prefix(text, 300))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use revu_core::{config::parse_config, output::wire::OutputFormat, test_support::TestContext};
+    use revu_engine::{cli::local_review::Mode, input::git::Git, vcs::PrRef};
+    use std::{fs, os::unix::fs::PermissionsExt};
+
+    #[test]
+    fn scan_issue_provider_uses_invocation_bound_app_key() {
+        let fixture = TestContext::new().unwrap();
+        fixture.git(&["init", "-q"]).unwrap();
+        fixture
+            .git(&[
+                "remote",
+                "add",
+                "origin",
+                "https://github.com/owner/repo.git",
+            ])
+            .unwrap();
+        fs::write(fixture.home.join("app.pem"), "invalid-key-sentinel").unwrap();
+        let bin = fixture.home.join("bin");
+        fs::create_dir(&bin).unwrap();
+        let gh = bin.join("gh");
+        fs::write(&gh, "#!/bin/sh\nexit 94\n").unwrap();
+        fs::set_permissions(&gh, fs::Permissions::from_mode(0o700)).unwrap();
+        let config = parse_config(
+            "[github]\nauth='app'\napp_id=99\nprivate_key_path='app.pem'",
+            Some(&fixture.home),
+            &fixture.home,
+        )
+        .unwrap();
+        let env = [
+            (
+                "PATH".into(),
+                format!("{}:/usr/bin:/bin", bin.display()).into(),
+            ),
+            ("HOME".into(), fixture.home.as_os_str().to_owned()),
+            ("GIT_CONFIG_NOSYSTEM".into(), "1".into()),
+            ("GIT_CONFIG_GLOBAL".into(), "/dev/null".into()),
+            ("GIT_ALLOW_PROTOCOL".into(), "".into()),
+        ]
+        .into_iter()
+        .collect();
+        let options = Options {
+            mode: Mode::Scan,
+            repo: &fixture.repo,
+            git: &Git::new(&env),
+            tmp: fixture.root(),
+            env: &env,
+            config: &config,
+            config_home: &fixture.xdg_config,
+            profile: None,
+            prompt: None,
+            model_overrides: &Default::default(),
+            format: OutputFormat::Text,
+            fail_on: None,
+            force: false,
+            fresh: false,
+            no_cache: true,
+            fix_prompt: false,
+            quiet: false,
+        };
+        let state = StateDb::open(&fixture.state).unwrap();
+        let head = "a".repeat(40);
+        let lease =
+            ScanLease::begin(&state, "owner/repo", &head, &utc_now(), None, &|_| {}).unwrap();
+        let handler = Handler {
+            options: &options,
+            lease: &lease,
+            state: &state,
+            repo: "owner/repo",
+            head: &head,
+            run_id: "fixture-run",
+            cancel: &CancellationToken::new(),
+            diagnostic: &|_| {},
+        };
+        let mut diagnostics = Vec::new();
+        let (identity, provider) = handler.issue_provider(&mut diagnostics);
+        assert_eq!(identity.as_deref(), Some("owner/repo"));
+        assert!(diagnostics.is_empty(), "{diagnostics:?}");
+        let error = super::super::super::doctor::runtime()
+            .unwrap()
+            .block_on(async {
+                provider
+                    .unwrap()
+                    .pull_request(&PrRef {
+                        repo: "owner/repo".into(),
+                        number: 7,
+                    })
+                    .await
+                    .unwrap_err()
+            });
+        assert_eq!(error.to_string(), "invalid GitHub App private key");
     }
 }

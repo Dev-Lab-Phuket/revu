@@ -10,7 +10,7 @@ use serde::Serialize;
 use serde_json::Value;
 use std::{
     collections::BTreeMap,
-    path::{Path, PathBuf},
+    path::PathBuf,
     sync::{Arc, Mutex},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
@@ -88,21 +88,13 @@ pub struct AppRepo {
 impl AppAuth {
     pub fn from_config(
         config: &revu_core::config::Config,
-        home: Option<&Path>,
-        cwd: &Path,
         state: Option<Arc<Mutex<StateDb>>>,
     ) -> Result<Self, GhError> {
         let settings = &config["github"];
         let id = settings["app_id"]
             .as_u64()
             .ok_or(GhError::Invalid("GitHub App ID"))?;
-        let path = revu_core::path::expand_path(
-            settings["private_key_path"]
-                .as_str()
-                .unwrap_or("~/.config/revu/app.pem"),
-            home,
-            cwd,
-        );
+        let path = config.github_app_key().to_owned();
         let overrides = settings["installations"]
             .as_object()
             .into_iter()

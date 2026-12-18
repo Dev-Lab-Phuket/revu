@@ -62,14 +62,8 @@ pub(super) async fn run(output: &mut CheckOutput, loaded: &Configured, gh: &str)
     if !app_mode {
         return;
     }
-    let key = expand_path(
-        github["private_key_path"]
-            .as_str()
-            .unwrap_or("~/.config/revu/app.pem"),
-        loaded.home.as_deref(),
-        &loaded.cwd,
-    );
-    let info = match fs::metadata(&key) {
+    let key = loaded.config.github_app_key();
+    let info = match fs::metadata(key) {
         Ok(info) => info,
         Err(_) => {
             output.check(
@@ -103,7 +97,7 @@ pub(super) async fn run(output: &mut CheckOutput, loaded: &Configured, gh: &str)
     let signed = (|| {
         use revu_engine::vcs::GhError;
         let mut bytes = Vec::new();
-        fs::File::open(&key)
+        fs::File::open(key)
             .and_then(|file| file.take(65537).read_to_end(&mut bytes))
             .map_err(|_| GhError::Failed("could not read GitHub App private key"))?;
         if bytes.len() > 65536 {
@@ -119,8 +113,7 @@ pub(super) async fn run(output: &mut CheckOutput, loaded: &Configured, gh: &str)
         return;
     }
     output.check("pass", "github-app-jwt", "signed locally");
-    let auth = match AppAuth::from_config(&loaded.config, loaded.home.as_deref(), &loaded.cwd, None)
-    {
+    let auth = match AppAuth::from_config(&loaded.config, None) {
         Ok(auth) => auth,
         Err(error) => {
             output.check("fail", "github-app", error);
