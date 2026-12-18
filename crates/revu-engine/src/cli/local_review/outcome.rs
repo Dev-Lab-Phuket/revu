@@ -292,7 +292,7 @@ impl OutputContext<'_, '_> {
             documentation,
         } = self;
         let mut output = json!({ "run": { "id": run.id, "mode": mode.as_str(), "repo": run.repo, "base_sha": input.base_sha, "head_sha": input.head_sha },
-        "profile": { "name": profile.name, "reason": profile.reason }, "plan": plan, "findings": result.findings, "skipped": {}, "stats": stats,
+        "profile": { "name": profile.name, "reason": profile.reason }, "plan": plan, "findings": result.findings, "skipped": run.reviewer_skips(), "stats": stats,
         "exit_code": result.exit_code });
         if input.hunks.is_empty() {
             output["reviewed_files"] = json!(0);

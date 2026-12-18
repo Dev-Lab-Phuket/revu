@@ -6,17 +6,20 @@ use std::{
     path::Path,
 };
 
-use revu_core::output::wire::OutputFormat;
+use revu_core::{output::wire::OutputFormat, types::ReviewerSkippedStats};
 use thiserror::Error;
 use tokio_util::sync::CancellationToken;
 
 use crate::{
     cli::{
         local_cache::CachedReviewError,
-        run_completion::{RunInputError, Stage, finish_review_run, put_run_input},
+        run_completion::{
+            ReviewerCheckpoint, RunInputError, Stage, finish_review_run, put_run_input,
+        },
     },
     input::recorded_input::RecordedRunInput,
     output::protocol::{JsonEventSink, ProtocolError},
+    stages::review::ReviewStageResult,
     state::{
         StateDb,
         db::transactions::{FinishRun, RunStatus, StartRun, TransactionError},
@@ -80,6 +83,7 @@ pub struct LocalRun<'a> {
     pub repo: &'a str,
     pub cancel: &'a CancellationToken,
     state: RefCell<Option<&'a mut StateDb>>,
+    reviewer: RefCell<ReviewerCheckpoint>,
 }
 
 impl LocalRun<'_> {
@@ -147,11 +151,24 @@ impl LocalRun<'_> {
             .map_err(Into::into)
     }
 
+    pub(crate) fn record_review(&self, review: &ReviewStageResult, warn: &dyn Fn(&str)) {
+        self.reviewer.borrow_mut().record(
+            self.state.borrow_mut().as_deref_mut(),
+            self.id,
+            review,
+            warn,
+        );
+    }
+
+    pub(crate) fn reviewer_skips(&self) -> ReviewerSkippedStats {
+        self.reviewer.borrow().skipped.clone()
+    }
+
     /// Completion uses the accounting from real stage results. Early outcomes
     /// such as refusal and abort use the ordinary run transaction instead.
     pub fn finish(
         &self,
-        finish: FinishRun<'_>,
+        mut finish: FinishRun<'_>,
         stages: &[Stage<'_>],
     ) -> Result<Option<RunStatus>, CallbackError> {
         let mut state = self.state.try_borrow_mut().map_err(|_| {
@@ -166,6 +183,7 @@ impl LocalRun<'_> {
             finish_review_run(state, self.id, finish, stages)?
         } else {
             let status = finish.status;
+            self.reviewer.borrow().apply(&mut finish.metrics);
             state.finish_run(self.id, finish)?;
             status
         };
@@ -194,6 +212,7 @@ pub async fn run_review_callback<T>(
         repo,
         cancel,
         state: RefCell::new(state),
+        reviewer: RefCell::new(ReviewerCheckpoint::default()),
     };
     run.check_cancelled()?;
     if let Some(state) = run.state.get_mut().as_deref()
@@ -238,10 +257,11 @@ pub async fn run_review_callback<T>(
                 }
                 Err(_) => RunStatus::Failed,
             };
-            let finish = FinishRun {
+            let mut finish = FinishRun {
                 status,
                 ..FinishRun::default()
             };
+            run.reviewer.get_mut().apply(&mut finish.metrics);
             if status == RunStatus::Completed {
                 finish_review_run(state, run_id, finish, &[]).map(|_| ())
             } else {

@@ -129,6 +129,45 @@ pub(crate) fn reviewer_skips(review: &ReviewStageResult) -> ReviewerSkippedStats
     skipped
 }
 
+/// Retain local routing metadata across later stages, including failures and
+/// post-review refusals. The full inspection rows are checkpointed separately
+/// from the bounded run summary, as in PR review.
+#[derive(Default)]
+pub(crate) struct ReviewerCheckpoint {
+    pub skipped: ReviewerSkippedStats,
+    metrics: RunMetrics,
+}
+
+impl ReviewerCheckpoint {
+    pub fn record(
+        &mut self,
+        state: Option<&mut StateDb>,
+        run_id: &str,
+        review: &ReviewStageResult,
+        warn: &dyn Fn(&str),
+    ) {
+        self.skipped = reviewer_skips(review);
+        if let Some(state) = state {
+            let summary =
+                set_reviewer_metrics(&mut self.metrics, &review.reviewer_instances, &self.skipped);
+            let instances = state.replace_reviewer_instances(run_id, &review.reviewer_instances);
+            if summary.is_err() || instances.is_err() {
+                warn("Warning: reviewer instance diagnostics not stored.");
+            }
+        }
+    }
+
+    /// Preserve the caller's status and task/cost accounting.
+    pub fn apply(&self, metrics: &mut RunMetrics) {
+        if self.metrics.skipped_json.is_some() {
+            metrics.skipped_json = self.metrics.skipped_json.clone();
+        }
+        if self.metrics.instance_stats_json.is_some() {
+            metrics.instance_stats_json = self.metrics.instance_stats_json.clone();
+        }
+    }
+}
+
 /// Shared reviewer metadata for both ordinary and atomic PR-post completion.
 /// The caller owns status and cumulative accounting for its pipeline.
 pub(crate) fn set_reviewer_metrics(

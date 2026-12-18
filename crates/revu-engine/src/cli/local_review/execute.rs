@@ -1047,7 +1047,16 @@ pub(super) async fn review(
         progress("review", "start");
         events.stage("review", "started", None)?;
         run.check_cancelled()?;
-        let result = match run_cached_reviews(&cache, &runner, &run_options).await {
+        let result = run_cached_reviews(&cache, &runner, &run_options).await;
+        let observed = match &result {
+            Ok(review) => Some(review),
+            Err(CachedReviewError::Stopped(stopped)) => Some(stopped.partial.as_ref()),
+            Err(_) => None,
+        };
+        if let Some(observed) = observed {
+            run.record_review(observed, diagnostic);
+        }
+        let result = match result {
             Ok(result) => result,
             Err(CachedReviewError::Stopped(stopped)) => {
                 let result = stopped.partial.as_ref();
