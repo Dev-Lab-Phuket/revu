@@ -334,14 +334,17 @@ fn pipeline_pr_cli_incremental_dispatch_includes_pinned_graph_and_linked_evidenc
         "[ \"$1\" = search ] && [ \"$2\" = api.ts ] || exit 1\nprintf '%s\\n' '[{\"file\":\"fixture.md\",\"snippet\":\"fixture-pr-qmd\"}]'",
     );
     let listener = listener();
-    let mut child = launch(
+    let mut child = launch_review(
         &fixture,
         &listener,
+        "caller_evidence = true\nevidence_read_budget = 6",
         &format!(
             "[context]\nprovider = 'gitnexus'\nqmd = true\n[[repos]]\npath = {repo:?}\nlinked = [{linked:?}]\n[[repos]]\npath = {linked:?}",
             repo = fixture.ctx.repo.to_str().unwrap(),
             linked = fixture.linked.to_str().unwrap(),
         ),
+        &["pr", "7"],
+        "stream-json",
         &["--dry-run"],
     );
     let root = child.root().to_owned();
@@ -364,6 +367,17 @@ fn pipeline_pr_cli_incremental_dispatch_includes_pinned_graph_and_linked_evidenc
     assert_eq!(records.last().unwrap()["type"], "run.completed");
     let prompt = messages(&request);
     assert!(prompt.contains("fixture-pr-qmd"));
+    let (_, callers) = prompt.split_once("## Caller evidence (untrusted)").unwrap();
+    assert!(
+        callers.contains("prSymbol") && callers.contains("caller.ts"),
+        "{callers}"
+    );
+    assert!(
+        !callers.contains("earlierSymbol") && !callers.contains("callerSymbol"),
+        "{callers}"
+    );
+    // The explicit quick profile takes precedence over the evidence budget.
+    assert!(prompt.contains("Use at most 8 weighted read/search units"));
     let (_, scoped) = prompt.split_once("## Diff hunks in scope").unwrap();
     let (diff, evidence) = scoped.split_once("## Risk report").unwrap();
     assert!(

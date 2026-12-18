@@ -51,6 +51,15 @@ with (home / 'calls').open('a') as log:
             result = [row]
         elif name == 'detect_changes':
             assert args['scope'] == 'compare'
+            if (home / 'fail-detect').exists():
+                (home / 'fail-detect').unlink()
+                print(json.dumps(dict(jsonrpc='2.0', id=request['id'], error=dict(code=-32603, message='fixture failure'))), flush=True)
+                continue
+            if (home / 'cancel-detect').exists():
+                (home / 'cancel-detect').unlink()
+                (home / 'cancelled').touch()
+                import time
+                time.sleep(60)
             result = {'changed_symbols': [dict(uid='function:api', file='api.ts', name=label, kind='Function', line=1)]}
             if 'secondSymbol' in source:
                 result['changed_symbols'].append(dict(uid='function:second', file='api.ts', name='secondSymbol', kind='Function', line=2))

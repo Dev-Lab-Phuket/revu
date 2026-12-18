@@ -602,9 +602,49 @@ async fn review_pinned(
             binding.preparation_diagnostics()
         ));
     }
-    let risk = pinned
-        .context_risk(&selected, snapshot.as_ref(), &snapshot_options)
-        .await?;
+    let caller_context = (review_cfg["caller_evidence"] == true).then(|| {
+        let snapshot = snapshot.as_ref().map(|snapshot| match snapshot {
+            SnapshotPreparation::Ready(binding) => SnapshotPreparation::Ready(binding.clone()),
+            SnapshotPreparation::Unavailable(reason) => SnapshotPreparation::Unavailable(reason),
+            SnapshotPreparation::NotApplicable(reason) => {
+                SnapshotPreparation::NotApplicable(reason)
+            }
+        });
+        std::sync::Arc::<dyn crate::context::ContextProvider>::from(
+            crate::providers::build_context_provider(
+                options.config,
+                env,
+                snapshot,
+                Default::default(),
+                false,
+                None,
+            )
+            .context,
+        )
+    });
+    let caller_input = pinned.context_input(input)?;
+    let risk = if let Some(context) = &caller_context {
+        if snapshot_options.trivial
+            || snapshot_options.admission_refused
+            || input.changed_files.is_empty()
+        {
+            None
+        } else {
+            Some(
+                config_context::risk(
+                    &caller_input,
+                    context,
+                    &selected.classifications,
+                    options.cancel,
+                )
+                .await?,
+            )
+        }
+    } else {
+        pinned
+            .context_risk(&selected, snapshot.as_ref(), &snapshot_options)
+            .await?
+    };
     let graph_context_identity = match &snapshot {
         Some(SnapshotPreparation::Ready(binding)) if binding.is_usable() => {
             Some(binding.identity().digest())
@@ -897,7 +937,22 @@ async fn review_pinned(
             }),
         )
     };
-    let baseline_chunks = make_chunks(&GateChunkTreatments::default());
+    let caller_risk = risk.as_ref().map(|risk| &risk.report);
+    let mut baseline_chunks = make_chunks(&GateChunkTreatments::default());
+    let caller_evidence = if exact.is_none() && !snapshot_options.admission_refused {
+        config_context::callers(
+            git,
+            &pinned.prepared,
+            &caller_input,
+            &mut baseline_chunks,
+            caller_context.as_ref(),
+            caller_risk,
+            options.cancel,
+        )
+        .await?
+    } else {
+        Default::default()
+    };
     let baseline_docs = docs::chunks(
         profile.reviewers.contains(&Reviewer::Guidelines),
         git,
@@ -1059,9 +1114,59 @@ async fn review_pinned(
         .then(|| gate_cost.input(gate_model))
         .into_iter()
         .collect();
+    // Caller discovery for changed gate treatments is cancellable and runs
+    // after inference. Preserve the completed gate accounting on that path.
+    measured.gate(&gate);
+    measured.cost = Some(aggregate_run_costs(&[], &models, &prices, &gate_stages));
     let treatment = GateChunkTreatments::new(input, &gate, gate_mode, delta.as_ref());
     let changed_roster = exact.is_none() && !treatment.is_empty();
-    let treated_chunks = changed_roster.then(|| make_chunks(&treatment));
+    let mut treated_chunks = changed_roster.then(|| make_chunks(&treatment));
+    let treated_evidence = if let Some(chunks) = &mut treated_chunks
+        && !snapshot_options.admission_refused
+    {
+        Some(
+            config_context::callers(
+                git,
+                &pinned.prepared,
+                &caller_input,
+                chunks,
+                caller_context.as_ref(),
+                caller_risk,
+                options.cancel,
+            )
+            .await,
+        )
+    } else {
+        None
+    };
+    let treated_evidence = match treated_evidence.transpose() {
+        Ok(evidence) => evidence,
+        Err(error) => {
+            let plan = OutputPlan {
+                chunks: baseline_chunks.len() as u64,
+                reviewers: profile.reviewers.clone(),
+                samples: profile.samples.clone(),
+                review_runs: baseline
+                    .tasks
+                    .iter()
+                    .filter(|task| task.skip_reason.is_none())
+                    .count() as u64
+                    + gate.planned as u64,
+            };
+            start(
+                events,
+                started,
+                pinned,
+                &profile,
+                &plan,
+                &json!({"chunks":[{"unavailable":"not-recorded"}]}),
+            )?;
+            for event in decisions::task_events(&gate, &gate_tokens, gate_model, &prices) {
+                events.emit(&event)?;
+            }
+            return Err(error.into());
+        }
+    };
     let chunks = treated_chunks.as_ref().unwrap_or(&baseline_chunks);
     let treated_docs = if changed_roster {
         docs::chunks(
@@ -1101,6 +1206,13 @@ async fn review_pinned(
     };
     let pack = InputPackContext {
         qmd: qmd.as_ref(),
+        caller_evidence_by_chunk: caller_context
+            .as_ref()
+            .map(|_| treated_evidence.as_ref().unwrap_or(&caller_evidence)),
+        evidence_read_budget: caller_context
+            .as_ref()
+            .and_then(|_| review_cfg["evidence_read_budget"].as_u64())
+            .map(|n| n as usize),
         tool_hints: Some(tool_hints),
         classifications: Some(&classifications),
         full_hunks: Some(&selected.full_hunks),
@@ -1191,7 +1303,6 @@ async fn review_pinned(
     for event in decisions::task_events(&gate, &gate_tokens, gate_model, &prices) {
         events.emit(&event)?;
     }
-    measured.gate(&gate);
     if options.cancel.is_cancelled() {
         return Err(ABORTED.into());
     }
