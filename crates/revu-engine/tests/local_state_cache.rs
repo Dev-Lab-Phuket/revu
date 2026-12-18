@@ -34,7 +34,7 @@ use revu_engine::{
         learnings::{AddLearning, LearningStore},
     },
     output::stored_event::serialize_event_replay,
-    state::StateDb,
+    state::{StateDb, db::transactions::RunStatus},
 };
 use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
@@ -1094,6 +1094,158 @@ async fn local_state_cache_review_guards_and_threshold_use_real_work() {
     );
     assert_eq!(endpoint.finish().len(), 2);
     fixture.assert_clean();
+}
+
+// Use a separate documentation chunk so every run has one actual routing skip.
+async fn check_local_reviewer_metadata(id: &str, invalid: bool, partial: bool) {
+    let fixture = Fixture::new();
+    let repo = &fixture.context.repo;
+    fs::write(repo.join("README.md"), "Review documentation\n").unwrap();
+    fixture.git_write(&["add", "README.md"]);
+    if partial {
+        fs::write(repo.join("other.ts"), "export const other = 1;\n").unwrap();
+        fixture.git_write(&["add", "other.ts"]);
+    }
+    let endpoint = Endpoint::start_with(false, move |index| {
+        if invalid || (partial && index > 0) {
+            let mut response: Value = serde_json::from_str(RESPONSE).unwrap();
+            response["choices"][0]["message"]["content"] = json!("invalid reviewer response");
+            response.to_string()
+        } else {
+            RESPONSE.to_owned()
+        }
+    });
+    let config = parse_config(
+        &format!(
+            "{}\n[review]\nchunk_max_files = 1\nmax_parallel = 1",
+            CONFIG.replace(
+                "@ENDPOINT@",
+                &format!("http://127.0.0.1:{}/v1", endpoint.port)
+            )
+        ),
+        Some(&fixture.context.home),
+        repo,
+    )
+    .unwrap();
+    let models = ModelStats::new();
+    let mut opts = fixture.options(&config, &models, Mode::Staged);
+    opts.no_cache = true;
+    if !invalid {
+        opts.format = OutputFormat::Json;
+    }
+    let mut state = StateDb::open(&fixture.context.state).unwrap();
+    let mut stdout = Vec::new();
+    let result = run_local(
+        &opts,
+        CallbackInput {
+            run_id: id,
+            state: Some(&mut state),
+            cancel: &CancellationToken::new(),
+        },
+        &mut stdout,
+        &|m| panic!("{m}"),
+    )
+    .await;
+    if invalid {
+        assert!(matches!(result, Err(CallbackError::Stage(_))));
+        let events = stream(&stdout);
+        assert_eq!(events.last().unwrap()["type"], "run.failed");
+        let failed = events
+            .iter()
+            .find(|event| event["type"] == "task.completed")
+            .unwrap();
+        assert_eq!(failed["failure"]["reason_code"], "invalid_response");
+    } else {
+        let result = result.unwrap();
+        assert_eq!(
+            result.status,
+            if partial {
+                RunStatus::Partial
+            } else {
+                RunStatus::Completed
+            }
+        );
+        let final_json: Value = serde_json::from_slice(&stdout).unwrap();
+        assert_eq!(final_json["skipped"], json!({"correctness":1}));
+    }
+    let requests = endpoint.finish();
+    assert_eq!(
+        requests.len(),
+        if partial {
+            3
+        } else if invalid {
+            2
+        } else {
+            1
+        }
+    );
+    let run = state.get_run(id).unwrap().unwrap();
+    assert_eq!(
+        run.status,
+        if invalid {
+            "failed"
+        } else if partial {
+            "partial"
+        } else {
+            "completed"
+        }
+    );
+    assert_eq!(
+        serde_json::from_str::<Value>(&run.metrics.skipped_json.unwrap()).unwrap(),
+        json!({"correctness":1})
+    );
+    let instances: Vec<Value> =
+        serde_json::from_str(&run.metrics.instance_stats_json.unwrap()).unwrap();
+    let outputs = state.list_reviewer_outputs(id).unwrap();
+    assert_eq!(instances.len(), if partial { 2 } else { 1 });
+    assert_eq!(outputs.len(), instances.len());
+    let mut failed = 0;
+    for instance in &instances {
+        let task_id = instance["task_id"].as_str().unwrap();
+        let output = outputs
+            .iter()
+            .find(|output| output.task_id == task_id)
+            .unwrap();
+        let provenance = &instance["provenance"];
+        let attempts = provenance["attempts"].as_array().unwrap();
+        if output.candidate_count.is_none() {
+            failed += 1;
+            assert_eq!(attempts.len(), 2);
+            assert_eq!(attempts[1]["outcome"], "invalid_response");
+            assert_eq!(output.text, "invalid reviewer response");
+        } else {
+            assert_eq!(attempts.len(), 1);
+        }
+        let persisted: String = state
+            .connection()
+            .query_row(
+                "SELECT provenance_json FROM reviewer_instances WHERE run_id = ? AND task_id = ?",
+                [id, task_id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            serde_json::from_str::<Value>(&persisted).unwrap(),
+            *provenance
+        );
+    }
+    assert_eq!(failed, usize::from(invalid || partial));
+    fixture.assert_clean();
+}
+
+#[tokio::test]
+async fn local_state_cache_completed_reviewer_skips_json() {
+    check_local_reviewer_metadata("completed-skips", false, false).await;
+}
+
+#[tokio::test]
+async fn local_state_cache_partial_reviewer_metadata() {
+    check_local_reviewer_metadata("partial-metadata", false, true).await;
+}
+
+#[tokio::test]
+async fn local_state_cache_stopped_reviewer_metadata() {
+    check_local_reviewer_metadata("stopped-metadata", true, false).await;
 }
 
 #[cfg(unix)]

@@ -192,6 +192,7 @@ async fn cache_cross_runtime_production_key_reuses_ts_group_without_dispatch() {
             max_parallel: Some(1),
             reused: None,
             build_pack: None,
+            on_reviewer_output: None,
         },
     )
     .await

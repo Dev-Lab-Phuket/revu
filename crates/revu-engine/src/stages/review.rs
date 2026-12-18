@@ -26,7 +26,7 @@ use crate::{
     },
     runner::{
         contracts::{RunError, RunMeta, RunOptions, Runner},
-        json_fence::{extract_fenced_json, extract_json},
+        json_fence::{JsonFenceError, extract_fenced_json, extract_json},
     },
     stages::prompts,
 };
@@ -76,10 +76,32 @@ pub enum ReviewFormatError {
     Lenses,
     #[error("correctness lens id must match a finding id")]
     LensId,
-    #[error("file must be repo-relative")]
-    Path,
-    #[error("finding does not match reviewer mode or finding schema")]
-    Schema,
+    #[error(transparent)]
+    Framing(#[from] JsonFenceError),
+    #[error("malformed JSON at line {line}, column {column}")]
+    Json { line: usize, column: usize },
+    #[error("expected JSON array")]
+    Array,
+    #[error("finding[{0}]: expected object")]
+    Row(usize),
+    #[error("finding[{index}].{field}: {requirement} {expected}")]
+    FieldType {
+        index: usize,
+        field: &'static str,
+        requirement: &'static str,
+        expected: &'static str,
+    },
+    #[error("finding[{index}].{field}: {constraint}")]
+    Field {
+        index: usize,
+        field: &'static str,
+        constraint: &'static str,
+    },
+    #[error("finding[{index}].source: must match reviewer source {source_name}")]
+    SourceMismatch {
+        index: usize,
+        source_name: &'static str,
+    },
 }
 
 pub fn parse_findings(
@@ -90,11 +112,11 @@ pub fn parse_findings(
 ) -> Result<Vec<Finding>, ReviewFormatError> {
     let parse = |value| parse_review_array(value, source, allow_missing_ids, security_lens);
     if source != FindingSource::Correctness {
-        return parse(extract_json(text).map_err(|_| ReviewFormatError::Schema)?);
+        return parse(extract_json(text)?);
     }
     let wrapped = (|| {
         let (payload, ids) = correctness_payload(text, security_lens)?;
-        let findings = parse(extract_json(payload).map_err(|_| ReviewFormatError::Schema)?)?;
+        let findings = parse(extract_json(payload)?)?;
         if ids
             .iter()
             .any(|id| !findings.iter().any(|f| f.id.eq_ignore_ascii_case(id)))
@@ -168,7 +190,13 @@ fn parse_review_array(
     allow_missing_ids: bool,
     security_lens: bool,
 ) -> Result<Vec<Finding>, ReviewFormatError> {
-    let rows: Vec<Value> = serde_json::from_str(value).map_err(|_| ReviewFormatError::Schema)?;
+    let value: Value = serde_json::from_str(value).map_err(|error| ReviewFormatError::Json {
+        line: error.line(),
+        column: error.column(),
+    })?;
+    let Value::Array(rows) = value else {
+        return Err(ReviewFormatError::Array);
+    };
     rows.into_iter()
         .enumerate()
         .map(|(index, mut row)| {
@@ -183,55 +211,191 @@ fn parse_review_array(
                     &digest[20..32]
                 ));
             }
-            let fields = row.as_object_mut().ok_or(ReviewFormatError::Schema)?;
-            for key in [
-                "end_line",
-                "rule_id",
-                "suggestion",
-                "fingerprint",
-                "seen_in",
-            ] {
-                if fields.get(key).is_some_and(Value::is_null) {
-                    return Err(ReviewFormatError::Schema);
+            let Value::Object(fields) = row else {
+                return Err(ReviewFormatError::Row(index));
+            };
+            let finding = decode_review_finding(fields, index)?;
+            let invalid = |field, constraint| ReviewFormatError::Field {
+                index,
+                field,
+                constraint,
+            };
+            if !safe_source_path(&finding.file) {
+                return Err(invalid("file", "file must be repo-relative"));
+            }
+            if !FINDING_ID.is_match(&finding.id) {
+                return Err(invalid("id", "expected UUIDv4"));
+            }
+            if finding.line == 0 {
+                return Err(invalid("line", "expected positive integer"));
+            }
+            if finding.end_line.is_some_and(|end| end < finding.line) {
+                return Err(invalid("end_line", "must be >= line"));
+            }
+            if finding.title.is_empty() {
+                return Err(invalid("title", "expected non-empty string"));
+            }
+            if finding.body.is_empty() {
+                return Err(invalid("body", "expected non-empty string"));
+            }
+            if !(0.0..=1.0).contains(&finding.confidence) {
+                return Err(invalid("confidence", "expected number in 0..=1"));
+            }
+            if let Some(seen) = &finding.seen_in {
+                if seen.count == 0 {
+                    return Err(invalid("seen_in.count", "expected positive integer"));
+                }
+                if seen.total == 0 {
+                    return Err(invalid("seen_in.total", "expected positive integer"));
                 }
             }
-            if fields
-                .get("suggestion_base")
-                .is_some_and(|v| !v.is_string())
-            {
-                fields.remove("suggestion_base");
+            if finding.source != source {
+                return Err(ReviewFormatError::SourceMismatch {
+                    index,
+                    source_name: match source {
+                        FindingSource::Static => "static",
+                        FindingSource::Risk => "risk",
+                        _ => role_instructions(source).0,
+                    },
+                });
             }
-            fields.remove("custom_agent_name");
-            fields.remove("verifier_reason");
-            let finding: Finding =
-                serde_json::from_value(row).map_err(|_| ReviewFormatError::Schema)?;
-            if !safe_source_path(&finding.file) {
-                return Err(ReviewFormatError::Path);
-            }
-            if !FINDING_ID.is_match(&finding.id)
-                || finding.source != source
-                || finding.line == 0
-                || finding.end_line.is_some_and(|end| end < finding.line)
-                || finding.title.is_empty()
-                || finding.body.is_empty()
-                || !(0.0..=1.0).contains(&finding.confidence)
-                || finding
-                    .seen_in
-                    .as_ref()
-                    .is_some_and(|seen| seen.count == 0 || seen.total == 0)
-                || (source == FindingSource::Correctness
-                    && !security_lens
-                    && finding.kind == FindingKind::Security)
-                || (source == FindingSource::Maintainability
-                    && (finding.severity < Severity::Medium
-                        || finding.kind != FindingKind::Bug
-                        || finding.rule_id.is_some()))
+            if source == FindingSource::Correctness
+                && !security_lens
+                && finding.kind == FindingKind::Security
             {
-                return Err(ReviewFormatError::Schema);
+                return Err(invalid("kind", "security kind requires the security lens"));
+            }
+            if source == FindingSource::Maintainability {
+                if finding.severity < Severity::Medium {
+                    return Err(invalid(
+                        "severity",
+                        "maintainability requires medium or low severity",
+                    ));
+                }
+                if finding.kind != FindingKind::Bug {
+                    return Err(invalid("kind", "maintainability requires bug kind"));
+                }
+                if finding.rule_id.is_some() {
+                    return Err(invalid("rule_id", "maintainability forbids rule_id"));
+                }
             }
             Ok(finding)
         })
         .collect()
+}
+
+// Decode only known fields so the diagnostic never includes serde's untrusted
+// value/variant text. Keep the optional-field exceptions from the wire parser.
+fn decode_review_finding(
+    mut fields: serde_json::Map<String, Value>,
+    index: usize,
+) -> Result<Finding, ReviewFormatError> {
+    fn required<T: serde::de::DeserializeOwned>(
+        value: Option<Value>,
+        index: usize,
+        field: &'static str,
+        expected: &'static str,
+    ) -> Result<T, ReviewFormatError> {
+        let error = |requirement| ReviewFormatError::FieldType {
+            index,
+            field,
+            requirement,
+            expected,
+        };
+        serde_json::from_value(value.ok_or_else(|| error("required"))?)
+            .map_err(|_| error("expected"))
+    }
+    fn optional<T: serde::de::DeserializeOwned>(
+        value: Option<Value>,
+        index: usize,
+        field: &'static str,
+        expected: &'static str,
+    ) -> Result<Option<T>, ReviewFormatError> {
+        value
+            .map(|value| required(Some(value), index, field, expected))
+            .transpose()
+    }
+
+    Ok(Finding {
+        id: required(fields.remove("id"), index, "id", "UUIDv4")?,
+        source: required(
+            fields.remove("source"),
+            index,
+            "source",
+            "static, risk, correctness, guidelines, security or maintainability",
+        )?,
+        kind: required(
+            fields.remove("kind"),
+            index,
+            "kind",
+            "bug, rule-violation, test-gap, security or lint",
+        )?,
+        severity: required(
+            fields.remove("severity"),
+            index,
+            "severity",
+            "critical, high, medium or low",
+        )?,
+        file: required(fields.remove("file"), index, "file", "string")?,
+        line: required(fields.remove("line"), index, "line", "positive integer")?,
+        end_line: optional(
+            fields.remove("end_line"),
+            index,
+            "end_line",
+            "positive integer",
+        )?,
+        rule_id: optional(fields.remove("rule_id"), index, "rule_id", "string")?,
+        title: required(fields.remove("title"), index, "title", "non-empty string")?,
+        body: required(fields.remove("body"), index, "body", "non-empty string")?,
+        suggestion: optional(fields.remove("suggestion"), index, "suggestion", "string")?,
+        suggestion_base: fields
+            .remove("suggestion_base")
+            .and_then(|value| match value {
+                Value::String(text) => Some(text),
+                _ => None,
+            }),
+        confidence: required(
+            fields.remove("confidence"),
+            index,
+            "confidence",
+            "number in 0..=1",
+        )?,
+        verdict: required(
+            fields.remove("verdict"),
+            index,
+            "verdict",
+            "real, false, unsure or n/a",
+        )?,
+        fingerprint: optional(fields.remove("fingerprint"), index, "fingerprint", "string")?,
+        seen_in: fields
+            .remove("seen_in")
+            .map(|value| {
+                let Value::Object(mut seen) = value else {
+                    return Err(ReviewFormatError::Field {
+                        index,
+                        field: "seen_in",
+                        constraint: "expected object with count and total",
+                    });
+                };
+                Ok(SeenIn {
+                    count: required(
+                        seen.remove("count"),
+                        index,
+                        "seen_in.count",
+                        "positive integer",
+                    )?,
+                    total: required(
+                        seen.remove("total"),
+                        index,
+                        "seen_in.total",
+                        "positive integer",
+                    )?,
+                })
+            })
+            .transpose()?,
+        custom_agent_name: None,
+        verifier_reason: None,
+    })
 }
 
 pub(crate) fn task_projection(
@@ -347,7 +511,10 @@ pub struct ReviewExecution<'a> {
     pub allow_missing_ids: bool,
     pub security_lens: bool,
     pub cancel: &'a CancellationToken,
+    pub on_output: Option<&'a ReviewResponseObserver<'a>>,
 }
+
+pub type ReviewResponseObserver<'a> = dyn Fn(&str, Option<usize>) + 'a;
 
 #[derive(Debug)]
 pub enum ReviewAttemptOutcome {
@@ -480,6 +647,17 @@ pub async fn run_review_task(
             .await;
         match run {
             Ok(run) if task.cancel.is_cancelled() => {
+                if let Some(observe) = task.on_output {
+                    let count = parse_findings(
+                        &run.text,
+                        task.source,
+                        task.allow_missing_ids,
+                        task.security_lens,
+                    )
+                    .ok()
+                    .map(|findings| findings.len());
+                    observe(&run.text, count);
+                }
                 result.attempts.push(ReviewAttempt {
                     ordinal,
                     outcome: ReviewAttemptOutcome::Interrupted,
@@ -495,6 +673,9 @@ pub async fn run_review_task(
                 task.security_lens,
             ) {
                 Ok(mut findings) => {
+                    if let Some(observe) = task.on_output {
+                        observe(&run.text, Some(findings.len()));
+                    }
                     findings.retain(|finding| task_owns_finding(task.chunk, finding));
                     for finding in &mut findings {
                         if task.security_lens
@@ -515,6 +696,9 @@ pub async fn run_review_task(
                     break;
                 }
                 Err(error) => {
+                    if let Some(observe) = task.on_output {
+                        observe(&run.text, None);
+                    }
                     result.attempts.push(ReviewAttempt {
                         ordinal,
                         outcome: ReviewAttemptOutcome::InvalidResponse,
@@ -974,7 +1158,10 @@ pub struct ReviewRunOptions<'a> {
     pub max_parallel: Option<usize>,
     pub reused: Option<&'a BTreeSet<String>>,
     pub build_pack: Option<&'a ReviewPackBuilder<'a>>,
+    pub on_reviewer_output: Option<&'a ReviewerOutputObserver<'a>>,
 }
+
+pub type ReviewerOutputObserver<'a> = dyn Fn(&str, &str, Option<usize>) + 'a;
 
 pub type ReviewPackBuilder<'a> =
     dyn Fn(&PlannedReviewTask<'_>, &pack::InputPackContext<'_>) -> Result<String, String> + 'a;
@@ -1397,6 +1584,11 @@ async fn execute_planned(
         })
         .unwrap_or(options.timeout);
     let max_turns = review_max_turns(task, options.profile, budget);
+    let observe = |text: &str, count| {
+        if let Some(observer) = options.on_reviewer_output {
+            observer(&task.task_id, text, count);
+        }
+    };
     let mut result = run_review_task(
         runner,
         ReviewExecution {
@@ -1411,6 +1603,9 @@ async fn execute_planned(
             allow_missing_ids: options.input.mode == revu_core::types::ReviewMode::Scan,
             security_lens: task.security_lens,
             cancel,
+            on_output: options
+                .on_reviewer_output
+                .map(|_| &observe as &ReviewResponseObserver<'_>),
         },
         &pack,
     )

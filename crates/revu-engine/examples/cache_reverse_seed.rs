@@ -205,6 +205,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             max_parallel: Some(1),
             reused: Some(&cache.reused_tasks),
             build_pack: None,
+            on_reviewer_output: None,
         },
     )
     .await?;

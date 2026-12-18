@@ -844,6 +844,15 @@ pub(super) async fn review(
         linked: linked.as_ref(),
         ..Default::default()
     };
+    let observe = |task_id: &str, text: &str, count| {
+        if let Some(state) = run.state()
+            && state
+                .put_reviewer_output(run.id, task_id, text, count)
+                .is_err()
+        {
+            diagnostic("Warning: reviewer output diagnostics not stored.");
+        }
+    };
     let run_options = ReviewRunOptions {
         input,
         rules: &rules,
@@ -855,6 +864,7 @@ pub(super) async fn review(
         max_parallel: None,
         reused: None,
         build_pack: None,
+        on_reviewer_output: Some(&observe),
     };
     let verifier_effort = json!(profile.verifier_effort);
     // Tool reads are not limited to the hunk or its rendered prompt.
@@ -1086,7 +1096,16 @@ pub(super) async fn review(
         progress("review", "start");
         events.stage("review", "started", None)?;
         run.check_cancelled()?;
-        let result = match run_cached_reviews(&cache, &runner, &run_options).await {
+        let result = run_cached_reviews(&cache, &runner, &run_options).await;
+        let observed = match &result {
+            Ok(review) => Some(review),
+            Err(CachedReviewError::Stopped(stopped)) => Some(stopped.partial.as_ref()),
+            Err(_) => None,
+        };
+        if let Some(observed) = observed {
+            run.record_review(observed, diagnostic);
+        }
+        let result = match result {
             Ok(result) => result,
             Err(CachedReviewError::Stopped(stopped)) => {
                 let result = stopped.partial.as_ref();

@@ -172,6 +172,7 @@ base_url = "{}/v1"
         max_parallel: None,
         reused: None,
         build_pack: None,
+        on_reviewer_output: None,
     };
     let (result, ()) = tokio::time::timeout(Duration::from_secs(10), async {
         tokio::join!(run_configured_reviews(plan, &mut runners, &options), serve)

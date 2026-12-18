@@ -293,7 +293,7 @@ impl OutputContext<'_, '_> {
             documentation,
         } = self;
         let mut output = json!({ "run": { "id": run.id, "mode": mode.as_str(), "repo": run.repo, "base_sha": input.base_sha, "head_sha": input.head_sha },
-        "profile": { "name": profile.name, "reason": profile.reason }, "plan": plan, "findings": result.findings, "skipped": {}, "stats": stats,
+        "profile": { "name": profile.name, "reason": profile.reason }, "plan": plan, "findings": result.findings, "skipped": run.reviewer_skips(), "stats": stats,
         "exit_code": result.exit_code });
         if input.hunks.is_empty() {
             output["reviewed_files"] = json!(0);
@@ -456,7 +456,16 @@ pub(crate) fn review_task_events(
         );
         if let Some(row) = observed.filter(|row| !row.successful) {
             event["failed"] = json!(true);
-            let reason = if instance.timed_out == Some(true) {
+            let last_outcome = instance
+                .provenance
+                .as_ref()
+                .and_then(|p| p.attempts.as_ref())
+                .and_then(|attempts| attempts.last())
+                .map(|attempt| attempt.outcome);
+            let reason = if last_outcome == Some(revu_core::types::AttemptOutcome::InvalidResponse)
+            {
+                "invalid_response"
+            } else if instance.timed_out == Some(true) {
                 "timeout"
             } else {
                 "runner_error"

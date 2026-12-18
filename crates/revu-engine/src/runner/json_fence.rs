@@ -47,15 +47,35 @@ pub fn extract_fenced_json(text: &str, strict: bool, first_only: bool) -> Option
     }
 }
 
-#[derive(Debug, thiserror::Error)]
-#[error("expected raw JSON array or exactly one json fence")]
-pub struct JsonFenceError;
+#[derive(Clone, Copy, Debug, thiserror::Error)]
+pub enum JsonFenceError {
+    #[error("no JSON fence; expected raw JSON array or one JSON fence")]
+    Missing,
+    #[error("unclosed JSON fence")]
+    Unclosed,
+    #[error("multiple JSON fences; expected exactly one")]
+    Multiple,
+    #[error("surrounding prose; expected only one JSON fence")]
+    Surrounding,
+}
 
 pub fn extract_json(text: &str) -> Result<&str, JsonFenceError> {
     let trimmed = text.trim_matches(js_whitespace);
     if trimmed.starts_with('[') && trimmed.ends_with(']') {
-        Ok(trimmed)
-    } else {
-        extract_fenced_json(trimmed, true, false).ok_or(JsonFenceError)
+        return Ok(trimmed);
     }
+    let (start, end, payload) = fences(trimmed).next().ok_or_else(|| {
+        if trimmed.contains(OPEN) {
+            JsonFenceError::Unclosed
+        } else {
+            JsonFenceError::Missing
+        }
+    })?;
+    if trimmed[end..].contains(OPEN) {
+        return Err(JsonFenceError::Multiple);
+    }
+    if start != 0 || end != trimmed.len() {
+        return Err(JsonFenceError::Surrounding);
+    }
+    Ok(payload)
 }
