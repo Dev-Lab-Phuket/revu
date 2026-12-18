@@ -21,6 +21,157 @@ fn base_config_ignores_non_finite_toml_in_unknown_keys_only() {
 }
 
 #[test]
+fn base_config_all_reference_fields_survive_load_and_model_resolution() {
+    use revu_core::{
+        model_overrides::resolve_effective_models,
+        types::{ModelStage, ModelStats},
+    };
+    let fixture = revu_core::test_support::TestContext::new().unwrap();
+    let path = fixture.root().join("config.toml");
+    let text = include_str!("fixtures/config-all.toml");
+    std::fs::write(&path, text).unwrap();
+    let config = load_config(Some(&path), Some(&fixture.home), None, &fixture.repo).unwrap();
+    let raw: toml::Value = toml::from_str(text).unwrap();
+    // Every explicit leaf must survive, except reference-derived or normalized fields.
+    fn assert_fields(raw: &Value, resolved: &Value, path: &str) {
+        match raw {
+            Value::Object(fields) => {
+                for (key, value) in fields {
+                    let field = format!("{path}.{key}");
+                    assert!(resolved.get(key).is_some(), "missing {field}");
+                    assert_fields(value, &resolved[key], &field);
+                }
+            }
+            Value::Array(items) if items.iter().all(Value::is_object) => {
+                for (index, item) in items.iter().enumerate() {
+                    assert_fields(item, &resolved[index], &format!("{path}[{index}]"));
+                }
+            }
+            _ if matches!(
+                path,
+                ".review.inline_min_severity"
+                    | ".review.max_inline"
+                    | ".review.nitpicks"
+                    | ".review_profile_explicit"
+                    | ".review_explicit_overrides"
+                    | ".profile_explicit_overrides.custom"
+                    | ".legacy_review_keys"
+                    | ".documentation.packages"
+                    | ".checks.osv_packages"
+            ) || path.starts_with(".repos[")
+                && [".path", ".linked", ".authors", ".scan_fallback_owner"]
+                    .iter()
+                    .any(|key| path.ends_with(key)) => {}
+            _ => assert_eq!(raw, resolved, "{path}"),
+        }
+    }
+    assert_fields(&serde_json::to_value(raw).unwrap(), config.as_value(), "");
+    assert_eq!(config["review"]["inline_min_severity"], "high");
+    assert_eq!(config["review"]["max_inline"], 9);
+    assert_eq!(config["review"]["nitpicks"], true);
+    assert_eq!(config["review_profile_explicit"], true);
+    assert_eq!(
+        config["review_explicit_overrides"],
+        json!([
+            "samples",
+            "chunk_max_files",
+            "chunk_max_lines",
+            "max_tool_reads",
+            "reviewers"
+        ])
+    );
+    assert_eq!(
+        config["profile_explicit_overrides"]["custom"],
+        config["review_explicit_overrides"]
+    );
+    assert_eq!(
+        config["legacy_review_keys"],
+        json!(["min_severity", "max_comments"])
+    );
+    assert_eq!(config["documentation"]["packages"], json!(["example"]));
+    assert_eq!(config["checks"]["osv_packages"], json!(["@scope/name"]));
+    assert_eq!(config["repos"][0]["authors"], json!(["author"]));
+    assert_eq!(config["repos"][0]["scan_fallback_owner"], "Fixture");
+    assert_eq!(config["repos"][0]["linked"][0], config["repos"][1]["path"]);
+    let models = resolve_effective_models(&config, &ModelStats::new()).unwrap();
+    assert_eq!(models[&ModelStage::Fixer], "sample/fix");
+    assert_eq!(models.len(), 10);
+}
+
+#[test]
+fn base_config_unknown_keys_match_reference_strictness() {
+    let root = tempfile::tempdir().unwrap();
+    let config = parse_config("extra=true\n[models]\nfixer='fixture/fix'\nextra=true\n[review]\nextra=true\n[profiles.custom]\nextra=true\n[[repos]]\npath='fixture'\nextra=true", None, root.path()).unwrap();
+    assert_eq!(config["models"]["fixer"], "fixture/fix");
+    for node in [
+        config.as_value(),
+        &config["models"],
+        &config["review"],
+        &config["profiles"]["custom"],
+        &config["repos"][0],
+    ] {
+        assert!(node.get("extra").is_none());
+    }
+    for table in [
+        "engine",
+        "engine.direct",
+        "retention",
+        "checks",
+        "webhook",
+        "github",
+        "review.samples",
+        "review.reviewer_effort",
+        "review.task_timeout_ms",
+        "review.max_turns",
+        "decisions",
+        "decisions.onnx",
+        "decisions.gate",
+        "decisions.second_sample",
+        "decisions.verify_prefilter",
+        "decisions.reply",
+    ] {
+        let error = parse_config(&format!("[{table}]\nextra=true"), None, root.path()).unwrap_err();
+        assert_eq!(error.to_string(), format!("{table}.extra: unknown key"));
+    }
+    for extra in [
+        "[prices.fixture]\ninput=1\noutput=1\nextra=true",
+        "[engine.direct.endpoints.fixture]\ntransport='openai-compatible'\nbase_url='http://localhost'\nextra=true",
+        "[engine.direct.endpoints.fixture]\ntransport='openai-codex'\nextra=true",
+        "[engine.direct.endpoints.fixture]\ntransport='anthropic'\nbase_url='http://localhost'\nmax_tokens=20000\n[engine.direct.endpoints.fixture.thinking_budgets]\nextra=true",
+    ] {
+        assert!(
+            parse_config(extra, None, root.path())
+                .unwrap_err()
+                .to_string()
+                .ends_with("extra: unknown key")
+        );
+    }
+}
+
+#[test]
+fn base_config_reference_review_spread_and_positive_numbers() {
+    let root = tempfile::tempdir().unwrap();
+    let config = parse_config(
+        "review=42\n[fix]\nmax_cost_usd=1e-310\n[webhook]\nmax_command_age_hours=1e-310",
+        None,
+        root.path(),
+    )
+    .unwrap();
+    assert_eq!(config["review"]["profile"], "standard");
+    assert_eq!(config["fix"]["max_cost_usd"].as_f64(), Some(1e-310));
+    assert_eq!(
+        config["webhook"]["max_command_age_hours"].as_f64(),
+        Some(1e-310)
+    );
+    for text in [
+        "[fix]\nmax_cost_usd=0",
+        "[webhook]\nmax_command_age_hours=0",
+    ] {
+        assert!(parse_config(text, None, root.path()).is_err());
+    }
+}
+
+#[test]
 fn base_config_oracle() {
     let root = Path::new("/revu-oracle");
     let vectors: Vec<Value> =

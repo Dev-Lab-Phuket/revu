@@ -121,6 +121,26 @@ fn launch<'a>(
     context: &str,
     args: &[&str],
 ) -> TestChild<'a> {
+    launch_review(
+        fixture,
+        listener,
+        "",
+        context,
+        &["pr", "7"],
+        "stream-json",
+        args,
+    )
+}
+
+fn launch_review<'a>(
+    fixture: &'a Fixture,
+    listener: &TcpListener,
+    review: &str,
+    context: &str,
+    command: &[&str],
+    format: &str,
+    args: &[&str],
+) -> TestChild<'a> {
     let root = fixture.ctx.root();
     let config = root.join("config.toml");
     fs::write(
@@ -131,6 +151,7 @@ task_timeout_ms = 10000
 [review]
 profile = "quick"
 escalate_on_risk = false
+{review}
 [memory]
 provider = "file"
 [hindsight]
@@ -140,6 +161,7 @@ enabled = false
 [models]
 correctness = "fixture/reviewer"
 correctness_tests = "fixture/reviewer"
+guidelines = "fixture/reviewer"
 verifier = "fixture/reviewer"
 [engine.direct.endpoints.fixture]
 transport = "openai-compatible"
@@ -196,11 +218,9 @@ exec "$@"
         OsStr::new(env!("CARGO_BIN_EXE_revu")),
         OsStr::new("--config"),
         config.as_os_str(),
-        OsStr::new("pr"),
-        OsStr::new("7"),
-        OsStr::new("--output-format"),
-        OsStr::new("stream-json"),
     ];
+    argv.extend(command.iter().map(OsStr::new));
+    argv.extend([OsStr::new("--output-format"), OsStr::new(format)]);
     argv.extend(args.iter().map(OsStr::new));
     let mut child = fixture
         .ctx
@@ -309,12 +329,16 @@ fn pipeline_pr_cli_incremental_dispatch_includes_pinned_graph_and_linked_evidenc
     let fixture = Fixture::new();
     fixture.install_analyzer(false);
     fixture.script(&fixture.bin.join("rg"), "case \"$*\" in *earlierSymbol*|*callerSymbol*) exit 12;; esac\ncase \"$*\" in *prSymbol*) printf './consumer.ts:1:prSymbol()\\n';; *) exit 13;; esac");
+    fixture.script(
+        &fixture.bin.join("qmd"),
+        "[ \"$1\" = search ] && [ \"$2\" = api.ts ] || exit 1\nprintf '%s\\n' '[{\"file\":\"fixture.md\",\"snippet\":\"fixture-pr-qmd\"}]'",
+    );
     let listener = listener();
     let mut child = launch(
         &fixture,
         &listener,
         &format!(
-            "[context]\nprovider = 'gitnexus'\n[[repos]]\npath = {repo:?}\nlinked = [{linked:?}]\n[[repos]]\npath = {linked:?}",
+            "[context]\nprovider = 'gitnexus'\nqmd = true\n[[repos]]\npath = {repo:?}\nlinked = [{linked:?}]\n[[repos]]\npath = {linked:?}",
             repo = fixture.ctx.repo.to_str().unwrap(),
             linked = fixture.linked.to_str().unwrap(),
         ),
@@ -339,6 +363,7 @@ fn pipeline_pr_cli_incremental_dispatch_includes_pinned_graph_and_linked_evidenc
     assert_eq!(records[0]["head_sha"], fixture.info.head_sha);
     assert_eq!(records.last().unwrap()["type"], "run.completed");
     let prompt = messages(&request);
+    assert!(prompt.contains("fixture-pr-qmd"));
     let (_, scoped) = prompt.split_once("## Diff hunks in scope").unwrap();
     let (diff, evidence) = scoped.split_once("## Risk report").unwrap();
     assert!(
@@ -379,6 +404,430 @@ fn pipeline_pr_cli_incremental_dispatch_includes_pinned_graph_and_linked_evidenc
             .last_reviewed_sha
             .as_deref(),
         Some(fixture.prior.as_str())
+    );
+}
+
+#[test]
+fn pipeline_pr_cli_invalid_repair_reports_specific_failure() {
+    let fixture = Fixture::new();
+    let listener = listener();
+    let mut child = launch(&fixture, &listener, "", &["--dry-run"]);
+    let root = child.root().to_owned();
+    seed_previous_review(&fixture, &root);
+    fs::write(root.join("fixture-ready"), "").unwrap();
+    let mut finding = json!({
+        "id": "d247d7da-a690-4446-a599-d9e61c83ddcb", "source": "guidelines",
+        "kind": "bug", "severity": "high", "file": "api.ts", "line": 1,
+        "title": "Title", "body": "Body", "confidence": 0.9, "verdict": "n/a"
+    });
+    model_turn(&listener, &mut child, |_| {
+        format!("{LENSES}\n```json\n{}\n```", json!([finding]))
+    });
+    finding["source"] = json!("correctness");
+    finding["id"] = json!("model-controlled-sentinel");
+    let repair = model_turn(&listener, &mut child, |_| {
+        format!("{LENSES}\n```json\n{}\n```", json!([finding]))
+    });
+    assert!(
+        messages(&repair).contains("finding[0].source: must match reviewer source correctness")
+    );
+    let output = child.wait_output().unwrap();
+    assert_eq!(
+        output.status.code(),
+        Some(2),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let records = events(&output.stdout);
+    let tasks: Vec<_> = records
+        .iter()
+        .filter(|event| event["type"] == "task.completed")
+        .collect();
+    assert_eq!(tasks.len(), 1);
+    assert_eq!(tasks[0]["failure"]["reason_code"], "invalid_response");
+    assert_eq!(tasks[0]["failed"], true);
+    assert_eq!(tasks[0]["findings_n"], 0);
+    assert_eq!(
+        tasks[0]["provenance"]["attempts"].as_array().unwrap().len(),
+        2
+    );
+    let terminal = records.last().unwrap();
+    assert_eq!(terminal["type"], "run.completed");
+    assert_eq!(
+        terminal["stats"]["failures"],
+        json!([
+            {"stage": "review:correctness", "message": "finding[0].id: expected UUIDv4"}
+        ])
+    );
+    let db = StateDb::open(root.join("state.db")).unwrap();
+    let persisted = db
+        .list_output_events(terminal["run_id"].as_str().unwrap(), Default::default())
+        .unwrap();
+    let stored: Vec<Value> = persisted
+        .iter()
+        .map(|row| serde_json::from_str(&row.event.to_json()).unwrap())
+        .collect();
+    assert!(stored.contains(tasks[0]));
+    assert!(stored.contains(terminal));
+    let id = terminal["run_id"].as_str().unwrap();
+    let outputs = db.list_reviewer_outputs(id).unwrap();
+    assert_eq!(outputs.len(), 1);
+    assert_eq!(outputs[0].task_id, tasks[0]["task_id"].as_str().unwrap());
+    assert_eq!(outputs[0].candidate_count, None);
+    assert!(outputs[0].text.contains("model-controlled-sentinel"));
+    let run = db.get_run(id).unwrap().unwrap();
+    let instances: Value = serde_json::from_str(&run.metrics.instance_stats_json.unwrap()).unwrap();
+    assert_eq!(instances.as_array().unwrap().len(), 1);
+    assert_eq!(instances[0]["provenance"], tasks[0]["provenance"]);
+    let count: i64 = db.connection().query_row(
+        "SELECT count(*) FROM reviewer_instances WHERE run_id = ? AND provenance_json IS NOT NULL",
+        [id], |row| row.get(0)
+    ).unwrap();
+    assert_eq!(count, 1);
+    assert!(!root.join("writes").exists());
+}
+
+#[test]
+fn pipeline_pr_cli_reviewer_diagnostics_and_skips() {
+    let mut fixture = Fixture::new();
+    let git = |args: &[&str]| {
+        fixture
+            .git
+            .text(&fixture.ctx.repo, args, GitOptions::default())
+            .unwrap()
+            .unwrap()
+    };
+    git(&["reset", "--hard", &fixture.info.head_sha]);
+    git(&["rm", "old.ts"]);
+    fs::write(
+        fixture.ctx.repo.join("other.ts"),
+        "export function other() {}\n",
+    )
+    .unwrap();
+    fs::write(fixture.ctx.repo.join("README.md"), "fixture\nMore docs\n").unwrap();
+    fs::write(
+        fixture.ctx.repo.join(".coderabbit.yaml"),
+        "reviews:\n  path_instructions:\n    - path: '**'\n      instructions: Keep APIs stable\n",
+    )
+    .unwrap();
+    git(&["add", "."]);
+    git(&["commit", "-qm", "multi-chunk"]);
+    fixture.info.head_sha = git(&["rev-parse", "HEAD"]).trim().to_owned();
+    let listener = listener();
+    let mut child = launch_review(
+        &fixture,
+        &listener,
+        "reviewers = [\"correctness\", \"guidelines\"]\nsamples = 1\nchunk_max_files = 1\nmax_parallel = 1\nignore = [\".coderabbit.yaml\"]",
+        "",
+        &["pr", "7"],
+        "json",
+        &["--dry-run", "--full"],
+    );
+    let root = child.root().to_owned();
+    fs::write(root.join("fixture-ready"), "").unwrap();
+    let mut correctness = 0;
+    let mut guidelines = 0;
+    for _ in 0..7 {
+        model_turn(&listener, &mut child, |request| {
+            let prompt = messages(request);
+            if prompt.contains("## Role instructions: correctness") {
+                correctness += 1;
+                if correctness == 1 {
+                    "first invalid response".into()
+                } else {
+                    format!("{LENSES}\n```json\n[]\n```")
+                }
+            } else {
+                assert!(prompt.contains("## Role instructions: guidelines"));
+                guidelines += 1;
+                if guidelines <= 2 {
+                    format!("Bearer synthetic-fixture-credential\n{}", "😀".repeat(5000))
+                } else {
+                    "[]".into()
+                }
+            }
+        });
+    }
+    assert_eq!((correctness, guidelines), (3, 4));
+    let output = child.wait_output().unwrap();
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let result: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(result["skipped"], json!({"correctness":1}));
+    assert_eq!(result["plan"]["review_runs"], 5);
+    assert_eq!(
+        result["stats"]["task_counts"],
+        json!({"planned":6,"completed":6,"successful":4,"failed":1})
+    );
+    assert_eq!(result["stats"]["attempts"], 7);
+    assert_eq!(result["stats"]["failures"].as_array().unwrap().len(), 1);
+    let id = result["run"]["id"].as_str().unwrap();
+    let db = StateDb::open(root.join("state.db")).unwrap();
+    let run = db.get_run(id).unwrap().unwrap();
+    assert_eq!(run.status, "completed");
+    let metrics = run.metrics;
+    assert_eq!(
+        [
+            metrics.planned,
+            metrics.completed,
+            metrics.successful,
+            metrics.failed
+        ],
+        [Some(6), Some(6), Some(4), Some(1)]
+    );
+    assert_eq!(
+        serde_json::from_str::<Value>(&metrics.skipped_json.unwrap()).unwrap(),
+        result["skipped"]
+    );
+    let instances: Vec<Value> =
+        serde_json::from_str(&metrics.instance_stats_json.unwrap()).unwrap();
+    assert_eq!(instances.len(), 5);
+    let outputs = db.list_reviewer_outputs(id).unwrap();
+    assert_eq!(outputs.len(), 5);
+    for instance in &instances {
+        let task_id = instance["task_id"].as_str().unwrap();
+        let stored = outputs.iter().find(|row| row.task_id == task_id).unwrap();
+        let attempts = instance["provenance"]["attempts"].as_array().unwrap();
+        if instance["reviewer"] == "correctness" {
+            assert_eq!(stored.candidate_count, Some(0));
+            assert_eq!(stored.text, format!("{LENSES}\n```json\n[]\n```"));
+        } else if attempts.len() == 2 {
+            assert_eq!(stored.candidate_count, None);
+            assert!(stored.truncated);
+            let raw: String = db
+                .connection()
+                .query_row(
+                    "SELECT text FROM reviewer_outputs WHERE run_id=? AND task_id=?",
+                    [id, task_id],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert!(raw.starts_with("Bearer [REDACTED]\n"));
+            assert!(!raw.contains("synthetic-fixture-credential"));
+            assert!(raw.len() <= 16384 && raw.len() > 16380);
+            assert!(raw.ends_with('😀'));
+        } else {
+            assert_eq!(stored.candidate_count, Some(0));
+        }
+        let provenance: String = db
+            .connection()
+            .query_row(
+                "SELECT provenance_json FROM reviewer_instances WHERE run_id=? AND task_id=?",
+                [id, task_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            serde_json::from_str::<Value>(&provenance).unwrap(),
+            instance["provenance"]
+        );
+    }
+    assert_eq!(
+        instances
+            .iter()
+            .filter(|row| row["provenance"]["attempts"].as_array().unwrap().len() == 2)
+            .count(),
+        2
+    );
+    assert!(!root.join("writes").exists());
+}
+
+#[test]
+fn pipeline_pr_cli_reviewer_output_write_failure_is_nonfatal() {
+    let fixture = Fixture::new();
+    let listener = listener();
+    let mut child = launch(&fixture, &listener, "", &["--dry-run"]);
+    let root = child.root().to_owned();
+    seed_previous_review(&fixture, &root);
+    let db = StateDb::open(root.join("state.db")).unwrap();
+    db.connection().execute_batch("CREATE TRIGGER fail_reviewer_output BEFORE INSERT ON reviewer_outputs BEGIN SELECT RAISE(ABORT, 'fixture failure'); END;").unwrap();
+    fs::write(root.join("fixture-ready"), "").unwrap();
+    model_turn(&listener, &mut child, |_| {
+        format!("{LENSES}\n```json\n[]\n```")
+    });
+    let output = child.wait_output().unwrap();
+    assert_eq!(output.status.code(), Some(0));
+    assert!(
+        String::from_utf8_lossy(&output.stderr)
+            .contains("Warning: reviewer output diagnostics not stored.")
+    );
+    let records = events(&output.stdout);
+    let terminal = records.last().unwrap();
+    assert_eq!(terminal["type"], "run.completed");
+    assert_eq!(
+        terminal["stats"]["task_counts"],
+        json!({"planned":1,"completed":1,"successful":1,"failed":0})
+    );
+    let id = terminal["run_id"].as_str().unwrap();
+    assert!(db.list_reviewer_outputs(id).unwrap().is_empty());
+    let run = db.get_run(id).unwrap().unwrap();
+    assert_eq!(run.status, "completed");
+    assert_eq!(
+        serde_json::from_str::<Vec<Value>>(&run.metrics.instance_stats_json.unwrap())
+            .unwrap()
+            .len(),
+        1
+    );
+    assert!(!root.join("writes").exists());
+}
+
+#[test]
+fn pipeline_local_cli_reviewer_outputs_retain_latest_repair() {
+    let fixture = Fixture::new();
+    fixture
+        .git
+        .text(&fixture.ctx.repo, &["add", "api.ts"], GitOptions::default())
+        .unwrap()
+        .unwrap();
+    let listener = listener();
+    let mut child = launch_review(
+        &fixture,
+        &listener,
+        "",
+        "",
+        &["changes"],
+        "stream-json",
+        &[],
+    );
+    let root = child.root().to_owned();
+    fs::write(root.join("fixture-ready"), "").unwrap();
+    model_turn(&listener, &mut child, |_| "first invalid response".into());
+    model_turn(&listener, &mut child, |_| {
+        let db = StateDb::open(root.join("state.db")).unwrap();
+        let (id, task): (String, String) = db
+            .connection()
+            .query_row("SELECT run_id,task_id FROM reviewer_outputs", [], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })
+            .unwrap();
+        let rows = db.list_reviewer_outputs(&id).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].task_id, task);
+        assert_eq!(rows[0].text, "first invalid response");
+        assert_eq!(rows[0].candidate_count, None);
+        format!("{LENSES}\n```json\n[]\n```")
+    });
+    let output = child.wait_output().unwrap();
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let records = events(&output.stdout);
+    let terminal = records.last().unwrap();
+    assert_eq!(terminal["type"], "run.completed");
+    let id = terminal["run_id"].as_str().unwrap();
+    let db = StateDb::open(root.join("state.db")).unwrap();
+    let outputs = db.list_reviewer_outputs(id).unwrap();
+    assert_eq!(outputs.len(), 1);
+    assert_eq!(outputs[0].candidate_count, Some(0));
+    assert_eq!(outputs[0].text, format!("{LENSES}\n```json\n[]\n```"));
+}
+
+#[test]
+fn pipeline_pr_cli_cancel_during_qmd_before_gate_dispatch() {
+    let fixture = Fixture::new();
+    fixture.script(
+        &fixture.bin.join("qmd"),
+        "touch \"$HOME/qmd-started\"\nexec /bin/sleep 60",
+    );
+    let listener = listener();
+    let mut child = launch(
+        &fixture,
+        &listener,
+        "[context]\nprovider = 'git'\nqmd = true",
+        &["--dry-run"],
+    );
+    let root = child.root().to_owned();
+    let config = fixture.ctx.root().join("config.toml");
+    let text = fs::read_to_string(&config).unwrap();
+    fs::write(
+        &config,
+        text.replace("profile = \"quick\"", "profile = \"quick\"\ngate = 'on'")
+            .replace("[models]", "[models]\ngate = 'fixture/reviewer'"),
+    )
+    .unwrap();
+    seed_previous_review(&fixture, &root);
+    fs::write(root.join("fixture-ready"), "").unwrap();
+
+    // Respond to any wrongly dispatched gate call so the old ordering reaches
+    // the same blocked QMD lookup, then assert that no model calls were made.
+    let mut requests = Vec::new();
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while !root.join("qmd-started").exists() {
+        match listener.accept() {
+            Ok((stream, _)) => {
+                stream.set_nonblocking(false).unwrap();
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(3)))
+                    .unwrap();
+                let mut response = Some(|request: &Value| {
+                    let prompt = messages(request);
+                    let (_, payload) = prompt.rsplit_once("\n\n[").unwrap();
+                    let files: Vec<Value> = serde_json::from_str(&format!("[{payload}")).unwrap();
+                    Value::Array(
+                        files.iter().map(|file| json!({"path":file["path"],"treatment":"full","reason":"fixture gate"})).collect(),
+                    ).to_string()
+                });
+                if let Some(request) = handle_request(stream, &mut response) {
+                    requests.push(request);
+                }
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                assert!(child.try_wait().unwrap().is_none(), "CLI exited before QMD");
+                assert!(Instant::now() < deadline, "QMD lookup did not start");
+                thread::sleep(Duration::from_millis(5));
+            }
+            Err(error) => panic!("model accept: {error}"),
+        }
+    }
+    assert!(
+        Command::new("/bin/kill")
+            .args(["-INT", &child.id().to_string()])
+            .status()
+            .unwrap()
+            .success()
+    );
+    let output = child.wait_output().unwrap();
+    assert_eq!(
+        output.status.code(),
+        Some(1), // Non-TTY CLI maps the engine's abort code (130) to 1.
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let db = StateDb::open(root.join("state.db")).unwrap();
+    let id: String = db
+        .connection()
+        .query_row(
+            "SELECT id FROM runs WHERE id != 'earlier-review'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    let run = db.get_run(&id).unwrap().unwrap();
+    assert_eq!(run.status, "aborted");
+    assert_eq!(run.metrics.tokens_input, Some(0));
+    assert_eq!(run.metrics.tokens_output, Some(0));
+    assert_eq!(run.metrics.cost_usd, Some(0.0));
+    assert!(!root.join("writes").exists());
+    assert!(
+        events(&output.stdout)
+            .iter()
+            .all(|event| event["type"] != "task.completed")
+    );
+    assert!(
+        requests.is_empty(),
+        "gate dispatched before QMD: {} requests",
+        requests.len()
+    );
+    assert_eq!(
+        listener.accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
     );
 }
 

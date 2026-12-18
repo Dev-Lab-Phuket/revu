@@ -115,6 +115,7 @@ base_url = "http://127.0.0.1:9161/v1"
         max_parallel: None,
         reused: None,
         build_pack: None,
+        on_reviewer_output: None,
     };
     let cache = prepare_cache_for_runner(&planned, &settings, &runner, |w| panic!("{w}")).unwrap();
     assert!(cache.active && cache.hits.is_empty());

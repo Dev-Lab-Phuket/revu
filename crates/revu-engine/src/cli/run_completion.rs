@@ -2,7 +2,7 @@
 
 use revu_core::{
     output::js_number::json_stringify,
-    types::{ReviewerInstanceStats, TaskCounts},
+    types::{ReviewerInstanceStats, ReviewerSkippedStats, TaskCounts},
 };
 use rusqlite::{OptionalExtension, TransactionBehavior, params};
 
@@ -20,7 +20,7 @@ use crate::{
     state::{
         StateDb,
         db::{
-            transactions::{FinishRun, RunStatus, TransactionError},
+            transactions::{FinishRun, RunMetrics, RunStatus, TransactionError},
             valid_provider_id,
         },
         retention::{
@@ -48,12 +48,16 @@ pub fn finish_review_run(
     let mut complete = true;
     let mut verifier_reused = 0_i64;
     let mut reviewers = Vec::new();
+    let mut skipped = ReviewerSkippedStats::new();
     let mut reviewed = false;
     for stage in stages {
         let (done, counts) = match stage {
             Stage::Review(v) => {
                 reviewed = true;
                 reviewers.extend(v.reviewer_instances.iter().cloned());
+                for (role, count) in reviewer_skips(v) {
+                    *skipped.entry(role).or_default() += count;
+                }
                 (v.complete, &v.task_counts)
             }
             Stage::Verify(v) => {
@@ -95,7 +99,7 @@ pub fn finish_review_run(
     finish.metrics.successful = Some(successful);
     finish.metrics.failed = Some(failed);
     if reviewed {
-        finish.metrics.instance_stats_json = Some(instance_summary(&reviewers)?);
+        set_reviewer_metrics(&mut finish.metrics, &reviewers, &skipped)?;
     }
     if stages.iter().any(|stage| matches!(stage, Stage::Verify(_))) {
         finish.metrics.verifier_reused = Some(verifier_reused);
@@ -113,6 +117,85 @@ pub fn finish_review_run(
             .map_err(|error| TransactionError::Invalid(error.to_string()))?;
     }
     Ok(status)
+}
+
+pub(crate) fn reviewer_skips(review: &ReviewStageResult) -> ReviewerSkippedStats {
+    let mut skipped = ReviewerSkippedStats::new();
+    for observation in &review.observations {
+        if observation.skip_reason.is_some() {
+            *skipped.entry(observation.reviewer).or_default() += 1;
+        }
+    }
+    skipped
+}
+
+/// Retain local routing metadata across later stages, including failures and
+/// post-review refusals. The full inspection rows are checkpointed separately
+/// from the bounded run summary, as in PR review.
+#[derive(Default)]
+pub(crate) struct ReviewerCheckpoint {
+    pub skipped: ReviewerSkippedStats,
+    metrics: RunMetrics,
+    pending_instances: Option<Vec<ReviewerInstanceStats>>,
+}
+
+impl ReviewerCheckpoint {
+    pub fn record(
+        &mut self,
+        state: Option<&mut StateDb>,
+        run_id: &str,
+        review: &ReviewStageResult,
+        warn: &dyn Fn(&str),
+    ) {
+        self.skipped = reviewer_skips(review);
+        if let Some(state) = state {
+            let summary =
+                set_reviewer_metrics(&mut self.metrics, &review.reviewer_instances, &self.skipped);
+            let instances = state.replace_reviewer_instances(run_id, &review.reviewer_instances);
+            self.pending_instances = instances
+                .is_err()
+                .then(|| review.reviewer_instances.clone());
+            if summary.is_err() || instances.is_err() {
+                warn("Warning: reviewer instance diagnostics not stored.");
+            }
+        }
+    }
+
+    /// Preserve the caller's status and task/cost accounting, retrying any
+    /// inspection rows that could not be written at the checkpoint.
+    pub fn apply(
+        &mut self,
+        state: &mut StateDb,
+        run_id: &str,
+        metrics: &mut RunMetrics,
+        warn: &dyn Fn(&str),
+    ) {
+        if self.metrics.skipped_json.is_some() {
+            metrics.skipped_json = self.metrics.skipped_json.clone();
+        }
+        if self.metrics.instance_stats_json.is_some() {
+            metrics.instance_stats_json = self.metrics.instance_stats_json.clone();
+        }
+        if let Some(instances) = &self.pending_instances {
+            if state.replace_reviewer_instances(run_id, instances).is_err() {
+                warn("Warning: reviewer instance diagnostics not stored.");
+            } else {
+                self.pending_instances = None;
+            }
+        }
+    }
+}
+
+/// Shared reviewer metadata for both ordinary and atomic PR-post completion.
+/// The caller owns status and cumulative accounting for its pipeline.
+pub(crate) fn set_reviewer_metrics(
+    metrics: &mut RunMetrics,
+    instances: &[ReviewerInstanceStats],
+    skipped: &ReviewerSkippedStats,
+) -> Result<(), TransactionError> {
+    metrics.skipped_json = Some(json_stringify(skipped));
+    metrics.instance_stats_json = Some(instance_summary(instances)?);
+    Ok(())
 }
 
 fn instance_summary(instances: &[ReviewerInstanceStats]) -> Result<String, TransactionError> {
@@ -226,4 +309,135 @@ pub fn get_run_input(
         return Err(RunInputError::Corrupt);
     }
     Ok(Some(input))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cli::local_runtime::{CallbackError, CallbackInput, run_review_callback};
+    use serde_json::{Value, json};
+    use std::cell::RefCell;
+    use tokio_util::sync::CancellationToken;
+
+    async fn check_reviewer_checkpoint(explicit: bool, persistent_failure: bool) {
+        let mut state = StateDb::open(":memory:").unwrap();
+        let warnings = RefCell::new(Vec::new());
+        let warn = |message: &str| warnings.borrow_mut().push(message.to_owned());
+        let instances = json!([{
+            "reviewer": "correctness", "chunk": 0, "sample": 0, "tokens_est": 0,
+            "task_id": "task-0", "model": "fixture/model",
+            "provenance": {"location": {"file": "src/a.ts", "ranges": [{"start": 2, "end": 3}], "owned_added": []}}
+        }]);
+        let review = ReviewStageResult {
+            findings: vec![],
+            observations: vec![],
+            contributors: Default::default(),
+            reviewer_instances: serde_json::from_value(instances.clone()).unwrap(),
+            task_counts: TaskCounts::default(),
+            usage: Default::default(),
+            usage_complete: true,
+            known_cost: None,
+            cost_reported: None,
+            attempts: 1,
+            complete: false,
+            sample_plans: Default::default(),
+        };
+        let count = |state: &StateDb| {
+            state
+                .connection()
+                .query_row("SELECT COUNT(*) FROM reviewer_instances", [], |row| {
+                    row.get::<_, usize>(0)
+                })
+                .unwrap()
+        };
+        let result = run_review_callback(
+            CallbackInput {
+                run_id: "checkpoint",
+                state: Some(&mut state),
+                cancel: &CancellationToken::new(),
+            },
+            "owner/repo",
+            "branch",
+            warn,
+            async |run| {
+                run.state().unwrap().connection().execute_batch(
+                    "CREATE TEMP TRIGGER fail_instance_insert BEFORE INSERT ON reviewer_instances
+                     BEGIN SELECT RAISE(ABORT, 'fixture write failure'); END;",
+                ).unwrap();
+                run.record_review(&review, &warn);
+                assert_eq!(count(&run.state().unwrap()), 0);
+                assert_eq!(warnings.borrow().len(), 1);
+                if !persistent_failure {
+                    run.state()
+                        .unwrap()
+                        .connection()
+                        .execute_batch("DROP TRIGGER fail_instance_insert")
+                        .unwrap();
+                }
+                if explicit {
+                    assert_eq!(
+                        run.finish(
+                            FinishRun {
+                                status: RunStatus::Partial,
+                                ..Default::default()
+                            },
+                            &[]
+                        )?,
+                        Some(RunStatus::Partial)
+                    );
+                    Ok(())
+                } else {
+                    Err(CallbackError::Review("original failure".into()))
+                }
+            },
+        )
+        .await;
+        if explicit {
+            result.unwrap();
+        } else {
+            assert!(
+                matches!(result, Err(CallbackError::Review(message)) if message == "original failure")
+            );
+        }
+        let row = state.get_run("checkpoint").unwrap().unwrap();
+        assert_eq!(row.status, if explicit { "partial" } else { "failed" });
+        let summary: Vec<Value> =
+            serde_json::from_str(&row.metrics.instance_stats_json.unwrap()).unwrap();
+        assert_eq!(summary.len(), 1);
+        assert_eq!(summary[0]["task_id"], instances[0]["task_id"]);
+        assert_eq!(summary[0]["provenance"], instances[0]["provenance"]);
+        if persistent_failure {
+            assert_eq!(count(&state), 0);
+            assert_eq!(warnings.borrow().len(), 2);
+        } else {
+            assert_eq!(count(&state), 1);
+            let (task_id, provenance): (String, String) = state.connection().query_row(
+                "SELECT task_id, provenance_json FROM reviewer_instances WHERE run_id = 'checkpoint'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            ).unwrap();
+            assert_eq!(summary[0]["task_id"], task_id);
+            assert_eq!(
+                summary[0]["provenance"],
+                serde_json::from_str::<Value>(&provenance).unwrap()
+            );
+            assert_eq!(warnings.borrow().len(), 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn reviewer_checkpoint_retries_on_explicit_partial_finish() {
+        check_reviewer_checkpoint(true, false).await;
+    }
+
+    #[tokio::test]
+    async fn reviewer_checkpoint_retries_on_fallback_failed_finish() {
+        check_reviewer_checkpoint(false, false).await;
+    }
+
+    #[tokio::test]
+    async fn reviewer_checkpoint_persistent_failure_is_nonfatal() {
+        check_reviewer_checkpoint(true, true).await;
+        check_reviewer_checkpoint(false, true).await;
+    }
 }

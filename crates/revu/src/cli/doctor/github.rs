@@ -62,17 +62,15 @@ pub(super) async fn run(output: &mut CheckOutput, loaded: &Configured, gh: &str)
     if !app_mode {
         return;
     }
-    let key = expand_path(
-        github["private_key_path"]
-            .as_str()
-            .unwrap_or("~/.config/revu/app.pem"),
-        loaded.home.as_deref(),
-        &loaded.cwd,
-    );
-    let info = match fs::metadata(&key) {
+    let key = loaded.config.github_app_key();
+    let info = match fs::metadata(key) {
         Ok(info) => info,
         Err(_) => {
-            output.check("fail", "github-app-key", "Error");
+            output.check(
+                "fail",
+                "github-app-key",
+                "could not read GitHub App private key metadata",
+            );
             return;
         }
     };
@@ -97,26 +95,30 @@ pub(super) async fn run(output: &mut CheckOutput, loaded: &Configured, gh: &str)
         "private key file present; no group/other permission bits",
     );
     let signed = (|| {
+        use revu_engine::vcs::GhError;
         let mut bytes = Vec::new();
-        fs::File::open(&key)
-            .ok()?
-            .take(65537)
-            .read_to_end(&mut bytes)
-            .ok()?;
+        fs::File::open(key)
+            .and_then(|file| file.take(65537).read_to_end(&mut bytes))
+            .map_err(|_| GhError::Failed("could not read GitHub App private key"))?;
         if bytes.len() > 65536 {
-            return None;
+            return Err(GhError::Invalid("GitHub App private key file"));
         }
-        sign_app_jwt(github["app_id"].as_u64()?, &bytes, unix_ms()).ok()
+        let id = github["app_id"]
+            .as_u64()
+            .ok_or(GhError::Invalid("GitHub App ID"))?;
+        sign_app_jwt(id, &bytes, unix_ms())
     })();
-    if signed.is_none() {
-        output.check("fail", "github-app-jwt", "Error");
+    if let Err(error) = signed {
+        output.check("fail", "github-app-jwt", error);
         return;
     }
     output.check("pass", "github-app-jwt", "signed locally");
-    let Ok(auth) = AppAuth::from_config(&loaded.config, loaded.home.as_deref(), &loaded.cwd, None)
-    else {
-        output.check("fail", "github-app", "Error");
-        return;
+    let auth = match AppAuth::from_config(&loaded.config, None) {
+        Ok(auth) => auth,
+        Err(error) => {
+            output.check("fail", "github-app", error);
+            return;
+        }
     };
     let settings_url = match auth.identity().await {
         Ok(identity) => {
@@ -137,8 +139,8 @@ pub(super) async fn run(output: &mut CheckOutput, loaded: &Configured, gh: &str)
                 )
             })
         }
-        Err(_) => {
-            output.check("fail", "github-app", "Error");
+        Err(error) => {
+            output.check("fail", "github-app", error);
             String::new()
         }
     };
@@ -201,15 +203,18 @@ async fn inspect_repo(
     gh_bin: &str,
 ) {
     let name = format!("github-installation:{repo}");
-    if auth.resolve_installation(repo).await.is_err() {
-        output.check("fail", name, "Error");
+    if let Err(error) = auth.resolve_installation(repo).await {
+        output.check("fail", name, error);
         return;
     }
     output.check("pass", name, "installation found");
     let name = format!("github-installation-permissions:{repo}");
-    let Ok(permissions) = auth.installation_permissions(repo).await else {
-        output.check("fail", name, "Error");
-        return;
+    let permissions = match auth.installation_permissions(repo).await {
+        Ok(permissions) => permissions,
+        Err(error) => {
+            output.check("fail", name, error);
+            return;
+        }
     };
     let missing: Vec<_> = [
         (permissions.contents, "Contents: write"),
@@ -243,8 +248,8 @@ async fn inspect_repo(
         return;
     }
     let name = format!("github-token:{repo}");
-    if auth.token_for_repo(repo).await.is_err() {
-        output.check("fail", name, "Error");
+    if let Err(error) = auth.token_for_repo(repo).await {
+        output.check("fail", name, error);
         return;
     }
     output.check("pass", name, "installation token minted");
@@ -254,7 +259,7 @@ async fn inspect_repo(
     let name = format!("github-repo-read:{repo}");
     match auth.repo_read_probe(owner, project).await {
         Ok(_) => output.check("pass", name, "repo read ok"),
-        Err(_) => output.check("fail", name, "Error"),
+        Err(error) => output.check("fail", name, error),
     }
     let name = format!("github-thread-resolve:{repo}");
     let result = match Gh::new(gh_bin, env).app(Arc::new(auth.clone()), Some(repo)) {
@@ -476,6 +481,10 @@ mod tests {
         let text = output.outcome.stdout;
         assert_eq!(output.outcome.code, 1);
         assert!(!text.contains("sentinel"));
+        assert!(
+            text.contains("GitHub App POST /app/installations/1/access_tokens failed: HTTP 403")
+        );
+        assert!(text.contains("GitHub App GET /repos/o/two failed: HTTP 403"));
         let expected = [
             "[fail] github-token:o/one:",
             "[fail] github-installation-issues:o/two:",

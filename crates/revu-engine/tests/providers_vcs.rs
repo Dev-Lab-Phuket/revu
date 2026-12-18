@@ -5,8 +5,9 @@ mod provider_vcs_cases;
 mod providers_support;
 
 use providers_support::{assert_reaped, http};
+use revu_core::test_support::shell_fixture;
 use serde_json::{Value, json};
-use std::{fs, future::Future, os::unix::fs::PermissionsExt, sync::Arc, time::Duration};
+use std::{fs, future::Future, sync::Arc, time::Duration};
 
 fn run<T>(future: impl Future<Output = T>) -> T {
     tokio::runtime::Builder::new_current_thread()
@@ -27,15 +28,14 @@ impl Fake {
     fn with_env(script: &str, vars: &[(&str, &str)]) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let bin = dir.path().join("gh");
-        fs::write(&bin, format!("#!/bin/sh\ncd \"${{FIXTURE:?}}\" || exit 90\nprintf '%s\\n' \"$*\" >> calls\n{script}\n")).unwrap();
-        fs::set_permissions(&bin, fs::Permissions::from_mode(0o700)).unwrap();
+        shell_fixture(&bin, format!("#!/bin/sh\ncd \"${{FIXTURE:?}}\" || exit 90\nprintf '%s\\n' \"$*\" >> calls\n{script}\n")).unwrap();
         let mut env: revu_core::child_env::ChildEnv = vars
             .iter()
             .map(|(name, value)| ((*name).into(), (*value).into()))
             .collect();
         env.insert("FIXTURE".into(), dir.path().as_os_str().into());
         let config = revu_core::config::parse_config("", Some(dir.path()), dir.path()).unwrap();
-        let gh = github_provider(&config, bin, &env, dir.path(), None, None).unwrap();
+        let gh = github_provider(&config, bin, &env, None, None).unwrap();
         Self { dir, gh }
     }
     fn path(&self, name: &str) -> std::path::PathBuf {
@@ -136,6 +136,18 @@ impl TokenSource for PendingToken {
     }
 }
 struct RejectToken;
+struct RejectHttpToken;
+impl TokenSource for RejectHttpToken {
+    fn token<'a>(&'a self, _: &'a str) -> Operation<'a, String> {
+        Box::pin(async {
+            Err(GhError::AppHttp {
+                method: "GET",
+                path: "sensitive token error".into(),
+                status: 403,
+            })
+        })
+    }
+}
 impl TokenSource for RejectToken {
     fn token<'a>(&'a self, _: &'a str) -> Operation<'a, String> {
         Box::pin(async { Err(GhError::Failed("sensitive token error")) })
@@ -214,6 +226,20 @@ fn providers_vcs_write_dispatch_fences() {
             .unwrap_err();
         assert!(err.not_dispatched());
         assert!(!err.to_string().contains("sensitive"));
+        fake.gh = fake.gh.app(Arc::new(RejectHttpToken), None).unwrap();
+        let err = fake.gh.pull_request(&pr).await.unwrap_err();
+        assert_eq!(err.to_string(), "GitHub App token acquisition failed");
+        let err = fake
+            .gh
+            .resolve_thread(&pr, "T", WriteOptions::default())
+            .await
+            .unwrap_err();
+        assert!(err.not_dispatched());
+        assert_eq!(
+            err.to_string(),
+            "GitHub write not dispatched: GitHub App token acquisition failed"
+        );
+        assert!(fake.calls().is_empty());
         let source = Arc::new(PendingToken(Default::default(), Default::default()));
         fake.gh = fake.gh.app(source.clone(), None).unwrap();
         let c = Cancellation::default();

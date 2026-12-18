@@ -339,13 +339,11 @@ fn local_scan_preparation_failure_emits_started_then_failed() {
 
 #[test]
 fn local_scan_hands_persisted_finding_to_github_only_with_host_opt_in() {
-    use std::os::unix::fs::PermissionsExt;
     let ctx = setup();
     commit_named_tests(&ctx);
     fs::write(ctx.repo.join(".revu.yaml"), "revu:\n  scan_issues: true\n").unwrap();
     let gh = ctx.repo.join("gh");
-    fs::write(&gh, include_str!("golden_local_scan/gh.sh")).unwrap();
-    fs::set_permissions(gh, fs::Permissions::from_mode(0o755)).unwrap();
+    revu_core::test_support::shell_fixture(&gh, include_str!("golden_local_scan/gh.sh")).unwrap();
     let mut reply: Value = serde_json::from_str(EMPTY_REPLY).unwrap();
     let content = &mut reply["choices"][0]["message"]["content"];
     let finding = json!({
@@ -397,7 +395,7 @@ fn local_scan_hands_persisted_finding_to_github_only_with_host_opt_in() {
         assert_eq!(rows[0].finding.title, "Scan handoff fixture");
         assert_eq!(rows[0].issue.number, enabled.then_some(41));
         if enabled {
-            let sent = fs::read_to_string(ctx.repo.join("gh.body")).unwrap();
+            let sent = fs::read_to_string(ctx.repo.join("gh.issue-body")).unwrap();
             assert!(
                 sent.contains(
                     &revu_core::scan::issues::scan_issue_marker(REPO, &rows[0].finding.fingerprint)
@@ -413,11 +411,36 @@ fn local_scan_hands_persisted_finding_to_github_only_with_host_opt_in() {
         fs::read_to_string(ctx.repo.join("gh.calls")).unwrap(),
         "GET\nPOST\n"
     );
+    assert_eq!(
+        fs::read_to_string(ctx.repo.join("gh.body")).unwrap(),
+        include_str!("golden_local_scan/gh.sh")
+    );
+    let output = std::process::Command::new(&gh)
+        .env_clear()
+        .env("GH_HOST", "github.com")
+        .current_dir(&ctx.repo)
+        .args([
+            "api",
+            "--method",
+            "GET",
+            "repos/fixture/local-review/issues?state=all",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(output.stdout, b"[]\n");
+    assert_eq!(
+        fs::read_to_string(ctx.repo.join("gh.calls")).unwrap(),
+        "GET\nPOST\nGET\n"
+    );
 }
 
 #[test]
 fn local_scan_resolution_uses_the_same_ignore_snapshot_as_review() {
-    use std::os::unix::fs::PermissionsExt;
     let ctx = setup();
     commit_named_tests(&ctx);
     fs::write(
@@ -491,8 +514,8 @@ fn local_scan_resolution_uses_the_same_ignore_snapshot_as_review() {
     let bin = ctx.repo.join("bin");
     fs::create_dir(&bin).unwrap();
     let git = bin.join("git");
-    fs::write(&git, include_str!("golden_local_scan/scope-git.sh")).unwrap();
-    fs::set_permissions(git, fs::Permissions::from_mode(0o755)).unwrap();
+    revu_core::test_support::shell_fixture(&git, include_str!("golden_local_scan/scope-git.sh"))
+        .unwrap();
     let (output, calls) = offline_server(EMPTY_REPLY, |endpoint| {
         config(&ctx, endpoint, "");
         cli(

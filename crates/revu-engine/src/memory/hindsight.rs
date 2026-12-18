@@ -537,7 +537,7 @@ fn deterministic_uuid(value: &str) -> String {
     let mut bytes = Sha256::digest(value.as_bytes());
     bytes[6] = (bytes[6] & 0x0f) | 0x40;
     bytes[8] = (bytes[8] & 0x3f) | 0x80;
-    let out = format!("{bytes:x}");
+    let out = revu_core::digest::lower_hex(&bytes);
     format!(
         "{}-{}-{}-{}-{}",
         &out[..8],

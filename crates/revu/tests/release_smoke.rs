@@ -2,7 +2,6 @@ use revu_core::test_support::{ChildLimits, TestContext};
 use std::{
     ffi::OsStr,
     fs,
-    os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
 };
 
@@ -15,11 +14,19 @@ fn release_smoke_standalone_cli() {
     let context = TestContext::new().unwrap();
     assert!(!context.root().starts_with(repo));
     let executable = context.root().join("revu");
-    fs::copy(BINARY, &executable).unwrap();
+    // Copy in a separate, single-purpose process so no sibling test can
+    // inherit the writable executable descriptor from this test process.
+    assert!(
+        std::process::Command::new("/bin/cp")
+            .arg(BINARY)
+            .arg(&executable)
+            .status()
+            .unwrap()
+            .success()
+    );
     // Preserve the existing init contract without consulting a real gh login.
     let gh = context.root().join("gh");
-    fs::write(&gh, "#!/bin/sh\n[ \"$*\" = 'auth status' ] || exit 99\nprintf 'offline gh fixture\\n' >&2\nexit 1\n").unwrap();
-    fs::set_permissions(gh, fs::Permissions::from_mode(0o700)).unwrap();
+    revu_core::test_support::shell_fixture(&gh, "#!/bin/sh\n[ \"$*\" = 'auth status' ] || exit 99\nprintf 'offline gh fixture\\n' >&2\nexit 1\n").unwrap();
 
     let run = |args: &[&str]| {
         let mut launch = vec![

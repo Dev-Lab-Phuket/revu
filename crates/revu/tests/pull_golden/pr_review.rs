@@ -26,6 +26,141 @@ fn pr_review_invalid_number() {
 }
 
 #[test]
+fn pr_review_app_key_failure_uses_invocation_directory_and_finalizes_run() {
+    let _slot = super::fixture_slot();
+    for format in ["text", "json", "stream-json"] {
+        let fixture = TestContext::new().unwrap();
+        fixture.git(&["init", "-q"]).unwrap();
+        fixture
+            .git(&[
+                "remote",
+                "add",
+                "origin",
+                "https://github.com/owner/repo.git",
+            ])
+            .unwrap();
+        // A deliberately invalid local key proves which path was opened without
+        // allowing authentication to reach any network endpoint.
+        fs::write(fixture.home.join("app.pem"), "invalid-key-sentinel").unwrap();
+        let launcher = r#"
+            mkdir -p "$XDG_CONFIG_HOME/revu"
+            printf '%s\n' '[github]' 'auth = "app"' 'app_id = 99' 'private_key_path = "app.pem"' > "$XDG_CONFIG_HOME/revu/config.toml"
+            exec "$1" pr 7 --repo "$2" --dry-run --output-format "$3"
+        "#;
+        let mut child = fixture
+            .spawn_in(
+                "/bin/sh",
+                &[
+                    OsStr::new("-c"),
+                    OsStr::new(launcher),
+                    OsStr::new("fixture"),
+                    OsStr::new(env!("CARGO_BIN_EXE_revu")),
+                    fixture.repo.as_os_str(),
+                    OsStr::new(format),
+                ],
+                ChildLimits::default(),
+                &fixture.home,
+            )
+            .unwrap();
+        let output = child.wait_output().unwrap();
+        assert_eq!(output.status.code(), Some(1));
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        assert!(
+            stderr.contains("invalid GitHub App private key"),
+            "{stderr}"
+        );
+        assert!(!stderr.contains("sentinel"));
+        let db = StateDb::open(child.root().join("state.db")).unwrap();
+        let runs = db.admin_runs("1970-01-01", Some("owner/repo")).unwrap();
+        assert_eq!(runs.len(), 1);
+        let run = db
+            .get_run(runs[0].summary["id"].as_str().unwrap())
+            .unwrap()
+            .unwrap();
+        assert_eq!(run.status, "failed");
+        assert_eq!(run.pid, None);
+        if format == "stream-json" {
+            let stdout = String::from_utf8(output.stdout).unwrap();
+            assert!(!stdout.contains("sentinel"));
+            let events: Vec<Value> = stdout
+                .lines()
+                .map(|line| serde_json::from_str(line).unwrap())
+                .collect();
+            assert_eq!(events.first().unwrap()["type"], "run.started");
+            assert_eq!(events.last().unwrap()["type"], "run.failed");
+            assert_eq!(
+                events.last().unwrap()["error"],
+                "invalid GitHub App private key"
+            );
+            assert_eq!(
+                events
+                    .iter()
+                    .filter(|event| event["type"] == "run.failed")
+                    .count(),
+                1
+            );
+            assert!(!events.iter().any(|event| event["type"] == "run.completed"));
+        } else {
+            // Match the TypeScript thrown-error contract: stderr and exit 1,
+            // not a fabricated successful JSON result.
+            assert!(output.stdout.is_empty());
+        }
+    }
+}
+
+#[test]
+fn app_key_failure_uses_invocation_directory_for_feedback_and_ask() {
+    let _slot = super::fixture_slot();
+    let fixture = TestContext::new().unwrap();
+    fixture.git(&["init", "-q"]).unwrap();
+    fixture
+        .git(&[
+            "remote",
+            "add",
+            "origin",
+            "https://github.com/owner/repo.git",
+        ])
+        .unwrap();
+    let subdir = fixture.repo.join("subdir");
+    fs::create_dir(&subdir).unwrap();
+    let launcher = r#"
+        mkdir -p "$XDG_CONFIG_HOME/revu" "$HOME/bin"
+        printf '%s\n' '#!/bin/sh' 'exit 94' > "$HOME/bin/gh"
+        chmod 700 "$HOME/bin/gh"
+        export PATH="$HOME/bin:$PATH"
+        printf '%s\n' '[github]' 'auth = "app"' 'app_id = 99' 'private_key_path = "app.pem"' > "$XDG_CONFIG_HOME/revu/config.toml"
+        exec "$@"
+    "#;
+    for directory in [&fixture.home, &subdir] {
+        fs::write(directory.join("app.pem"), "invalid-key-sentinel").unwrap();
+        // Omit the feedback PR number so the inferred-PR lookup surfaces the
+        // safe authentication error instead of the generic identity diagnostic.
+        for command in [vec!["feedback"], vec!["ask", "7", "Why?"]] {
+            let mut args = vec!["-c", launcher, "fixture", env!("CARGO_BIN_EXE_revu")];
+            args.extend(command.iter().copied());
+            args.extend(["--repo", fixture.repo.to_str().unwrap()]);
+            let args: Vec<_> = args.iter().map(OsStr::new).collect();
+            let output = fixture
+                .spawn_in("/bin/sh", &args, ChildLimits::default(), directory)
+                .unwrap()
+                .output()
+                .unwrap();
+            let text = format!(
+                "{}{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert_eq!(output.status.code(), Some(1), "{command:?}: {text}");
+            assert!(
+                text.contains("invalid GitHub App private key"),
+                "{command:?}: {text}"
+            );
+            assert!(!text.contains("sentinel"));
+        }
+    }
+}
+
+#[test]
 fn pr_review_router_rejections_match_typescript() {
     for spec in vectors().into_iter().filter(|spec| spec["status"] == 1) {
         let (output, requests) = run(&spec);

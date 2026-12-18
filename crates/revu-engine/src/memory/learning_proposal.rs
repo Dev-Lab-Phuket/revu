@@ -162,7 +162,7 @@ fn digest(domain: &[u8], content: &Value) -> String {
     let mut hash = Sha256::new();
     hash.update(domain);
     hash.update(canonical_json(content));
-    format!("{:x}", hash.finalize())
+    revu_core::digest::lower_hex(&hash.finalize())
 }
 
 fn confirm(digest: &str, confirmation: &str) -> Result<()> {

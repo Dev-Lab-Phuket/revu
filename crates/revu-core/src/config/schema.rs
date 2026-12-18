@@ -336,7 +336,7 @@ pub(super) fn host(raw: &Value) -> Result<Value> {
                 Field("max_queue_per_pr", d(n(1000000), json!(10))),
                 Field(
                     "max_command_age_hours",
-                    d(Number(f64::MIN_POSITIVE, f64::MAX), json!(24)),
+                    d(Number(f64::from_bits(1), f64::MAX), json!(24)),
                 ),
             ])),
         ),
@@ -440,7 +440,7 @@ pub(super) fn host(raw: &Value) -> Result<Value> {
                 Field("verify_timeout_ms", d(n(1800000), json!(600000))),
                 Field(
                     "max_cost_usd",
-                    d(Number(f64::MIN_POSITIVE, 1000.0), json!(2)),
+                    d(Number(f64::from_bits(1), 1000.0), json!(2)),
                 ),
             ])),
         ),

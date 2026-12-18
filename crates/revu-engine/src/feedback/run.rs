@@ -952,6 +952,10 @@ fn ack_body(outcome: &str, learning: Option<&Learning>, manual: bool) -> String 
 }
 
 fn resolve_denied(error: &GhError) -> bool {
+    // Token acquisition and other pre-dispatch failures must remain retryable.
+    if error.not_dispatched() {
+        return false;
+    }
     let text = error.to_string().to_lowercase();
     !["rate limit", "secondary rate", "abuse"]
         .iter()
@@ -967,4 +971,24 @@ fn resolve_denied(error: &GhError) -> bool {
         ]
         .iter()
         .any(|s| text.contains(s))
+}
+
+#[test]
+fn service_feedback_resolution_denial_requires_dispatch() {
+    for status in [401, 403] {
+        let error = GhError::NotDispatched(Box::new(GhError::AppHttp {
+            method: "POST",
+            path: "/app/installations/41/access_tokens".into(),
+            status,
+        }));
+        assert!(!resolve_denied(&error), "{error}");
+    }
+    assert!(resolve_denied(&GhError::Exit {
+        code: 1,
+        detail: "HTTP 403: Resource not accessible by integration".into(),
+    }));
+    assert!(!resolve_denied(&GhError::Exit {
+        code: 1,
+        detail: "HTTP 403: secondary rate limit".into(),
+    }));
 }

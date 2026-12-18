@@ -66,7 +66,7 @@ pub struct PreparedPrInput {
 impl PreparedPrInput {
     /// Scope context evidence without changing the base/head or the full
     /// comparison metadata used for GitHub comment placement.
-    fn context_input(&self, selected: &ReviewInput) -> std::io::Result<ReviewInput> {
+    pub(crate) fn context_input(&self, selected: &ReviewInput) -> std::io::Result<ReviewInput> {
         let pinned = &self.prepared.input;
         if selected.mode != ReviewMode::Pr
             || selected.repo != pinned.repo

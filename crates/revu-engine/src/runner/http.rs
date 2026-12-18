@@ -458,8 +458,14 @@ async fn read_response(
     }
 }
 
-/// Redact token-shaped secrets in persisted and operator-facing evidence.
+/// Redact recognizable secrets in persisted and operator-facing evidence.
 pub(crate) fn redact_secrets(text: &str) -> String {
+    static PRIVATE_KEY: LazyLock<Regex> = LazyLock::new(|| {
+        // Match both literal newlines and JSON-escaped text, and fail closed
+        // through the end of the input if a private key has been cut short.
+        Regex::new(r"(?s)-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY-----.*?(?:-----END (?:[A-Z0-9]+ )*PRIVATE KEY-----|\z)")
+            .expect("valid private key pattern")
+    });
     static BEARER: LazyLock<Regex> = LazyLock::new(|| {
         // ECMAScript whitespace includes BOM but not NEXT LINE.
         let space = r"\t-\r \u{a0}\u{1680}\u{2000}-\u{200a}\u{2028}\u{2029}\u{202f}\u{205f}\u{3000}\u{feff}";
@@ -474,7 +480,8 @@ pub(crate) fn redact_secrets(text: &str) -> String {
         ))
         .expect("valid token pattern")
     });
-    let text = BEARER.replace_all(text, "Bearer [REDACTED]");
+    let text = PRIVATE_KEY.replace_all(text, "[REDACTED]");
+    let text = BEARER.replace_all(&text, "Bearer [REDACTED]");
     TOKEN.replace_all(&text, "[REDACTED]").into_owned()
 }
 

@@ -202,9 +202,7 @@ fn admin_state_reference_cli_streams_and_effects() {
         let bin = ctx.repo.join("bin");
         fs::create_dir(&bin).unwrap();
         let gh = bin.join("gh");
-        fs::write(&gh, b"#!/bin/sh\n[ \"$1 $2\" = 'auth status' ] || exit 98\n[ ${DOCTOR_FAKE_DENY:-0} = 0 ] || exit 1\nprintf 'gh ok\\n'\n").unwrap();
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(gh, fs::Permissions::from_mode(0o755)).unwrap();
+        revu_core::test_support::shell_fixture(&gh, b"#!/bin/sh\n[ \"$1 $2\" = 'auth status' ] || exit 98\n[ ${DOCTOR_FAKE_DENY:-0} = 0 ] || exit 1\nprintf 'gh ok\\n'\n").unwrap();
         fs::write(ctx.repo.join("doctor.toml"), HEALTHY).unwrap();
         fs::write(ctx.repo.join("doctor-bad.toml"), "").unwrap();
         if name == "cache-clear-scope" {

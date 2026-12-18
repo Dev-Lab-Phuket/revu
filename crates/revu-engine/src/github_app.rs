@@ -10,7 +10,7 @@ use serde::Serialize;
 use serde_json::Value;
 use std::{
     collections::BTreeMap,
-    path::{Path, PathBuf},
+    path::PathBuf,
     sync::{Arc, Mutex},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
@@ -22,6 +22,19 @@ const REFRESH_MS: i64 = 300_000;
 
 #[derive(Clone)]
 pub struct AppAuth(Arc<Inner>);
+
+/// Only the built-in AppAuth can certify a token acquisition error as safe to report.
+/// Its errors contain static diagnostics and validated GitHub endpoint paths, never
+/// raw provider responses, key paths, or bearer credentials.
+#[derive(Clone, Debug, thiserror::Error)]
+#[error(transparent)]
+pub struct AppTokenError(Box<GhError>);
+
+impl AppTokenError {
+    pub(crate) fn into_inner(self) -> GhError {
+        *self.0
+    }
+}
 
 struct Inner {
     app_id: u64,
@@ -75,21 +88,13 @@ pub struct AppRepo {
 impl AppAuth {
     pub fn from_config(
         config: &revu_core::config::Config,
-        home: Option<&Path>,
-        cwd: &Path,
         state: Option<Arc<Mutex<StateDb>>>,
     ) -> Result<Self, GhError> {
         let settings = &config["github"];
         let id = settings["app_id"]
             .as_u64()
             .ok_or(GhError::Invalid("GitHub App ID"))?;
-        let path = revu_core::path::expand_path(
-            settings["private_key_path"]
-                .as_str()
-                .unwrap_or("~/.config/revu/app.pem"),
-            home,
-            cwd,
-        );
+        let path = config.github_app_key().to_owned();
         let overrides = settings["installations"]
             .as_object()
             .into_iter()
@@ -156,6 +161,8 @@ impl AppAuth {
             return Err(GhError::Invalid("GitHub App API origin"));
         }
         let client = Client::builder()
+            // GitHub requires a User-Agent; Bun fetch supplied one implicitly.
+            .user_agent("revu")
             .no_proxy()
             .redirect(Policy::none())
             .timeout(timeout)
@@ -415,7 +422,11 @@ impl AppAuth {
 
 impl TokenSource for AppAuth {
     fn token<'a>(&'a self, repo: &'a str) -> Operation<'a, String> {
-        Box::pin(self.token_for_repo(repo))
+        Box::pin(async {
+            self.token_for_repo(repo)
+                .await
+                .map_err(|error| GhError::AppToken(AppTokenError(Box::new(error))))
+        })
     }
     fn login(&self) -> Operation<'_, String> {
         Box::pin(async { Ok(format!("{}[bot]", self.identity().await?.slug)) })
@@ -468,6 +479,12 @@ fn cache_error() -> GhError {
 fn http_error(error: reqwest::Error) -> GhError {
     GhError::Failed(if error.is_timeout() {
         "GitHub App HTTP request timed out"
+    } else if error.is_dns() {
+        "GitHub App DNS lookup failed"
+    } else if error.is_connect() {
+        "GitHub App connection or TLS handshake failed"
+    } else if error.is_builder() {
+        "GitHub App HTTP request construction failed"
     } else {
         "GitHub App HTTP request failed"
     })

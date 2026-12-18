@@ -207,7 +207,7 @@ pub fn gate_prompt_hash(prompt: &str, signature: &str) -> String {
     hash.update(prompt);
     hash.update([0]);
     hash.update(signature);
-    format!("{:x}", hash.finalize())
+    revu_core::digest::lower_hex(&hash.finalize())
 }
 
 pub fn gate_diff_hash(file: &GateFile<'_>) -> String {
@@ -221,7 +221,7 @@ pub fn gate_diff_hash(file: &GateFile<'_>) -> String {
 }
 
 fn digest(value: &Value) -> String {
-    format!("{:x}", Sha256::digest(value.to_string()))
+    revu_core::digest::lower_hex(&Sha256::digest(value.to_string()))
 }
 
 fn payload(file: &GateFile<'_>) -> Value {

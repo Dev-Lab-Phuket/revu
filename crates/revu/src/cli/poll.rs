@@ -125,7 +125,7 @@ pub(super) fn run(args: &ArgMatches) -> Outcome {
         let provider = repos
             .iter()
             .any(|repo| enabled(repo, "poll"))
-            .then(|| provider(&settings.config, &environment, &settings.cwd, None, &path))
+            .then(|| provider(&settings.config, &environment, None, &path))
             .transpose()
             .map_err(callback_error)?;
         let poll = Poll {
@@ -1461,10 +1461,11 @@ fn names(repo: &Value, key: &str) -> HashSet<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use revu_core::test_support::shell_fixture;
     use revu_core::{config::load_config, test_support::TestContext};
     use revu_engine::feedback::command_delivery::marked_command_reply;
     use revu_engine::vcs::PrInfo;
-    use std::{fs, os::unix::fs::PermissionsExt};
+    use std::fs;
 
     const REPO: &str = "owner/repo";
     const HEAD: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
@@ -1498,7 +1499,7 @@ mod tests {
         .unwrap();
         fs::write(ctx.repo.join("reply"), reply.to_string()).unwrap();
         let gh = ctx.repo.join("gh");
-        fs::write(
+        shell_fixture(
             &gh,
             r#"#!/bin/sh
 set -eu
@@ -1525,7 +1526,6 @@ esac
 "#,
         )
         .unwrap();
-        fs::set_permissions(&gh, fs::Permissions::from_mode(0o700)).unwrap();
         let config_path = ctx.repo.join("config.toml");
         fs::write(&config_path, "").unwrap();
         let settings = Configured {

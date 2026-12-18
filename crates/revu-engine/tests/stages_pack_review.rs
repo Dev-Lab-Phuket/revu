@@ -223,6 +223,7 @@ async fn stages_pack_review_integrated_reference_routing_bytes_and_provenance() 
             max_parallel: Some(1),
             reused: None,
             build_pack: None,
+            on_reviewer_output: None,
         },
     )
     .await
@@ -440,6 +441,7 @@ async fn stages_pack_review_calibrated_sample_decision_controls_dispatch_and_pre
                 max_parallel: None,
                 reused: None,
                 build_pack: None,
+                on_reviewer_output: None,
             },
         )
         .await
@@ -608,6 +610,7 @@ async fn stages_pack_review_overlapping_body_and_file_tasks_enforce_reportable_s
             max_parallel: None,
             reused: None,
             build_pack: None,
+            on_reviewer_output: None,
         },
     )
     .await
@@ -778,6 +781,7 @@ async fn stages_pack_review_policy_docs_and_custom_agents_are_task_scoped() {
             max_parallel: None,
             reused: None,
             build_pack: None,
+            on_reviewer_output: None,
         },
     )
     .await
@@ -866,6 +870,7 @@ async fn stages_pack_review_optional_pack_failure_and_required_fresh_failure_kee
         max_parallel: None,
         reused: None,
         build_pack: None,
+        on_reviewer_output: None,
     };
     let build = |task: &PlannedReviewTask<'_>, _: &InputPackContext<'_>| {
         if task.config.required {
@@ -1104,6 +1109,7 @@ async fn stages_pack_review_scheduler_case(terminal: bool) {
                 max_parallel: None,
                 reused: None,
                 build_pack: Some(&|task, _| Ok(task.task_index.to_string())),
+                on_reviewer_output: None,
             },
         ),
     )
@@ -1246,6 +1252,7 @@ async fn stages_pack_review_docs_contract_is_a_single_validated_owned_task() {
         max_parallel: None,
         reused: None,
         build_pack: None,
+        on_reviewer_output: None,
     };
     let result = run_configured_reviews(plan, &mut [&mut runner], &options)
         .await
@@ -1331,6 +1338,7 @@ async fn stages_pack_review_missing_ids_repair_except_in_scan() {
                 max_parallel: None,
                 reused: None,
                 build_pack: None,
+                on_reviewer_output: None,
             },
         )
         .await
@@ -1450,6 +1458,391 @@ fn wrapper(extra: &str) -> String {
     )
 }
 
+#[test]
+fn stages_pack_review_specific_field_diagnostics() {
+    const PRIVATE: &str = "model-controlled-sentinel";
+    let valid: Value =
+        serde_json::from_str::<Vec<Value>>(&row("src/example.ts", "guidelines", "bug"))
+            .unwrap()
+            .remove(0);
+    for (field, value, expected) in [
+        ("id", Some(json!(PRIVATE)), "expected UUIDv4"),
+        ("id", None, "required UUIDv4"),
+        (
+            "source",
+            Some(json!(PRIVATE)),
+            "expected static, risk, correctness, guidelines, security or maintainability",
+        ),
+        (
+            "source",
+            Some(json!("security")),
+            "must match reviewer source guidelines",
+        ),
+        (
+            "kind",
+            Some(json!(PRIVATE)),
+            "expected bug, rule-violation, test-gap, security or lint",
+        ),
+        (
+            "severity",
+            Some(json!(PRIVATE)),
+            "expected critical, high, medium or low",
+        ),
+        (
+            "verdict",
+            Some(json!(PRIVATE)),
+            "expected real, false, unsure or n/a",
+        ),
+        (
+            "file",
+            Some(json!(format!("../{PRIVATE}"))),
+            "file must be repo-relative",
+        ),
+        ("file", None, "required string"),
+        ("line", Some(json!(0)), "expected positive integer"),
+        ("line", Some(json!(-1)), "expected positive integer"),
+        ("line", Some(json!(1.5)), "expected positive integer"),
+        ("end_line", Some(json!(0)), "must be >= line"),
+        (
+            "end_line",
+            Some(json!(PRIVATE)),
+            "expected positive integer",
+        ),
+        ("title", None, "required non-empty string"),
+        ("title", Some(json!("")), "expected non-empty string"),
+        (
+            "body",
+            Some(json!({"private": PRIVATE})),
+            "expected non-empty string",
+        ),
+        ("body", Some(json!("")), "expected non-empty string"),
+        ("confidence", Some(json!(-0.01)), "expected number in 0..=1"),
+        ("confidence", Some(json!(1.01)), "expected number in 0..=1"),
+        (
+            "confidence",
+            Some(json!(PRIVATE)),
+            "expected number in 0..=1",
+        ),
+        ("end_line", Some(Value::Null), "expected positive integer"),
+        ("rule_id", Some(Value::Null), "expected string"),
+        ("suggestion", Some(Value::Null), "expected string"),
+        ("fingerprint", Some(Value::Null), "expected string"),
+        (
+            "seen_in",
+            Some(Value::Null),
+            "expected object with count and total",
+        ),
+        (
+            "seen_in",
+            Some(json!({"count": 1, "total": PRIVATE})),
+            "total: expected positive integer",
+        ),
+        (
+            "seen_in",
+            Some(json!({"count": 0, "total": 1})),
+            "count: expected positive integer",
+        ),
+        (
+            "seen_in",
+            Some(json!({"count": 1, "total": 0})),
+            "total: expected positive integer",
+        ),
+        (
+            "seen_in",
+            Some(json!({"total": 1})),
+            "count: required positive integer",
+        ),
+    ] {
+        let mut bad = valid.clone();
+        if let Some(value) = value {
+            bad[field] = value;
+        } else {
+            bad.as_object_mut().unwrap().remove(field);
+        }
+        let message = parse_findings(
+            &json!([valid, bad]).to_string(),
+            FindingSource::Guidelines,
+            false,
+            false,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            message.starts_with(&format!("finding[1].{field}")),
+            "{message}"
+        );
+        assert!(message.contains(expected), "{field}: {message}");
+        assert!(!message.contains(PRIVATE), "{message}");
+        assert!(message.len() < 200);
+    }
+}
+
+#[test]
+fn stages_pack_review_specific_mode_and_framing_diagnostics() {
+    use FindingSource::*;
+    let valid: Value =
+        serde_json::from_str::<Vec<Value>>(&row("src/example.ts", "guidelines", "bug"))
+            .unwrap()
+            .remove(0);
+    for (source, field, value, expected) in [
+        (
+            Correctness,
+            "kind",
+            json!("security"),
+            "security kind requires the security lens",
+        ),
+        (
+            Security,
+            "source",
+            json!("guidelines"),
+            "must match reviewer source security",
+        ),
+        (
+            Maintainability,
+            "severity",
+            json!("high"),
+            "maintainability requires medium or low severity",
+        ),
+        (
+            Maintainability,
+            "kind",
+            json!("lint"),
+            "maintainability requires bug kind",
+        ),
+        (
+            Maintainability,
+            "rule_id",
+            json!("model-controlled-sentinel"),
+            "maintainability forbids rule_id",
+        ),
+    ] {
+        let mut good = valid.clone();
+        good["source"] = json!(source);
+        good["severity"] = json!("medium");
+        let mut bad = good.clone();
+        bad[field] = value;
+        let wrap = |rows: Value| {
+            format!(
+                "{}```json\n{rows}\n```",
+                if source == Correctness {
+                    wrapper("")
+                } else {
+                    String::new()
+                }
+            )
+        };
+        assert!(parse_findings(&wrap(json!([good])), source, false, false).is_ok());
+        let message = parse_findings(&wrap(json!([good, bad])), source, false, false)
+            .unwrap_err()
+            .to_string();
+        assert_eq!(message, format!("finding[1].{field}: {expected}"));
+    }
+    for (text, expected) in [
+        ("model-controlled-sentinel", "no JSON fence"),
+        ("```json []``` ```json []```", "multiple JSON fences"),
+        (
+            "model-controlled-sentinel ```json []```",
+            "surrounding prose",
+        ),
+        ("```json []", "unclosed JSON fence"),
+        ("[model-controlled-sentinel]", "malformed JSON"),
+        (
+            "```json {\"model-controlled-sentinel\": 1}```",
+            "expected JSON array",
+        ),
+        (
+            "[\"model-controlled-sentinel\"]",
+            "finding[0]: expected object",
+        ),
+    ] {
+        let message = parse_findings(text, Guidelines, false, false)
+            .unwrap_err()
+            .to_string();
+        assert!(message.contains(expected), "{message}");
+        assert!(!message.contains("model-controlled-sentinel"));
+    }
+}
+
+#[tokio::test]
+async fn stages_pack_review_specific_repair_and_failure_accounting() {
+    use revu_core::types::{AttemptOutcome, AttemptPurpose, EffectiveProfile, Reviewer};
+    use revu_engine::{
+        runner::contracts::RunUsage,
+        stages::review::{
+            PlannedReviewTask, PlannedReviews, ReviewConfig, ReviewRunOptions,
+            run_configured_reviews,
+        },
+    };
+    let (_, input, _) = fixture();
+    let chunk = chunk(input.clone());
+    let profile: EffectiveProfile = serde_json::from_value(json!({"name":"standard","source":"cli","reason":"fixture","reviewers":["guidelines"],"samples":{"correctness":1,"guidelines":1,"security":1},"chunk_max_files":1,"chunk_max_lines":100,"max_tool_reads":40,"verifier_effort":"low","correctness_model":"correctness","verify":true,"max_parallel":1})).unwrap();
+    let good: Value =
+        serde_json::from_str::<Vec<Value>>(&row("src/example.ts", "guidelines", "bug"))
+            .unwrap()
+            .remove(0);
+    let mut bad_source = good.clone();
+    bad_source["source"] = json!("correctness");
+    let mut bad_id = good.clone();
+    bad_id["id"] = json!("model-controlled-sentinel");
+    let mut repaired = good.clone();
+    repaired["id"] = json!("d247d7da-a690-4446-a599-d9e61c83ddcc");
+    repaired["title"] = json!("Repaired finding");
+    let reply = |rows: Value| {
+        Ok(RunResult {
+            text: rows.to_string(),
+            meta: RunMeta {
+                usage: RunUsage {
+                    input: 10,
+                    output: 4,
+                    cache_read: 3,
+                    turns: 1,
+                    ..RunUsage::default()
+                },
+                usage_complete: true,
+                usage_details_complete: Some(true),
+                cost_reported: Some(0.125),
+                session_id: Some("fixture-session".into()),
+                ..RunMeta::default()
+            },
+        })
+    };
+    for success in [true, false] {
+        let plan = PlannedReviews {
+            tasks: vec![PlannedReviewTask {
+                config: ReviewConfig {
+                    reviewer: Reviewer::Guidelines,
+                    model: "fixture/reviewer",
+                    effort: None,
+                    required: true,
+                    timeout: None,
+                    max_turns: None,
+                },
+                chunk: std::borrow::Cow::Borrowed(&chunk),
+                task_id: "fixture-task".into(),
+                task_index: 0,
+                chunk_index: 0,
+                sample_index: 0,
+                skip_reason: None,
+                custom_agent: None,
+                documentation: None,
+                docs_contract: None,
+                security_lens: false,
+            }],
+            sample_plans: BTreeMap::new(),
+        };
+        let mut runner = FakeRunner::new([
+            reply(json!([good, bad_source])),
+            reply(if success {
+                json!([repaired])
+            } else {
+                json!([good, bad_id])
+            }),
+        ]);
+        let result = run_configured_reviews(
+            plan,
+            &mut [&mut runner],
+            &ReviewRunOptions {
+                input: &input,
+                rules: &BTreeMap::new(),
+                profile: &profile,
+                pack: InputPackContext::default(),
+                run_id: Some("fixture-run"),
+                cancel: &CancellationToken::new(),
+                timeout: Duration::from_secs(1),
+                max_parallel: None,
+                reused: None,
+                build_pack: None,
+                on_reviewer_output: None,
+            },
+        )
+        .await;
+        let result = if success {
+            result.unwrap()
+        } else {
+            *result.unwrap_err().partial
+        };
+        runner.assert_consumed();
+        assert_eq!(runner.calls.len(), 2);
+        assert!(
+            runner.calls[1]
+                .prompt
+                .contains("finding[1].source: must match reviewer source guidelines")
+        );
+        assert_eq!(runner.calls[0].cache_key, runner.calls[1].cache_key);
+        assert_eq!(result.attempts, 2);
+        assert_eq!(result.task_counts.planned, 1);
+        assert_eq!(result.task_counts.completed, 1);
+        assert_eq!(result.task_counts.successful, u64::from(success));
+        assert_eq!(result.task_counts.failed, u64::from(!success));
+        assert_eq!(result.complete, success);
+        assert_eq!(result.usage.input, 20);
+        assert_eq!(result.usage.output, 8);
+        assert_eq!(result.usage.cache_read, 6);
+        assert_eq!(result.usage.turns, 2);
+        assert!(result.usage_complete);
+        assert_eq!(result.cost_reported, Some(0.25));
+        assert_eq!(result.reviewer_instances.len(), 1);
+        let instance = &result.reviewer_instances[0];
+        assert_eq!(instance.usage.as_ref(), Some(&result.usage));
+        assert_eq!(instance.cached_input_tokens, Some(6));
+        let attempts = instance
+            .provenance
+            .as_ref()
+            .unwrap()
+            .attempts
+            .as_ref()
+            .unwrap();
+        assert_eq!(attempts.len(), 2);
+        for (i, attempt) in attempts.iter().enumerate() {
+            assert_eq!(attempt.ordinal, i as u64 + 1);
+            assert_eq!(
+                attempt.purpose,
+                if i == 0 {
+                    AttemptPurpose::Initial
+                } else {
+                    AttemptPurpose::FormatRepair
+                }
+            );
+            assert_eq!(
+                attempt.outcome,
+                if i == 1 && success {
+                    AttemptOutcome::Success
+                } else {
+                    AttemptOutcome::InvalidResponse
+                }
+            );
+            assert_eq!(attempt.usage.as_ref().unwrap().input, 10);
+            assert_eq!(attempt.cost_reported, Some(0.125));
+            assert_eq!(attempt.usage_complete, Some(true));
+        }
+        assert_eq!(result.observations.len(), 1);
+        let observation = &result.observations[0];
+        assert!(observation.attempted);
+        assert_eq!(observation.successful, success);
+        if success {
+            assert_eq!(result.findings.len(), 1);
+            assert_eq!(result.findings[0].title, "Repaired finding");
+            assert_eq!(observation.raw_findings.len(), 1);
+            assert_eq!(
+                observation.raw_findings[0].id,
+                repaired["id"].as_str().unwrap()
+            );
+            assert_eq!(
+                observation.raw_findings[0].source,
+                FindingSource::Guidelines
+            );
+            assert_eq!(observation.diagnostic, None);
+        } else {
+            assert!(result.findings.is_empty());
+            assert!(observation.raw_findings.is_empty());
+            assert_eq!(
+                observation.diagnostic.as_deref(),
+                Some("finding[1].id: expected UUIDv4")
+            );
+        }
+    }
+}
+
 #[tokio::test]
 async fn stages_pack_review_rejects_unsafe_paths_and_repairs_once() {
     let (_, input, _) = fixture();
@@ -1490,6 +1883,7 @@ async fn stages_pack_review_rejects_unsafe_paths_and_repairs_once() {
         allow_missing_ids: false,
         security_lens: false,
         cancel: &cancel,
+        on_output: None,
     };
     let result = run_review_task(&mut runner, options(), "review pack").await;
     assert!(result.complete);
@@ -1546,6 +1940,7 @@ async fn stages_pack_review_security_lens_capped_finalizer_is_not_repaired() {
             allow_missing_ids: false,
             security_lens: true,
             cancel: &cancel,
+            on_output: None,
         },
         "pack",
     )

@@ -251,9 +251,16 @@ impl ContextProvider for GitNexusContextProvider {
         LEAN_CTX_HINTS
     }
     fn risk_report(&self, input: &ReviewInput) -> Result<RiskReport, ProviderError> {
-        match self.analyze(input, None) {
+        self.risk_report_cancelled(input, None)
+    }
+    fn risk_report_cancelled(
+        &self,
+        input: &ReviewInput,
+        cancelled: Option<&dyn Fn() -> bool>,
+    ) -> Result<RiskReport, ProviderError> {
+        match self.analyze(input, cancelled) {
             Ok(analysis) => Ok(analysis.report),
-            Err(error) if self.is_cancelled() => Err(error),
+            Err(error) if self.is_cancelled() || cancelled.is_some_and(|f| f()) => Err(error),
             Err(error) => Ok(unavailable(
                 "GitNexus unavailable",
                 bound_provider_text(error.to_string(), 200),

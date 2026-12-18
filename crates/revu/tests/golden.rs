@@ -109,6 +109,12 @@ fn local_review_signal_cancellation_exits_130_and_writes_one_terminal_event() {
 
 #[cfg(unix)]
 #[test]
+fn local_review_cancel_during_qmd_before_gate_dispatch() {
+    golden_harness::local::assert_qmd_cancellation_before_gate().unwrap();
+}
+
+#[cfg(unix)]
+#[test]
 fn local_scan_signal_cancellation_exits_130_and_does_not_persist() {
     golden_harness::local::assert_cancellation(&["scan"], false).unwrap();
     golden_harness::local::assert_cancellation(&["scan", "--persist"], true).unwrap();
@@ -128,9 +134,8 @@ fn bench_offline() {
     let fake_bin = ctx.root().join("bin");
     fs::create_dir(&fake_bin).unwrap();
     let fake_gh = fake_bin.join("gh");
-    fs::copy(parity.join("fake-gh.sh"), &fake_gh).unwrap();
-    use std::os::unix::fs::PermissionsExt;
-    fs::set_permissions(&fake_gh, fs::Permissions::from_mode(0o700)).unwrap();
+    revu_core::test_support::shell_fixture(&fake_gh, fs::read(parity.join("fake-gh.sh")).unwrap())
+        .unwrap();
     let config = ctx.root().join("config.toml");
     fs::write(&config, "").unwrap();
     let db = parity.join("bench.db");
@@ -311,7 +316,6 @@ fn providers_vcs_selects_gh_or_app_from_trusted_config() {
             &config,
             "unused-gh",
             &ChildEnv::new(),
-            cwd,
             Some("invalid-repo"),
             None,
         )

@@ -183,6 +183,42 @@ fn providers_context_git() {
 }
 
 #[test]
+fn providers_context_git_risk_discovery_cancellation() {
+    let sandbox = Sandbox::new();
+    let cwd = sandbox.checkout();
+    init(&sandbox, &cwd);
+    for file in ["a.ts", "b.ts", "c.ts"] {
+        fs::write(cwd.join(file), "export function changed() {}\n").unwrap();
+    }
+    let head = commit(&sandbox, &cwd, "reviewed");
+    let mut input = input(&cwd, &head, &head, &["a.ts", "b.ts", "c.ts"]);
+    input
+        .hunks
+        .push(hunk("a.ts", "+export function changed() {}", 1));
+    let rg = sandbox.fake("blocked-rg", "if [ \"$1\" = --version ]; then exit 0; fi\nprintf '%s\\n' \"$$\" >> searches\nexec /bin/sleep 60");
+    let provider = GitContextProvider::new(&env(&sandbox)).with_executables("/usr/bin/git", rg);
+    let cancelled =
+        || fs::read_to_string(cwd.join("searches")).is_ok_and(|text| text.ends_with('\n'));
+    let started = Instant::now();
+    let result = provider.risk_report_cancelled(&input, Some(&cancelled));
+    let searches = fs::read_to_string(cwd.join("searches")).unwrap();
+    for pid in searches.lines() {
+        assert_pid_reaped(pid.parse().unwrap());
+    }
+    assert_eq!(
+        searches.lines().count(),
+        1,
+        "started more searches after cancellation"
+    );
+    assert!(started.elapsed() < Duration::from_secs(3));
+    let error = result.unwrap_err();
+    assert_eq!(
+        error.downcast_ref::<io::Error>().unwrap().kind(),
+        io::ErrorKind::Interrupted
+    );
+}
+
+#[test]
 fn providers_context_git_search_no_match_failure_and_ambiguity() {
     let sandbox = Sandbox::new();
     let cwd = sandbox.checkout();
@@ -528,12 +564,15 @@ fn providers_context_snapshot_resolves_only_trusted_analyzers() {
     let trusted_cli = install_package(&s.path("host-gitnexus"));
     install_package(&review.join("gitnexus"));
     let other_cli = install_package(&s.path("other-gitnexus"));
-    let trusted_node = s.fake("node", "exit 99");
-    let trusted_shim = s.fake(
-        "gitnexus",
-        "# aube-bin-shim v1 target=../host-gitnexus/dist/cli/index.js
-exit 99",
-    );
+    // These files are inspected, never launched by this resolver test.
+    let trusted_node = trusted_bin.join("node");
+    let trusted_shim = trusted_bin.join("gitnexus");
+    fs::write(&trusted_node, "checkout runtime fixture").unwrap();
+    fs::write(
+        &trusted_shim,
+        "# aube-bin-shim v1 target=../host-gitnexus/dist/cli/index.js\nexit 99\n",
+    )
+    .unwrap();
     // An external canonical target does not make a checkout-controlled PATH entry trusted.
     for bin in [&repo_bin, &review_bin] {
         fs::create_dir_all(bin).unwrap();
@@ -870,7 +909,10 @@ fn providers_context_mcp_reaps_all_exchanges() {
             Some(&cancel),
             |pid| spawned_pid = Some(pid),
         );
-        let pid = spawned_pid.unwrap_or_else(|| panic!("{mode}: MCP child did not spawn"));
+        let pid = spawned_pid.unwrap_or_else(|| match &result {
+            Err(error) => panic!("{mode}: MCP child did not spawn: {error}"),
+            Ok(_) => panic!("{mode}: MCP spawn observer was not called"),
+        });
         match (mode, result) {
             ("success", Ok(_))
             | ("init-error", Err(McpError::Tool))

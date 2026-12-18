@@ -92,7 +92,7 @@ async fn run_one(
     let repo = remote_repo(&Git::new(&env), &checkout)?;
     let path = configured_state_path(settings.home.as_deref())?;
     let state = StateDb::open(&path)?;
-    let provider = provider(&settings.config, &env, &checkout, Some(&repo), &path)?;
+    let provider = provider(&settings.config, &env, Some(&repo), &path)?;
     let number = match number {
         Some(number) => number,
         None => provider.current_pr_number(&checkout, Some(&repo)).await?,
@@ -140,7 +140,6 @@ pub(super) fn remote_repo(git: &Git, checkout: &Path) -> Result<String, Provider
 pub(super) fn provider(
     config: &Config,
     env: &ChildEnv,
-    checkout: &Path,
     repo: Option<&str>,
     path: &Path,
 ) -> Result<Gh, ProviderError> {
@@ -149,9 +148,7 @@ pub(super) fn provider(
     } else {
         None
     };
-    Ok(build_github_vcs_provider(
-        config, "gh", env, checkout, repo, state,
-    )?)
+    Ok(build_github_vcs_provider(config, "gh", env, repo, state)?)
 }
 
 pub(super) struct SyncFeedback<'a> {

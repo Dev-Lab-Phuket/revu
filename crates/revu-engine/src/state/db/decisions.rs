@@ -435,7 +435,8 @@ fn golden_has_real(snapshot_json: &str, run_id: &str, file: &str) -> bool {
         return false;
     };
     if snapshot["run_id"].as_str() != Some(run_id)
-        || snapshot["golden_digest"].as_str() != Some(&format!("{:x}", Sha256::digest(bytes)))
+        || snapshot["golden_digest"].as_str()
+            != Some(&revu_core::digest::lower_hex(&Sha256::digest(bytes)))
         || !valid_snapshot(&snapshot)
     {
         return false;

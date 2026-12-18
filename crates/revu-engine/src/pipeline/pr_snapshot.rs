@@ -17,7 +17,7 @@ use crate::{
     },
     input::selection::FileClassification,
     runner::contracts::BoxFuture,
-    stages::risk::{RiskStageResult, run_risk_stage},
+    stages::risk::{RiskStageResult, run_risk_stage_cancelled},
     tools::{
         dispatch::SandboxTools,
         gitnexus::GitNexusProvider,
@@ -169,9 +169,19 @@ pub(crate) async fn risk(
             let provider =
                 GitNexusContextProvider::new(local, binding, unavailable, fan_in, Arc::default())
                     .with_cancellation(token.clone());
-            run_risk_stage(&input, &provider, Some(&classifications))
+            run_risk_stage_cancelled(
+                &input,
+                &provider,
+                Some(&classifications),
+                Some(&|| token.is_cancelled()),
+            )
         } else {
-            run_risk_stage(&input, &local, Some(&classifications))
+            run_risk_stage_cancelled(
+                &input,
+                &local,
+                Some(&classifications),
+                Some(&|| token.is_cancelled()),
+            )
         };
         Ok(Some(result))
     })

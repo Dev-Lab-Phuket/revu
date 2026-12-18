@@ -137,7 +137,7 @@ pub fn framed_digest<'a>(domain: &'a str, bytes: impl IntoIterator<Item = &'a [u
         hash.update((component.len() as u64).to_be_bytes());
         hash.update(component);
     }
-    format!("{:x}", hash.finalize())
+    revu_core::digest::lower_hex(&hash.finalize())
 }
 
 #[cfg(test)]

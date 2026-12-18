@@ -125,6 +125,14 @@ fn sql_error(_: impl std::fmt::Display) -> rusqlite::Error {
     rusqlite::Error::InvalidQuery
 }
 
+fn command_expired(
+    created: chrono::DateTime<chrono::FixedOffset>,
+    now: chrono::DateTime<chrono::Utc>,
+    max_age_hours: f64,
+) -> bool {
+    now.signed_duration_since(created).as_seconds_f64() > max_age_hours * 3600.0
+}
+
 pub(super) async fn acknowledge(
     vcs: &Gh,
     policy: &WorkerPolicy,
@@ -145,9 +153,8 @@ pub(super) async fn acknowledge(
         ctx.transition(work, "superseded", None, None)?;
         return Ok(());
     }
-    let expires = chrono::DateTime::parse_from_rfc3339(&work.created).map_err(sql_error)?
-        + chrono::Duration::hours(i64::from(policy.max_age_hours));
-    if chrono::DateTime::<chrono::Utc>::from(std::time::SystemTime::now()) > expires {
+    let created = chrono::DateTime::parse_from_rfc3339(&work.created).map_err(sql_error)?;
+    if command_expired(created, chrono::Utc::now(), policy.max_age_hours) {
         ctx.transition(work, "expired", None, None)?;
         return Ok(());
     }
@@ -234,4 +241,37 @@ fn record_eyes(ctx: &Context<'_>, work: &Work, id: &str) -> rusqlite::Result<()>
     tx.execute("UPDATE pr_command_reactions SET reaction_id=?4,added_at=?5 WHERE repo=?1 AND pr=?2 AND comment_id=?3 AND content='eyes'",params![work.repo,work.pr,work.comment,id,at])?;
     tx.execute("UPDATE command_eyes_attempts SET settled_at=?4,outcome='added' WHERE repo=?1 AND pr=?2 AND comment_id=?3 AND settled_at IS NULL",params![work.repo,work.pr,work.comment,at])?;
     tx.commit()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::command_expired;
+    use chrono::{DateTime, Duration, Utc};
+
+    #[test]
+    fn command_expiry_preserves_submillisecond_age() {
+        let created = DateTime::parse_from_rfc3339("2026-01-01T00:00:00.000100Z").unwrap();
+        let now = created.with_timezone(&Utc);
+        let max_age_hours = 0.0005 / 3600.0;
+        assert!(!command_expired(
+            created,
+            now + Duration::microseconds(400),
+            max_age_hours
+        ));
+        assert!(!command_expired(
+            created,
+            now + Duration::microseconds(500),
+            max_age_hours
+        ));
+        assert!(command_expired(
+            created,
+            now + Duration::microseconds(600),
+            max_age_hours
+        ));
+        assert!(!command_expired(
+            created,
+            now - Duration::microseconds(600),
+            max_age_hours
+        ));
+    }
 }

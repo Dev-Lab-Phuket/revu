@@ -28,7 +28,7 @@ pub fn json_stringify(value: &(impl serde::Serialize + ?Sized)) -> String {
 
 pub fn json_sha256(value: &impl serde::Serialize) -> String {
     use sha2::{Digest, Sha256};
-    format!("{:x}", Sha256::digest(json_stringify(value)))
+    crate::digest::lower_hex(&Sha256::digest(json_stringify(value)))
 }
 
 /// The JSON.stringify spelling of finite IEEE-754 numbers.

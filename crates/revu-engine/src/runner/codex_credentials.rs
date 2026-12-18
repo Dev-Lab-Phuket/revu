@@ -364,7 +364,10 @@ impl CodexCredentialStore {
             .private_file(&self.lock_path())?
             .ok_or(CredentialError::Storage)?;
         let identity = format!("{}:{}", meta.dev(), meta.ino());
-        Ok(format!(".codex-tmp-{:x}-", Sha256::digest(identity)))
+        Ok(format!(
+            ".codex-tmp-{}-",
+            revu_core::digest::lower_hex(&Sha256::digest(identity))
+        ))
     }
 
     pub(crate) fn recover_locked(&self) -> Result<(), CredentialError> {

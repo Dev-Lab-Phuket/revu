@@ -564,10 +564,8 @@ async fn decisions_sidecar_health_failures_break_once_and_drain() {
         server.quiet().await;
         assert_eq!(*warnings.lock().unwrap(), ["decision backend unavailable"]);
     }
-    let socket = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = socket.local_addr().unwrap();
-    drop(socket);
-    let (client, warnings) = client(&format!("http://{addr}"), TEST_WAIT);
+    // Binding port zero allocates a real port, so no fixture can listen on zero.
+    let (client, warnings) = client("http://127.0.0.1:0", TEST_WAIT);
     for id in 0..2 {
         assert!(
             launch(&client, id, DecisionCancellation::default())
