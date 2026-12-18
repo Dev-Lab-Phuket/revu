@@ -49,7 +49,7 @@ fn tui_render_ask_status_warnings_and_accounting_styles() {
             message: Some("message".into()),
             exit_code: 0,
         };
-        let rows = ask_lines(&result);
+        let rows = crate::viewer::styled_rows(&ask_lines(&result), 160);
         let usage = rows
             .iter()
             .find(|row| row.text.starts_with("usage:"))
@@ -95,7 +95,7 @@ fn tui_render_ask_status_warnings_and_accounting_styles() {
         }
         if matches!(status, AskStatus::Completed) {
             for (needle, token) in [
-                ("quoted", "muted"),
+                ("> quoted", "muted"),
                 ("No verified citations", "warning"),
                 ("Answer truncated", "warning"),
                 ("Dropped citations", "warning"),
@@ -134,7 +134,7 @@ pub fn ask_lines(result: &AskResult) -> Vec<StyledLine> {
     if matches!(result.status, AskStatus::Completed) {
         if !result.answer.is_empty() {
             lines.push(StyledLine::from("Answer").bold(true));
-            lines.extend(result.answer.lines().map(StyledLine::from));
+            lines.push(StyledLine::from(result.answer.clone()).preserve_whitespace());
         }
         if !result.citations.is_empty() {
             lines.push(StyledLine::from("Citations").bold(true));
@@ -146,7 +146,7 @@ pub fn ask_lines(result: &AskResult) -> Vec<StyledLine> {
             );
             lines.push(format!("{}:{range}", citation.path).into());
             if let Some(quote) = &citation.quote {
-                lines.push(StyledLine::from(quote.clone()).fg("muted"));
+                lines.push(StyledLine::from(quote.clone()).quoted().fg("muted"));
             }
         }
         if result.uncited {

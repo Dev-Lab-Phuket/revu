@@ -125,8 +125,8 @@ mod tests {
     #[test]
     fn tui_render_modal_ask_preserves_indented_answer_and_quote() {
         use revu_core::output::wire::{AskCitation, AskResult, AskStatus};
-        let answer = format!("    {}", "a".repeat(80));
-        let quote = format!("    {}", "q".repeat(80));
+        let answer = format!("{}    y", "a".repeat(80));
+        let quote = format!("b.rs:2\n{}    y\n    z", "q".repeat(78));
         let result = AskResult {
             status: AskStatus::Completed,
             repo: None,
@@ -153,24 +153,67 @@ mod tests {
             exit_code: 0,
         };
         let lines = revu_tui::actions::ask_lines(&result);
-        let theme = test_theme();
-        for width in [80, 84] {
-            let mut terminal = Terminal::new(TestBackend::new(width, 20)).unwrap();
-            let (_, buffer) = frame(&mut terminal, &lines, Scroll::Offset(0), &theme);
-            let count = if width == 80 { 2 } else { 1 };
-            for (ch, text, token) in [('a', &answer, "fg"), ('q', &quote, "muted")] {
-                let y = (0..20)
-                    .find(|&y| row(&buffer, y).starts_with(&format!("    {ch}")))
-                    .expect("indented first row");
-                let actual: String = (y..y + count)
-                    .map(|y| row(&buffer, y).trim_end().to_owned())
-                    .collect();
-                assert_eq!(&actual, text);
-                for i in 0..count {
-                    let len = if i == 0 { width } else { 4 };
-                    assert!((0..len).all(|x| buffer[(x, y + i)].fg == theme.terminal(token)));
-                }
+        for capability in [Capability::Truecolor, Capability::Monochrome] {
+            let theme = Resolver {
+                capability,
+                ..Default::default()
             }
+            .load("catppuccin")
+            .unwrap();
+            let mut terminal = Terminal::new(TestBackend::new(80, 20)).unwrap();
+            let (_, buffer) = frame(&mut terminal, &lines, Scroll::Offset(0), &theme);
+            let actual: Vec<_> = (0..20)
+                .map(|y| row(&buffer, y).trim_end().to_owned())
+                .collect();
+            let location = actual.iter().position(|r| r == "a.rs:1").unwrap();
+            assert_eq!(
+                &actual[location + 1..location + 5],
+                &[
+                    "> b.rs:2".to_owned(),
+                    format!("> {}", "q".repeat(78)),
+                    ">     y".into(),
+                    ">     z".into(),
+                ]
+            );
+            assert!(!actual.iter().any(|r| r == "b.rs:2"));
+            for y in location + 1..location + 5 {
+                let len = actual[y].len() as u16;
+                assert!((0..len).all(|x| buffer[(x, y as u16)].fg == theme.terminal("muted")));
+            }
+            let answer_start = actual.iter().position(|r| r == &"a".repeat(80)).unwrap();
+            assert_eq!(actual[answer_start + 1], "    y");
+        }
+        // Promotion diff rows use the same preserving wrapper.
+        let mut terminal = Terminal::new(TestBackend::new(80, 2)).unwrap();
+        let theme = test_theme();
+        let (_, buffer) = frame(
+            &mut terminal,
+            &[StyledLine::from(format!("+{}    y", "x".repeat(79)))
+                .preserve_whitespace()
+                .fg("diff_add")],
+            Scroll::Offset(0),
+            &theme,
+        );
+        assert_eq!(row(&buffer, 1).trim_end(), "    y");
+        assert!((0..5).all(|x| buffer[(x, 1)].fg == theme.terminal("diff_add")));
+    }
+
+    #[test]
+    fn tui_render_conflict_report_style_matches_load_completeness() {
+        use revu_engine::memory::{learning_conflicts::unclassified, learnings::LearningStore};
+        let temp = tempfile::tempdir().unwrap();
+        let store = LearningStore::new(&temp.path().join("learnings.yaml")).unwrap();
+        let theme = test_theme();
+        for (contents, status, token) in [("[", "unknown", "warning"), ("[]", "ok", "success")] {
+            std::fs::write(store.path(), contents).unwrap();
+            let report = unclassified(&store, Ok((vec![], false)));
+            let lines = [super::super::admin::conflict_line(&report).unwrap()];
+            let mut terminal = Terminal::new(TestBackend::new(80, 12)).unwrap();
+            let (_, buffer) = frame(&mut terminal, &lines, Scroll::Offset(0), &theme);
+            let status_row = (0..12)
+                .find(|&y| row(&buffer, y).contains(&format!(r#""status": "{status}""#)))
+                .unwrap();
+            assert_eq!(buffer[(2, status_row)].fg, theme.terminal(token));
         }
     }
 
@@ -224,9 +267,15 @@ mod tests {
             let first = (0..height)
                 .find(|&y| row(&buffer, y).trim_start().starts_with('▸'))
                 .expect("selected marker in viewport");
-            let selected = StyledLine::from(format!("▸ {name} (active)")).selected();
+            let selected = StyledLine::from(format!("▸ {name} (active)"))
+                .preserve_whitespace()
+                .selected();
             let expected = selected.wrap(usize::from(width.min(160)));
-            let visible = expected.len().min(usize::from(height));
+            let visible = if expected.len() > usize::from(height) && height > 1 {
+                1
+            } else {
+                expected.len().min(usize::from(height))
+            };
             assert!(first + visible as u16 <= height);
             for (i, expected) in expected.iter().take(visible).enumerate() {
                 let y = first + i as u16;
@@ -296,7 +345,7 @@ mod tests {
         // A narrow viewport wraps the known contrast warning. Exercise the
         // same independently scrollable message used by the details command.
         let status = appearance.picker_status_lines(true);
-        assert_eq!(status.len(), appearance.theme.diagnostics.len() + 1);
+        assert_eq!(status.len(), appearance.theme.diagnostics.len() + 2);
         let mut terminal = Terminal::new(TestBackend::new(20, 2)).unwrap();
         let mut seen = std::collections::BTreeSet::new();
         let mut step = 0;
@@ -332,6 +381,122 @@ mod tests {
         }
         assert_eq!(appearance.theme.name, "zz-contrast");
         assert!(!path.exists());
+    }
+
+    #[test]
+    fn tui_render_picker_details_reveal_full_selection_even_without_colour() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("config.toml");
+        let config = revu_core::config::parse_config("", None, temp.path()).unwrap();
+        let dir = temp.path().join("themes");
+        std::fs::create_dir(&dir).unwrap();
+        let prefix = format!("zz-{}", "x".repeat(175));
+        let names = [format!("{prefix}-first"), format!("{prefix}-second")];
+        for name in &names {
+            std::fs::write(
+                dir.join(format!("{name}.json")),
+                r##"{"theme":{"text":"#ffffff"}}"##,
+            )
+            .unwrap();
+        }
+        for no_color in [false, true] {
+            if path.exists() {
+                std::fs::remove_file(&path).unwrap();
+            }
+            let mut appearance = Appearance::launch(
+                &config,
+                &path,
+                temp.path(),
+                None,
+                false,
+                |key| match key {
+                    "NO_COLOR" if no_color => Some("1".into()),
+                    "COLORTERM" => Some("truecolor".into()),
+                    _ => None,
+                },
+                &mut |_| {},
+            )
+            .unwrap();
+            appearance.begin_picker();
+            preview(&mut appearance, 100).unwrap();
+            preview(&mut appearance, -1).unwrap();
+            let mut picker_offset = 0;
+            for (index, name) in names.iter().enumerate() {
+                if index == 1 {
+                    preview(&mut appearance, 1).unwrap();
+                }
+                let mut terminal = Terminal::new(TestBackend::new(80, 2)).unwrap();
+                let buffer = terminal
+                    .draw(|frame| picker_offset = render_picker(frame, &appearance, picker_offset))
+                    .unwrap()
+                    .buffer;
+                assert!(
+                    row(buffer, 0).starts_with("▸ zz-"),
+                    "{}; names={:?}; no_color={no_color}",
+                    row(buffer, 0),
+                    appearance.names
+                );
+                assert!(row(buffer, 1).contains("d details"));
+                let status = appearance.picker_status_lines(true);
+                let seen = std::cell::Cell::new(false);
+                let steps = std::cell::Cell::new(0);
+                let suffix = if index == 0 { "-first" } else { "-second" };
+                let other = if index == 0 { "-second" } else { "-first" };
+                let scroll_to_end = styled_rows(&status, 80).len() + 5;
+                scroll_rows(
+                    &mut terminal,
+                    &status,
+                    false,
+                    |terminal, lines, scroll| {
+                        let (offset, buffer) = frame(terminal, lines, scroll, &appearance.theme);
+                        let display: String =
+                            (0..buffer.area.height).map(|y| row(&buffer, y)).collect();
+                        assert!(!display.contains(other));
+                        seen.set(seen.get() || display.contains(suffix));
+                        if buffer.area.width == 100 {
+                            assert!(display.contains(suffix));
+                        }
+                        Ok(offset)
+                    },
+                    |terminal| {
+                        steps.set(steps.get() + 1);
+                        if steps.get() == scroll_to_end + 1 {
+                            *terminal = Terminal::new(TestBackend::new(100, 2)).unwrap();
+                            Ok(None)
+                        } else {
+                            Ok(Some(KeyEvent::from(if steps.get() <= scroll_to_end {
+                                KeyCode::Down
+                            } else {
+                                KeyCode::Esc
+                            })))
+                        }
+                    },
+                )
+                .unwrap();
+                assert!(seen.get(), "missing selected suffix {suffix}");
+                assert_eq!(
+                    appearance.picker_status_lines(true).last().unwrap().text,
+                    format!("Selected theme: {name}")
+                );
+                let buffer = terminal
+                    .draw(|frame| picker_offset = render_picker(frame, &appearance, picker_offset))
+                    .unwrap()
+                    .buffer;
+                assert!(
+                    row(buffer, 0).starts_with("▸ zz-"),
+                    "{}; names={:?}; no_color={no_color}",
+                    row(buffer, 0),
+                    appearance.names
+                );
+                assert!(!path.exists());
+            }
+            let generation = appearance.picker.confirm().unwrap();
+            assert!(appearance.save_preview(generation).unwrap());
+            assert_eq!(
+                std::fs::read_to_string(&path).unwrap(),
+                format!("[tui]\ntheme = \"{}\"\n", names[1])
+            );
+        }
     }
 
     #[test]
@@ -409,6 +574,100 @@ mod tests {
     }
 
     #[test]
+    fn tui_render_long_prefilled_input_navigation_edit_and_cancel() {
+        let initial = format!("PREFIX{}MIDDLE{}SUFFIX", "x".repeat(134), "y".repeat(148));
+        assert_eq!(initial.len(), 300);
+        let theme = test_theme();
+        // First browse every physical row, including the middle and tail, then
+        // resize while at the tail. Test submit, editing, and cancellation separately.
+        for ending in [
+            KeyCode::Enter,
+            KeyCode::Esc,
+            KeyCode::Char('!'),
+            KeyCode::Backspace,
+        ] {
+            let mut terminal = Terminal::new(TestBackend::new(40, 5)).unwrap();
+            let last = std::cell::RefCell::new(None);
+            let mut seen = std::collections::BTreeSet::new();
+            let mut step = 0;
+            let submitted = text_rows(
+                &mut terminal,
+                "Review proposed learning statement",
+                &initial,
+                |terminal, lines, scroll| {
+                    let (offset, buffer) = frame(terminal, lines, scroll, &theme);
+                    last.replace(Some(buffer));
+                    Ok(offset)
+                },
+                |terminal| {
+                    let last = last.borrow();
+                    let buffer = last.as_ref().unwrap();
+                    let displayed: String =
+                        (0..buffer.area.height).map(|y| row(buffer, y)).collect();
+                    for marker in ["PREFIX", "MIDDLE", "SUFFIX"] {
+                        if displayed.contains(marker) {
+                            seen.insert(marker);
+                        }
+                    }
+                    if buffer.area.width == 40 {
+                        assert!(displayed.contains("Review proposed learning statement"));
+                        assert!(displayed.contains("Enter: submit"));
+                    }
+                    let key = match step {
+                        0 => {
+                            assert!(displayed.contains("PREFIX"));
+                            Some(KeyCode::Down)
+                        }
+                        1..=9 => Some(KeyCode::Down),
+                        10 => {
+                            assert_eq!(seen.len(), 3);
+                            *terminal = Terminal::new(TestBackend::new(100, 5)).unwrap();
+                            None
+                        }
+                        11 => {
+                            assert!(displayed.contains("SUFFIX"));
+                            Some(KeyCode::Up)
+                        }
+                        12 => {
+                            assert!(displayed.contains("PREFIX"));
+                            Some(KeyCode::Up)
+                        }
+                        13 => {
+                            *terminal = Terminal::new(TestBackend::new(40, 5)).unwrap();
+                            None
+                        }
+                        14 => {
+                            assert!(displayed.contains("PREFIX"));
+                            Some(ending)
+                        }
+                        15 => {
+                            let suffix = if ending == KeyCode::Backspace {
+                                "SUFFI"
+                            } else {
+                                "SUFFIX!"
+                            };
+                            assert!(displayed.contains(suffix));
+                            Some(KeyCode::Enter)
+                        }
+                        _ => unreachable!(),
+                    };
+                    step += 1;
+                    Ok(key.map(KeyEvent::from))
+                },
+            )
+            .unwrap();
+            let expected = match ending {
+                KeyCode::Enter => Some(initial.clone()),
+                KeyCode::Esc => None,
+                KeyCode::Char('!') => Some(format!("{initial}!")),
+                KeyCode::Backspace => Some(initial[..initial.len() - 1].to_owned()),
+                _ => unreachable!(),
+            };
+            assert_eq!(submitted, expected);
+        }
+    }
+
+    #[test]
     fn tui_render_modal_scroll_clamps_stored_offset_on_down_and_resize() {
         use std::cell::RefCell;
         let lines: Vec<_> = (0..8)
@@ -474,6 +733,7 @@ mod tests {
 enum Scroll {
     Offset(usize),
     Selection(usize),
+    Body { offset: usize, header_lines: usize },
 }
 
 fn draw(terminal: &mut TerminalView, lines: &[StyledLine], scroll: Scroll) -> Result<usize, Error> {
@@ -489,16 +749,30 @@ fn render(
     scroll: Scroll,
     theme: Option<&revu_tui::theme::Theme>,
 ) -> usize {
-    let rows = styled_rows(lines, frame.area().width.min(160).into());
+    let width = frame.area().width.min(160).into();
     let height = usize::from(frame.area().height);
-    let offset = visible_offset(&rows, height, scroll);
-    render_physical(frame, &rows[offset..rows.len().min(offset + height)], theme);
+    let (header, body) = match scroll {
+        Scroll::Body { header_lines, .. } => lines.split_at(header_lines),
+        _ => (&[][..], lines),
+    };
+    let mut rows = styled_rows(header, width);
+    // Always leave at least one row for the editable body when space is tight.
+    rows.truncate(height.saturating_sub(1));
+    let body = styled_rows(body, width);
+    let (offset, visible) = physical_window(&body, height - rows.len(), scroll);
+    rows.extend_from_slice(visible);
+    render_physical(frame, &rows, theme);
     offset
+}
+
+fn physical_window(rows: &[StyledLine], height: usize, scroll: Scroll) -> (usize, &[StyledLine]) {
+    let offset = visible_offset(rows, height, scroll);
+    (offset, &rows[offset..rows.len().min(offset + height)])
 }
 
 fn visible_offset(rows: &[StyledLine], height: usize, scroll: Scroll) -> usize {
     let offset = match scroll {
-        Scroll::Offset(offset) => offset,
+        Scroll::Offset(offset) | Scroll::Body { offset, .. } => offset,
         Scroll::Selection(offset) => match selected_bounds(rows) {
             Some((start, end)) => offset.max(end.saturating_sub(height)).min(start),
             None => offset,
@@ -571,10 +845,16 @@ fn render_picker(frame: &mut ratatui::Frame<'_>, appearance: &Appearance, offset
     // preview status. The separate details modal stays usable even when there
     // is no room for status alongside the selected name.
     let selected = selected_bounds(&names).map_or(1, |(start, end)| end - start);
-    let status_height = status.len().min(height.saturating_sub(selected));
+    let status_budget = if selected > height {
+        // The entry cannot fit anyway; advertise the way to inspect its tail.
+        height.saturating_sub(1).min(1)
+    } else {
+        height.saturating_sub(selected)
+    };
+    let status_height = status.len().min(status_budget);
     let name_height = height - status_height;
-    let offset = visible_offset(&names, name_height, Scroll::Selection(offset));
-    let mut rows = names[offset..names.len().min(offset + name_height)].to_vec();
+    let (offset, visible) = physical_window(&names, name_height, Scroll::Selection(offset));
+    let mut rows = visible.to_vec();
     rows.extend_from_slice(&status[..status_height]);
     render_physical(frame, &rows, Some(&appearance.theme));
     offset
@@ -639,13 +919,21 @@ fn scroll_rows<T>(
             Some(KeyEvent {
                 code: KeyCode::Down | KeyCode::Char('j'),
                 ..
-            }) => scroll = scroll.saturating_add(1),
+            }) => scroll = scroll_step(scroll, KeyCode::Down),
             Some(KeyEvent {
                 code: KeyCode::Up | KeyCode::Char('k'),
                 ..
-            }) => scroll = scroll.saturating_sub(1),
+            }) => scroll = scroll_step(scroll, KeyCode::Up),
             _ => (),
         }
+    }
+}
+
+fn scroll_step(offset: usize, key: KeyCode) -> usize {
+    match key {
+        KeyCode::Up => offset.saturating_sub(1),
+        KeyCode::Down => offset.saturating_add(1),
+        _ => offset,
     }
 }
 
@@ -668,15 +956,22 @@ fn text_rows<T>(
     for ch in initial.chars() {
         input_text.push(ch);
     }
+    let mut offset = 0;
+    let mut follow_tail = initial.is_empty();
     loop {
-        draw(
+        offset = draw(
             terminal,
             &[
                 StyledLine::from(label).fg("heading").bold(true),
-                StyledLine::from("Enter: submit · Esc: cancel").fg("muted"),
-                StyledLine::from(input_text.text()).fg("accent"),
+                StyledLine::from("Enter: submit · Esc: cancel · ↑/↓ scroll").fg("muted"),
+                StyledLine::from(input_text.text())
+                    .preserve_whitespace()
+                    .fg("accent"),
             ],
-            Scroll::Offset(usize::MAX),
+            Scroll::Body {
+                offset: if follow_tail { usize::MAX } else { offset },
+                header_lines: 2,
+            },
         )?;
         let Some(key) = input(terminal)? else {
             continue;
@@ -690,9 +985,17 @@ fn text_rows<T>(
                     return Ok(Some(value.to_owned()));
                 }
             }
-            KeyCode::Backspace => input_text.backspace(),
+            KeyCode::Up | KeyCode::Down => {
+                follow_tail = false;
+                offset = scroll_step(offset, key.code);
+            }
+            KeyCode::Backspace => {
+                input_text.backspace();
+                follow_tail = true;
+            }
             KeyCode::Char(ch) if !ch.is_control() => {
                 input_text.push(ch);
+                follow_tail = true;
             }
             _ => (),
         }

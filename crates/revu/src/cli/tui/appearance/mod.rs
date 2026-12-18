@@ -75,7 +75,8 @@ impl Appearance {
                 } else {
                     ""
                 }
-            ));
+            ))
+            .preserve_whitespace();
             if name == selected {
                 row.selected()
             } else {
@@ -114,6 +115,14 @@ impl Appearance {
                     self.theme.diagnostics.len() - limit
                 ))
                 .fg("muted"),
+            );
+        }
+        if detailed {
+            let selected = self.picker.selection.as_deref().unwrap_or(&self.theme.name);
+            lines.push(
+                StyledLine::from(format!("Selected theme: {selected}"))
+                    .preserve_whitespace()
+                    .fg("heading"),
             );
         }
         lines

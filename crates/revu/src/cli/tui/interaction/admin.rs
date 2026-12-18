@@ -12,6 +12,7 @@ use revu_engine::{
     input::git::Git,
     memory::{
         file::FileMemory,
+        learning_conflicts::Conflicts,
         learning_context::{LearningContext, LearningContextOptions, resolve_learning_context},
         learnings::LearningEdit,
     },
@@ -132,17 +133,7 @@ impl Shortcuts<'_> {
                                     runner, model, changed_files: &[], timeout: std::time::Duration::from_secs(30), cancel: &cancel,
                                 });
                                 let report = service.assess(git, classifier).await;
-                                let token = if report.status != "ok" {
-                                    "warning"
-                                } else if report.conflicts.is_empty() {
-                                    "success"
-                                } else {
-                                    "error"
-                                };
-                                Ok(vec![
-                                    StyledLine::from(serde_json::to_string_pretty(&report)?)
-                                        .fg(token),
-                                ])
+                                Ok(vec![conflict_line(&report)?])
                             }
                         },
                     )?;
@@ -218,11 +209,13 @@ impl Shortcuts<'_> {
                                 prompt.push(StyledLine::from(*warning).fg("warning").bold(true));
                             }
                             prompt.extend(preview.diff().lines().map(|line| {
-                                StyledLine::from(line).fg(match line.chars().next() {
-                                    Some('+') => "diff_add",
-                                    Some('-') => "diff_del",
-                                    _ => "diff_ctx",
-                                })
+                                StyledLine::from(line).preserve_whitespace().fg(
+                                    match line.chars().next() {
+                                        Some('+') => "diff_add",
+                                        Some('-') => "diff_del",
+                                        _ => "diff_ctx",
+                                    },
+                                )
                             }));
                             if !modal::confirm_rows(terminal, &prompt)? {
                                 continue;
@@ -472,6 +465,17 @@ fn learning_context(
             git_root_patterns: true,
         },
     )?)
+}
+
+pub(super) fn conflict_line(report: &Conflicts) -> Result<StyledLine, Error> {
+    let token = if report.status != "ok" {
+        "warning"
+    } else if report.conflicts.is_empty() {
+        "success"
+    } else {
+        "error"
+    };
+    Ok(StyledLine::from(serde_json::to_string_pretty(report)?).fg(token))
 }
 
 fn scope_name(scope: LearningScope) -> &'static str {

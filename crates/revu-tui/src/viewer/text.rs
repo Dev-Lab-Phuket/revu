@@ -11,6 +11,15 @@ pub struct StyledLine {
     pub fg: Option<&'static str>,
     pub bg: Option<&'static str>,
     pub bold: bool,
+    wrapping: Wrapping,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+enum Wrapping {
+    #[default]
+    Prose,
+    Preserve,
+    Quote,
 }
 
 impl From<String> for StyledLine {
@@ -42,11 +51,34 @@ impl StyledLine {
         self.bold = bold;
         self
     }
+    /// Evidence and editable values must retain spaces at physical row boundaries.
+    pub fn preserve_whitespace(mut self) -> Self {
+        self.wrapping = Wrapping::Preserve;
+        self
+    }
+    /// Mark every physical quote row, even when colour is unavailable.
+    pub fn quoted(mut self) -> Self {
+        self.wrapping = Wrapping::Quote;
+        self
+    }
     pub fn wrap(&self, limit: usize) -> Vec<Self> {
-        wrap(&self.text, limit)
-            .into_iter()
+        let rows = match self.wrapping {
+            Wrapping::Prose => wrap(&self.text, limit),
+            Wrapping::Preserve => wrap_preserving(&self.text, limit, ""),
+            Wrapping::Quote => {
+                // Leave room for the payload even in a very narrow terminal.
+                let prefix = match limit {
+                    0..=1 => "",
+                    2..=3 => ">",
+                    _ => "> ",
+                };
+                wrap_preserving(&self.text, limit, prefix)
+            }
+        };
+        rows.into_iter()
             .map(|text| Self {
                 text,
+                wrapping: Wrapping::Preserve,
                 ..self.clone()
             })
             .collect()
@@ -158,6 +190,42 @@ pub fn wrap(text: &str, limit: usize) -> Vec<String> {
     out
 }
 
+// Unlike prose wrapping, split evidence only at grapheme boundaries. Each
+// continuation gets the same structural prefix (if any) and semantic style.
+fn wrap_preserving(text: &str, limit: usize, prefix: &str) -> Vec<String> {
+    let budget = limit.saturating_sub(width(prefix));
+    if budget == 0 {
+        return vec![];
+    }
+    let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
+    let mut out = Vec::new();
+    for segment in normalized.split('\n') {
+        // Tabs have no stable terminal cell width: display them as spaces. Never
+        // send other control characters to the terminal.
+        let safe: String = segment
+            .replace('\t', "    ")
+            .chars()
+            .filter(|ch| !ch.is_control())
+            .collect();
+        let mut line = prefix.to_owned();
+        let mut cells = 0;
+        for cell in Span::raw(safe).styled_graphemes(Style::default()) {
+            let w = width(cell.symbol);
+            if w > budget {
+                continue;
+            }
+            if cells + w > budget {
+                out.push(std::mem::replace(&mut line, prefix.to_owned()));
+                cells = 0;
+            }
+            line.push_str(cell.symbol);
+            cells += w;
+        }
+        out.push(line);
+    }
+    out
+}
+
 pub(super) fn pad(text: &str, min: usize) -> String {
     format!("{text}{}", " ".repeat(min.saturating_sub(width(text))))
 }
@@ -185,4 +253,55 @@ fn tui_render_styled_wrap_preserves_indentation_and_style() {
     let rows = wrap(text, 4);
     assert_eq!(rows.concat(), text);
     assert!(rows.iter().all(|row| width(row) <= 4));
+}
+
+#[cfg(test)]
+#[test]
+fn tui_render_evidence_wrap_preserves_whitespace_and_graphemes() {
+    let x = "x".repeat(80);
+    for (text, limit, expected) in [
+        (format!("{x}    y"), 80, vec![x, "    y".into()]),
+        (
+            "ab         c".into(),
+            4,
+            vec!["ab  ".into(), "    ".into(), "   c".into()],
+        ),
+        (
+            "abc    ".into(),
+            3,
+            vec!["abc".into(), "   ".into(), " ".into()],
+        ),
+        (
+            "       ".into(),
+            3,
+            vec!["   ".into(), "   ".into(), " ".into()],
+        ),
+        (
+            "a 界e\u{301}👩‍💻  ".into(),
+            4,
+            vec!["a 界".into(), "e\u{301}👩‍💻 ".into(), " ".into()],
+        ),
+        (
+            " x\r\n\r y\n".into(),
+            4,
+            vec![" x".into(), "".into(), " y".into(), "".into()],
+        ),
+        ("a\t\x1bb".into(), 4, vec!["a   ".into(), " b".into()]),
+    ] {
+        let line = StyledLine::from(text)
+            .preserve_whitespace()
+            .fg("diff_add")
+            .bold(true);
+        let rows = line.wrap(limit);
+        assert_eq!(
+            rows.iter().map(|r| r.text.clone()).collect::<Vec<_>>(),
+            expected
+        );
+        assert!(
+            rows.iter()
+                .all(|r| width(&r.text) <= limit && r.fg == Some("diff_add") && r.bold)
+        );
+    }
+    // Ordinary prose still wraps at word boundaries.
+    assert_eq!(wrap("one two three", 7), vec!["one two", "three"]);
 }

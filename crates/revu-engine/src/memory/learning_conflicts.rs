@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use revu_core::{
     rules::config::REPO_CONFIG_FILES,
-    types::{LearningScope, MatchedRule},
+    types::{Learning, LearningScope, MatchedRule},
 };
 use serde::{Deserialize, Serialize};
 use tokio_util::sync::CancellationToken;
@@ -42,9 +42,17 @@ pub struct Conflicts {
 
 impl Conflicts {
     fn stop(mut self, status: &'static str, reason: impl ToString) -> Self {
-        self.status = status;
-        self.truncated = status == "partial";
-        self.reason = Some(reason.to_string());
+        self.status = if self.status == "partial" {
+            "partial"
+        } else {
+            status
+        };
+        self.truncated = self.status == "partial";
+        let reason = reason.to_string();
+        self.reason = Some(match self.reason.take() {
+            Some(previous) => format!("{previous}; {reason}"),
+            None => reason,
+        });
         self
     }
 
@@ -64,17 +72,39 @@ impl Conflicts {
     }
 }
 
+// Keep load diagnostics alongside the usable subset: an unreadable store is
+// not an empty one, and successful comparisons cannot repair a partial load.
+fn load_assessment(store: &LearningStore) -> (Vec<Learning>, Conflicts) {
+    let loaded = store.load();
+    let learnings: Vec<_> = loaded
+        .learnings
+        .into_iter()
+        .filter(|row| row.scope == LearningScope::Repo)
+        .collect();
+    let mut result = Conflicts::empty(learnings.len());
+    if !loaded.diagnostics.is_empty() {
+        let status = if learnings.is_empty() {
+            "unknown"
+        } else {
+            "partial"
+        };
+        result = result.stop(
+            status,
+            format!(
+                "incomplete learning load: {}",
+                loaded.diagnostics.join("; ")
+            ),
+        );
+    }
+    (learnings, result)
+}
+
 pub fn unclassified(
     store: &LearningStore,
     rules: Result<(Vec<MatchedRule>, bool), LearningError>,
 ) -> Conflicts {
-    let total = store
-        .load()
-        .learnings
-        .iter()
-        .filter(|row| row.scope == LearningScope::Repo)
-        .count();
-    let result = Conflicts::empty(total);
+    let (_, result) = load_assessment(store);
+    let total = result.total;
     if total > CAP {
         return result.stop("partial", "learning assessment cap reached");
     }
@@ -106,13 +136,7 @@ pub async fn assess_learning_conflicts(
     rules: Result<(Vec<MatchedRule>, bool), LearningError>,
     classifier: Option<ConflictClassifier<'_>>,
 ) -> Conflicts {
-    let learnings: Vec<_> = store
-        .load()
-        .learnings
-        .into_iter()
-        .filter(|row| row.scope == LearningScope::Repo)
-        .collect();
-    let mut result = Conflicts::empty(learnings.len());
+    let (learnings, mut result) = load_assessment(store);
     if learnings.len() > CAP {
         return result.stop("partial", "learning assessment cap reached");
     }
