@@ -666,6 +666,17 @@ pub(super) async fn review(
             (opts.format, &human),
         );
     }
+    // Gather cancellable context before gate inference, so a QMD abort cannot
+    // discard completed gate usage or task events.
+    let qmd = config_context::qmd(
+        skip.is_none() && config["context"]["qmd"] == true,
+        input,
+        opts.env,
+        run.cancel,
+        &human,
+    )
+    .await
+    .map_err(|_| CallbackError::Cancelled)?;
     let (active_gate, shadow_gate) = if gate_mode == GateMode::On {
         (gate_plan, None)
     } else {
@@ -814,15 +825,6 @@ pub(super) async fn review(
     } else {
         None
     };
-    let qmd = config_context::qmd(
-        skip.is_none() && config["context"]["qmd"] == true,
-        input,
-        opts.env,
-        run.cancel,
-        &human,
-    )
-    .await
-    .map_err(|_| CallbackError::Cancelled)?;
     let pack = InputPackContext {
         qmd: qmd.as_ref(),
         classifications: Some(&classes),

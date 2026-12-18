@@ -109,6 +109,12 @@ fn local_review_signal_cancellation_exits_130_and_writes_one_terminal_event() {
 
 #[cfg(unix)]
 #[test]
+fn local_review_cancel_during_qmd_before_gate_dispatch() {
+    golden_harness::local::assert_qmd_cancellation_before_gate().unwrap();
+}
+
+#[cfg(unix)]
+#[test]
 fn local_scan_signal_cancellation_exits_130_and_does_not_persist() {
     golden_harness::local::assert_cancellation(&["scan"], false).unwrap();
     golden_harness::local::assert_cancellation(&["scan", "--persist"], true).unwrap();

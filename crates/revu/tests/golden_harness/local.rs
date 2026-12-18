@@ -308,6 +308,127 @@ pub fn assert_cancellation(args: &[&str], persistent: bool) -> Result<()> {
     Ok(())
 }
 
+#[cfg(unix)]
+pub fn assert_qmd_cancellation_before_gate() -> Result<()> {
+    use std::{os::unix::fs::PermissionsExt, time::Instant};
+
+    let context = TestContext::new()?;
+    ensure!(
+        context
+            .spawn_in(
+                "/bin/sh",
+                &[OsStr::new("-c"), OsStr::new(SETUP)],
+                ChildLimits::default(),
+                &context.repo,
+            )?
+            .output()?
+            .status
+            .success()
+    );
+    let bin = context.root().join("bin");
+    fs::create_dir(&bin)?;
+    let qmd = bin.join("qmd");
+    fs::write(
+        &qmd,
+        "#!/bin/sh\ntouch \"$HOME/qmd-started\"\nexec /bin/sleep 60\n",
+    )?;
+    fs::set_permissions(&qmd, fs::Permissions::from_mode(0o700))?;
+
+    // The old ordering must complete a real gate turn with measured usage,
+    // rather than timing out at the endpoint before reaching QMD.
+    let fake = Fake::start_with_response(
+        r#"{"choices":[{"message":{"content":"[{\"path\":\"sample.ts\",\"treatment\":\"full\",\"reason\":\"fixture gate\"}]"},"finish_reason":"stop"}],"usage":{"prompt_tokens":10,"completion_tokens":4}}"#,
+    )?;
+    let config = context.root().join("fixture.toml");
+    fs::write(
+        &config,
+        CONFIG
+            .replace("@ENDPOINT@", &format!("http://127.0.0.1:{}/v1", fake.port))
+            .replace("qmd = false", "qmd = true")
+            + "\n[review]\ngate = 'on'\nescalate_on_risk = false\n",
+    )?;
+    let command = [
+        OsStr::new("-c"),
+        OsStr::new(r#"export PATH="$1:$PATH"; shift; exec "$@""#),
+        OsStr::new("local-qmd-cancel"),
+        bin.as_os_str(),
+        OsStr::new(env!("CARGO_BIN_EXE_revu")),
+        OsStr::new("--config"),
+        config.as_os_str(),
+        OsStr::new("changes"),
+        OsStr::new("--profile"),
+        OsStr::new("quick"),
+        OsStr::new("--output-format"),
+        OsStr::new("stream-json"),
+    ];
+    let mut child = context.spawn_in("/bin/sh", &command, ChildLimits::default(), &context.repo)?;
+    let deadline = Instant::now() + TEST_WATCHDOG;
+    while !child.root().join("qmd-started").exists() {
+        if child.try_wait()?.is_some() {
+            let output = child.wait_output()?;
+            anyhow::bail!(
+                "review exited before QMD: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+        ensure!(Instant::now() < deadline, "QMD lookup did not start");
+        thread::sleep(Duration::from_millis(5));
+    }
+    let signal = context
+        .spawn(
+            "/bin/kill",
+            &[OsStr::new("-TERM"), OsStr::new(&child.id().to_string())],
+            ChildLimits::default(),
+        )?
+        .output()?;
+    ensure!(signal.status.success(), "failed to signal owned test child");
+    let output = child.wait_output()?;
+    assert_eq!(
+        output.status.code(),
+        Some(130),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let calls = fake.finish()?;
+    assert_eq!(calls, 0, "gate dispatched before QMD");
+
+    let path = child.root().join("state.db");
+    assert!(path.is_file());
+    let state = revu_engine::state::StateDb::open(path)?;
+    let id: String = state
+        .connection()
+        .query_row("SELECT id FROM runs", [], |row| row.get(0))?;
+    let run = state.get_run(&id)?.unwrap();
+    assert_eq!(run.status, "aborted");
+    for count in [
+        run.metrics.tokens_input,
+        run.metrics.tokens_output,
+        run.metrics.tokens_cache_read,
+        run.metrics.tokens_cache_write,
+        run.metrics.tokens_reasoning,
+        run.metrics.completed,
+    ] {
+        assert_eq!(count, Some(0));
+    }
+    assert_eq!(run.metrics.cost_usd, Some(0.0));
+    for table in ["chunk_results", "gate_verdicts"] {
+        let count: i64 =
+            state
+                .connection()
+                .query_row(&format!("SELECT count(*) FROM {table}"), [], |row| {
+                    row.get(0)
+                })?;
+        assert_eq!(count, 0, "{table}");
+    }
+    let events = std::str::from_utf8(&output.stdout)?
+        .lines()
+        .map(serde_json::from_str::<serde_json::Value>)
+        .collect::<Result<Vec<_>, _>>()?;
+    assert!(events.iter().all(|event| event["type"] != "task.completed"));
+    assert!(!context.repo.join(".revu/reports").exists());
+    Ok(())
+}
+
 fn normalize(text: &str, repo: &Path, roots: &[&Path]) -> String {
     use std::sync::LazyLock;
     static STAMP: LazyLock<Regex> = LazyLock::new(|| {
@@ -350,6 +471,10 @@ pub(crate) struct Fake {
 
 impl Fake {
     pub(crate) fn start() -> Result<Self> {
+        Self::start_with_response(RESPONSE)
+    }
+
+    fn start_with_response(response: &'static str) -> Result<Self> {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
         let port = listener.local_addr()?.port();
         listener.set_nonblocking(true)?;
@@ -360,7 +485,7 @@ impl Fake {
             loop {
                 match listener.accept() {
                     Ok((stream, _)) => {
-                        respond(stream, &count)?;
+                        respond(stream, &count, response)?;
                     }
                     Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {}
                     Err(err) => return Err(err.into()),
@@ -402,7 +527,7 @@ impl Drop for Fake {
     }
 }
 
-fn respond(stream: TcpStream, calls: &AtomicUsize) -> Result<()> {
+fn respond(stream: TcpStream, calls: &AtomicUsize, response: &str) -> Result<()> {
     stream.set_nonblocking(false)?;
     stream.set_read_timeout(Some(TEST_WATCHDOG))?;
     stream.set_write_timeout(Some(TEST_WATCHDOG))?;
@@ -455,8 +580,8 @@ fn respond(stream: TcpStream, calls: &AtomicUsize) -> Result<()> {
     write!(
         reader.get_mut(),
         "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-        RESPONSE.len(),
-        RESPONSE
+        response.len(),
+        response
     )?;
     Ok(())
 }
