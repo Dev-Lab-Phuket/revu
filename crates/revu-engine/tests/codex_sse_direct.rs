@@ -271,7 +271,11 @@ async fn codex_sse_task_timeout_finalizes_with_stable_tools_but_never_dispatches
         tokio::time::resume();
         release_clock.send(()).unwrap();
         clock_guard.await.unwrap().unwrap();
-        let (mut finalizer, final_request) = accept(&world).await;
+        // The finalizer must follow task expiry promptly, independently of fixture readiness.
+        let (mut finalizer, final_request) =
+            tokio::time::timeout(Duration::from_secs(3), world.accept())
+                .await
+                .expect("no finalizer within three seconds of task expiry");
         let final_request: Value = serde_json::from_slice(&final_request.body).unwrap();
         assert_eq!(final_request["tools"], first["tools"]);
         assert!(

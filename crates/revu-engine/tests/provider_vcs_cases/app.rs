@@ -1,4 +1,5 @@
 use super::*;
+use revu_core::test_support::TEST_WATCHDOG;
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::sync::Mutex;
@@ -60,7 +61,7 @@ pub(super) fn app_identity_jwt_requests_cache_and_probes() {
         &server,
         BTreeMap::from([("Example/Override".into(), 2)]),
         Some(db.clone()),
-        Duration::from_secs(2),
+        TEST_WATCHDOG,
     );
     fake.gh = fake.gh.app(Arc::new(app.clone()), None).unwrap();
     let oracle: Value = serde_json::from_str(include_str!(
@@ -229,7 +230,7 @@ fn providers_vcs_app_pkcs1_and_pkcs8_sign_identical_valid_jwts() {
             &server,
             BTreeMap::from([("example/project".into(), 41)]),
             None,
-            Duration::from_secs(2),
+            TEST_WATCHDOG,
         );
         fs::write(fake.path("fixture.pem"), key_bytes).unwrap();
         let expected = sign_app_jwt(99, KEY, clock()).unwrap();
@@ -300,13 +301,7 @@ fn providers_vcs_app_connection_failure_is_not_a_generic_token_error() {
 fn providers_vcs_app_auth_denials_preserve_safe_diagnostics_without_dispatch() {
     let mut fake = Fake::new("exit 94");
     let server = http::Server::bind();
-    let app = setup(
-        &fake,
-        &server,
-        BTreeMap::new(),
-        None,
-        Duration::from_secs(2),
-    );
+    let app = setup(&fake, &server, BTreeMap::new(), None, TEST_WATCHDOG);
     fake.gh = fake.gh.app(Arc::new(app), None).unwrap();
     let jwt = sign_app_jwt(99, KEY, clock()).unwrap();
     let secret = format!("body-sentinel {jwt} token-sentinel");
@@ -474,7 +469,7 @@ esac"#,
             BTreeMap::from([("example/project".into(), 41)]),
             None,
             &server.origin(),
-            Duration::from_secs(2),
+            TEST_WATCHDOG,
             Arc::new({
                 let effects = effects.clone();
                 move || {
@@ -598,7 +593,7 @@ fn providers_vcs_app_refreshes_cached_token_inside_expiry_window() {
         BTreeMap::from([("example/project".into(), 41)]),
         None,
         &server.origin(),
-        Duration::from_secs(2),
+        TEST_WATCHDOG,
         Arc::new({
             let now = now.clone();
             move || now.load(Ordering::Relaxed)
@@ -651,7 +646,7 @@ fn providers_vcs_app_contended_cache_write_allows_cancellation() {
         &server,
         BTreeMap::new(),
         Some(db.clone()),
-        Duration::from_secs(2),
+        TEST_WATCHDOG,
     );
     fake.gh = fake.gh.app(Arc::new(app), None).unwrap();
     let (replied, reply) = tokio::sync::oneshot::channel();
@@ -711,7 +706,7 @@ fn providers_vcs_app_missing_slug_retries_and_mint_failure_refresh() {
         &server,
         BTreeMap::from([("example/project".into(), 41), ("other/project".into(), 41)]),
         None,
-        Duration::from_secs(2),
+        TEST_WATCHDOG,
     );
     let verify = |path: &str, status, body: &str| {
         let got = server.reply(status, body).unwrap();
@@ -949,7 +944,7 @@ esac"#;
         &server,
         BTreeMap::from([("example/project".into(), 41), ("other/project".into(), 42)]),
         None,
-        Duration::from_secs(2),
+        TEST_WATCHDOG,
     );
     fake.gh = fake.gh.app(Arc::new(app), None).unwrap();
     let sha = "1".repeat(40);

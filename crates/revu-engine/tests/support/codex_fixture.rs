@@ -12,7 +12,7 @@ use std::{
     time::Duration,
 };
 
-use revu_core::test_support::TestContext;
+use revu_core::test_support::{TEST_WATCHDOG, TestContext};
 use tokio::{io::AsyncWriteExt, net::TcpStream, time::timeout};
 use url::Url;
 
@@ -171,7 +171,7 @@ impl ScriptedLogin {
 }
 
 pub async fn accept(server: &http::Fixture) -> (TcpStream, http::Received) {
-    timeout(Duration::from_secs(3), server.accept())
+    timeout(TEST_WATCHDOG, server.accept())
         .await
         .expect("fake Codex server received no complete request")
 }
