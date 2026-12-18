@@ -66,10 +66,6 @@ impl Shortcuts<'_> {
                 StyledLine::from(format!("Learnings · {}", context.repo_key))
                     .fg("heading")
                     .bold(true),
-                StyledLine::from(
-                    "j/k move · e edit · x remove · p promote · c conflicts · Esc back",
-                )
-                .fg("muted"),
                 "".into(),
             ];
             lines.extend(rows.iter().enumerate().skip(first).take(8).map(|(i, row)| {
@@ -94,6 +90,12 @@ impl Shortcuts<'_> {
                     .diagnostics
                     .iter()
                     .map(|text| StyledLine::from(format!("{text:?}")).fg("warning")),
+            );
+            lines.push(
+                StyledLine::from(
+                    "j/k move · e edit · x remove · p promote · c conflicts · Esc back",
+                )
+                .fg("muted"),
             );
             modal::paint_selection(terminal, &lines)?;
             let Some(key) = modal::input(terminal)? else {

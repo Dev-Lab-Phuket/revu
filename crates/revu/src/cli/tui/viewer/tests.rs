@@ -288,6 +288,54 @@ fn tui_replay_follows_terminal_appended_after_the_run_row_finishes() {
 }
 
 #[test]
+fn tui_replay_guard_refusal_preserves_reason_and_exit_code() {
+    use revu_tui::viewer::{Outcome, progress_rows};
+    for (refusal, reason, label) in [
+        (
+            json!({"planned":3,"max":2,"reason":"cost"}),
+            Some("cost"),
+            "status: refused (cost)",
+        ),
+        (json!({"planned":3,"max":2}), None, "status: refused"),
+    ] {
+        let mut state = ProgressState::default();
+        reduce(
+            &mut state,
+            &OutputEvent::from_json(&raw(start(), ID)).unwrap(),
+        )
+        .unwrap();
+        let completed = json!({"type":"run.completed","exit_code":2,"stats":{"findings_n":0,"refusal":refusal,"task_counts":{"planned":3,"completed":0,"successful":0,"failed":0}}});
+        reduce(
+            &mut state,
+            &OutputEvent::from_json(&raw(completed, ID)).unwrap(),
+        )
+        .unwrap();
+        let terminal = state.terminal.as_ref().unwrap();
+        assert_eq!(
+            terminal.outcome,
+            Outcome::Completed {
+                partial: false,
+                code: 2
+            }
+        );
+        assert_eq!(terminal.exit_code(), 2);
+        assert_eq!(terminal.refusal.as_ref().unwrap().reason.as_deref(), reason);
+        let rows = progress_rows(&state, 80, 24);
+        let status = rows
+            .iter()
+            .find(|row| row.text.starts_with("status:"))
+            .unwrap();
+        assert_eq!(status.text, label);
+        assert_eq!(status.fg, Some("warning"));
+        let tasks = rows
+            .iter()
+            .find(|row| row.text.starts_with("tasks:"))
+            .unwrap();
+        assert_eq!(tasks.fg, Some("warning"));
+    }
+}
+
+#[test]
 fn tui_replay_follow_preserves_existing_finding_storage() {
     let (_context, db) = db();
     insert(&db, 1, &raw(start(), ID));

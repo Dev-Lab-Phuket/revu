@@ -475,7 +475,7 @@ fn tui_render_unicode_keeps_graphemes_whole() {
 #[test]
 fn tui_render_run_statuses_and_clipped_terminal_counts() {
     use revu_core::types::TaskCounts;
-    use revu_tui::viewer::{Outcome, Task, TerminalEvent};
+    use revu_tui::viewer::{Outcome, Refusal, Task, TerminalEvent};
     let mut state = ProgressState::default();
     state.start(RunStart {
         id: "run".into(),
@@ -554,14 +554,13 @@ fn tui_render_run_statuses_and_clipped_terminal_counts() {
             "success",
         ),
         (
-            // A guard refusal is a completed terminal event with exit 2,
-            // not a partial event. Match the TypeScript progress label.
+            // A guard refusal is terminal but did not run the planned review.
             Outcome::Completed {
                 partial: false,
                 code: 2,
             },
             None,
-            "completed",
+            "refused (cost)",
             TaskCounts {
                 planned: 3,
                 completed: 0,
@@ -667,6 +666,9 @@ fn tui_render_run_statuses_and_clipped_terminal_counts() {
         );
         viewer.progress.terminal = Some(TerminalEvent {
             outcome,
+            refusal: (status == "refused (cost)").then(|| Refusal {
+                reason: Some("cost".into()),
+            }),
             counts: Some(counts),
             cache: Some("local cache: off (fixture)".into()),
             cache_status: Some(revu_core::types::CacheStatus::Off),
@@ -685,7 +687,7 @@ fn tui_render_run_statuses_and_clipped_terminal_counts() {
             .unwrap() as u16;
         let expected = match status {
             "completed" => "success",
-            "partial" | "skipped: small change" => "warning",
+            "refused (cost)" | "partial" | "skipped: small change" => "warning",
             _ => "error",
         };
         assert_eq!(cells[(0, status_row)].fg, theme.terminal(expected));
@@ -714,6 +716,12 @@ fn tui_render_run_statuses_and_clipped_terminal_counts() {
         assert_eq!(cells[(0, cache_row)].fg, theme.terminal("success"));
         let clipped = frame(&mut viewer, 60, 8);
         assert!(clipped.contains(&format!("status: {status}")));
+        let clipped_status_row = clipped
+            .lines()
+            .position(|line| line.starts_with("status: "))
+            .unwrap() as u16;
+        let cells = styled_frame(&mut viewer, 60, 8);
+        assert_eq!(cells[(0, clipped_status_row)].fg, theme.terminal(expected));
         assert!(!clipped.contains("local cache: off"));
     }
 }

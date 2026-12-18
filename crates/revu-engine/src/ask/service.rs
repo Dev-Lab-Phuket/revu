@@ -82,6 +82,7 @@ pub struct AskOptions<'a> {
 pub struct AskOutcome {
     pub run_id: Option<String>,
     pub result: AskResult,
+    pub usage_complete: bool,
 }
 
 impl AskOutcome {
@@ -97,6 +98,7 @@ impl AskOutcome {
     fn empty(pr: u64, status: AskStatus, message: Option<String>, cost_complete: bool) -> Self {
         Self {
             run_id: None,
+            usage_complete: true,
             result: AskResult {
                 status,
                 repo: None,
@@ -248,6 +250,7 @@ async fn ask_inner(
     let prices =
         serde_json::from_value(options.config["prices"].clone()).expect("validated prices");
     let totals = run.accounting(model, &prices);
+    outcome.usage_complete = run.usage_complete();
     if let Some(meta) = &run.meta {
         outcome.result.usage = meta.usage.clone();
         outcome.result.usage_detail_complete = meta.usage_details_complete;
@@ -697,6 +700,10 @@ impl AskRun {
         Ok(())
     }
 
+    fn usage_complete(&self) -> bool {
+        !self.ran || self.meta.as_ref().is_some_and(|meta| meta.usage_complete)
+    }
+
     fn accounting(&self, model: &str, prices: &Prices) -> UsageCostTotals {
         let usage = self
             .meta
@@ -728,9 +735,7 @@ impl AskRun {
                 model,
                 usage: &usage,
                 attempts: usize::from(self.ran),
-                usage_complete: Some(
-                    !self.ran || self.meta.as_ref().is_some_and(|meta| meta.usage_complete),
-                ),
+                usage_complete: Some(self.usage_complete()),
                 cost_reported: self.meta.as_ref().and_then(|meta| meta.cost_reported),
                 attempt_costs: attempt.as_slice().into(),
             }],

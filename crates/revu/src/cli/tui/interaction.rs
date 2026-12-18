@@ -169,7 +169,9 @@ impl Shortcuts<'_> {
                         )
                         .await;
                         Ok(match reply {
-                            AskReply::Service(outcome) => ask_lines(&outcome.result),
+                            AskReply::Service(outcome) => {
+                                ask_lines(&outcome.result, outcome.usage_complete)
+                            }
                             AskReply::Failed(error) => vec![StyledLine::from(error).fg("error")],
                             AskReply::Refused(error) => vec![StyledLine::from(error).fg("warning")],
                         })

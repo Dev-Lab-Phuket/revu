@@ -144,7 +144,7 @@ fn tui_render_learning_list_follows_selection_in_short_wide_terminal() -> Result
     )?;
     let store = LearningStore::new(&context.repo.join(".revu/learnings.yaml"))?;
     for (thread, statement) in [
-        ("first", "a".repeat(180)),
+        ("first", format!("{} trailing detail", "a".repeat(284))),
         ("second", "Second learning".to_owned()),
     ] {
         store.add(AddLearning {
@@ -163,9 +163,10 @@ fn tui_render_learning_list_follows_selection_in_short_wide_terminal() -> Result
         })?;
     }
     drop(seed_pr(&context, "learning-viewport")?);
+    let before = fs::read(store.path())?;
     let size = PtySize {
-        cols: 200,
-        rows: 5,
+        cols: 80,
+        rows: 4,
         ..PtySize::default()
     };
     let shown = |out: &[u8], needle: &str| {
@@ -184,13 +185,24 @@ fn tui_render_learning_list_follows_selection_in_short_wide_terminal() -> Result
         size,
         &[
             (b"l", &|out| Ok(shown(out, "revu — dashboard"))),
-            (b"j", &|out| Ok(shown(out, "▸ File [sample.ts]"))),
+            (b"e", &|out| {
+                Ok(shown(out, "▸ File [sample.ts]") && shown(out, "e edit · x remove"))
+            }),
+            (b"\x1b[B\x1b[B", &|out| {
+                Ok(shown(out, "Learning statement") && !shown(out, "trailing detail"))
+            }),
+            (b"\x1b", &|out| Ok(shown(out, "trailing detail"))),
+            (b"j", &|out| {
+                Ok(shown(out, "▸ File [sample.ts]") && shown(out, "e edit · x remove"))
+            }),
             (b"qq", &|out| {
-                Ok(shown(out, "▸ File [sample.ts] Second learning"))
+                Ok(shown(out, "▸ File [sample.ts] Second learning")
+                    && shown(out, "e edit · x remove"))
             }),
         ],
     )?;
     assert_eq!(code, 0, "{}", screen_text(&out));
+    assert_eq!(fs::read(store.path())?, before);
     Ok(())
 }
 

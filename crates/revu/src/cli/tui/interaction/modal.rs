@@ -152,7 +152,7 @@ mod tests {
             message: None,
             exit_code: 0,
         };
-        let lines = revu_tui::actions::ask_lines(&result);
+        let lines = revu_tui::actions::ask_lines(&result, true);
         for capability in [Capability::Truecolor, Capability::Monochrome] {
             let theme = Resolver {
                 capability,
@@ -543,31 +543,46 @@ mod tests {
     #[test]
     fn tui_render_learning_selection_visible_after_wrapping_and_resize() {
         let theme = test_theme();
-        let mut lines = vec![
-            "Learnings".into(),
-            "j/k move · e edit".into(),
-            "".into(),
-            StyledLine::from(format!("  {}", "a".repeat(178))),
-            StyledLine::from("▸ second learning").selected().bold(true),
-        ];
+        let shortcuts = "j/k move · e edit · x remove · p promote · c conflicts · Esc back";
+        let statement = format!("{} trailing detail", "a".repeat(284));
+        let scroll = Scroll::Selection {
+            offset: 0,
+            footer_lines: 1,
+        };
         for (width, height) in [(200, 5), (80, 4)] {
             let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
-            let (_, buffer) = frame(&mut terminal, &lines, Scroll::Selection(0), &theme);
-            let y = (0..height)
-                .find(|&y| row(&buffer, y).contains("▸ second learning"))
-                .unwrap();
-            let x = (width - width.min(160)) / 2;
-            assert_eq!(buffer[(x, y)].fg, theme.terminal("selection_fg"));
-            assert!(
-                (x..x + width.min(160))
-                    .all(|x| buffer[(x, y)].bg == theme.terminal("selection_bg"))
-            );
+            for selected in [0, 1] {
+                let entries = [
+                    format!("File [sample.ts] {statement}"),
+                    "File [sample.ts] second learning".into(),
+                ];
+                let mut lines = vec!["Learnings".into(), "".into()];
+                lines.extend(entries.iter().enumerate().map(|(i, entry)| {
+                    if selected == i {
+                        StyledLine::from(format!("▸ {entry}")).selected().bold(true)
+                    } else {
+                        StyledLine::from(format!("  {entry}"))
+                    }
+                }));
+                lines.push(StyledLine::from(shortcuts).fg("muted"));
+                let (_, buffer) = frame(&mut terminal, &lines, scroll, &theme);
+                let marker = if selected == 0 {
+                    "▸ File [sample.ts]"
+                } else {
+                    "▸ File [sample.ts] second learning"
+                };
+                let y = (0..height)
+                    .find(|&y| row(&buffer, y).contains(marker))
+                    .unwrap();
+                let x = (width - width.min(160)) / 2;
+                assert_eq!(buffer[(x, y)].fg, theme.terminal("selection_fg"));
+                assert!(
+                    (x..x + width.min(160))
+                        .all(|x| buffer[(x, y)].bg == theme.terminal("selection_bg"))
+                );
+                assert!((0..height).any(|y| row(&buffer, y).contains(shortcuts)));
+            }
         }
-        lines[3] = lines[3].clone().selected();
-        lines[4] = "  second learning".into();
-        let mut terminal = Terminal::new(TestBackend::new(80, 4)).unwrap();
-        let (_, buffer) = frame(&mut terminal, &lines, Scroll::Selection(0), &theme);
-        assert!((0..4).any(|y| buffer[(0, y)].bg == theme.terminal("selection_bg")));
     }
 
     #[test]
@@ -773,7 +788,7 @@ mod tests {
 #[derive(Clone, Copy)]
 enum Scroll {
     Offset(usize),
-    Selection(usize),
+    Selection { offset: usize, footer_lines: usize },
     Body { offset: usize, header_lines: usize },
 }
 
@@ -792,16 +807,25 @@ fn render(
 ) -> usize {
     let width = frame.area().width.min(160).into();
     let height = usize::from(frame.area().height);
-    let (header, body) = match scroll {
-        Scroll::Body { header_lines, .. } => lines.split_at(header_lines),
-        _ => (&[][..], lines),
+    let (header, body, footer) = match scroll {
+        Scroll::Body { header_lines, .. } => {
+            (&lines[..header_lines], &lines[header_lines..], &[][..])
+        }
+        Scroll::Selection { footer_lines, .. } => {
+            let (body, footer) = lines.split_at(lines.len().saturating_sub(footer_lines));
+            (&[][..], body, footer)
+        }
+        _ => (&[][..], lines, &[][..]),
     };
     let mut rows = styled_rows(header, width);
-    // Always leave at least one row for the editable body when space is tight.
+    // Always leave at least one row for the editable or selected body when space is tight.
     rows.truncate(height.saturating_sub(1));
+    let mut footer = styled_rows(footer, width);
+    footer.truncate(height.saturating_sub(rows.len() + 1));
     let body = styled_rows(body, width);
-    let (offset, visible) = physical_window(&body, height - rows.len(), scroll);
+    let (offset, visible) = physical_window(&body, height - rows.len() - footer.len(), scroll);
     rows.extend_from_slice(visible);
+    rows.extend(footer);
     render_physical(frame, &rows, theme);
     offset
 }
@@ -814,7 +838,7 @@ fn physical_window(rows: &[StyledLine], height: usize, scroll: Scroll) -> (usize
 fn visible_offset(rows: &[StyledLine], height: usize, scroll: Scroll) -> usize {
     let offset = match scroll {
         Scroll::Offset(offset) | Scroll::Body { offset, .. } => offset,
-        Scroll::Selection(offset) => match selected_bounds(rows) {
+        Scroll::Selection { offset, .. } => match selected_bounds(rows) {
             Some((start, end)) => offset.max(end.saturating_sub(height)).min(start),
             None => offset,
         },
@@ -873,7 +897,14 @@ pub(super) fn paint_selection(
     terminal: &mut TerminalView,
     lines: &[StyledLine],
 ) -> Result<(), Error> {
-    draw(terminal, lines, Scroll::Selection(0))?;
+    draw(
+        terminal,
+        lines,
+        Scroll::Selection {
+            offset: 0,
+            footer_lines: 1,
+        },
+    )?;
     Ok(())
 }
 
@@ -890,7 +921,14 @@ fn render_picker(frame: &mut ratatui::Frame<'_>, appearance: &Appearance, offset
         .max(usize::from(height >= 2));
     let status_height = status.len().min(status_budget);
     let name_height = height - status_height;
-    let (offset, visible) = physical_window(&names, name_height, Scroll::Selection(offset));
+    let (offset, visible) = physical_window(
+        &names,
+        name_height,
+        Scroll::Selection {
+            offset,
+            footer_lines: 0,
+        },
+    );
     let mut rows = visible.to_vec();
     rows.extend_from_slice(&status[..status_height]);
     render_physical(frame, &rows, Some(&appearance.theme));

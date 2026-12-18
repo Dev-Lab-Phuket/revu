@@ -60,8 +60,14 @@ pub enum Outcome {
 }
 
 #[derive(Clone, Debug, PartialEq)]
+pub struct Refusal {
+    pub reason: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
 pub struct TerminalEvent {
     pub outcome: Outcome,
+    pub refusal: Option<Refusal>,
     pub counts: Option<TaskCounts>,
     pub cache: Option<String>,
     pub cache_status: Option<CacheStatus>,
@@ -383,6 +389,11 @@ pub fn progress_rows(state: &ProgressState, width: usize, height: usize) -> Vec<
             ));
         }
         let label = match &terminal.outcome {
+            Outcome::Completed { .. } if terminal.refusal.is_some() => terminal
+                .refusal
+                .as_ref()
+                .and_then(|refusal| refusal.reason.as_deref())
+                .map_or_else(|| "refused".into(), |reason| format!("refused ({reason})")),
             Outcome::Completed { partial, .. } => state.skipped.as_ref().map_or_else(
                 || {
                     if *partial {
@@ -400,7 +411,11 @@ pub fn progress_rows(state: &ProgressState, width: usize, height: usize) -> Vec<
         let partial = matches!(terminal.outcome, Outcome::Completed { partial: true, .. });
         let token = match terminal.outcome {
             Outcome::Failed { .. } => "error",
-            Outcome::Completed { .. } if partial || state.skipped.is_some() => "warning",
+            Outcome::Completed { .. }
+                if terminal.refusal.is_some() || partial || state.skipped.is_some() =>
+            {
+                "warning"
+            }
             _ => "success",
         };
         summary.push(
@@ -411,6 +426,7 @@ pub fn progress_rows(state: &ProgressState, width: usize, height: usize) -> Vec<
         if let Some(c) = &terminal.counts {
             let tasks_token = match terminal.outcome {
                 Outcome::Failed { aborted: false, .. } => "error",
+                Outcome::Completed { .. } if terminal.refusal.is_some() => "warning",
                 _ if c.failed > 0 => "error",
                 Outcome::Failed { aborted: true, .. } => "warning",
                 _ if partial

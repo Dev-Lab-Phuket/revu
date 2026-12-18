@@ -318,7 +318,10 @@ base_url = "http://{}/v1"
 fn ask_offline_runner_limits_and_predispatch_refusal() {
     use tokio_util::sync::CancellationToken;
 
-    struct BoundedRunner;
+    use revu_engine::runner::contracts::{RunError, RunMeta, RunUsage};
+    use revu_tui::actions::ask_lines;
+
+    struct BoundedRunner(Option<RunMeta>);
     impl Runner for BoundedRunner {
         fn freeze_routes(&mut self, models: &[&str]) -> Result<(), RouteError> {
             assert_eq!(models, ["fixture/check"]);
@@ -343,6 +346,12 @@ fn ask_offline_runner_limits_and_predispatch_refusal() {
             assert!(options.write_scope.is_none());
             assert!(options.prompt.contains(&"😀".repeat(2_000)));
             Box::pin(async {
+                if let Some(meta) = self.0.take() {
+                    return Err(RunFailure {
+                        kind: RunError::Aborted,
+                        meta: Box::new(meta),
+                    });
+                }
                 Ok(RunResult {
                     text: r#"{"answer":"verified limits"}"#.into(),
                     meta: Default::default(),
@@ -379,13 +388,49 @@ fn ask_offline_runner_limits_and_predispatch_refusal() {
         .enable_all()
         .build()
         .unwrap();
-    let result = runtime.block_on(ask_with_runner(options(), Some(&mut BoundedRunner)));
+    let result = runtime.block_on(ask_with_runner(options(), Some(&mut BoundedRunner(None))));
     assert_eq!(result.result.answer, "verified limits");
     assert_eq!(result.result.exit_code, 0);
+    assert!(result.usage_complete);
 
+    for (usage, expected) in [
+        (RunUsage::default(), "usage: unavailable"),
+        (
+            RunUsage {
+                input: 10,
+                output: 20,
+                ..Default::default()
+            },
+            "usage: unavailable; partial measured subtotals: prompt 10 completion 20",
+        ),
+    ] {
+        let mut runner = BoundedRunner(Some(RunMeta {
+            usage,
+            usage_complete: false,
+            usage_details_complete: Some(false),
+            ..Default::default()
+        }));
+        let result = runtime.block_on(ask_with_runner(options(), Some(&mut runner)));
+        assert_eq!(result.result.exit_code, 130);
+        assert!(!result.usage_complete);
+        let rows = ask_lines(&result.result, result.usage_complete);
+        assert_eq!(
+            rows.iter()
+                .find(|row| row.text.starts_with("usage:"))
+                .unwrap()
+                .text,
+            expected
+        );
+        assert!(
+            serde_json::to_value(&result.result)
+                .unwrap()
+                .get("usage_complete")
+                .is_none()
+        );
+    }
     let refuse = || Err(AdmissionError::Once);
     let mut refused = AdmittedRunner::new(
-        BoundedRunner,
+        BoundedRunner(None),
         AdmissionGuards {
             once: Some(&refuse),
             on_dispatch: Some(&|| panic!("refused Ask dispatched")),
@@ -401,6 +446,15 @@ fn ask_offline_runner_limits_and_predispatch_refusal() {
     assert_eq!(result.result.repo, None);
     assert!(result.result.base_sha.is_some() && result.result.head_sha.is_some());
     assert_eq!(result.result.usage, Default::default());
+    assert!(result.usage_complete);
+    let rows = ask_lines(&result.result, result.usage_complete);
+    assert_eq!(
+        rows.iter()
+            .find(|row| row.text.starts_with("usage:"))
+            .unwrap()
+            .text,
+        "usage: in 0 cache 0/0 out 0 reasoning 0 turns 0"
+    );
     assert!(result.result.cost_complete);
     assert_eq!(result.result.cost_usd, 0.0);
     let db = StateDb::open(&sandbox.state).unwrap();
