@@ -80,6 +80,7 @@ pub(super) fn stats(
         Classifier,
         Gate,
         Ask,
+        Fixer,
     ] {
         if let Some(model) = models.get(&stage) {
             model_fields.insert(json!(stage).as_str().unwrap().into(), json!(model));

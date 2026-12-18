@@ -183,6 +183,42 @@ fn providers_context_git() {
 }
 
 #[test]
+fn providers_context_git_risk_discovery_cancellation() {
+    let sandbox = Sandbox::new();
+    let cwd = sandbox.checkout();
+    init(&sandbox, &cwd);
+    for file in ["a.ts", "b.ts", "c.ts"] {
+        fs::write(cwd.join(file), "export function changed() {}\n").unwrap();
+    }
+    let head = commit(&sandbox, &cwd, "reviewed");
+    let mut input = input(&cwd, &head, &head, &["a.ts", "b.ts", "c.ts"]);
+    input
+        .hunks
+        .push(hunk("a.ts", "+export function changed() {}", 1));
+    let rg = sandbox.fake("blocked-rg", "if [ \"$1\" = --version ]; then exit 0; fi\nprintf '%s\\n' \"$$\" >> searches\nexec /bin/sleep 60");
+    let provider = GitContextProvider::new(&env(&sandbox)).with_executables("/usr/bin/git", rg);
+    let cancelled =
+        || fs::read_to_string(cwd.join("searches")).is_ok_and(|text| text.ends_with('\n'));
+    let started = Instant::now();
+    let result = provider.risk_report_cancelled(&input, Some(&cancelled));
+    let searches = fs::read_to_string(cwd.join("searches")).unwrap();
+    for pid in searches.lines() {
+        assert_pid_reaped(pid.parse().unwrap());
+    }
+    assert_eq!(
+        searches.lines().count(),
+        1,
+        "started more searches after cancellation"
+    );
+    assert!(started.elapsed() < Duration::from_secs(3));
+    let error = result.unwrap_err();
+    assert_eq!(
+        error.downcast_ref::<io::Error>().unwrap().kind(),
+        io::ErrorKind::Interrupted
+    );
+}
+
+#[test]
 fn providers_context_git_search_no_match_failure_and_ambiguity() {
     let sandbox = Sandbox::new();
     let cwd = sandbox.checkout();

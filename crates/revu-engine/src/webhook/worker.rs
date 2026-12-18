@@ -212,7 +212,7 @@ pub struct WorkerPolicy {
     pub repo: String,
     pub expected_bot_login: String,
     pub teachers: std::collections::HashSet<String>,
-    pub max_age_hours: u32,
+    pub max_age_hours: f64,
 }
 
 #[allow(clippy::too_many_arguments)]

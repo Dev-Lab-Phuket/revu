@@ -24,7 +24,16 @@ pub fn run_risk_stage(
     provider: &dyn ContextProvider,
     classifications: Option<&BTreeMap<String, FileClassification>>,
 ) -> RiskStageResult {
-    let report = match provider.risk_report(input) {
+    run_risk_stage_cancelled(input, provider, classifications, None)
+}
+
+pub(crate) fn run_risk_stage_cancelled(
+    input: &ReviewInput,
+    provider: &dyn ContextProvider,
+    classifications: Option<&BTreeMap<String, FileClassification>>,
+    cancelled: Option<&dyn Fn() -> bool>,
+) -> RiskStageResult {
+    let report = match provider.risk_report_cancelled(input, cancelled) {
         Ok(report) => report,
         Err(_) => {
             return RiskStageResult {

@@ -381,9 +381,8 @@ async fn identities(
                 .map(str::to_lowercase)
                 .collect(),
             max_age_hours: settings.config["webhook"]["max_command_age_hours"]
-                .as_u64()
-                .and_then(|n| u32::try_from(n).ok())
-                .unwrap_or(24),
+                .as_f64()
+                .unwrap_or(24.0),
         };
         identities.push((
             RepositoryIdentity {

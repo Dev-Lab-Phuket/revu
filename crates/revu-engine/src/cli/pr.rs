@@ -80,6 +80,7 @@ use crate::{
         },
     },
     pipeline::{
+        config_context,
         contracts::{Decisions, apply_second_samples, route_admitted_samples},
         decisions::{self, GateChunkTreatments},
         documentation as docs, equivalence,
@@ -710,6 +711,20 @@ async fn review_pinned(
         })
         .collect();
     let models = resolve_effective_models(options.config, options.overrides)?;
+    let custom_agents = config_context::custom_agents(repo_cfg, pinned.prepared.cwd(), warn)?;
+    let custom_reviewer = (!custom_agents.agents.is_empty()).then(|| ReviewConfig {
+        reviewer: Reviewer::Guidelines,
+        model: &models[&ModelStage::Guidelines],
+        effort: intent
+            .and_then(|intent| intent.reviewer_effort)
+            .and_then(|effort| serde_json::from_value(json!(effort)).ok())
+            .or_else(|| {
+                serde_json::from_value(review_cfg["reviewer_effort"]["guidelines"].clone()).ok()
+            }),
+        required: false,
+        timeout: None,
+        max_turns: None,
+    });
     let prices: Prices =
         serde_json::from_value(options.config["prices"].clone()).unwrap_or_default();
     let reviewers: Vec<_> = profile
@@ -901,8 +916,8 @@ async fn review_pinned(
         learnings: &[],
         documentation: baseline_docs.as_ref(),
         docs_contract: None,
-        custom_agents: &[],
-        custom_reviewer: None,
+        custom_agents: &custom_agents.agents,
+        custom_reviewer,
         decisions: planning_decision.as_ref(),
         cancellation: &cancellation,
     };
@@ -964,6 +979,19 @@ async fn review_pinned(
     };
     let mut runner = direct.with_admission(runner_guards(&owns, &dispatch, guards.budget(&spend)));
     runner.freeze_routes(&routes)?;
+    // Gather cancellable context before gate inference, so a QMD abort cannot
+    // discard completed gate usage or task events.
+    let qmd_input = pinned.context_input(input)?;
+    let qmd = config_context::qmd(
+        skipped.is_none()
+            && !snapshot_options.admission_refused
+            && options.config["context"]["qmd"] == true,
+        &qmd_input,
+        env,
+        options.cancel,
+        warn,
+    )
+    .await?;
     let gate_signature = runner.signature(gate_model, "gate");
     let mut gate_files =
         decisions::gate_files_input(input, &pinned.prepared, &selected.classifications, &routing);
@@ -1070,6 +1098,7 @@ async fn review_pinned(
         GitContextProvider::new(env).tool_hints()
     };
     let pack = InputPackContext {
+        qmd: qmd.as_ref(),
         tool_hints: Some(tool_hints),
         classifications: Some(&classifications),
         full_hunks: Some(&selected.full_hunks),

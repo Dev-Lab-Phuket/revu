@@ -1,0 +1,130 @@
+//! Optional review context selected by the validated host and repository configuration.
+use std::{collections::BTreeMap, ffi::OsStr, io, path::Path, sync::Arc};
+
+use revu_core::{child_env::ChildEnv, types::ReviewInput};
+use serde_json::Value;
+use tokio_util::sync::CancellationToken;
+
+use crate::{
+    context::{
+        ContextProvider,
+        qmd::{QMD_TIMEOUT, QmdEvidence, QmdOptions, qmd_evidence},
+    },
+    rules::custom_agents::{
+        CustomAgent, CustomAgentDiagnosticCode, ResolvedCustomAgents, resolve_custom_agents,
+    },
+};
+
+pub(crate) async fn qmd(
+    enabled: bool,
+    input: &ReviewInput,
+    env: &ChildEnv,
+    cancel: &CancellationToken,
+    warn: &dyn Fn(&str),
+) -> io::Result<Option<QmdEvidence>> {
+    if !enabled {
+        return Ok(None);
+    }
+    let input = input.clone();
+    let env = env.clone();
+    let (evidence, diagnostics) = super::cancellation::context_worker(cancel, move |token| {
+        let mut diagnostics = Vec::new();
+        let evidence = qmd_evidence(
+            &input,
+            QmdOptions {
+                executable: OsStr::new("qmd"),
+                env: &env,
+                timeout: QMD_TIMEOUT,
+                cancelled: Some(&|| token.is_cancelled()),
+            },
+            |message| diagnostics.push(message.to_owned()),
+        )?;
+        Ok((evidence, diagnostics))
+    })
+    .await?;
+    for message in diagnostics {
+        warn(&message);
+    }
+    Ok(evidence)
+}
+
+pub(crate) async fn risk(
+    input: &ReviewInput,
+    provider: &Arc<dyn ContextProvider>,
+    classifications: &BTreeMap<String, crate::input::selection::FileClassification>,
+    cancel: &CancellationToken,
+) -> io::Result<crate::stages::risk::RiskStageResult> {
+    let input = input.clone();
+    let provider = provider.clone();
+    let classifications = classifications.clone();
+    super::cancellation::context_worker(cancel, move |token| {
+        Ok(crate::stages::risk::run_risk_stage_cancelled(
+            &input,
+            &*provider,
+            Some(&classifications),
+            Some(&|| token.is_cancelled()),
+        ))
+    })
+    .await
+}
+
+pub(crate) fn custom_agents(
+    repo: &Value,
+    reviewed_root: &Path,
+    warn: &dyn Fn(&str),
+) -> io::Result<ResolvedCustomAgents> {
+    let Some(agents) = repo.get("agents") else {
+        return Ok(ResolvedCustomAgents::default());
+    };
+    let agents: Vec<CustomAgent> = serde_json::from_value(agents.clone())?;
+    let resolved = resolve_custom_agents(&agents, reviewed_root)?;
+    for diagnostic in &resolved.diagnostics {
+        let action = if diagnostic.code == CustomAgentDiagnosticCode::InstructionsTruncated {
+            "limited"
+        } else {
+            "skipped"
+        };
+        warn(&format!(
+            "Custom agent {} {action}: {}",
+            diagnostic.name, diagnostic.message
+        ));
+    }
+    Ok(resolved)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    use std::cell::RefCell;
+
+    #[test]
+    fn custom_agent_diagnostics_distinguish_truncation_and_omission() {
+        let root = tempfile::tempdir().unwrap();
+        let warnings = RefCell::new(Vec::new());
+        let resolved = custom_agents(
+            &json!({"agents": [
+                {"name": "Large", "instructions": "é".repeat(10_001)},
+                {"name": "Missing", "file": "missing.md"}
+            ]}),
+            root.path(),
+            &|msg| warnings.borrow_mut().push(msg.to_owned()),
+        )
+        .unwrap();
+        assert_eq!(resolved.agents.len(), 1);
+        assert_eq!(resolved.agents[0].name, "Large");
+        assert_eq!(resolved.agents[0].instructions.chars().count(), 10_000);
+        assert!(crate::rules::custom_agents::matches_custom_agent(
+            &resolved.agents[0],
+            &["api.ts".into()]
+        ));
+        let warnings = warnings.into_inner();
+        assert_eq!(warnings.len(), 2);
+        assert!(
+            warnings[0].contains("Large")
+                && warnings[0].contains("truncated")
+                && !warnings[0].contains("skipped")
+        );
+        assert!(warnings[1].contains("Missing skipped") && warnings[1].contains("missing"));
+    }
+}

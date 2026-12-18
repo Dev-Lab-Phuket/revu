@@ -70,6 +70,7 @@ impl GitContextProvider {
         &self,
         cwd: &Path,
         args: &[&str],
+        cancelled: process::Cancel<'_>,
     ) -> io::Result<(std::process::ExitStatus, Vec<u8>, bool)> {
         process::capture(
             Command::new(&self.rg)
@@ -80,20 +81,16 @@ impl GitContextProvider {
                 .current_dir(cwd),
             Duration::from_secs(5),
             PROVIDER_READ_CAP_BYTES,
-            None,
+            cancelled,
         )
     }
-}
 
-impl ContextProvider for GitContextProvider {
-    fn name(&self) -> &'static str {
-        "git"
-    }
-    fn tool_hints(&self) -> &'static str {
-        "Git provider hints: cheapest first: signatures, lines:N-M, and search each cost 1 weighted read unit; full-file reads cost 3. Use provider excerpts for changed-file context, read-only git commands for diff/log/blame/show, and keep searches targeted to changed files and symbols."
-    }
-
-    fn risk_report(&self, input: &ReviewInput) -> Result<RiskReport, ProviderError> {
+    fn risk_report_cancellable(
+        &self,
+        input: &ReviewInput,
+        cancelled: process::Cancel<'_>,
+    ) -> Result<RiskReport, ProviderError> {
+        process::check(cancelled)?;
         let cwd = Path::new(&input.cwd);
         if !cwd.is_absolute() {
             return Ok(unavailable(
@@ -101,9 +98,13 @@ impl ContextProvider for GitContextProvider {
                 "git worktree must be absolute",
             ));
         }
-        if !self.check(cwd).ok {
+        if !self.check_cancellable(cwd, cancelled)?.ok {
             return Ok(unavailable("git context unavailable", "git unavailable"));
         }
+        let options = GitOptions {
+            cancelled,
+            ..git_options(PROVIDER_READ_CAP_BYTES)
+        };
         let mut files = clean_files(input.changed_files.iter().map(String::as_str));
         let mut notes = Vec::new();
         if files.is_empty()
@@ -121,21 +122,24 @@ impl ContextProvider for GitContextProvider {
                     &input.head_sha,
                     "--",
                 ],
-                git_options(PROVIDER_READ_CAP_BYTES),
+                options,
             ) {
                 Ok(Some(found)) => files = clean_files(found.split('\0')),
+                Err(err) if err.is_cancelled() => return Err(err.into()),
                 _ => notes.push("git diff unavailable".into()),
             }
         }
         if files.len() > MAX_ENTRIES {
             notes.push("changed file limit reached".into());
         }
-        let tests = discover_tests(cwd);
+        let tests = discover_tests(cwd, cancelled);
+        process::check(cancelled)?;
         if tests.is_err() {
             notes.push("test files unavailable".into());
         }
         let mut entries = Vec::new();
         for file in files.into_iter().take(MAX_ENTRIES) {
+            process::check(cancelled)?;
             let symbol = input
                 .hunks
                 .iter()
@@ -159,7 +163,9 @@ impl ContextProvider for GitContextProvider {
                     &symbol,
                     ".",
                 ],
+                cancelled,
             );
+            process::check(cancelled)?;
             let priority = match search {
                 Ok((status, text, false)) if status.success() => {
                     let rows = String::from_utf8_lossy(&text);
@@ -220,6 +226,49 @@ impl ContextProvider for GitContextProvider {
             entries,
             notes: Some(notes),
         })
+    }
+
+    fn check_cancellable(
+        &self,
+        cwd: &Path,
+        cancelled: process::Cancel<'_>,
+    ) -> io::Result<Availability> {
+        let options = GitOptions {
+            cancelled,
+            ..git_options(64)
+        };
+        let (ok, detail) = if !cwd.is_absolute() {
+            (false, "cwd must be absolute")
+        } else if !matches!(self.git.text(cwd, &["rev-parse", "--is-inside-work-tree"], options), Ok(Some(text)) if text.trim() == "true")
+        {
+            (false, "git unavailable")
+        } else if matches!(self.rg(cwd, &["--version"], cancelled), Ok((status, _, false)) if status.success())
+        {
+            (true, "git and rg available")
+        } else {
+            (true, "git available; rg unavailable")
+        };
+        process::check(cancelled)?;
+        Ok(Availability { ok, detail })
+    }
+}
+
+impl ContextProvider for GitContextProvider {
+    fn name(&self) -> &'static str {
+        "git"
+    }
+    fn tool_hints(&self) -> &'static str {
+        "Git provider hints: cheapest first: signatures, lines:N-M, and search each cost 1 weighted read unit; full-file reads cost 3. Use provider excerpts for changed-file context, read-only git commands for diff/log/blame/show, and keep searches targeted to changed files and symbols."
+    }
+    fn risk_report(&self, input: &ReviewInput) -> Result<RiskReport, ProviderError> {
+        self.risk_report_cancellable(input, None)
+    }
+    fn risk_report_cancelled(
+        &self,
+        input: &ReviewInput,
+        cancelled: Option<&dyn Fn() -> bool>,
+    ) -> Result<RiskReport, ProviderError> {
+        self.risk_report_cancellable(input, cancelled)
     }
 
     fn caller_evidence(
@@ -435,18 +484,10 @@ impl ContextProvider for GitContextProvider {
     }
 
     fn check(&self, cwd: &Path) -> Availability {
-        let (ok, detail) = if !cwd.is_absolute() {
-            (false, "cwd must be absolute")
-        } else if !matches!(self.git.text(cwd, &["rev-parse", "--is-inside-work-tree"], git_options(64)), Ok(Some(text)) if text.trim() == "true")
-        {
-            (false, "git unavailable")
-        } else if matches!(self.rg(cwd, &["--version"]), Ok((status, _, false)) if status.success())
-        {
-            (true, "git and rg available")
-        } else {
-            (true, "git available; rg unavailable")
-        };
-        Availability { ok, detail }
+        self.check_cancellable(cwd, None).unwrap_or(Availability {
+            ok: false,
+            detail: "git unavailable",
+        })
     }
 }
 
@@ -465,12 +506,14 @@ fn stem(file: &str) -> &str {
         .map_or(basename, |(stem, _)| stem)
 }
 
-fn discover_tests(cwd: &Path) -> io::Result<Vec<String>> {
+fn discover_tests(cwd: &Path, cancelled: process::Cancel<'_>) -> io::Result<Vec<String>> {
     let mut queue = vec![String::new()];
     let mut out = Vec::new();
 
     while let Some(dir) = queue.pop() {
+        process::check(cancelled)?;
         for entry in std::fs::read_dir(cwd.join(&dir))? {
+            process::check(cancelled)?;
             let entry = entry?;
             let name = entry.file_name();
             let Some(name) = name.to_str() else {

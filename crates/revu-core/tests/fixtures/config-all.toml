@@ -1,0 +1,205 @@
+# All host fields from src/config.ts at 9edfdfb. Derived metadata is recomputed.
+review_explicit_overrides = ["samples"]
+profile_explicit_overrides = { custom = ["reviewers"] }
+legacy_review_keys = ["min_severity"]
+review_profile_explicit = false
+
+[engine]
+default_backend = "direct"
+routes = { reviewer = "direct" }
+task_timeout_ms = 123456
+max_turns = 30
+[engine.direct]
+models = { "sample/*" = "api", "native/*" = "codex", "anthropic/*" = "anthropic" }
+fallback = { codex = "api" }
+[engine.direct.endpoints.api]
+transport = "openai-compatible"
+billing = "subscription"
+base_url = "https://example.invalid/v1"
+api_key_env = "FIXTURE_API_KEY"
+model_map = { "sample/fix" = "backend-fixer" }
+provider_pin = { "sample/*" = ["fixture"] }
+prompt_cache_key = true
+reasoning_effort = true
+provider_routing = true
+request_timeout_ms = 10000
+[engine.direct.endpoints.anthropic]
+transport = "anthropic"
+billing = "metered"
+base_url = "http://localhost:1234"
+api_key_env = "FIXTURE_ANTHROPIC_KEY"
+model_map = { "anthropic/review" = "backend-anthropic" }
+request_timeout_ms = 20000
+max_tokens = 20000
+thinking = true
+thinking_budgets = { low = 1024, medium = 2048, high = 8192 }
+[engine.direct.endpoints.codex]
+transport = "openai-codex"
+auth_file = "~/fixture/auth.json"
+max_concurrency = 3
+request_timeout_ms = 30000
+reasoning_effort = true
+model_map = { "native/review" = "backend-native" }
+
+[retention]
+enabled = false
+days = 7
+[context]
+provider = "gitnexus"
+qmd = true
+[memory]
+provider = "hindsight"
+[documentation]
+enabled = true
+packages = ["example", "example"]
+[checks]
+secrets = false
+config_syntax = false
+osv_packages = ["@scope/name", "@scope/name"]
+[webhook]
+listen = "127.0.0.1:1234"
+path = "/fixture"
+secret_file = "~/fixture/secret"
+max_body_bytes = 4096
+max_queue = 9
+max_queue_per_pr = 3
+max_command_age_hours = 0.5
+[github]
+auth = "app"
+app_id = 17
+private_key_path = "~/fixture/app.pem"
+installations = { "owner/repo" = 42 }
+approve = "shadow"
+[output]
+footer = false
+footer_url = "https://example.invalid"
+footer_label = "Fixture"
+[tui]
+theme = "github"
+variant = "light"
+syntax_downloads = false
+[models]
+correctness = "sample/review"
+correctness_tests = "sample/tests"
+guidelines = "sample/guidelines"
+security = "sample/security"
+maintainability = "sample/maintainability"
+verifier = "sample/verifier"
+classifier = "sample/classifier"
+gate = "sample/gate"
+ask = "sample/ask"
+fixer = "sample/fix"
+[prices."sample/fix"]
+input = 1
+cached_input = 0.5
+output = 2
+cache_write = 0.2
+[profiles.custom]
+reviewers = ["correctness", "guidelines", "security", "maintainability"]
+samples = { correctness = 2, guidelines = 1, security = 3, maintainability = 1 }
+chunk_max_files = 4
+chunk_max_lines = 300
+max_tool_reads = 0
+verifier_effort = "medium"
+correctness_model = "correctness_tests"
+verify = false
+[review]
+min_severity = "high"
+max_comments = 9
+inline_min_severity = "low"
+security_mode = "lens"
+nitpicks = false
+max_inline = 12
+reviewers = ["correctness", "guidelines", "security", "maintainability"]
+max_tool_reads = 0
+caller_evidence = true
+evidence_read_budget = 6
+doc_inline_tokens = 2000
+agents_md_rules = false
+review_tests = "full"
+second_sample = "risk"
+gate = "shadow"
+delta_classes = true
+ignore = ["**/fixture"]
+profile = "custom"
+escalate_on_risk = false
+max_parallel = 2
+escalate_max_files = 11
+escalate_fan_in = 3
+escalate_max_diff_lines = 500
+max_planned_runs = 20
+max_cost_usd = 0
+reviewer_effort = { correctness = "high", guidelines = "medium", security = "low", maintainability = "high" }
+walkthrough = true
+task_timeout_ms = { correctness = 1000, guidelines = 2000, security = 3000, maintainability = 4000 }
+max_turns = { correctness = 1, guidelines = 2, security = 3, maintainability = 4 }
+samples = { correctness = 2, guidelines = 1, security = 3, maintainability = 1 }
+chunk_max_files = 5
+chunk_max_lines = 400
+[decisions]
+backend = "laya-http"
+url = "http://127.0.0.1:1234"
+timeout_ms = 1000
+[decisions.onnx]
+model_dir = "~/fixture/models"
+load_timeout_ms = 12345
+threads = 2
+worker = "off"
+[decisions.gate]
+mode = "shadow"
+threshold = 0.8
+[decisions.second_sample]
+mode = "active"
+threshold = 0.4
+[decisions.verify_prefilter]
+mode = "shadow"
+drop_below = 0.1
+[decisions.reply]
+mode = "active"
+threshold = 0.8
+[fix]
+max_files = 3
+max_diff_bytes = 1000
+timeout_ms = 10000
+verify_timeout_ms = 20000
+max_cost_usd = 0.5
+[poll]
+max_daily_cost_usd = 0
+[hindsight]
+url = "http://localhost:1234"
+bank_template = "review::{repo}"
+recall_dev_bank = true
+enabled = false
+mutation_timeout_ms = 3000
+[[repos]]
+path = "fixture"
+linked = ["linked"]
+poll = true
+scan = true
+scan_interval_minutes = 10
+scan_issues = true
+scan_fallback_owner = " Fixture "
+scan_close_resolved = false
+post = true
+learnings = "repo"
+teachers = ["Teacher"]
+authors = ["Author"]
+profile = "custom"
+ignore = []
+full_hunks = ["src/**"]
+security_paths = ["auth/**"]
+nitpicks = false
+fix_agent = true
+fix_branch_prefix = "fixture/fix"
+fix_verify = "cargo check"
+[[repos.static]]
+name = "fixture"
+runner = "ci"
+cmd = "fixture"
+image = "fixture"
+source = "artifact"
+artifact = "fixture"
+format = "sarif"
+check = "fixture"
+[[repos]]
+path = "linked"
