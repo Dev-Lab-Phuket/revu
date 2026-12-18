@@ -9,7 +9,7 @@ use crate::{
     diff::parse::safe_source_path,
     input::{
         chunk::{CallerSite, CallerStatus, js_cmp},
-        git::callers::{CallerEvidence, EvidenceRequest},
+        git::callers::{CallerEvidence, EvidenceLimits, EvidenceRequest},
         pack::{PackCallerSite, PackCallerSymbol},
         pr_provider::ProviderError,
     },
@@ -21,7 +21,7 @@ use revu_core::{
 };
 use serde_json::{Value, json};
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     path::Path,
     sync::{
         Arc,
@@ -278,32 +278,57 @@ impl ContextProvider for GitNexusContextProvider {
             cancelled: Some(&cancelled),
             ..request
         };
-        let Ok(analysis) = self.analyze(request.input, request.cancelled) else {
+        let Ok(mut analysis) = self.analyze(request.input, request.cancelled) else {
             check(request.cancelled)?;
             return self.local.caller_evidence(EvidenceRequest {
                 risk_report: None,
                 ..request
             });
         };
+        // Candidates elsewhere in the comparison cannot cover this chunk.
+        analysis
+            .sites
+            .retain(|(candidate, _, _)| request.files.contains(&candidate.file));
         if analysis.sites.is_empty() {
             return self.local.caller_evidence(EvidenceRequest {
                 risk_report: None,
                 ..request
             });
         }
+        let uncovered_files: Vec<_> = request
+            .files
+            .iter()
+            .filter(|file| {
+                !analysis
+                    .sites
+                    .iter()
+                    .any(|(candidate, _, _)| &candidate.file == *file)
+            })
+            .cloned()
+            .collect();
         let mut sites = Vec::new();
         let mut bytes = 0;
-        let coverage_complete = analysis.report.status == Status::Ok && request.symbols_complete;
+        let coverage_complete = analysis.report.status == Status::Ok
+            && request.symbols_complete
+            && uncovered_files.is_empty();
         let mut symbols = Vec::new();
         let mut omitted_symbols = 0;
-        let mut seen = BTreeSet::new();
-        for (candidate, rows, callers_complete) in analysis
-            .sites
-            .into_iter()
-            .filter(|(candidate, _, _)| request.files.contains(&candidate.file))
-        {
+        // The graph may have multiple declarations with the same name, or
+        // different UIDs at the same location. Only a unique located match
+        // can account for an explicit declaration request.
+        let mut locations = BTreeMap::new();
+        for (candidate, _, _) in &analysis.sites {
+            if let Some(line) = candidate.line {
+                *locations
+                    .entry((candidate.file.clone(), candidate.name.clone(), line))
+                    .or_insert(0usize) += 1;
+            }
+        }
+        for (candidate, rows, callers_complete) in analysis.sites {
             check(request.cancelled)?;
-            seen.insert((candidate.file.clone(), candidate.name.clone()));
+            let located = candidate.line.is_some_and(|line| {
+                locations.get(&(candidate.file.clone(), candidate.name.clone(), line)) == Some(&1)
+            });
             if symbols.len() >= request.limits.max_symbols {
                 omitted_symbols += 1;
                 continue;
@@ -313,6 +338,7 @@ impl ContextProvider for GitNexusContextProvider {
                 symbol: candidate.name,
                 sites: vec![],
                 truncated: !coverage_complete
+                    || !located
                     || !callers_complete
                     || rows.len() > request.limits.max_sites_per_symbol,
                 missing: true,
@@ -334,13 +360,37 @@ impl ContextProvider for GitNexusContextProvider {
             symbol.missing = symbol.sites.is_empty();
             symbols.push(symbol);
         }
-        for requested in request
-            .symbols
-            .iter()
-            .filter(|symbol| request.files.contains(&symbol.file))
-        {
+        // In mixed chunks use Git for files with no graph candidates, sharing
+        // the remaining limits and keeping the combined coverage partial.
+        if !uncovered_files.is_empty() {
+            let fallback = self.local.caller_evidence(EvidenceRequest {
+                files: &uncovered_files,
+                risk_report: None,
+                limits: EvidenceLimits {
+                    max_symbols: request.limits.max_symbols.saturating_sub(symbols.len()),
+                    max_bytes: request.limits.max_bytes.saturating_sub(bytes),
+                    ..request.limits
+                },
+                ..request
+            })?;
+            omitted_symbols += fallback.omitted_symbols;
+            symbols.extend(fallback.symbols.into_iter().map(|mut row| {
+                row.truncated = true;
+                row
+            }));
+            sites.extend(fallback.sites);
+        }
+        let mut seen = BTreeSet::new();
+        for requested in request.symbols.iter().filter(|symbol| {
+            request.files.contains(&symbol.file) && !uncovered_files.contains(&symbol.file)
+        }) {
             check(request.cancelled)?;
-            if seen.insert((requested.file.clone(), requested.symbol.clone())) {
+            let key = (
+                requested.file.clone(),
+                requested.symbol.clone(),
+                requested.line,
+            );
+            if !locations.contains_key(&key) && seen.insert(key) {
                 if symbols.len() >= request.limits.max_symbols {
                     omitted_symbols += 1;
                     continue;

@@ -311,7 +311,7 @@ fn pipeline_pr_cli_incremental_dispatch_includes_pinned_graph_and_linked_evidenc
     fixture.script(&fixture.bin.join("rg"), "case \"$*\" in *earlierSymbol*|*callerSymbol*) exit 12;; esac\ncase \"$*\" in *prSymbol*) printf './consumer.ts:1:prSymbol()\\n';; *) exit 13;; esac");
     fixture.script(
         &fixture.bin.join("qmd"),
-        "printf '%s\\n' '[{\"file\":\"fixture.md\",\"snippet\":\"fixture-pr-qmd\"}]'",
+        "[ \"$1\" = search ] && [ \"$2\" = api.ts ] || exit 1\nprintf '%s\\n' '[{\"file\":\"fixture.md\",\"snippet\":\"fixture-pr-qmd\"}]'",
     );
     let listener = listener();
     let mut child = launch(

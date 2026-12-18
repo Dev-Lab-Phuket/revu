@@ -1153,7 +1153,7 @@ async fn review_pinned(
         skipped.is_none()
             && !snapshot_options.admission_refused
             && options.config["context"]["qmd"] == true,
-        input,
+        &caller_input,
         env,
         options.cancel,
         warn,

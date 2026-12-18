@@ -887,6 +887,172 @@ fn providers_context_gitnexus() {
 }
 
 #[test]
+fn providers_context_gitnexus_falls_back_for_requested_file() {
+    let (s, mut input, analyzer, _) = private_snapshot_fixture();
+    let cwd = Path::new(&input.cwd);
+    fs::write(cwd.join("other.ts"), "export function otherSymbol() {}\n").unwrap();
+    fs::write(cwd.join("other-caller.ts"), "otherSymbol();\n").unwrap();
+    input.head_sha = commit(&s, cwd, "other changed file");
+    input.changed_files.push("other.ts".into());
+    input
+        .hunks
+        .push(hunk("other.ts", "+export function otherSymbol() {}", 1));
+    let env = env(&s);
+    let SnapshotPreparation::Ready(binding) = prepare_snapshot(
+        &input,
+        SnapshotOptions {
+            analyzer: &analyzer,
+            host_env: &env,
+            tmp: &s.path("tmp"),
+            cancelled: None,
+        },
+    )
+    .unwrap() else {
+        panic!("snapshot was not ready")
+    };
+    let provider = GitNexusContextProvider::new(
+        GitContextProvider::new(&env),
+        Some(binding.clone()),
+        None,
+        5,
+        Arc::new(AtomicBool::new(false)),
+    );
+    let risk = provider.risk_report(&input).unwrap();
+    assert_eq!(risk.entries.len(), 1);
+    assert_eq!(risk.entries[0].file, "api.ts");
+    let evidence = provider
+        .caller_evidence(EvidenceRequest {
+            files: &["other.ts".into()],
+            risk_report: Some(&risk),
+            ..callers(&input)
+        })
+        .unwrap();
+    assert_eq!(evidence.status, CallerStatus::Ok);
+    assert_eq!(evidence.symbols.len(), 1);
+    assert_eq!(evidence.symbols[0].file, "other.ts");
+    assert_eq!(evidence.symbols[0].symbol, "otherSymbol");
+    assert_eq!(evidence.sites.len(), 1);
+    assert_eq!(evidence.sites[0].file, "other-caller.ts");
+    assert!(evidence.sites[0].text.contains("otherSymbol();"));
+
+    let mixed = provider.caller_evidence(callers(&input)).unwrap();
+    assert_eq!(mixed.status, CallerStatus::Partial);
+    assert_eq!(mixed.symbols.len(), 2);
+    assert!(mixed.symbols.iter().all(|row| row.truncated));
+    assert_eq!(mixed.sites.len(), 2);
+    assert!(mixed.sites.iter().any(|site| site.file == "caller.ts"));
+    assert!(
+        mixed
+            .sites
+            .iter()
+            .any(|site| site.file == "other-caller.ts")
+    );
+
+    let request = callers(&input);
+    let bounded = provider
+        .caller_evidence(EvidenceRequest {
+            limits: EvidenceLimits {
+                max_symbols: 1,
+                ..request.limits
+            },
+            ..request
+        })
+        .unwrap();
+    assert_eq!(bounded.status, CallerStatus::Partial);
+    assert_eq!(bounded.symbols.len(), 1);
+    assert_eq!(bounded.omitted_symbols, 1);
+    binding.dispose().unwrap();
+}
+
+#[test]
+fn providers_context_gitnexus_requires_matching_declaration_location() {
+    use revu_engine::input::{
+        git::callers::CallerSymbol,
+        pack::{InputPackContext, PackCallerEvidence, effective_tool_read_budget},
+    };
+    let (s, mut input, analyzer, _) = private_snapshot_fixture();
+    let cwd = Path::new(&input.cwd);
+    fs::write(
+        cwd.join("api.ts"),
+        format!("{}export function prSymbol() {{}}\n", "\n".repeat(11)),
+    )
+    .unwrap();
+    input.head_sha = commit(&s, cwd, "declaration at line 12");
+    input.hunks = vec![hunk("api.ts", "+export function prSymbol() {}", 12)];
+    let fake = fs::read_to_string(&analyzer.cli).unwrap();
+    fs::write(
+        &analyzer.cli,
+        fake.replace("kind='Function', line=1)", "kind='Function', line=12)"),
+    )
+    .unwrap();
+    let env = env(&s);
+    let SnapshotPreparation::Ready(binding) = prepare_snapshot(
+        &input,
+        SnapshotOptions {
+            analyzer: &analyzer,
+            host_env: &env,
+            tmp: &s.path("tmp"),
+            cancelled: None,
+        },
+    )
+    .unwrap() else {
+        panic!("snapshot was not ready")
+    };
+    let provider = GitNexusContextProvider::new(
+        GitContextProvider::new(&env),
+        Some(binding.clone()),
+        None,
+        5,
+        Arc::new(AtomicBool::new(false)),
+    );
+    assert_eq!(provider.risk_report(&input).unwrap().status, Status::Ok);
+    for (line, expected_status, expected_budget) in [
+        (12, CallerStatus::Ok, 6),
+        (1, CallerStatus::Partial, 40),
+        (0, CallerStatus::Partial, 40),
+    ] {
+        let evidence = provider
+            .caller_evidence(EvidenceRequest {
+                symbols: &[CallerSymbol {
+                    file: "api.ts".into(),
+                    symbol: "prSymbol".into(),
+                    line,
+                }],
+                ..callers(&input)
+            })
+            .unwrap();
+        assert_eq!(evidence.sites.len(), 1);
+        assert_eq!(evidence.status, expected_status, "declaration line {line}");
+        assert_eq!(evidence.symbols.len(), if line == 12 { 1 } else { 2 });
+        assert_eq!(evidence.symbols.iter().any(|row| row.missing), line != 12);
+        let pack = PackCallerEvidence {
+            status: match evidence.status {
+                CallerStatus::Ok => Status::Ok,
+                CallerStatus::Partial => Status::Partial,
+                CallerStatus::Unavailable => Status::Unavailable,
+            },
+            symbols: evidence.symbols,
+            omitted_symbols: evidence.omitted_symbols,
+        };
+        assert_eq!(
+            effective_tool_read_budget(
+                &input,
+                &InputPackContext {
+                    reviewer: Some(revu_core::types::FindingSource::Correctness),
+                    caller_evidence: Some(&pack),
+                    evidence_read_budget: Some(6),
+                    ..Default::default()
+                },
+                None
+            ),
+            expected_budget,
+            "declaration line {line}"
+        );
+    }
+    binding.dispose().unwrap();
+}
+
+#[test]
 fn providers_context_snapshot_partial_limits_and_metadata_invalidation() {
     let (s, mut input, analyzer, _) = private_snapshot_fixture();
     let tmp = s.path("tmp");
