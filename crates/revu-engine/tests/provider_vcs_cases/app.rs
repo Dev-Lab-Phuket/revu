@@ -268,17 +268,25 @@ fn providers_vcs_app_pkcs1_and_pkcs8_sign_identical_valid_jwts() {
 #[test]
 fn providers_vcs_app_connection_failure_is_not_a_generic_token_error() {
     let mut fake = Fake::new("exit 94");
-    let server = http::Server::bind();
-    let app = setup(
-        &fake,
-        &server,
+    // Port zero cannot be allocated to a listening socket, so no parallel
+    // fixture can acquire the destination before this request.
+    let origin = "http://127.0.0.1:0";
+    assert!(
+        origin.ends_with(":0"),
+        "unavailable fixture must use port zero"
+    );
+    let key = fake.path("fixture.pem");
+    fs::write(&key, KEY).unwrap();
+    let app = AppAuth::with_options(
+        99,
+        key,
         BTreeMap::new(),
         None,
+        origin,
         Duration::from_secs(2),
-    );
-    // Closing the loopback listener exercises a connection failure without
-    // consulting DNS or reaching any external host.
-    drop(server);
+        Arc::new(clock),
+    )
+    .unwrap();
     fake.gh = fake.gh.app(Arc::new(app), None).unwrap();
     let error = run(fake.gh.pull_request(&reference())).unwrap_err();
     assert_eq!(
