@@ -452,6 +452,8 @@ async fn local_evidence_budget_case(large_caller: bool, declaration: &str, budge
     .unwrap();
     assert_eq!(result.exit_code, 0);
     let cold = stream(&output);
+    let mut endpoint = endpoint;
+    let cold_requests: Vec<_> = std::iter::from_fn(|| endpoint.requests.try_recv().ok()).collect();
     let mut warm = Vec::new();
     let result = run_local(
         &opts,
@@ -472,12 +474,19 @@ async fn local_evidence_budget_case(large_caller: bool, declaration: &str, budge
         cold.last().unwrap()["stats"]["tasks_total"]
     );
     assert_eq!(warm[0]["rerun"], cold[0]["rerun"]);
-    let requests = endpoint.finish();
-    let reviews: Vec<_> = requests
-        .iter()
-        .filter(|r| r.contains("Caller evidence (untrusted)"))
-        .collect();
-    assert!(!reviews.is_empty());
+    let is_reviewer = |r: &&String| r.contains("## Role instructions: correctness");
+    let reviews: Vec<_> = cold_requests.iter().filter(is_reviewer).collect();
+    assert_eq!(reviews.len(), 2, "two cold correctness samples");
+    assert_eq!(
+        endpoint.finish().iter().filter(is_reviewer).count(),
+        0,
+        "warm reviewer dispatched"
+    );
+    assert!(
+        reviews
+            .iter()
+            .all(|r| r.contains("Caller evidence (untrusted)"))
+    );
     assert!(
         reviews
             .iter()
@@ -1479,6 +1488,92 @@ async fn local_config_risk_discovery_can_be_cancelled_on_current_thread() {
         "risk discovery cancellation took {cancellation_latency:?}"
     );
     assert!(endpoint.finish().is_empty());
+    fixture.assert_clean();
+}
+
+#[tokio::test]
+async fn local_config_caller_cancellation_preserves_completed_gate_accounting() {
+    use std::os::unix::fs::PermissionsExt;
+    let mut fixture = Fixture::new();
+    let root = fixture.context.root();
+    let git = root.join("git");
+    let searches = root.join("treated-searches");
+    // Only stall the caller grep after the gate response has been sent.
+    fs::write(&git, "#!/bin/sh\nif [ -f \"$HOME/../gate-responded\" ]; then\n  for arg in \"$@\"; do\n    if [ \"$arg\" = grep ]; then\n      printf '%s\\n' \"$$\" >> \"$HOME/../treated-searches\"\n      exec /bin/sleep 60\n    fi\n  done\nfi\nexec /usr/bin/git \"$@\"\n").unwrap();
+    fs::set_permissions(&git, fs::Permissions::from_mode(0o700)).unwrap();
+    fixture.env.insert(
+        "PATH".into(),
+        format!("{}:/usr/bin:/bin", root.display()).into(),
+    );
+    let marker = root.join("gate-responded");
+    let endpoint = Endpoint::start_with(false, move |_| {
+        fs::write(&marker, "").unwrap();
+        json!({"choices":[{"message":{"content":json!([{"path":"sample.ts","treatment":"full","reason":"fixture gate"}]).to_string()},"finish_reason":"stop"}],"usage":{"prompt_tokens":7,"completion_tokens":3}}).to_string()
+    });
+    let config = parse_config(
+        &(CONFIG.replace(
+            "@ENDPOINT@",
+            &format!("http://127.0.0.1:{}/v1", endpoint.port),
+        ) + "\n[review]\ngate='on'\ncaller_evidence=true\n"),
+        Some(&fixture.context.home),
+        &fixture.context.repo,
+    )
+    .unwrap();
+    let overrides = ModelStats::new();
+    let opts = fixture.options(&config, &overrides, Mode::Staged);
+    let cancel = CancellationToken::new();
+    let mut output = Vec::new();
+    let mut state = StateDb::open(&fixture.context.state).unwrap();
+    let review = run_local(
+        &opts,
+        CallbackInput {
+            run_id: "treated-caller-cancel",
+            cancel: &cancel,
+            state: Some(&mut state),
+        },
+        &mut output,
+        &|_| {},
+    );
+    let cancel_when_searching = async {
+        tokio::time::timeout(TEST_WATCHDOG, async {
+            while !fs::read_to_string(&searches).is_ok_and(|s| s.ends_with('\n')) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("treated caller search did not start");
+        cancel.cancel();
+    };
+    let (result, ()) = tokio::join!(review, cancel_when_searching);
+    assert!(matches!(result, Err(CallbackError::Cancelled)));
+    let requests = endpoint.finish();
+    assert_eq!(requests.len(), 1, "only the gate should dispatch");
+    assert!(!requests[0].contains("## Role instructions"));
+    let events = stream(&output);
+    let tasks: Vec<_> = events
+        .iter()
+        .filter(|e| e["type"] == "task.completed")
+        .collect();
+    assert_eq!(tasks.len(), 1);
+    assert_eq!(tasks[0]["chunk_id"], "gate");
+    assert_eq!(tasks[0]["failed"], false);
+    assert_eq!(tasks[0]["tokens_est"], 10);
+    let terminal = events.last().unwrap();
+    assert_eq!(terminal["type"], "run.failed");
+    assert_eq!(terminal["status"], "aborted");
+    let stats = &terminal["stats"];
+    assert_eq!(stats["attempts"], 1);
+    assert_eq!(stats["steps"], 1);
+    assert_eq!(stats["tokens_input"], 7);
+    assert_eq!(stats["tokens_output"], 3);
+    assert_eq!(
+        state
+            .get_run("treated-caller-cancel")
+            .unwrap()
+            .unwrap()
+            .status,
+        "aborted"
+    );
     fixture.assert_clean();
 }
 

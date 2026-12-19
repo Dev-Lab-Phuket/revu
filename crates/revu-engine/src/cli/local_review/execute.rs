@@ -764,7 +764,7 @@ pub(super) async fn review(
                 &models,
                 &[],
                 gate_run.gate.task_counts(),
-                (gate_run.gate.attempts.len(), 0),
+                (gate_run.gate.attempts.len(), gate_run.gate.usage.turns),
                 0,
             ));
             events.start(json!({ "type": "run.started", "mode": opts.mode.as_str(), "repo": run.repo, "profile": profile.name,

@@ -344,7 +344,7 @@ pub fn effective_tool_read_budget(
     if compact_reviewer(context)
         && let (Some(evidence), Some(budget)) =
             (context.caller_evidence, context.evidence_read_budget)
-        && complete_caller_coverage(input, context, evidence)
+        && complete_caller_coverage(context, evidence)
     {
         return budget;
     }
@@ -352,34 +352,23 @@ pub fn effective_tool_read_budget(
 }
 
 /// A provider's status alone cannot establish coverage of the changed work.
-fn complete_caller_coverage(
-    input: &ReviewInput,
-    context: &InputPackContext<'_>,
-    evidence: &PackCallerEvidence,
-) -> bool {
-    use super::git::callers::{CallerSymbol, declaration_scope_digest, hunk_symbols};
+fn complete_caller_coverage(context: &InputPackContext<'_>, evidence: &PackCallerEvidence) -> bool {
+    use super::git::callers::{CallerSymbol, declaration_scope_digest};
     if evidence.status != Status::Ok || evidence.suppressed || evidence.omitted_symbols != 0 {
         return false;
     }
-    // Without a planned chunk, use the same conservative ordinary-hunk inventory.
-    let fallback;
-    let required = if let Some(chunk) = context.chunk {
-        let Some(inventory) = evidence.inventory.as_ref().filter(|inventory| {
-            inventory.complete
-                && inventory.chunk_id == chunk.chunk.wire.id
-                && inventory.scope_digest == declaration_scope_digest(chunk)
-        }) else {
-            return false;
-        };
-        &inventory.symbols
-    } else {
-        let (symbols, complete) = hunk_symbols(input, &input.changed_files);
-        if !complete {
-            return false;
-        }
-        fallback = symbols;
-        &fallback
+    // Only host-validated chunk inventories can establish complete coverage.
+    let Some(chunk) = context.chunk else {
+        return false;
     };
+    let Some(inventory) = evidence.inventory.as_ref().filter(|inventory| {
+        inventory.complete
+            && inventory.chunk_id == chunk.chunk.wire.id
+            && inventory.scope_digest == declaration_scope_digest(chunk)
+    }) else {
+        return false;
+    };
+    let required = &inventory.symbols;
     if required.is_empty() {
         return false;
     }

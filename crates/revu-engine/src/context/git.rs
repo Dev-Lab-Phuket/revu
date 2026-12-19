@@ -33,7 +33,7 @@ static DECL: LazyLock<Regex> = LazyLock::new(|| {
 static EXPORT_ANY: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^\+\s*export\b").unwrap());
 // Match declaration names in grep results, including unchanged declarations.
 static CALLER_DECL: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"^\s*(?:export\s+)?(?:default\s+)?(?:(?:declare|async|abstract)\s+)*(?:function|class|interface|type|enum|const|let|var)\s+([A-Za-z_$][A-Za-z0-9_$]*)").unwrap()
+    Regex::new(r"^\s*(?:export\s+)?(?:default\s+)?(?:(?:declare|async|abstract)\s+)*(?:function(?:\s*\*\s*|\s+)|(?:class|interface|type|enum|const|let|var)\s+)([A-Za-z_$][A-Za-z0-9_$]*)").unwrap()
 });
 static TEST: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(^|/)(test|tests|spec)(/|$)|[._-](test|spec)\.").unwrap());

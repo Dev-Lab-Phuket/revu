@@ -663,8 +663,9 @@ fn enrich(
                 && let Ok(data) = unwrap_result(raw, None)
             {
                 let data = data.get("impact").unwrap_or(&data);
-                let (direct, complete) = map_impact(data, &candidate, &mut entry, fan_in);
-                if complete {
+                let impact = map_impact(data, &candidate, &mut entry, fan_in);
+                failed |= impact.is_none();
+                if let Some((direct, true)) = impact {
                     completed += 1;
                     let rows = data["byDepth"]["1"].as_array();
                     callers = rows
@@ -729,7 +730,7 @@ fn map_impact(
     candidate: &Candidate,
     entry: &mut RiskEntry,
     threshold: i64,
-) -> (u64, bool) {
+) -> Option<(u64, bool)> {
     let target = &data["target"];
     let matching = if let Some(uid) = &candidate.uid {
         target["id"] == uid.as_str()
@@ -738,6 +739,9 @@ fn map_impact(
             && target["filePath"] == candidate.file
             && target["type"] == candidate.kind
     };
+    if !matching {
+        return None;
+    }
     let direct = data["summary"]["direct"]
         .as_u64()
         .filter(|&n| n <= MAX_SAFE_INTEGER);
@@ -760,8 +764,7 @@ fn map_impact(
             true
         })
     });
-    let complete = matching
-        && data["epistemic"] == "exact"
+    let complete = data["epistemic"] == "exact"
         && data["partial"] != true
         && data["truncated"] != true
         && risk != "UNKNOWN"
@@ -781,7 +784,7 @@ fn map_impact(
             RiskPriority::Medium
         };
     }
-    (direct.unwrap_or_default(), complete)
+    Some((direct.unwrap_or_default(), complete))
 }
 
 fn listed<'a>(items: impl Iterator<Item = &'a str>) -> String {

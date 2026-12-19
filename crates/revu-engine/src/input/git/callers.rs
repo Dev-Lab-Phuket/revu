@@ -7,7 +7,9 @@ use crate::input::chunk::{
     CallerContext, CallerSite, CallerStatus, ChunkWork, DiffRowKind, ReviewChunk, hunk_rows,
     js_cmp, locale_cmp,
 };
-use crate::input::reviewed_source::{REVIEWED_SOURCE_BYTES, TREE_LIST_BYTES};
+use crate::input::reviewed_source::{
+    BaseTreeReader, REVIEWED_SOURCE_BYTES, ReviewedSource, TREE_LIST_BYTES, read_reviewed_source,
+};
 use revu_core::input::{
     ReviewInput,
     declarations::{DeclarationParse, parse_declarations},
@@ -166,10 +168,15 @@ pub fn enrich_caller_context_for_input(
     options: GitOptions<'_>,
     provider: Option<&CallerLookup<'_>>,
 ) -> Result<Vec<Option<CallerEvidence>>, GitError> {
-    if let Some(provider) = provider {
-        return provider_evidence(input, chunks, options, provider);
-    }
     let cwd = std::path::Path::new(&input.cwd);
+    if let Some(provider) = provider {
+        let reader = BaseTreeReader {
+            git,
+            cwd,
+            tree: reviewed_tree,
+        };
+        return provider_evidence(input, chunks, &reader, options, provider);
+    }
     if !chunks
         .iter()
         .any(|chunk| matches!(chunk.work, ChunkWork::FileLevel { .. }))
@@ -354,14 +361,28 @@ fn contains_identifier(line: &str, symbol: &str) -> bool {
 fn provider_evidence(
     input: &ReviewInput,
     chunks: &mut [ReviewChunk],
+    reader: &BaseTreeReader<'_>,
     options: GitOptions<'_>,
     provider: &CallerLookup<'_>,
 ) -> Result<Vec<Option<CallerEvidence>>, GitError> {
     let mut evidence = Vec::with_capacity(chunks.len());
+    let mut declarations = BTreeMap::new();
     for index in 0..chunks.len() {
         check_cancelled(options.cancelled)?;
-        let inventory = declaration_symbols(chunks, &chunks[index]);
+        let mut inventory = declaration_symbols(chunks, &chunks[index]);
         let chunk = &mut chunks[index];
+        if inventory.complete && matches!(chunk.work, ChunkWork::Ordinary { .. }) {
+            for symbol in &inventory.symbols {
+                check_cancelled(options.cancelled)?;
+                if !declarations.contains_key(&symbol.file) {
+                    let validated = reviewed_declarations(reader, input, &symbol.file, options)?;
+                    declarations.insert(symbol.file.clone(), validated);
+                }
+                inventory.complete &=
+                    declarations[&symbol.file].contains(&(symbol.symbol.clone(), symbol.line));
+            }
+            check_cancelled(options.cancelled)?;
+        }
         let limits = EvidenceLimits {
             max_symbols: 12,
             max_sites_per_symbol: 3,
@@ -418,6 +439,36 @@ fn provider_evidence(
     Ok(evidence)
 }
 
+/// Validate declaration locations using the bounded pinned post-image, not
+/// individual diff rows (which may be inside comments or other syntax).
+fn reviewed_declarations(
+    reader: &BaseTreeReader<'_>,
+    input: &ReviewInput,
+    file: &str,
+    options: GitOptions<'_>,
+) -> Result<BTreeSet<(String, u64)>, GitError> {
+    let source = read_reviewed_source(
+        reader,
+        file,
+        &input.hunks,
+        options
+            .timeout
+            .unwrap_or(SEARCH_TIMEOUT)
+            .min(SEARCH_TIMEOUT),
+        options.cancelled,
+    )?;
+    if let ReviewedSource::Ok { text } = source
+        && let DeclarationParse::Ok { declarations } = parse_declarations(file, &text)
+    {
+        return Ok(declarations
+            .into_iter()
+            .filter(|d| d.exported && d.start == d.end)
+            .map(|d| (d.name, d.start as u64))
+            .collect());
+    }
+    Ok(BTreeSet::new())
+}
+
 /// Independent inventory: graph discovery and lexical caller search are not proof
 /// that every changed declaration was identified. Only scoped diff ownership is.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -428,10 +479,10 @@ pub struct DeclarationInventory {
     pub(crate) complete: bool,
 }
 
-/// Ordinary chunks have no validated declaration ranges. Require each changed
-/// row to be a single supported, complete export declaration, as opposed to
-/// inferring completeness from a name or file-level match.
-pub(crate) fn hunk_symbols(input: &ReviewInput, files: &[String]) -> (Vec<CallerSymbol>, bool) {
+/// Identify candidate single-line export declarations in ordinary chunks.
+/// Their enclosing syntax must also be validated against the reviewed source
+/// before this inventory can establish complete coverage.
+fn hunk_symbols(input: &ReviewInput, files: &[String]) -> (Vec<CallerSymbol>, bool) {
     let mut symbols = BTreeSet::new();
     let mut complete = !files.is_empty();
     for file in files {

@@ -70,6 +70,13 @@ with (home / 'calls').open('a') as log:
                 result = dict(target=dict(id='function:api'), epistemic='exact', risk='LOW',
                               summary=dict(direct=1), byDepthCounts={'1': 1}, affected_processes=[],
                               byDepth={'1': [dict(filePath='caller.ts', line=1, excerpt=label + '()')]})
+                if (home / 'wrong-impact').exists():
+                    (home / 'wrong-impact').unlink()
+                    result['target']['id'] = 'function:wrong'
+                    result['affected_processes'] = [dict(id='wrong', label='Wrong flow')]
+                if (home / 'partial-impact').exists():
+                    (home / 'partial-impact').unlink()
+                    result['partial'] = True
                 if 'count_missing' in source:
                     del result['summary']['direct']
         elif name in ['impact', 'context']:
