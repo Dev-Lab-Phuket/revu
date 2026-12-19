@@ -51,6 +51,15 @@ with (home / 'calls').open('a') as log:
             result = [row]
         elif name == 'detect_changes':
             assert args['scope'] == 'compare'
+            if (home / 'fail-detect').exists():
+                (home / 'fail-detect').unlink()
+                print(json.dumps(dict(jsonrpc='2.0', id=request['id'], error=dict(code=-32603, message='fixture failure'))), flush=True)
+                continue
+            if (home / 'cancel-detect').exists():
+                (home / 'cancel-detect').unlink()
+                (home / 'cancelled').touch()
+                import time
+                time.sleep(60)
             result = {'changed_symbols': [dict(uid='function:api', file='api.ts', name=label, kind='Function', line=1)]}
             if 'secondSymbol' in source:
                 result['changed_symbols'].append(dict(uid='function:second', file='api.ts', name='secondSymbol', kind='Function', line=2))
@@ -61,6 +70,13 @@ with (home / 'calls').open('a') as log:
                 result = dict(target=dict(id='function:api'), epistemic='exact', risk='LOW',
                               summary=dict(direct=1), byDepthCounts={'1': 1}, affected_processes=[],
                               byDepth={'1': [dict(filePath='caller.ts', line=1, excerpt=label + '()')]})
+                if (home / 'wrong-impact').exists():
+                    (home / 'wrong-impact').unlink()
+                    result['target']['id'] = 'function:wrong'
+                    result['affected_processes'] = [dict(id='wrong', label='Wrong flow')]
+                if (home / 'partial-impact').exists():
+                    (home / 'partial-impact').unlink()
+                    result['partial'] = True
                 if 'count_missing' in source:
                     del result['summary']['direct']
         elif name in ['impact', 'context']:

@@ -548,7 +548,30 @@ pub(super) async fn review(
     };
     persist_gate(initial_gate)?;
     let treatment = GateChunkTreatments::new(input, initial_gate, gate_mode, None);
-    let chunks = make_chunks(&treatment);
+    let caller_provider = (config["review"]["caller_evidence"] == true).then_some(&context);
+    let caller_risk = (trivial.reason.is_none() && !input.hunks.is_empty()).then_some(&risk.report);
+    let mut chunks = make_chunks(&treatment);
+    let caller_evidence = if scan.is_none() && exact.is_none() {
+        config_context::callers(
+            opts.git,
+            prepared,
+            input,
+            &mut chunks,
+            caller_provider,
+            caller_risk,
+            run.cancel,
+        )
+        .await
+        .map_err(|error| {
+            if error.is_cancelled() {
+                CallbackError::Cancelled
+            } else {
+                review_error(error)
+            }
+        })?
+    } else {
+        Default::default()
+    };
     let chunk_docs = docs::chunks(
         profile.reviewers.contains(&Reviewer::Guidelines),
         opts.git,
@@ -693,10 +716,72 @@ pub(super) async fn review(
     if gate_mode == GateMode::On {
         persist_gate(&gate_run.gate)?;
     }
-    let treated_chunks = treated
+    let mut treated_chunks = treated
         .as_ref()
         .filter(|t| exact.is_none() && !t.is_empty())
         .map(make_chunks);
+    let treated_evidence = if let Some(chunks) = &mut treated_chunks
+        && scan.is_none()
+    {
+        Some(
+            config_context::callers(
+                opts.git,
+                prepared,
+                input,
+                chunks,
+                caller_provider,
+                caller_risk,
+                run.cancel,
+            )
+            .await,
+        )
+    } else {
+        None
+    };
+    let treated_evidence = match treated_evidence.transpose() {
+        Ok(evidence) => evidence,
+        Err(error) => {
+            // The gate may already have spent tokens. Record its settled work
+            // before the terminal error, even if caller discovery aborts.
+            let gate_cost = GateCost::new(&gate_run.gate);
+            let stages: Vec<_> = (!gate_run.gate.attempts.is_empty())
+                .then(|| gate_cost.input(gate_model))
+                .into_iter()
+                .collect();
+            let accounting = aggregate_run_costs(&[], &models, &prices, &stages);
+            let cache = revu_core::types::CacheAccounting {
+                cache: local_cache::summary(
+                    revu_core::types::CacheStatus::Off,
+                    Some("caller discovery interrupted"),
+                    local_cache::chunk_count(runnable),
+                ),
+                tasks_reused: 0,
+                tasks_total: review_runs as u64,
+            };
+            events.stats(&outcome::stats(
+                &accounting,
+                &cache,
+                &models,
+                &[],
+                gate_run.gate.task_counts(),
+                (gate_run.gate.attempts.len(), gate_run.gate.usage.turns),
+                0,
+            ));
+            events.start(json!({ "type": "run.started", "mode": opts.mode.as_str(), "repo": run.repo, "profile": profile.name,
+                "reason": profile.reason, "plan": plan, "base_sha": input.base_sha, "head_sha": input.head_sha,
+                "rerun": {"chunks":[{"unavailable":"not-recorded"}]} }))?;
+            for event in
+                decisions::task_events(&gate_run.gate, &gate_run.tokens, gate_model, &prices)
+            {
+                events.emit(event)?;
+            }
+            return Err(if error.is_cancelled() {
+                CallbackError::Cancelled
+            } else {
+                review_error(error)
+            });
+        }
+    };
     let treated_docs = if let Some(chunks) = &treated_chunks {
         docs::chunks(
             profile.reviewers.contains(&Reviewer::Guidelines),
@@ -827,6 +912,11 @@ pub(super) async fn review(
     };
     let pack = InputPackContext {
         qmd: qmd.as_ref(),
+        caller_evidence_by_chunk: caller_provider
+            .map(|_| treated_evidence.as_ref().unwrap_or(&caller_evidence)),
+        evidence_read_budget: caller_provider
+            .and_then(|_| config["review"]["evidence_read_budget"].as_u64())
+            .map(|n| n as usize),
         classifications: Some(&classes),
         full_hunks: Some(&selected.full_hunks),
         risk: Some(&risk.report),

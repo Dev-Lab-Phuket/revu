@@ -9,7 +9,8 @@ use crate::{
     diff::parse::safe_source_path,
     input::{
         chunk::{CallerSite, CallerStatus, js_cmp},
-        git::callers::{CallerEvidence, EvidenceRequest},
+        git::callers::{CallerEvidence, EvidenceLimits, EvidenceRequest},
+        pack::{PackCallerSite, PackCallerSymbol},
         pr_provider::ProviderError,
     },
 };
@@ -20,10 +21,10 @@ use revu_core::{
 };
 use serde_json::{Value, json};
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     path::Path,
     sync::{
-        Arc,
+        Arc, Mutex, TryLockError,
         atomic::{AtomicBool, Ordering},
     },
     time::Duration,
@@ -150,6 +151,9 @@ pub struct GitNexusContextProvider {
     escalate_fan_in: i64,
     cancelled: Arc<AtomicBool>,
     run_cancel: Option<CancellationToken>,
+    // One comparison-wide result per run-scoped provider. Chunk limits are
+    // applied to a copy, so a small chunk cannot narrow later requests.
+    analysis: Mutex<Option<(ReviewInput, Analysis)>>,
 }
 
 impl GitNexusContextProvider {
@@ -167,6 +171,7 @@ impl GitNexusContextProvider {
             escalate_fan_in,
             cancelled,
             run_cancel: None,
+            analysis: Mutex::new(None),
         }
     }
 
@@ -207,6 +212,7 @@ impl GitNexusContextProvider {
                     ]),
                 },
                 sites: vec![],
+                completed: true,
             });
         }
         let binding = self
@@ -217,6 +223,27 @@ impl GitNexusContextProvider {
                 self.unavailable
                     .unwrap_or("GitNexus snapshot missing, invalid, disposed, or mismatched"),
             )?;
+        // Serialize concurrent requests without making cancellation wait for
+        // another caller's session. Never retain an unsuccessful analysis.
+        let mut cache = loop {
+            check(Some(&cancel))?;
+            match self.analysis.try_lock() {
+                Ok(guard) => break guard,
+                Err(TryLockError::WouldBlock) => std::thread::sleep(Duration::from_millis(5)),
+                Err(TryLockError::Poisoned(_)) => {
+                    return Err("graph analysis cache unavailable".into());
+                }
+            }
+        };
+        if let Some((cached_input, analysis)) = cache.as_ref()
+            && cached_input == input
+        {
+            // Recheck snapshot provenance without opening a new MCP session.
+            binding.validate_cached(Some(&cancel))?;
+            check(Some(&cancel))?;
+            return Ok(analysis.clone());
+        }
+        *cache = None;
         let selected = input
             .changed_files
             .iter()
@@ -228,18 +255,24 @@ impl GitNexusContextProvider {
             .copied()
             .filter(|file| !binding.ingested(file))
             .collect::<Vec<_>>();
-        binding.with_session(RISK_TIMEOUT, RISK_OUTPUT, Some(&cancel), |session| {
-            let result = unwrap_result(session.call("detect_changes", json!({}))?, None)?;
-            let mut discovery = discover(&result, &selected)?;
-            if !missing.is_empty() {
-                discovery.exact = false;
-                discovery.notes.push(format!(
-                    "GitNexus ingestion incomplete/unknown: {}",
-                    listed(missing.into_iter())
-                ));
-            }
-            enrich(session, discovery, self.escalate_fan_in)
-        })
+        let analysis =
+            binding.with_session(RISK_TIMEOUT, RISK_OUTPUT, Some(&cancel), |session| {
+                let result = unwrap_result(session.call("detect_changes", json!({}))?, None)?;
+                let mut discovery = discover(&result, &selected)?;
+                if !missing.is_empty() {
+                    discovery.exact = false;
+                    discovery.notes.push(format!(
+                        "GitNexus ingestion incomplete/unknown: {}",
+                        listed(missing.into_iter())
+                    ));
+                }
+                enrich(session, discovery, self.escalate_fan_in)
+            })?;
+        check(Some(&cancel))?;
+        if analysis.completed {
+            *cache = Some((input.clone(), analysis.clone()));
+        }
+        Ok(analysis)
     }
 }
 
@@ -271,61 +304,172 @@ impl ContextProvider for GitNexusContextProvider {
         &self,
         request: EvidenceRequest<'_>,
     ) -> Result<CallerEvidence, ProviderError> {
-        let Ok(analysis) = self.analyze(request.input, request.cancelled) else {
+        let extra_cancel = request.cancelled;
+        let cancelled = || self.is_cancelled() || extra_cancel.is_some_and(|f| f());
+        let request = EvidenceRequest {
+            cancelled: Some(&cancelled),
+            ..request
+        };
+        let Ok(mut analysis) = self.analyze(request.input, request.cancelled) else {
             check(request.cancelled)?;
-            return Ok(CallerEvidence {
-                status: CallerStatus::Unavailable,
-                sites: vec![],
+            return self.local.caller_evidence(EvidenceRequest {
+                risk_report: None,
+                ..request
             });
         };
+        // Candidates elsewhere in the comparison cannot cover this chunk.
+        analysis
+            .sites
+            .retain(|(candidate, _, _)| request.files.contains(&candidate.file));
         if analysis.sites.is_empty() {
-            return Ok(CallerEvidence {
-                status: CallerStatus::Unavailable,
-                sites: vec![],
+            return self.local.caller_evidence(EvidenceRequest {
+                risk_report: None,
+                ..request
             });
         }
+        // Scope located graph candidates to the requested declarations. A
+        // same-name unlocated candidate is ambiguous, so retain it and let the
+        // coverage gate reject it. Do not fall back to lexical evidence simply
+        // because the graph found a different declaration in this file.
+        let graph_files: BTreeSet<_> = analysis
+            .sites
+            .iter()
+            .map(|(candidate, _, _)| candidate.file.clone())
+            .collect();
+        if request.chunk.is_some() && request.symbols_complete {
+            analysis.sites.retain(|(candidate, _, _)| {
+                request.symbols.iter().any(|symbol| {
+                    symbol.file == candidate.file
+                        && symbol.symbol == candidate.name
+                        && candidate.line.is_none_or(|line| symbol.line == line)
+                })
+            });
+        }
+        let uncovered_files: Vec<_> = request
+            .files
+            .iter()
+            .filter(|file| !graph_files.contains(*file))
+            .cloned()
+            .collect();
         let mut sites = Vec::new();
         let mut bytes = 0;
-        let mut exact = analysis.report.status == Status::Ok && request.symbols_complete;
-        let mut symbols = 0;
+        let coverage_complete = analysis.report.status == Status::Ok
+            && request.symbols_complete
+            && (request.chunk.is_none() || !request.symbols.is_empty())
+            && uncovered_files.is_empty();
+        let mut symbols = Vec::new();
+        let mut omitted_symbols = 0;
+        // The graph may have multiple declarations with the same name, or
+        // different UIDs at the same location. Only a unique located match
+        // can account for an explicit declaration request.
+        let mut locations = BTreeMap::new();
+        for (candidate, _, _) in &analysis.sites {
+            if let Some(line) = candidate.line {
+                *locations
+                    .entry((candidate.file.clone(), candidate.name.clone(), line))
+                    .or_insert(0usize) += 1;
+            }
+        }
         for (candidate, rows, callers_complete) in analysis.sites {
-            if !request.files.contains(&candidate.file) {
+            check(request.cancelled)?;
+            let located = candidate.line.is_some_and(|line| {
+                locations.get(&(candidate.file.clone(), candidate.name.clone(), line)) == Some(&1)
+            });
+            if symbols.len() >= request.limits.max_symbols {
+                omitted_symbols += 1;
                 continue;
             }
-            symbols += 1;
-            if symbols > request.limits.max_symbols {
-                exact = false;
-                break;
-            }
-            if !callers_complete
-                || rows.is_empty()
-                || rows.len() > request.limits.max_sites_per_symbol
-            {
-                exact = false;
-            }
+            let mut symbol = PackCallerSymbol {
+                file: candidate.file,
+                symbol: candidate.name,
+                declaration_line: candidate.line.unwrap_or(0),
+                sites: vec![],
+                truncated: !coverage_complete
+                    || !located
+                    || !callers_complete
+                    || rows.len() > request.limits.max_sites_per_symbol,
+                missing: true,
+                note: None,
+            };
             for row in rows.into_iter().take(request.limits.max_sites_per_symbol) {
                 if row.text.len() > request.limits.max_bytes.saturating_sub(bytes) {
-                    exact = false;
+                    symbol.truncated = true;
                     break;
                 }
                 bytes += row.text.len();
+                symbol.sites.push(PackCallerSite {
+                    file: row.file.clone(),
+                    line: row.line,
+                    excerpt: row.text.clone(),
+                });
                 sites.push(row);
             }
+            symbol.missing = symbol.sites.is_empty();
+            symbols.push(symbol);
         }
-        exact &= request
-            .symbols
-            .iter()
-            .filter(|symbol| request.files.contains(&symbol.file))
-            .all(|symbol| sites.iter().any(|site| site.export_name == symbol.symbol));
+        // In mixed chunks use Git for files with no graph candidates, sharing
+        // the remaining limits and keeping the combined coverage partial.
+        if !uncovered_files.is_empty() {
+            let fallback = self.local.caller_evidence(EvidenceRequest {
+                files: &uncovered_files,
+                risk_report: None,
+                limits: EvidenceLimits {
+                    max_symbols: request.limits.max_symbols.saturating_sub(symbols.len()),
+                    max_bytes: request.limits.max_bytes.saturating_sub(bytes),
+                    ..request.limits
+                },
+                ..request
+            })?;
+            omitted_symbols += fallback.omitted_symbols;
+            symbols.extend(fallback.symbols.into_iter().map(|mut row| {
+                row.truncated = true;
+                row
+            }));
+            sites.extend(fallback.sites);
+        }
+        let mut seen = BTreeSet::new();
+        for requested in request.symbols.iter().filter(|symbol| {
+            request.files.contains(&symbol.file) && !uncovered_files.contains(&symbol.file)
+        }) {
+            check(request.cancelled)?;
+            let key = (
+                requested.file.clone(),
+                requested.symbol.clone(),
+                requested.line,
+            );
+            if !locations.contains_key(&key) && seen.insert(key) {
+                if symbols.len() >= request.limits.max_symbols {
+                    omitted_symbols += 1;
+                    continue;
+                }
+                symbols.push(PackCallerSymbol {
+                    file: requested.file.clone(),
+                    symbol: requested.symbol.clone(),
+                    declaration_line: requested.line,
+                    sites: vec![],
+                    truncated: true,
+                    missing: true,
+                    note: Some("GitNexus locations unavailable".into()),
+                });
+            }
+        }
         check(request.cancelled)?;
         Ok(CallerEvidence {
-            status: if exact {
-                CallerStatus::Ok
-            } else {
+            status: if omitted_symbols > 0 || symbols.iter().any(|row| row.missing || row.truncated)
+            {
                 CallerStatus::Partial
+            } else if symbols.is_empty() {
+                CallerStatus::Unavailable
+            } else {
+                CallerStatus::Ok
             },
             sites,
-        })
+            symbols,
+            omitted_symbols,
+            inventory: None,
+            suppressed: false,
+        }
+        .bound(request.limits))
     }
     fn excerpt(
         &self,
@@ -349,9 +493,11 @@ impl ContextProvider for GitNexusContextProvider {
     }
 }
 
+#[derive(Clone)]
 struct Analysis {
     report: RiskReport,
     sites: Vec<(Candidate, Vec<CallerSite>, bool)>,
+    completed: bool,
 }
 struct Discovery {
     candidates: Vec<Candidate>,
@@ -398,6 +544,7 @@ fn discover(result: &Value, selected: &BTreeSet<&str>) -> Result<Discovery, Prov
             })
     });
     let mut seen = BTreeSet::new();
+    let discovered = candidates.len();
     candidates.retain(|candidate| {
         let id = candidate.uid.clone().unwrap_or_else(|| {
             format!(
@@ -407,6 +554,7 @@ fn discover(result: &Value, selected: &BTreeSet<&str>) -> Result<Discovery, Prov
         });
         seen.insert(id)
     });
+    let deduplicated = discovered - candidates.len();
     let omitted = candidates.len().saturating_sub(32);
     candidates.truncate(32);
     let uncovered = selected
@@ -421,9 +569,16 @@ fn discover(result: &Value, selected: &BTreeSet<&str>) -> Result<Discovery, Prov
     if result["truncated"] == true {
         notes.push("GitNexus result truncated".into());
     }
-    let exact =
-        notes.is_empty() && invalid == 0 && ignored == 0 && omitted == 0 && uncovered.is_empty();
+    let exact = notes.is_empty()
+        && invalid == 0
+        && ignored == 0
+        && omitted == 0
+        && deduplicated == 0
+        && uncovered.is_empty();
     notes.push(format!("GitNexus discovery: discovered={} attempted={} omitted={omitted} ignored-out-of-scope={ignored} malformed={invalid}", rows.len(), candidates.len()));
+    if deduplicated != 0 {
+        notes.push(format!("GitNexus discovery: deduplicated={deduplicated}"));
+    }
     notes.push(format!(
         "GitNexus coverage: covered={} uncovered={}",
         listed(covered.iter().map(String::as_str)),
@@ -472,6 +627,7 @@ fn enrich(
         mut notes,
     } = discovery;
     let (mut attempted, mut completed, mut skipped) = (0, 0, 0);
+    let mut failed = false;
     let mut entries = Vec::new();
     let mut sites = Vec::new();
     for candidate in candidates {
@@ -507,8 +663,9 @@ fn enrich(
                 && let Ok(data) = unwrap_result(raw, None)
             {
                 let data = data.get("impact").unwrap_or(&data);
-                let (direct, complete) = map_impact(data, &candidate, &mut entry, fan_in);
-                if complete {
+                let impact = map_impact(data, &candidate, &mut entry, fan_in);
+                failed |= impact.is_none();
+                if let Some((direct, true)) = impact {
                     completed += 1;
                     let rows = data["byDepth"]["1"].as_array();
                     callers = rows
@@ -533,6 +690,8 @@ fn enrich(
                     callers_complete = rows.is_some_and(|rows| rows.len() == callers.len())
                         && direct == callers.len() as u64;
                 }
+            } else {
+                failed = true;
             }
         } else {
             skipped += 1;
@@ -562,6 +721,7 @@ fn enrich(
             notes: Some(notes),
         },
         sites,
+        completed: !failed && skipped == 0,
     })
 }
 
@@ -570,7 +730,7 @@ fn map_impact(
     candidate: &Candidate,
     entry: &mut RiskEntry,
     threshold: i64,
-) -> (u64, bool) {
+) -> Option<(u64, bool)> {
     let target = &data["target"];
     let matching = if let Some(uid) = &candidate.uid {
         target["id"] == uid.as_str()
@@ -579,6 +739,9 @@ fn map_impact(
             && target["filePath"] == candidate.file
             && target["type"] == candidate.kind
     };
+    if !matching {
+        return None;
+    }
     let direct = data["summary"]["direct"]
         .as_u64()
         .filter(|&n| n <= MAX_SAFE_INTEGER);
@@ -601,8 +764,7 @@ fn map_impact(
             true
         })
     });
-    let complete = matching
-        && data["epistemic"] == "exact"
+    let complete = data["epistemic"] == "exact"
         && data["partial"] != true
         && data["truncated"] != true
         && risk != "UNKNOWN"
@@ -622,7 +784,7 @@ fn map_impact(
             RiskPriority::Medium
         };
     }
-    (direct.unwrap_or_default(), complete)
+    Some((direct.unwrap_or_default(), complete))
 }
 
 fn listed<'a>(items: impl Iterator<Item = &'a str>) -> String {

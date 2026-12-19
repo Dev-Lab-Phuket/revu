@@ -1385,9 +1385,15 @@ pub(crate) async fn run_planned_reviews(
         }
         let obs = observation(task, Some(&result));
         if !result.attempts.is_empty() {
-            stage
-                .reviewer_instances
-                .push(instance(task, &result, options.pack.caller_evidence));
+            stage.reviewer_instances.push(instance(
+                task,
+                &result,
+                options
+                    .pack
+                    .caller_evidence_by_chunk
+                    .and_then(|e| e.get(&task.chunk.chunk.wire.id))
+                    .or(options.pack.caller_evidence),
+            ));
         }
         for attempt in result.attempts {
             if stage.attempts == 0 {
@@ -1502,14 +1508,11 @@ pub(crate) fn review_pack_context<'a>(
             .map(|d| &d.projection)
             .filter(|p| !p.claims.is_empty() && p.base_sha == task.chunk.input.base_sha),
         custom_agent: task.custom_agent,
-        caller_evidence: shared.caller_evidence.filter(|_| {
-            task.custom_agent.is_none()
-                && ordinary
-                && matches!(
-                    task.config.reviewer,
-                    Reviewer::Correctness | Reviewer::Security
-                )
-        }),
+        caller_evidence: shared
+            .caller_evidence_by_chunk
+            .and_then(|e| e.get(&task.chunk.chunk.wire.id))
+            .or(shared.caller_evidence)
+            .filter(|_| ordinary),
         ..shared
     };
     let budget = pack::effective_tool_read_budget(input, &context, Some(profile));
@@ -1783,10 +1786,7 @@ fn instance(
         evidence: pack::caller_evidence_stats(evidence.filter(|_| {
             task.custom_agent.is_none()
                 && task.docs_contract.is_none()
-                && matches!(
-                    task.config.reviewer,
-                    Reviewer::Correctness | Reviewer::Security
-                )
+                && task.config.reviewer != Reviewer::Guidelines
         })),
         redundant_searches: None,
         read_targets: None,
