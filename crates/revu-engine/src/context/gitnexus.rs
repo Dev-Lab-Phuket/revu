@@ -151,9 +151,9 @@ pub struct GitNexusContextProvider {
     escalate_fan_in: i64,
     cancelled: Arc<AtomicBool>,
     run_cancel: Option<CancellationToken>,
-    // One comparison-wide result per run-scoped provider. Chunk limits are
-    // applied to a copy, so a small chunk cannot narrow later requests.
-    analysis: Mutex<Option<(ReviewInput, Analysis)>>,
+    // One reviewed input per run-scoped provider. Cache graph work before
+    // applying chunk limits, so a small chunk cannot narrow later requests.
+    analysis: Mutex<Option<AnalysisCache>>,
 }
 
 impl GitNexusContextProvider {
@@ -224,7 +224,7 @@ impl GitNexusContextProvider {
                     .unwrap_or("GitNexus snapshot missing, invalid, disposed, or mismatched"),
             )?;
         // Serialize concurrent requests without making cancellation wait for
-        // another caller's session. Never retain an unsuccessful analysis.
+        // another caller's session.
         let mut cache = loop {
             check(Some(&cancel))?;
             match self.analysis.try_lock() {
@@ -235,15 +235,25 @@ impl GitNexusContextProvider {
                 }
             }
         };
-        if let Some((cached_input, analysis)) = cache.as_ref()
-            && cached_input == input
-        {
-            // Recheck snapshot provenance without opening a new MCP session.
-            binding.validate_cached(Some(&cancel))?;
-            check(Some(&cancel))?;
-            return Ok(analysis.clone());
+        if cache.as_ref().is_some_and(|cached| &cached.input != input) {
+            *cache = None;
         }
-        *cache = None;
+        let (cached_discovery, cached_impacts) = match cache.as_ref().map(|cached| &cached.work) {
+            Some(CachedGraph::Complete(analysis)) => {
+                // Recheck provenance without opening a new MCP session.
+                binding.validate_cached(Some(&cancel))?;
+                let analysis = analysis.clone();
+                check(Some(&cancel))?;
+                if !binding.is_usable() {
+                    return Err("snapshot graph unavailable".into());
+                }
+                return Ok(analysis);
+            }
+            Some(CachedGraph::Pending { discovery, impacts }) => {
+                (discovery.as_ref(), Some(impacts))
+            }
+            None => (None, None),
+        };
         let selected = input
             .changed_files
             .iter()
@@ -255,23 +265,43 @@ impl GitNexusContextProvider {
             .copied()
             .filter(|file| !binding.ingested(file))
             .collect::<Vec<_>>();
-        let analysis =
+        let (discovery, impacts, analysis) =
             binding.with_session(RISK_TIMEOUT, RISK_OUTPUT, Some(&cancel), |session| {
-                let result = unwrap_result(session.call("detect_changes", json!({}))?, None)?;
-                let mut discovery = discover(&result, &selected)?;
-                if !missing.is_empty() {
-                    discovery.exact = false;
-                    discovery.notes.push(format!(
-                        "GitNexus ingestion incomplete/unknown: {}",
-                        listed(missing.into_iter())
-                    ));
-                }
-                enrich(session, discovery, self.escalate_fan_in)
+                let discovery = if let Some(discovery) = cached_discovery {
+                    discovery.clone()
+                } else {
+                    let result = unwrap_result(session.call("detect_changes", json!({}))?, None)?;
+                    let mut discovery = discover(&result, &selected)?;
+                    if !missing.is_empty() {
+                        discovery.exact = false;
+                        discovery.notes.push(format!(
+                            "GitNexus ingestion incomplete/unknown: {}",
+                            listed(missing.into_iter())
+                        ));
+                    }
+                    discovery
+                };
+                let (analysis, impacts) =
+                    enrich(session, &discovery, self.escalate_fan_in, cached_impacts)?;
+                Ok((discovery, impacts, analysis))
             })?;
         check(Some(&cancel))?;
-        if analysis.completed {
-            *cache = Some((input.clone(), analysis.clone()));
+        if !binding.is_usable() {
+            return Err("snapshot graph unavailable".into());
         }
+        // Publish only after the session passes post-validation and cancellation
+        // checks. Never let partial discovery or a failed lookup mask a retry.
+        *cache = Some(AnalysisCache {
+            input: input.clone(),
+            work: if analysis.completed {
+                CachedGraph::Complete(analysis.clone())
+            } else {
+                CachedGraph::Pending {
+                    discovery: discovery.exact.then_some(discovery),
+                    impacts,
+                }
+            },
+        });
         Ok(analysis)
     }
 }
@@ -491,18 +521,32 @@ impl ContextProvider for GitNexusContextProvider {
     }
 }
 
+struct AnalysisCache {
+    input: ReviewInput,
+    work: CachedGraph,
+}
+
+enum CachedGraph {
+    Pending {
+        discovery: Option<Discovery>,
+        impacts: BTreeMap<Candidate, SymbolImpact>,
+    },
+    Complete(Analysis),
+}
+
 #[derive(Clone)]
 struct Analysis {
     report: RiskReport,
     sites: Vec<(Candidate, Vec<CallerSite>, bool)>,
     completed: bool,
 }
+#[derive(Clone)]
 struct Discovery {
     candidates: Vec<Candidate>,
     exact: bool,
     notes: Vec<String>,
 }
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
 struct Candidate {
     file: String,
     name: String,
@@ -614,89 +658,60 @@ fn normalize(row: &Value) -> Option<Candidate> {
     })
 }
 
+#[derive(Clone)]
+struct SymbolImpact {
+    entry: RiskEntry,
+    callers: Vec<CallerSite>,
+    callers_complete: bool,
+}
+
+impl SymbolImpact {
+    fn unknown(candidate: &Candidate) -> Self {
+        Self {
+            entry: RiskEntry {
+                file: candidate.file.clone(),
+                symbol: candidate.name.clone(),
+                fan_in: -1,
+                flows: vec![],
+                has_test: HasTest::Unknown,
+                priority: RiskPriority::Medium,
+            },
+            callers: vec![],
+            callers_complete: false,
+        }
+    }
+}
+
 fn enrich(
     session: &mut BoundSession<'_>,
-    discovery: Discovery,
+    discovery: &Discovery,
     fan_in: i64,
-) -> Result<Analysis, ProviderError> {
-    let Discovery {
-        candidates,
-        exact,
-        mut notes,
-    } = discovery;
-    let (mut attempted, mut completed, mut skipped) = (0, 0, 0);
-    let mut failed = false;
+    previous: Option<&BTreeMap<Candidate, SymbolImpact>>,
+) -> Result<(Analysis, BTreeMap<Candidate, SymbolImpact>), ProviderError> {
+    let mut notes = discovery.notes.clone();
+    let (mut completed, mut skipped) = (0, 0);
+    let mut impacts = BTreeMap::new();
     let mut entries = Vec::new();
     let mut sites = Vec::new();
-    for candidate in candidates {
-        let mut entry = RiskEntry {
-            file: candidate.file.clone(),
-            symbol: candidate.name.clone(),
-            fan_in: -1,
-            flows: vec![],
-            has_test: HasTest::Unknown,
-            priority: RiskPriority::Medium,
-        };
-        let mut callers = Vec::new();
-        let mut callers_complete = false;
-        if session.remaining() >= Duration::from_millis(250) {
-            attempted += 1;
-            let mut args = json!({"direction":"upstream","mode":"callgraph","relationTypes":["CALLS"],"includeTests":false,"maxDepth":3,"limit":100});
-            if let Some(uid) = &candidate.uid {
-                args["target_uid"] = json!(uid);
-            } else {
-                args["target"] = json!(candidate.name);
-                args["file_path"] = json!(candidate.file);
-                args["kind"] = json!(candidate.kind);
-                args["line"] = json!(candidate.line);
-            }
-            let raw = match session.call("impact", args) {
-                Ok(raw) => Some(raw),
-                Err(error) if matches!(error.downcast_ref::<McpError>(), Some(McpError::Tool)) => {
-                    None
-                }
-                Err(error) => return Err(error),
-            };
-            if let Some(raw) = raw
-                && let Ok(data) = unwrap_result(raw, None)
-            {
-                let data = data.get("impact").unwrap_or(&data);
-                let impact = map_impact(data, &candidate, &mut entry, fan_in);
-                failed |= impact.is_none();
-                if let Some((direct, true)) = impact {
-                    completed += 1;
-                    let rows = data["byDepth"]["1"].as_array();
-                    callers = rows
-                        .into_iter()
-                        .flatten()
-                        .filter_map(|row| {
-                            let file = row["filePath"]
-                                .as_str()
-                                .filter(|path| safe_source_path(path))?;
-                            let line = row["line"]
-                                .as_u64()
-                                .filter(|&line| (1..=MAX_SAFE_INTEGER).contains(&line))?;
-                            let text = row["excerpt"].as_str()?;
-                            Some(CallerSite {
-                                export_name: candidate.name.clone(),
-                                file: file.into(),
-                                line,
-                                text: text.into(),
-                            })
-                        })
-                        .collect();
-                    callers_complete = rows.is_some_and(|rows| rows.len() == callers.len())
-                        && direct == callers.len() as u64;
-                }
-            } else {
-                failed = true;
-            }
+    for candidate in &discovery.candidates {
+        let impact = if let Some(impact) = previous.and_then(|cache| cache.get(candidate)) {
+            impact.clone()
+        } else if session.remaining() >= Duration::from_millis(250) {
+            lookup_impact(session, candidate, fan_in)?
         } else {
             skipped += 1;
+            SymbolImpact::unknown(candidate)
+        };
+        if impact.entry.fan_in >= 0 {
+            completed += 1;
+            if impact.callers_complete {
+                impacts.insert(candidate.clone(), impact.clone());
+            }
         }
-        entries.push(entry);
-        sites.push((candidate, callers, callers_complete));
+        entries.push(impact.entry);
+        sites.push((candidate.clone(), impact.callers, impact.callers_complete));
     }
+    let attempted = entries.len() - skipped;
     let degraded = entries.len() - completed;
     notes.push(format!(
         "GitNexus impact: attempted={attempted} completed={completed} degraded={degraded}"
@@ -706,21 +721,87 @@ fn enrich(
             "GitNexus impact: skipped={skipped} (session deadline)"
         ));
     }
-    let status = if exact && degraded == 0 {
+    let status = if discovery.exact && degraded == 0 {
         Status::Ok
     } else {
         Status::Partial
     };
-    Ok(Analysis {
-        report: RiskReport {
-            status,
-            summary: format!("{} changed symbols", entries.len()),
-            entries,
-            notes: Some(notes),
+    Ok((
+        Analysis {
+            completed: status == Status::Ok && impacts.len() == entries.len(),
+            report: RiskReport {
+                status,
+                summary: format!("{} changed symbols", entries.len()),
+                entries,
+                notes: Some(notes),
+            },
+            sites,
         },
-        sites,
-        completed: !failed && skipped == 0,
-    })
+        impacts,
+    ))
+}
+
+fn lookup_impact(
+    session: &mut BoundSession<'_>,
+    candidate: &Candidate,
+    fan_in: i64,
+) -> Result<SymbolImpact, ProviderError> {
+    let mut impact = SymbolImpact::unknown(candidate);
+    let mut args = json!({"direction":"upstream","mode":"callgraph","relationTypes":["CALLS"],"includeTests":false,"maxDepth":3,"limit":100});
+    if let Some(uid) = &candidate.uid {
+        args["target_uid"] = json!(uid);
+    } else {
+        args["target"] = json!(candidate.name);
+        args["file_path"] = json!(candidate.file);
+        args["kind"] = json!(candidate.kind);
+        args["line"] = json!(candidate.line);
+    }
+    let raw = match session.call("impact", args) {
+        Ok(raw) => raw,
+        Err(error) if matches!(error.downcast_ref::<McpError>(), Some(McpError::Tool)) => {
+            return Ok(impact);
+        }
+        Err(error) => return Err(error),
+    };
+    let Ok(data) = unwrap_result(raw, None) else {
+        return Ok(impact);
+    };
+    let data = data.get("impact").unwrap_or(&data);
+    if let Some(direct) = map_impact(data, candidate, &mut impact.entry, fan_in) {
+        let rows = data["byDepth"]["1"].as_array();
+        let mut ids = BTreeSet::new();
+        let mut locations = BTreeSet::new();
+        impact.callers = rows
+            .into_iter()
+            .flatten()
+            .filter_map(|row| {
+                let file = row["filePath"]
+                    .as_str()
+                    .filter(|path| safe_source_path(path))?;
+                let line = row["line"]
+                    .as_u64()
+                    .filter(|&line| (1..=MAX_SAFE_INTEGER).contains(&line))?;
+                let text = row["excerpt"].as_str()?;
+                let id = row["id"]
+                    .as_str()
+                    .or_else(|| row["uid"].as_str())
+                    .filter(|id| !id.is_empty());
+                // Excerpt differences do not make another caller. Without an
+                // ID, a repeated location cannot prove a distinct caller.
+                let new_id = id.is_none_or(|id| ids.insert(id));
+                let new_location = locations.insert((file, line));
+                (new_id && new_location).then(|| CallerSite {
+                    export_name: candidate.name.clone(),
+                    file: file.into(),
+                    line,
+                    text: text.into(),
+                })
+            })
+            .collect();
+        impact.callers_complete = rows.is_some_and(|rows| rows.len() == impact.callers.len())
+            && direct == impact.callers.len() as u64;
+    }
+    Ok(impact)
 }
 
 fn map_impact(
@@ -728,7 +809,7 @@ fn map_impact(
     candidate: &Candidate,
     entry: &mut RiskEntry,
     threshold: i64,
-) -> Option<(u64, bool)> {
+) -> Option<u64> {
     let target = &data["target"];
     let matching = if let Some(uid) = &candidate.uid {
         target["id"] == uid.as_str()
@@ -736,6 +817,12 @@ fn map_impact(
         target["name"] == candidate.name
             && target["filePath"] == candidate.file
             && target["type"] == candidate.kind
+            && candidate.line.is_some_and(|line| {
+                target["line"]
+                    .as_u64()
+                    .or_else(|| target["location"]["line"].as_u64())
+                    == Some(line)
+            })
     };
     if !matching {
         return None;
@@ -766,23 +853,21 @@ fn map_impact(
         && data["partial"] != true
         && data["truncated"] != true
         && risk != "UNKNOWN"
-        && direct.is_some()
         && direct == generation
         && flows_exact;
-    if complete {
-        entry.fan_in = direct.unwrap_or_default() as i64;
-        entry.priority = if matches!(risk, "HIGH" | "CRITICAL")
-            || entry.fan_in >= threshold
-            || entry.flows.len() >= 3
-        {
-            RiskPriority::High
-        } else if risk == "LOW" {
-            RiskPriority::Low
-        } else {
-            RiskPriority::Medium
-        };
-    }
-    Some((direct.unwrap_or_default(), complete))
+    let direct = direct.filter(|_| complete)?;
+    entry.fan_in = direct as i64;
+    entry.priority = if matches!(risk, "HIGH" | "CRITICAL")
+        || entry.fan_in >= threshold
+        || entry.flows.len() >= 3
+    {
+        RiskPriority::High
+    } else if risk == "LOW" {
+        RiskPriority::Low
+    } else {
+        RiskPriority::Medium
+    };
+    Some(direct)
 }
 
 fn listed<'a>(items: impl Iterator<Item = &'a str>) -> String {

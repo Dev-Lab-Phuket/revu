@@ -61,11 +61,26 @@ with (home / 'calls').open('a') as log:
                 import time
                 time.sleep(60)
             result = {'changed_symbols': [dict(uid='function:api', file='api.ts', name=label, kind='Function', line=1)]}
+            if (home / 'partial-detect').exists():
+                (home / 'partial-detect').unlink()
+                result['partial'] = True
             if 'secondSymbol' in source:
                 result['changed_symbols'].append(dict(uid='function:second', file='api.ts', name='secondSymbol', kind='Function', line=2))
-        elif name == 'impact' and 'target_uid' in args:
-            if args['target_uid'] == 'function:second':
+            if (home / 'location-only').exists():
+                del result['changed_symbols'][0]['uid']
+        elif name == 'impact' and ('target_uid' in args or 'line' in args):
+            lookup = args.get('target_uid', 'location')
+            with (home / 'impact-targets').open('a') as targets:
+                targets.write(lookup + '\n')
+            if lookup == 'function:second':
+                if (home / 'cancel-impact').exists():
+                    (home / 'cancel-impact').unlink()
+                    (home / 'cancelled').touch()
                 result = {'isError': True}
+                if (home / 'recover-second').exists():
+                    result = dict(target=dict(id='function:second'), epistemic='exact', risk='LOW',
+                                  summary=dict(direct=1), byDepthCounts={'1': 1}, affected_processes=[],
+                                  byDepth={'1': [dict(filePath='caller.ts', line=2, excerpt='secondSymbol()')]})
             else:
                 result = dict(target=dict(id='function:api'), epistemic='exact', risk='LOW',
                               summary=dict(direct=1), byDepthCounts={'1': 1}, affected_processes=[],
@@ -77,8 +92,27 @@ with (home / 'calls').open('a') as log:
                 if (home / 'partial-impact').exists():
                     (home / 'partial-impact').unlink()
                     result['partial'] = True
-                if 'count_missing' in source:
+                if (home / 'count-missing').exists():
+                    (home / 'count-missing').unlink()
                     del result['summary']['direct']
+                if lookup == 'location':
+                    assert args['file_path'] == 'api.ts' and args['line'] == 1
+                    result['target'] = dict(name=label, filePath='api.ts', type='Function')
+                    if (home / 'wrong-target-line').exists():
+                        result['target']['line'] = 2
+                    if (home / 'correct-target-line').exists():
+                        result['target']['line'] = 1
+                if (home / 'caller-rows').exists():
+                    caller = result['byDepth']['1'][0]
+                    second = dict(caller, excerpt='second excerpt')
+                    variant = (home / 'caller-rows').read_text()
+                    if variant == 'same-node':
+                        caller['id'] = second['id'] = 'function:caller'
+                        second['line'] = 2
+                    elif variant == 'distinct':
+                        second['line'] = 2
+                    result['summary']['direct'] = result['byDepthCounts']['1'] = 2
+                    result['byDepth']['1'].append(second)
         elif name in ['impact', 'context']:
             assert args.get('target', args.get('name')) == label
             assert not args.get('include_content')

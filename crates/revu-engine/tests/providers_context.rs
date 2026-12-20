@@ -1305,18 +1305,12 @@ fn providers_context_gitnexus_falls_back_for_requested_file() {
     assert_eq!(bounded.status, CallerStatus::Partial);
     assert_eq!(bounded.symbols.len(), 1);
     assert_eq!(bounded.omitted_symbols, 1);
-    // All three differently scoped requests use the same successful discovery
-    // (even though coverage of the comparison was only partial).
-    let snapshot_root = fs::read_dir(s.path("tmp"))
-        .unwrap()
-        .next()
-        .unwrap()
-        .unwrap()
-        .path();
-    let log = fs::read_to_string(snapshot_root.join("home/calls")).unwrap();
+    // Incomplete discovery is retried, but the complete symbol lookup is
+    // reused across differently scoped requests.
+    let log = fs::read_to_string(snapshot_home(&s).join("calls")).unwrap();
     assert_eq!(
         log.lines().filter(|line| *line == "detect_changes").count(),
-        1,
+        4,
         "{log}"
     );
     assert_eq!(
@@ -1446,13 +1440,7 @@ fn fixture_graph_provider(
 fn providers_context_gitnexus_retries_failed_and_cancelled_analysis() {
     let (s, input, analyzer, _) = private_snapshot_fixture();
     let (provider, binding) = fixture_graph_provider(&s, &input, &analyzer);
-    let snapshot_root = fs::read_dir(s.path("tmp"))
-        .unwrap()
-        .next()
-        .unwrap()
-        .unwrap()
-        .path();
-    let home = snapshot_root.join("home");
+    let home = snapshot_home(&s);
     fs::write(home.join("fail-detect"), "").unwrap();
     assert_eq!(
         provider.risk_report(&input).unwrap().status,
@@ -1480,11 +1468,12 @@ fn providers_context_gitnexus_retries_failed_and_cancelled_analysis() {
     let mut different = input.clone();
     different.changed_files.push("other.ts".into());
     fs::write(home.join("partial-impact"), "").unwrap();
-    for _ in 0..2 {
-        let partial = provider.risk_report(&different).unwrap();
-        assert_eq!(partial.status, Status::Partial);
-        assert_eq!(partial.entries[0].fan_in, -1);
-    }
+    let partial = provider.risk_report(&different).unwrap();
+    assert_eq!(partial.status, Status::Partial);
+    assert_eq!(partial.entries[0].fan_in, -1);
+    let recovered = provider.risk_report(&different).unwrap();
+    assert_eq!(recovered.status, Status::Partial); // other.ts is still uncovered
+    assert_eq!(recovered.entries[0].fan_in, 1);
     let log = fs::read_to_string(home.join("calls")).unwrap();
     assert_eq!(
         log.lines().filter(|line| *line == "detect_changes").count(),
@@ -1493,10 +1482,235 @@ fn providers_context_gitnexus_retries_failed_and_cancelled_analysis() {
     );
     assert_eq!(
         log.lines().filter(|line| *line == "impact").count(),
-        3,
+        4,
         "{log}"
     );
     binding.dispose().unwrap();
+}
+
+fn snapshot_home(s: &Sandbox) -> PathBuf {
+    fs::read_dir(s.path("tmp"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path()
+        .join("home")
+}
+
+#[test]
+fn providers_context_gitnexus_retries_incomplete_graph_evidence() {
+    for (response, discoveries, impacts) in [
+        ("count-missing", 1, 2),
+        ("partial-impact", 1, 2),
+        ("partial-detect", 2, 1),
+    ] {
+        let (s, input, analyzer, _) = private_snapshot_fixture();
+        let (provider, binding) = fixture_graph_provider(&s, &input, &analyzer);
+        let home = snapshot_home(&s);
+        fs::write(home.join(response), "").unwrap();
+        let (chunks, partial) = ordinary_evidence(&s, &input, &input, |request| {
+            provider.caller_evidence(request).unwrap()
+        });
+        assert_eq!(partial.status, Status::Partial, "{response}");
+        assert_eq!(evidence_budget(&input, Some(&chunks[0]), &partial), 40);
+
+        let (chunks, recovered) = ordinary_evidence(&s, &input, &input, |request| {
+            provider.caller_evidence(request).unwrap()
+        });
+        assert_eq!(recovered.status, Status::Ok, "{response}");
+        assert_eq!(evidence_budget(&input, Some(&chunks[0]), &recovered), 6);
+        assert_eq!(provider.risk_report(&input).unwrap().status, Status::Ok);
+        let calls = fs::read_to_string(home.join("calls")).unwrap();
+        assert_eq!(
+            calls
+                .lines()
+                .filter(|&line| line == "detect_changes")
+                .count(),
+            discoveries,
+            "{response}"
+        );
+        assert_eq!(
+            calls.lines().filter(|&line| line == "impact").count(),
+            impacts,
+            "{response}"
+        );
+        binding.dispose().unwrap();
+    }
+}
+
+#[test]
+fn providers_context_gitnexus_reuses_only_complete_symbol_work() {
+    let (s, mut input, analyzer, _) = private_snapshot_fixture();
+    let cwd = Path::new(&input.cwd);
+    fs::write(
+        cwd.join("api.ts"),
+        "export function prSymbol() {}\nexport function secondSymbol() {}\n",
+    )
+    .unwrap();
+    input.head_sha = commit(&s, cwd, "two discovered declarations");
+    input
+        .hunks
+        .push(hunk("api.ts", "+export function secondSymbol() {}", 2));
+    let (provider, binding) = fixture_graph_provider(&s, &input, &analyzer);
+    let home = snapshot_home(&s);
+    let targets = || fs::read_to_string(home.join("impact-targets")).unwrap();
+    fs::write(home.join("cancel-impact"), "").unwrap();
+    let cancel = || home.join("cancelled").exists();
+    assert!(
+        provider
+            .caller_evidence(EvidenceRequest {
+                cancelled: Some(&cancel),
+                ..callers(&input)
+            })
+            .is_err()
+    );
+    assert_eq!(targets(), "function:api\nfunction:second\n");
+    for _ in 0..2 {
+        let risk = provider.risk_report(&input).unwrap();
+        assert_eq!(risk.status, Status::Partial);
+        assert_eq!(
+            risk.entries
+                .iter()
+                .map(|row| row.fan_in)
+                .collect::<Vec<_>>(),
+            [1, -1]
+        );
+    }
+    fs::write(home.join("recover-second"), "").unwrap();
+    assert_eq!(provider.risk_report(&input).unwrap().status, Status::Ok);
+    assert_eq!(provider.risk_report(&input).unwrap().status, Status::Ok);
+    let mut different = input.clone();
+    different.hunks.pop();
+    assert_eq!(provider.risk_report(&different).unwrap().status, Status::Ok);
+    assert_eq!(
+        targets().lines().collect::<Vec<_>>(),
+        [
+            "function:api",
+            "function:second", // cancelled session: retain neither
+            "function:api",
+            "function:second", // first successful session, second lookup fails
+            "function:second", // persistent failure: retry only the failed symbol
+            "function:second", // recovery
+            "function:api",
+            "function:second", // different reviewed input
+        ]
+    );
+    let calls = fs::read_to_string(home.join("calls")).unwrap();
+    assert_eq!(
+        calls
+            .lines()
+            .filter(|&line| line == "detect_changes")
+            .count(),
+        3
+    );
+    binding.dispose().unwrap();
+}
+
+#[test]
+fn providers_context_gitnexus_location_only_impact_requires_target_line() {
+    let (s, mut input, analyzer, _) = private_snapshot_fixture();
+    let cwd = Path::new(&input.cwd);
+    fs::write(
+        cwd.join("api.ts"),
+        "export function prSymbol() {}\nnamespace Other { export function prSymbol() {} }\n",
+    )
+    .unwrap();
+    input.head_sha = commit(&s, cwd, "same name at a different declaration line");
+    let (provider, binding) = fixture_graph_provider(&s, &input, &analyzer);
+    let home = snapshot_home(&s);
+    fs::write(home.join("location-only"), "").unwrap();
+    for marker in [None, Some("wrong-target-line"), Some("correct-target-line")] {
+        if let Some(marker) = marker {
+            fs::write(home.join(marker), "").unwrap();
+        }
+        let verified_line = marker == Some("correct-target-line");
+        let risk = provider.risk_report(&input).unwrap();
+        assert_eq!(
+            risk.entries[0].fan_in,
+            if verified_line { 1 } else { -1 },
+            "{marker:?}"
+        );
+        let (chunks, pack) = ordinary_evidence(&s, &input, &input, |request| {
+            let evidence = provider.caller_evidence(request).unwrap();
+            assert_eq!(evidence.sites.len(), usize::from(verified_line));
+            assert!(!evidence.graph_verified); // the budget still requires a UID
+            evidence
+        });
+        assert_eq!(evidence_budget(&input, Some(&chunks[0]), &pack), 40);
+    }
+    binding.dispose().unwrap();
+}
+
+#[test]
+fn providers_context_gitnexus_counts_distinct_direct_callers() {
+    let (s, input, analyzer, _) = private_snapshot_fixture();
+    let (provider, binding) = fixture_graph_provider(&s, &input, &analyzer);
+    let home = snapshot_home(&s);
+    for variant in ["same-location", "same-node", "distinct"] {
+        fs::write(home.join("caller-rows"), variant).unwrap();
+        let complete = variant == "distinct";
+        let (chunks, pack) = ordinary_evidence(&s, &input, &input, |request| {
+            let evidence = provider.caller_evidence(request).unwrap();
+            assert_eq!(
+                evidence.symbols[0].sites.len(),
+                if complete { 2 } else { 1 },
+                "{variant}"
+            );
+            assert_eq!(evidence.graph_verified, complete, "{variant}");
+            evidence
+        });
+        assert_eq!(
+            pack.status,
+            if complete {
+                Status::Ok
+            } else {
+                Status::Partial
+            }
+        );
+        assert_eq!(
+            evidence_budget(&input, Some(&chunks[0]), &pack),
+            if complete { 6 } else { 40 }
+        );
+    }
+    binding.dispose().unwrap();
+}
+
+#[test]
+fn providers_context_gitnexus_rejects_disposal_during_cached_validation() {
+    let (s, input, analyzer, _) = private_snapshot_fixture();
+    let (provider, binding) = fixture_graph_provider(&s, &input, &analyzer);
+    assert_eq!(provider.risk_report(&input).unwrap().status, Status::Ok);
+    let checks = std::cell::Cell::new(0);
+    std::thread::scope(|scope| {
+        let (start, started) = std::sync::mpsc::channel();
+        let disposing = binding.clone();
+        let disposer = scope.spawn(move || {
+            if started.recv_timeout(Duration::from_secs(5)).is_ok() {
+                disposing.dispose().unwrap();
+            }
+        });
+        let cancel = || {
+            checks.set(checks.get() + 1);
+            // Fourth probe is the start of provenance validation, with the
+            // ownership lock held. Disposal sets liveness before taking it.
+            if checks.get() == 4 {
+                start.send(()).unwrap();
+                let deadline = Instant::now() + Duration::from_secs(5);
+                while binding.is_usable() {
+                    assert!(Instant::now() < deadline, "disposal did not start");
+                    std::thread::yield_now();
+                }
+            }
+            false
+        };
+        let risk = provider
+            .risk_report_cancelled(&input, Some(&cancel))
+            .unwrap();
+        assert!(checks.get() >= 4);
+        assert_eq!(risk.status, Status::Unavailable);
+        disposer.join().unwrap();
+    });
 }
 
 fn evidence_budget(
@@ -1687,7 +1901,7 @@ fn providers_context_gitnexus_requires_every_changed_declaration() {
         };
         let fake = fake.replace("result = {'isError': True}", "result = dict(target=dict(id='function:second'), epistemic='exact', risk='LOW', summary=dict(direct=1), byDepthCounts={'1': 1}, affected_processes=[], byDepth={'1': [dict(filePath='caller.ts', line=2, excerpt='secondSymbol()')]})");
         let fake = if duplicate {
-            fake.replace("elif name == 'impact' and 'target_uid' in args:", "    result['changed_symbols'].append(result['changed_symbols'][0])\n        elif name == 'impact' and 'target_uid' in args:")
+            fake.replace("elif name == 'impact' and ('target_uid' in args or 'line' in args):", "    result['changed_symbols'].append(result['changed_symbols'][0])\n        elif name == 'impact' and ('target_uid' in args or 'line' in args):")
         } else {
             fake
         };
