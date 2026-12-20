@@ -1805,6 +1805,16 @@ fn providers_context_git_lexical_shapes_never_discount_the_budget() {
             "import { changed as local } from './api';\nlocal();\n",
             Some(2),
         ),
+        (
+            "aliased import passed as a callback",
+            "import { changed as local } from './api';\nqueueMicrotask(local);\n",
+            Some(2),
+        ),
+        (
+            "aliased import assigned as a value",
+            "import { changed as local } from './api';\nconst callback = local;\n",
+            Some(2),
+        ),
         ("regex literal", "export default /changed/;\n", None),
         ("unimported same name", "changed();\n", Some(1)),
     ] {
@@ -1824,11 +1834,15 @@ fn providers_context_git_lexical_shapes_never_discount_the_budget() {
             "{shape}"
         );
         if let Some(line) = expected_line {
+            let site = pack.symbols[0]
+                .sites
+                .iter()
+                .find(|s| s.file == "caller.ts" && s.line == line)
+                .unwrap_or_else(|| panic!("{shape}: missing caller site at line {line}"));
+            let use_line = text.lines().nth(line as usize - 1).unwrap();
+            let excerpt_line = format!("{line}: {use_line}");
             assert!(
-                pack.symbols[0]
-                    .sites
-                    .iter()
-                    .any(|s| s.file == "caller.ts" && s.line == line),
+                site.excerpt.lines().any(|row| row == excerpt_line),
                 "{shape}"
             );
         }

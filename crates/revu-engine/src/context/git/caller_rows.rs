@@ -179,9 +179,7 @@ fn is_import_reference(
             && bindings.contains(&(&receiver[prefix.len()..], true))
             && !prefix.trim_end().ends_with(['.', '#'])
     } else {
-        bindings.contains(&(token.as_str(), false))
-            && !before.ends_with('#')
-            && code[token.end()..].trim_start().starts_with('(')
+        bindings.contains(&(token.as_str(), false)) && !before.ends_with('#')
     }
 }
 
