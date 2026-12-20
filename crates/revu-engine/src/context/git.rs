@@ -1,3 +1,6 @@
+mod caller_rows;
+
+use self::caller_rows::{CALLER_DECL, caller_rows};
 use super::{
     Availability, ContextProvider, PROVIDER_READ_CAP_BYTES, bound_provider_text, process,
     unavailable,
@@ -31,10 +34,6 @@ static DECL: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?m)^[+ ](?:export\s+)?(?:async\s+)?(?:function|class|const|let|var)\s+([A-Za-z_$][A-Za-z0-9_$]*)").unwrap()
 });
 static EXPORT_ANY: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^\+\s*export\b").unwrap());
-// Match declaration names in grep results, including unchanged declarations.
-static CALLER_DECL: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"^\s*(?:export\s+)?(?:default\s+)?(?:(?:declare|async|abstract)\s+)*(?:function(?:\s*\*\s*|\s+)|(?:class|interface|type|enum|const|let|var)\s+)([A-Za-z_$][A-Za-z0-9_$]*)").unwrap()
-});
 static TEST: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(^|/)(test|tests|spec)(/|$)|[._-](test|spec)\.").unwrap());
 static TEST_SUFFIX: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"[._-](test|spec)\.").unwrap());
@@ -439,13 +438,6 @@ impl ContextProvider for GitContextProvider {
                 .filter(|(_, _, line, _)| *line > 0)
                 .map(|(file, symbol, line, _)| (file.clone(), symbol.clone(), *line)),
         );
-        let mut names = BTreeSet::new();
-        let mut ambiguous = BTreeSet::new();
-        for (file, symbol, _) in &known_declarations {
-            if !names.insert((file, symbol)) {
-                ambiguous.insert((file, symbol));
-            }
-        }
         let coverage_complete = complete && !known_declarations.is_empty();
         let mut sites = Vec::new();
         let mut symbols = Vec::new();
@@ -467,12 +459,6 @@ impl ContextProvider for GitContextProvider {
             };
             if unsupported || !IDENT.is_match(&symbol) || !cwd.is_absolute() {
                 row.note = Some("unsupported export".into());
-                symbols.push(row);
-                continue;
-            }
-            if ambiguous.contains(&(&file, &symbol)) {
-                row.truncated = true;
-                row.note = Some("ambiguous name at multiple declaration locations".into());
                 symbols.push(row);
                 continue;
             }
@@ -508,25 +494,16 @@ impl ContextProvider for GitContextProvider {
                     continue;
                 }
             };
-            let mut rows: Vec<_> = raw
-                .lines()
-                .filter_map(search_row)
-                .map(|(path, line, text)| (path.strip_prefix("./").unwrap_or(path), line, text))
-                .filter(|(path, line, text)| {
-                    safe_source_path(path)
-                        && (*path != file || declaration != 0)
-                        && !known_declarations.contains(&(path.to_string(), symbol.clone(), *line))
-                        && !CALLER_DECL.captures(text).is_some_and(|m| m[1] == symbol)
-                        && (test_chunk || !TEST.is_match(path))
-                })
-                .collect();
-            if rows.len() > 50 {
-                row.note = Some("ambiguous name".into());
-                symbols.push(row);
-                continue;
+            let known = known_declarations
+                .iter()
+                .filter(|(_, name, _)| name == &symbol)
+                .map(|(path, _, line)| (path.as_str(), *line));
+            let candidates = caller_rows(cwd, &raw, &row, known, test_chunk, cancelled)?;
+            row.truncated |= candidates.partial;
+            if candidates.note.is_some() {
+                row.note = candidates.note.map(str::to_owned);
             }
-            rows.sort_by(|a, b| locale_cmp(a.0, b.0).then(a.1.cmp(&b.1)));
-            for (path, line, _) in rows {
+            for (path, line) in candidates.sites {
                 if row.sites.len() >= limits.max_sites_per_symbol {
                     row.truncated = true;
                     break;

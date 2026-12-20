@@ -232,7 +232,11 @@ fn providers_context_git_excludes_declarations_outside_requested_files() {
         "function changed() {}\nfunction*changed() {}\nfunction * changed() {}\nasync function *changed() {}\n".repeat(51),
     )
     .unwrap();
-    fs::write(cwd.join("caller.ts"), "changed();\n").unwrap();
+    fs::write(
+        cwd.join("caller.ts"),
+        "import { changed } from './api';\nchanged();\n",
+    )
+    .unwrap();
     let head = commit(&s, &cwd, "reviewed");
     let mut input = input(&cwd, &head, &head, &["api.ts", "a-other.ts"]);
     input
@@ -244,29 +248,31 @@ fn providers_context_git_excludes_declarations_outside_requested_files() {
         1,
     ));
     let provider = GitContextProvider::new(&env(&s));
-    let request = callers(&input);
-    let evidence = provider
-        .caller_evidence(EvidenceRequest {
-            files: &["api.ts".into()],
-            limits: EvidenceLimits {
-                max_sites_per_symbol: 2,
-                ..request.limits
-            },
-            ..request
-        })
-        .unwrap();
-    assert_eq!(evidence.status, CallerStatus::Ok, "{evidence:?}");
-    assert_eq!(evidence.symbols.len(), 1);
-    assert_eq!(evidence.symbols[0].file, "api.ts");
-    assert_eq!(evidence.symbols[0].symbol, "changed");
+    let scoped = input.with_changes(vec![input.hunks[0].clone()], vec!["api.ts".into()]);
+    let (chunks, pack) = ordinary_evidence(&s, &input, &scoped, |request| {
+        provider
+            .caller_evidence(EvidenceRequest {
+                limits: EvidenceLimits {
+                    max_sites_per_symbol: 1,
+                    ..request.limits
+                },
+                ..request
+            })
+            .unwrap()
+    });
+    assert_eq!(pack.status, Status::Partial);
+    assert_eq!(pack.symbols.len(), 1);
+    assert_eq!(pack.symbols[0].file, "api.ts");
+    assert_eq!(pack.symbols[0].symbol, "changed");
     assert_eq!(
-        evidence
+        pack.symbols[0]
             .sites
             .iter()
             .map(|site| (site.file.as_str(), site.line))
             .collect::<Vec<_>>(),
-        [("a-other.ts", 2), ("caller.ts", 1)]
+        [("caller.ts", 2)]
     );
+    assert_eq!(evidence_budget(&scoped, Some(&chunks[0]), &pack), 40);
 
     // With only declaration matches, a genuine changed export must not qualify
     // for a discount. Use a separately scoped chunk within the comparison.
@@ -291,6 +297,100 @@ fn providers_context_git_excludes_declarations_outside_requested_files() {
     assert!(pack.symbols[0].missing);
     assert!(pack.symbols[0].sites.is_empty());
     assert_eq!(evidence_budget(&scoped, Some(&chunks[0]), &pack), 40);
+}
+
+#[test]
+fn providers_context_git_competing_declarations_do_not_establish_coverage() {
+    let s = Sandbox::new();
+    let cwd = s.checkout();
+    init(&s, &cwd);
+    fs::write(cwd.join("api.ts"), "export function changed() {}\n").unwrap();
+    fs::write(
+        cwd.join("other.ts"),
+        "export function changed() {}\nchanged();\n",
+    )
+    .unwrap();
+    let head = commit(&s, &cwd, "reviewed");
+    let mut input = input(&cwd, &head, &head, &["api.ts"]);
+    input.hunks = vec![hunk("api.ts", "+export function changed() {}", 1)];
+    let provider = GitContextProvider::new(&env(&s));
+    // The competing declaration is unchanged, then included in a comparison-wide hunk.
+    for known in [false, true] {
+        if known {
+            input.changed_files.push("other.ts".into());
+            input.hunks.push(hunk(
+                "other.ts",
+                "+export function changed() {}\n+changed();",
+                1,
+            ));
+        }
+        let scoped = input.with_changes(vec![input.hunks[0].clone()], vec!["api.ts".into()]);
+        let (chunks, pack) = ordinary_evidence(&s, &input, &scoped, |request| {
+            provider.caller_evidence(request).unwrap()
+        });
+        assert_eq!(pack.status, Status::Partial);
+        assert!(pack.symbols[0].missing);
+        assert!(pack.symbols[0].sites.is_empty());
+        assert_eq!(evidence_budget(&scoped, Some(&chunks[0]), &pack), 40);
+    }
+}
+
+#[test]
+fn providers_context_git_preserves_real_references_on_declaration_lines() {
+    let s = Sandbox::new();
+    let cwd = s.checkout();
+    init(&s, &cwd);
+    fs::write(cwd.join("api.ts"), "export function changed() {}\n").unwrap();
+    fs::write(
+        cwd.join("other.ts"),
+        "import * as api from './api';\nexport function changed() { return api.changed(); }\n",
+    )
+    .unwrap();
+    fs::write(
+        cwd.join("unrelated.ts"),
+        "export function changed() { return changed(); }\n",
+    )
+    .unwrap();
+    fs::write(
+        cwd.join("comment.ts"),
+        "import * as api from './api';\nexport function changed() { /* api.changed() */ return 'api.changed()'; }\n/*\napi.changed();\n*/\n",
+    )
+    .unwrap();
+    fs::write(
+        cwd.join("wrong.ts"),
+        "import * as api from './other';\nexport function changed() { return api.changed(); }\n",
+    )
+    .unwrap();
+    fs::write(
+        cwd.join("generators.ts"),
+        "function*changed() {}\nfunction * changed() {}\nasync function *changed() {}\n".repeat(51),
+    )
+    .unwrap();
+    let head = commit(&s, &cwd, "reviewed");
+    let mut input = input(&cwd, &head, &head, &["api.ts"]);
+    input.hunks = vec![hunk("api.ts", "+export function changed() {}", 1)];
+    let provider = GitContextProvider::new(&env(&s));
+    let (chunks, pack) = ordinary_evidence(&s, &input, &input, |request| {
+        provider
+            .caller_evidence(EvidenceRequest {
+                limits: EvidenceLimits {
+                    max_sites_per_symbol: 1,
+                    ..request.limits
+                },
+                ..request
+            })
+            .unwrap()
+    });
+    assert_eq!(pack.status, Status::Partial);
+    assert_eq!(
+        pack.symbols[0]
+            .sites
+            .iter()
+            .map(|site| (site.file.as_str(), site.line))
+            .collect::<Vec<_>>(),
+        [("other.ts", 2)]
+    );
+    assert_eq!(evidence_budget(&input, Some(&chunks[0]), &pack), 40);
 }
 
 #[test]
