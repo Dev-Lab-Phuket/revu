@@ -1,6 +1,6 @@
 mod caller_rows;
 
-use self::caller_rows::{CALLER_DECL, caller_rows};
+use self::caller_rows::caller_rows;
 use super::{
     Availability, ContextProvider, PROVIDER_READ_CAP_BYTES, bound_provider_text, process,
     unavailable,
@@ -8,7 +8,7 @@ use super::{
 use crate::{
     diff::parse::safe_source_path,
     input::{
-        chunk::{CallerSite, CallerStatus},
+        chunk::CallerStatus,
         git::{
             Git, GitError, GitOptions,
             callers::{CallerEvidence, EXPORT, EvidenceRequest},
@@ -326,58 +326,24 @@ impl ContextProvider for GitContextProvider {
             process::check(cancelled)?;
             add(&symbol.file, &symbol.symbol, symbol.line, false);
         }
-        let mut complete = symbols_complete;
-        // Complete chunk inventories are already derived from the scoped rows,
-        // including declaration bodies. The comparison-wide hunks are useful
-        // for heuristics, but must not add unrelated identities to this request.
-        let scoped_complete = chunk.is_some() && symbols_complete;
-        let mut known_declarations = BTreeSet::new();
-        for hunk in &input.hunks {
-            process::check(cancelled)?;
-            let in_scope = files.contains(&hunk.file);
-            let mut line = hunk.new_start;
-            for row in hunk.text.lines() {
+        // Use comparison-wide lexical discovery only when a scoped inventory
+        // does not already identify the changed declarations.
+        if chunk.is_none() || !symbols_complete {
+            for hunk in input.hunks.iter().filter(|hunk| files.contains(&hunk.file)) {
                 process::check(cancelled)?;
-                if let Some(text) = row.strip_prefix(['+', ' '])
-                    && let Some(m) = CALLER_DECL.captures(text)
-                {
-                    known_declarations.insert((hunk.file.clone(), m[1].to_owned(), line));
-                }
-                if !in_scope {
+                let mut line = hunk.new_start;
+                for row in hunk.text.lines() {
+                    process::check(cancelled)?;
+                    if let Some(m) = EXPORT.captures(row) {
+                        add(&hunk.file, &m[2], line, false);
+                    } else if EXPORT_ANY.is_match(row) {
+                        add(&hunk.file, "<unsupported export>", line, true);
+                    }
                     if row.starts_with(['+', ' ']) {
                         line = line.saturating_add(1);
                     }
-                    continue;
-                }
-                if let Some(m) = EXPORT.captures(row) {
-                    if scoped_complete {
-                        line = line.saturating_add(1);
-                        continue;
-                    }
-                    add(&hunk.file, &m[2], line, false);
-                    // The lexical parser rejects ambiguous/multi-declarator variable
-                    // statements, including declarations that continue beyond this line.
-                    if matches!(&m[1], "const" | "let" | "var")
-                        && !matches!(
-                            revu_core::input::declarations::parse_declarations(&hunk.file, &row[1..]),
-                            revu_core::input::declarations::DeclarationParse::Ok { declarations }
-                                if declarations.len() == 1 && declarations[0].name == m[2]
-                        )
-                    {
-                        complete = false;
-                    }
-                } else if !scoped_complete && row.starts_with(['+', '-']) {
-                    complete = false;
-                    if EXPORT_ANY.is_match(row) {
-                        add(&hunk.file, "<unsupported export>", line, true);
-                    }
-                }
-                if row.starts_with(['+', ' ']) {
-                    line = line.saturating_add(1);
                 }
             }
-        }
-        if !scoped_complete {
             let scoped;
             let risk_input =
                 if !input.changed_files.is_empty() && input.changed_files.len() <= MAX_ENTRIES {
@@ -426,22 +392,14 @@ impl ContextProvider for GitContextProvider {
                 sites: Vec::new(),
                 symbols: Vec::new(),
                 omitted_symbols: 0,
+                graph_verified: false,
                 inventory: None,
                 suppressed: false,
             }
             .bound(limits));
         }
         let omitted_symbols = selected.len().saturating_sub(limits.max_symbols);
-        known_declarations.extend(
-            selected
-                .iter()
-                .filter(|(_, _, line, _)| *line > 0)
-                .map(|(file, symbol, line, _)| (file.clone(), symbol.clone(), *line)),
-        );
-        let coverage_complete = complete && !known_declarations.is_empty();
-        let mut sites = Vec::new();
         let mut symbols = Vec::new();
-        let mut bytes = 0;
         let cwd = Path::new(&input.cwd);
         let test_chunk = files.iter().all(|f| TEST.is_match(f));
         for (file, symbol, declaration, unsupported) in
@@ -453,7 +411,7 @@ impl ContextProvider for GitContextProvider {
                 symbol: symbol.clone(),
                 declaration_line: declaration,
                 sites: vec![],
-                truncated: !coverage_complete || declaration == 0,
+                truncated: false,
                 missing: true,
                 note: None,
             };
@@ -494,60 +452,36 @@ impl ContextProvider for GitContextProvider {
                     continue;
                 }
             };
-            let known = known_declarations
-                .iter()
-                .filter(|(_, name, _)| name == &symbol)
-                .map(|(path, _, line)| (path.as_str(), *line));
-            let candidates = caller_rows(cwd, &raw, &row, known, test_chunk, cancelled)?;
-            row.truncated |= candidates.partial;
-            if candidates.note.is_some() {
-                row.note = candidates.note.map(str::to_owned);
-            }
+            let candidates = caller_rows(cwd, &raw, &row, test_chunk, cancelled)?;
+            row.truncated = candidates.partial;
             for (path, line) in candidates.sites {
                 if row.sites.len() >= limits.max_sites_per_symbol {
                     row.truncated = true;
                     break;
                 }
                 process::check(cancelled)?;
-                if let Ok(text) = self.excerpt(cwd, path, line, 8)
-                    && !text.is_empty()
-                {
-                    if text.len() > limits.max_bytes.saturating_sub(bytes) {
-                        row.truncated = true;
-                        break;
-                    }
-                    bytes += text.len();
-                    row.sites.push(PackCallerSite {
-                        file: path.into(),
-                        line,
-                        excerpt: text.clone(),
-                    });
-                    sites.push(CallerSite {
-                        export_name: symbol.clone(),
-                        file: path.into(),
-                        line,
-                        text,
-                    });
-                } else {
+                let text = source_excerpt(&candidates.sources[path], line, 8);
+                if text.len() > limits.max_bytes {
                     row.truncated = true;
+                    continue;
                 }
+                row.sites.push(PackCallerSite {
+                    file: path.into(),
+                    line,
+                    excerpt: text,
+                });
             }
             row.missing = row.sites.is_empty() || declaration == 0;
             symbols.push(row);
         }
         process::check(cancelled)?;
         Ok(CallerEvidence {
-            status: if !coverage_complete
-                || omitted_symbols > 0
-                || symbols.iter().any(|row| row.missing || row.truncated)
-            {
-                CallerStatus::Partial
-            } else {
-                CallerStatus::Ok
-            },
-            sites,
+            // Text matches are hints, never complete caller coverage.
+            status: CallerStatus::Partial,
+            sites: vec![],
             symbols,
             omitted_symbols,
+            graph_verified: false,
             inventory: None,
             suppressed: false,
         }
@@ -571,23 +505,7 @@ impl ContextProvider for GitContextProvider {
             return Err("invalid excerpt location".into());
         }
         let text = read_suggestion_source(cwd, file, None).ok_or("source excerpt unavailable")?;
-        let start = line.saturating_sub(radius).max(1);
-        let end = line.saturating_add(radius);
-        let mut out = String::new();
-        for (i, text) in text.split('\n').enumerate().skip((start - 1) as usize) {
-            let n = i as u64 + 1;
-            if n > end {
-                break;
-            }
-            if !out.is_empty() {
-                out.push('\n');
-            }
-            out.push_str(&format!("{n}: {}", text.strip_suffix('\r').unwrap_or(text)));
-            if out.len() > PROVIDER_READ_CAP_BYTES {
-                break;
-            }
-        }
-        Ok(bound_provider_text(out, PROVIDER_READ_CAP_BYTES))
+        Ok(source_excerpt(&text, line, radius))
     }
 
     fn check(&self, cwd: &Path) -> Availability {
@@ -659,6 +577,26 @@ fn has_named_test(file: &str, tests: &[String]) -> bool {
                 || name.strip_suffix(".spec") == Some(base)
                 || (dir.as_ref().is_some_and(|d| t.starts_with(d)) && TEST_SUFFIX.is_match(t))
         })
+}
+
+fn source_excerpt(source: &str, line: u64, radius: u64) -> String {
+    let start = line.saturating_sub(radius).max(1);
+    let end = line.saturating_add(radius);
+    let mut out = String::new();
+    for (i, text) in source.split('\n').enumerate().skip((start - 1) as usize) {
+        let n = i as u64 + 1;
+        if n > end {
+            break;
+        }
+        if !out.is_empty() {
+            out.push('\n');
+        }
+        out.push_str(&format!("{n}: {}", text.strip_suffix('\r').unwrap_or(text)));
+        if out.len() > PROVIDER_READ_CAP_BYTES {
+            break;
+        }
+    }
+    bound_provider_text(out, PROVIDER_READ_CAP_BYTES)
 }
 
 pub(super) fn search_row(row: &str) -> Option<(&str, u64, &str)> {

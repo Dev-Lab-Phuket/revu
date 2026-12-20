@@ -52,6 +52,8 @@ pub struct CallerEvidence {
     /// Per-symbol coverage is required for prompt evidence and budget reduction.
     pub symbols: Vec<crate::input::pack::PackCallerSymbol>,
     pub omitted_symbols: usize,
+    /// Set only for complete, identity-verified GitNexus graph evidence.
+    pub graph_verified: bool,
     /// Present only for a host-derived chunk inventory, not provider discovery.
     pub inventory: Option<DeclarationInventory>,
     pub suppressed: bool,
@@ -67,15 +69,16 @@ impl CallerEvidence {
             },
             symbols: self.symbols,
             omitted_symbols: self.omitted_symbols,
+            graph_verified: self.graph_verified,
             inventory: self.inventory,
             suppressed: self.suppressed,
         }
     }
 
     /// Bound the actual pretty-printed prompt block, not just the raw excerpts.
-    /// Remove tail sites before whole records, preserving deterministic ordering.
+    /// Reserve metadata first, then keep sites in order when their rendered bytes fit.
     pub(crate) fn bound(mut self, limits: EvidenceLimits) -> Self {
-        use crate::input::pack::{PackCallerEvidence, render_callers};
+        use crate::input::pack::{PackCallerEvidence, caller_prompt_bytes};
         use revu_core::types::Status;
         let mut pack = PackCallerEvidence {
             status: match self.status {
@@ -85,25 +88,54 @@ impl CallerEvidence {
             },
             symbols: std::mem::take(&mut self.symbols),
             omitted_symbols: self.omitted_symbols,
+            graph_verified: self.graph_verified,
             inventory: None,
             suppressed: self.suppressed,
         };
-        while render_callers(Some(&pack)).len() > limits.max_bytes {
-            let Some(last) = pack.symbols.last_mut() else {
-                pack.suppressed = true;
+        if caller_prompt_bytes(&pack) > limits.max_bytes {
+            if !pack.symbols.is_empty() {
                 pack.status = Status::Partial;
-                break;
-            };
-            pack.status = Status::Partial;
-            if last.sites.pop().is_some() {
-                last.truncated = true;
-                last.missing |= last.sites.is_empty();
-            } else {
-                pack.symbols.pop();
+            }
+            let pending: Vec<_> = pack
+                .symbols
+                .iter_mut()
+                .map(|row| {
+                    let original = (row.missing, row.truncated, std::mem::take(&mut row.sites));
+                    if !original.2.is_empty() {
+                        row.missing = true;
+                        row.truncated = true;
+                    }
+                    original
+                })
+                .collect();
+            while caller_prompt_bytes(&pack) > limits.max_bytes {
+                if pack.symbols.pop().is_none() {
+                    pack.suppressed = true;
+                    pack.status = Status::Partial;
+                    break;
+                }
                 pack.omitted_symbols += 1;
+            }
+            for (index, (missing, truncated, sites)) in
+                pending.into_iter().take(pack.symbols.len()).enumerate()
+            {
+                let total = sites.len();
+                for site in sites {
+                    let row = &mut pack.symbols[index];
+                    row.sites.push(site);
+                    row.missing = missing;
+                    row.truncated = truncated || row.sites.len() != total;
+                    if caller_prompt_bytes(&pack) > limits.max_bytes {
+                        let row = &mut pack.symbols[index];
+                        row.sites.pop();
+                        row.missing = missing || row.sites.is_empty();
+                        row.truncated = true;
+                    }
+                }
             }
         }
         self.symbols = pack.symbols;
+        self.graph_verified = pack.graph_verified && pack.status == Status::Ok;
         self.suppressed = pack.suppressed;
         self.omitted_symbols = pack.omitted_symbols;
         self.status = if pack.status == Status::Partial || self.omitted_symbols > 0 {
@@ -371,18 +403,6 @@ fn provider_evidence(
         check_cancelled(options.cancelled)?;
         let mut inventory = declaration_symbols(chunks, &chunks[index]);
         let chunk = &mut chunks[index];
-        if inventory.complete && matches!(chunk.work, ChunkWork::Ordinary { .. }) {
-            for symbol in &inventory.symbols {
-                check_cancelled(options.cancelled)?;
-                if !declarations.contains_key(&symbol.file) {
-                    let validated = reviewed_declarations(reader, input, &symbol.file, options)?;
-                    declarations.insert(symbol.file.clone(), validated);
-                }
-                inventory.complete &=
-                    declarations[&symbol.file].contains(&(symbol.symbol.clone(), symbol.line));
-            }
-            check_cancelled(options.cancelled)?;
-        }
         let limits = EvidenceLimits {
             max_symbols: 12,
             max_sites_per_symbol: 3,
@@ -428,11 +448,29 @@ fn provider_evidence(
                 sites: vec![],
                 symbols: vec![],
                 omitted_symbols: 0,
+                graph_verified: false,
                 inventory: None,
                 suppressed: false,
             }
             .bound(limits),
         };
+        // Pinned-source validation is needed for a graph discount, not for
+        // advisory Git excerpts.
+        if result.graph_verified
+            && inventory.complete
+            && matches!(chunk.work, ChunkWork::Ordinary { .. })
+        {
+            for symbol in &inventory.symbols {
+                check_cancelled(options.cancelled)?;
+                if !declarations.contains_key(&symbol.file) {
+                    let validated = reviewed_declarations(reader, input, &symbol.file, options)?;
+                    declarations.insert(symbol.file.clone(), validated);
+                }
+                inventory.complete &=
+                    declarations[&symbol.file].contains(&(symbol.symbol.clone(), symbol.line));
+            }
+            check_cancelled(options.cancelled)?;
+        }
         result.inventory = Some(inventory);
         evidence.push(Some(result));
     }
@@ -582,9 +620,14 @@ fn declaration_symbols(chunks: &[ReviewChunk], target: &ReviewChunk) -> Declarat
 }
 
 fn owned_symbols(target: &ReviewChunk, chunks: &[ReviewChunk]) -> (Vec<CallerSymbol>, bool) {
-    let (file, scope) = match &target.work {
-        ChunkWork::Body { file, ranges, .. } => (file, Some(ranges)),
-        ChunkWork::FileLevel { file, .. } => (file, None),
+    let (file, scope, file_end) = match &target.work {
+        ChunkWork::Body {
+            file,
+            ranges,
+            file_end,
+            ..
+        } => (file, Some(ranges), *file_end),
+        ChunkWork::FileLevel { file, file_end, .. } => (file, None, *file_end),
         _ => unreachable!(),
     };
     let bodies: Vec<_> = chunks
@@ -609,7 +652,8 @@ fn owned_symbols(target: &ReviewChunk, chunks: &[ReviewChunk]) -> (Vec<CallerSym
             .then_some((declarations, owned_added))
         })
         .collect();
-    let mut symbols = BTreeSet::new();
+    let mut exported = BTreeSet::new();
+    let mut private = BTreeSet::new();
     let mut added = BTreeSet::new();
     let mut complete = !bodies.is_empty();
     for hunk in &target.input.hunks {
@@ -626,13 +670,21 @@ fn owned_symbols(target: &ReviewChunk, chunks: &[ReviewChunk]) -> (Vec<CallerSym
             if row.kind == DiffRowKind::Context {
                 continue;
             }
-            // Deletions cannot prove which declaration existed on the old side.
-            if row.kind == DiffRowKind::Deletion {
-                complete = false;
+            let line = row.new_line;
+            let deletion = row.kind == DiffRowKind::Deletion;
+            if scope.is_some_and(|ranges| {
+                !ranges.iter().any(|range| {
+                    range.contains(line)
+                        || deletion
+                            && file_end.checked_add(1) == Some(line)
+                            && range.end == file_end
+                })
+            }) {
                 continue;
             }
-            let line = row.new_line;
-            if scope.is_some_and(|ranges| !ranges.iter().any(|r| r.contains(line))) {
+            // Only owned deletions lack a provable old-side declaration identity.
+            if deletion {
+                complete = false;
                 continue;
             }
             if !hunk_added.insert(line) || !added.insert(line) {
@@ -658,6 +710,11 @@ fn owned_symbols(target: &ReviewChunk, chunks: &[ReviewChunk]) -> (Vec<CallerSym
             complete &= declarations.next().is_none()
                 && decl.exported
                 && owned.iter().any(|r| r.contains(decl.start as u64));
+            let symbols = if decl.exported {
+                &mut exported
+            } else {
+                &mut private
+            };
             symbols.insert(CallerSymbol {
                 file: file.clone(),
                 symbol: decl.name.clone(),
@@ -691,5 +748,5 @@ fn owned_symbols(target: &ReviewChunk, chunks: &[ReviewChunk]) -> (Vec<CallerSym
         }
     }
     complete &= owned == added;
-    (symbols.into_iter().collect(), complete)
+    (exported.into_iter().chain(private).collect(), complete)
 }

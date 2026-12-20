@@ -68,6 +68,8 @@ pub struct PackCallerEvidence {
     #[serde(skip_serializing_if = "is_zero")]
     pub omitted_symbols: usize,
     #[serde(skip)]
+    pub(crate) graph_verified: bool,
+    #[serde(skip)]
     pub inventory: Option<super::git::callers::DeclarationInventory>,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub suppressed: bool,
@@ -108,7 +110,7 @@ pub fn caller_evidence_stats(
             .iter()
             .map(|symbol| symbol.sites.len() as u64)
             .sum(),
-        bytes: render_callers(Some(evidence)).len() as u64,
+        bytes: caller_prompt_bytes(evidence) as u64,
         truncated: evidence
             .symbols
             .iter()
@@ -354,7 +356,11 @@ pub fn effective_tool_read_budget(
 /// A provider's status alone cannot establish coverage of the changed work.
 fn complete_caller_coverage(context: &InputPackContext<'_>, evidence: &PackCallerEvidence) -> bool {
     use super::git::callers::{CallerSymbol, declaration_scope_digest};
-    if evidence.status != Status::Ok || evidence.suppressed || evidence.omitted_symbols != 0 {
+    if !evidence.graph_verified
+        || evidence.status != Status::Ok
+        || evidence.suppressed
+        || evidence.omitted_symbols != 0
+    {
         return false;
     }
     // Only host-validated chunk inventories can establish complete coverage.
@@ -543,11 +549,17 @@ fn render_scoped_hunks(input: &ReviewInput, context: &InputPackContext<'_>) -> S
                     item
                 })
                 .collect::<Vec<_>>();
-            format!(
-                "## File-level contract review (no target implementation body or raw diff is supplied)\nTarget file: {file}; eligible additions: {additions}\nDeletion anchors: {deletion}\nFindings' entire start/end span must lie in the listed target coordinates; caller lines are evidence only.\n### Exports\n{}\n### Caller evidence (candidate/reference, not proven calls)\n{}",
+            let mut section = format!(
+                "## File-level contract review (no target implementation body or raw diff is supplied)\nTarget file: {file}; eligible additions: {additions}\nDeletion anchors: {deletion}\nFindings' entire start/end span must lie in the listed target coordinates; caller lines are evidence only.\n### Exports\n{}",
                 json_block(json!(exports)),
-                json_block(json!(callers))
-            )
+            );
+            // Provider evidence is rendered separately with its own total byte cap.
+            // Keep inline evidence only for the legacy, provider-disabled path.
+            if context.caller_evidence.is_none() {
+                section.push_str("\n### Caller evidence (candidate/reference, not proven calls)\n");
+                section.push_str(&json_block(json!(callers)));
+            }
+            section
         }
         ChunkWork::Ordinary { .. } => unreachable!(),
     }
@@ -1067,7 +1079,13 @@ fn render_linked(linked: Option<&LinkedEvidence>) -> String {
     }
 }
 
-pub(crate) fn render_callers(evidence: Option<&PackCallerEvidence>) -> String {
+pub(crate) fn caller_prompt_bytes(evidence: &PackCallerEvidence) -> usize {
+    let bytes = render_callers(Some(evidence)).len();
+    // The pack joins nonempty sections with two newlines.
+    if bytes == 0 { 0 } else { bytes + 2 }
+}
+
+fn render_callers(evidence: Option<&PackCallerEvidence>) -> String {
     evidence.filter(|e| !e.suppressed).map_or_else(String::new, |evidence| {
         let mut value = json!({"instruction":"Candidate/reference locations only; not proven calls. Search missing, truncated or omitted symbols, or when a shown caller passes the changed value further.","status":evidence.status,"symbols":evidence.symbols});
         if evidence.omitted_symbols != 0 {
@@ -1152,11 +1170,19 @@ pub fn input_pack_cache_parts(
         ("qmd", stable_json(&qmd)),
         (
             "caller_evidence",
-            stable_json(
-                &context
-                    .caller_evidence
-                    .map_or_else(|| json!({}), |v| json!(v)),
-            ),
+            stable_json(&context.caller_evidence.map_or_else(
+                || json!({}),
+                |v| {
+                    if context
+                        .chunk
+                        .is_some_and(|c| matches!(c.work, ChunkWork::FileLevel { .. }))
+                    {
+                        json!({"structured_only": v})
+                    } else {
+                        json!(v)
+                    }
+                },
+            )),
         ),
         (
             "producer_consumer_pairs",

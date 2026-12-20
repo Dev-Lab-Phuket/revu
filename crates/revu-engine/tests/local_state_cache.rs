@@ -386,24 +386,24 @@ async fn local_config_optional_context_and_custom_agents_reach_review_tasks() {
 }
 
 #[tokio::test]
-async fn local_config_evidence_read_budget_uses_complete_evidence() {
-    local_evidence_budget_case(false, "export function inspect() {}", 6).await;
+async fn local_config_lexical_caller_evidence_keeps_full_budget() {
+    local_evidence_budget_case(false, "export function inspect() {}").await;
 }
 
 #[tokio::test]
 async fn local_config_unreadable_caller_keeps_full_budget() {
-    local_evidence_budget_case(true, "export function inspect() {}", 40).await;
+    local_evidence_budget_case(true, "export function inspect() {}").await;
 }
 
 #[tokio::test]
 async fn local_config_multi_declarator_keeps_full_budget() {
-    local_evidence_budget_case(false, "export const inspect = 1, second = 2;", 40).await;
+    local_evidence_budget_case(false, "export const inspect = 1, second = 2;").await;
 }
 
-async fn local_evidence_budget_case(large_caller: bool, declaration: &str, budget: usize) {
+async fn local_evidence_budget_case(large_caller: bool, declaration: &str) {
     let fixture = Fixture::new();
     // One newly declared symbol and a caller outside the reviewed diff. The
-    // standard profile's default budget is reduced only with complete evidence.
+    // standard profile's default budget is not reduced by lexical evidence.
     fs::write(fixture.context.repo.join("sample.ts"), "// fixture\n").unwrap();
     fixture.git_write(&["add", "sample.ts"]);
     fs::write(fixture.context.repo.join("caller.ts"), "inspect();\n").unwrap();
@@ -490,10 +490,10 @@ async fn local_evidence_budget_case(large_caller: bool, declaration: &str, budge
     assert!(
         reviews
             .iter()
-            .all(|r| r.contains(&format!("Use at most {budget} weighted read/search units"))),
+            .all(|r| r.contains("Use at most 40 weighted read/search units")),
         "incorrect evidence budget"
     );
-    if budget == 40 {
+    if large_caller {
         assert!(
             reviews
                 .iter()

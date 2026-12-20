@@ -351,8 +351,7 @@ impl ContextProvider for GitNexusContextProvider {
             .filter(|file| !graph_files.contains(*file))
             .cloned()
             .collect();
-        let mut sites = Vec::new();
-        let mut bytes = 0;
+        let mut graph_verified = true;
         let coverage_complete = analysis.report.status == Status::Ok
             && request.symbols_complete
             && (request.chunk.is_none() || !request.symbols.is_empty())
@@ -372,6 +371,7 @@ impl ContextProvider for GitNexusContextProvider {
         }
         for (candidate, rows, callers_complete) in analysis.sites {
             check(request.cancelled)?;
+            graph_verified &= candidate.uid.is_some();
             let located = candidate.line.is_some_and(|line| {
                 locations.get(&(candidate.file.clone(), candidate.name.clone(), line)) == Some(&1)
             });
@@ -392,17 +392,15 @@ impl ContextProvider for GitNexusContextProvider {
                 note: None,
             };
             for row in rows.into_iter().take(request.limits.max_sites_per_symbol) {
-                if row.text.len() > request.limits.max_bytes.saturating_sub(bytes) {
+                if row.text.len() > request.limits.max_bytes {
                     symbol.truncated = true;
-                    break;
+                    continue;
                 }
-                bytes += row.text.len();
                 symbol.sites.push(PackCallerSite {
-                    file: row.file.clone(),
+                    file: row.file,
                     line: row.line,
-                    excerpt: row.text.clone(),
+                    excerpt: row.text,
                 });
-                sites.push(row);
             }
             symbol.missing = symbol.sites.is_empty();
             symbols.push(symbol);
@@ -415,7 +413,6 @@ impl ContextProvider for GitNexusContextProvider {
                 risk_report: None,
                 limits: EvidenceLimits {
                     max_symbols: request.limits.max_symbols.saturating_sub(symbols.len()),
-                    max_bytes: request.limits.max_bytes.saturating_sub(bytes),
                     ..request.limits
                 },
                 ..request
@@ -425,7 +422,6 @@ impl ContextProvider for GitNexusContextProvider {
                 row.truncated = true;
                 row
             }));
-            sites.extend(fallback.sites);
         }
         let mut seen = BTreeSet::new();
         for requested in request.symbols.iter().filter(|symbol| {
@@ -454,18 +450,20 @@ impl ContextProvider for GitNexusContextProvider {
             }
         }
         check(request.cancelled)?;
-        Ok(CallerEvidence {
-            status: if omitted_symbols > 0 || symbols.iter().any(|row| row.missing || row.truncated)
-            {
+        let status =
+            if omitted_symbols > 0 || symbols.iter().any(|row| row.missing || row.truncated) {
                 CallerStatus::Partial
             } else if symbols.is_empty() {
                 CallerStatus::Unavailable
             } else {
                 CallerStatus::Ok
-            },
-            sites,
+            };
+        Ok(CallerEvidence {
+            status,
+            sites: vec![],
             symbols,
             omitted_symbols,
+            graph_verified: graph_verified && coverage_complete && status == CallerStatus::Ok,
             inventory: None,
             suppressed: false,
         }

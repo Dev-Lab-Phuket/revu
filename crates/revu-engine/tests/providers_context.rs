@@ -190,7 +190,7 @@ fn providers_context_git() {
     assert_eq!(report.findings[0].rule_id.as_deref(), Some("risk:test-gap"));
     assert_eq!(report.findings[0].line, 2);
     let sites = provider.caller_evidence(callers(&input)).unwrap();
-    assert_eq!(sites.status, CallerStatus::Ok);
+    assert_eq!(sites.status, CallerStatus::Partial);
     assert_eq!(sites.sites.len(), 1);
     assert_eq!(sites.sites[0].file, "caller.ts");
     assert_eq!(sites.symbols.len(), 1);
@@ -300,7 +300,7 @@ fn providers_context_git_excludes_declarations_outside_requested_files() {
 }
 
 #[test]
-fn providers_context_git_competing_declarations_do_not_establish_coverage() {
+fn providers_context_git_competing_declarations_are_advisory() {
     let s = Sandbox::new();
     let cwd = s.checkout();
     init(&s, &cwd);
@@ -329,8 +329,8 @@ fn providers_context_git_competing_declarations_do_not_establish_coverage() {
             provider.caller_evidence(request).unwrap()
         });
         assert_eq!(pack.status, Status::Partial);
-        assert!(pack.symbols[0].missing);
-        assert!(pack.symbols[0].sites.is_empty());
+        assert_eq!(pack.symbols[0].sites.len(), 1);
+        assert_eq!(pack.symbols[0].sites[0].line, 2);
         assert_eq!(evidence_budget(&scoped, Some(&chunks[0]), &pack), 40);
     }
 }
@@ -572,11 +572,80 @@ fn providers_context_git_reuses_corresponding_risk_report() {
             ..callers(&input)
         })
         .unwrap();
-    assert_eq!(evidence.status, CallerStatus::Ok);
+    assert_eq!(evidence.status, CallerStatus::Partial);
     assert_eq!(
         fs::read_to_string(cwd.join("searches")).unwrap(),
         "search\n"
     );
+}
+
+#[test]
+fn providers_context_git_source_budget_skips_large_file_and_keeps_later_matches() {
+    let s = Sandbox::new();
+    let cwd = s.checkout();
+    init(&s, &cwd);
+    fs::write(cwd.join("api.ts"), "export function changed() {}\n").unwrap();
+    for file in ["a.ts", "b.ts"] {
+        fs::write(
+            cwd.join(file),
+            format!("changed();\n{}", " ".repeat(600 * 1024)),
+        )
+        .unwrap();
+    }
+    fs::write(cwd.join("z.ts"), "changed();\n").unwrap();
+    let head = commit(&s, &cwd, "source budget");
+    let mut input = input(&cwd, &head, &head, &["api.ts"]);
+    input
+        .hunks
+        .push(hunk("api.ts", "+export function changed() {}", 1));
+    let evidence = GitContextProvider::new(&env(&s))
+        .caller_evidence(callers(&input))
+        .unwrap();
+    assert!(evidence.symbols[0].truncated);
+    assert_eq!(
+        evidence
+            .sites
+            .iter()
+            .map(|site| site.file.as_str())
+            .collect::<Vec<_>>(),
+        ["z.ts"]
+    );
+}
+
+#[test]
+fn providers_context_caller_rendered_bound_skips_escaped_oversize_excerpt() {
+    let s = Sandbox::new();
+    let cwd = s.checkout();
+    init(&s, &cwd);
+    fs::write(cwd.join("api.ts"), "export function changed() {}\n").unwrap();
+    fs::write(
+        cwd.join("a.ts"),
+        format!("changed(); // {}\n", "\\".repeat(580)),
+    )
+    .unwrap();
+    fs::write(cwd.join("z.ts"), "changed();\n").unwrap();
+    let head = commit(&s, &cwd, "escaped excerpts");
+    let mut input = input(&cwd, &head, &head, &["api.ts"]);
+    input
+        .hunks
+        .push(hunk("api.ts", "+export function changed() {}", 1));
+    let request = callers(&input);
+    let cap = 1200;
+    let evidence = GitContextProvider::new(&env(&s))
+        .caller_evidence(EvidenceRequest {
+            limits: EvidenceLimits {
+                max_bytes: cap,
+                ..request.limits
+            },
+            ..request
+        })
+        .unwrap();
+    assert!(evidence.symbols[0].truncated);
+    assert_eq!(evidence.sites.len(), 1);
+    assert_eq!(evidence.sites[0].file, "z.ts");
+    let stats =
+        revu_engine::input::pack::caller_evidence_stats(Some(&evidence.into_pack())).unwrap();
+    assert!(stats.bytes <= cap as u64);
 }
 
 #[test]
@@ -1202,7 +1271,7 @@ fn providers_context_gitnexus_falls_back_for_requested_file() {
             ..callers(&input)
         })
         .unwrap();
-    assert_eq!(evidence.status, CallerStatus::Ok);
+    assert_eq!(evidence.status, CallerStatus::Partial);
     assert_eq!(evidence.symbols.len(), 1);
     assert_eq!(evidence.symbols[0].file, "other.ts");
     assert_eq!(evidence.symbols[0].symbol, "otherSymbol");
@@ -1488,43 +1557,108 @@ fn ordinary_evidence(
 }
 
 #[test]
-fn providers_context_git_ordinary_inventory_requires_reviewed_source() {
+fn providers_context_git_lexical_shapes_never_discount_the_budget() {
     let s = Sandbox::new();
     let cwd = s.checkout();
     init(&s, &cwd);
     let declaration = "export function changed() {}";
-    fs::write(cwd.join("api.ts"), "/*\n*/\n").unwrap();
-    fs::write(cwd.join("caller.ts"), "changed();\n").unwrap();
-    let base = commit(&s, &cwd, "pre-existing block comment");
-    fs::write(cwd.join("api.ts"), format!("/*\n{declaration}\n*/\n")).unwrap();
-    let head = commit(&s, &cwd, "commented export");
-    let mut input = input(&cwd, &base, &head, &["api.ts"]);
-    input
-        .hunks
-        .push(hunk("api.ts", &format!("+{declaration}"), 2));
+    fs::write(cwd.join("api.ts"), format!("{declaration}\n")).unwrap();
+    let provider = GitContextProvider::new(&env(&s));
+    for (shape, text, expected_line) in [
+        (
+            "static import then call",
+            "import { changed } from './api'; changed();\n",
+            Some(1),
+        ),
+        (
+            "dynamic import with whitespace",
+            "import ('./api').then(m => m.changed());\n",
+            Some(1),
+        ),
+        (
+            "same-name parameter",
+            "function changed(changed: string) {}\n",
+            None,
+        ),
+        ("property access", "unrelated.changed();\n", None),
+        (
+            "external import",
+            "import { changed } from 'external';\nchanged();\n",
+            None,
+        ),
+        (
+            "aliased import",
+            "import { changed as local } from './api';\nlocal();\n",
+            Some(2),
+        ),
+        ("regex literal", "export default /changed/;\n", None),
+        ("unimported same name", "changed();\n", Some(1)),
+    ] {
+        fs::write(cwd.join("caller.ts"), text).unwrap();
+        let head = commit(&s, &cwd, shape);
+        let mut input = input(&cwd, &head, &head, &["api.ts"]);
+        input
+            .hunks
+            .push(hunk("api.ts", &format!("+{declaration}"), 1));
+        let (chunks, mut pack) = ordinary_evidence(&s, &input, &input, |request| {
+            provider.caller_evidence(request).unwrap()
+        });
+        assert_eq!(pack.status, Status::Partial, "{shape}");
+        assert_eq!(
+            evidence_budget(&input, Some(&chunks[0]), &pack),
+            40,
+            "{shape}"
+        );
+        if let Some(line) = expected_line {
+            assert!(
+                pack.symbols[0]
+                    .sites
+                    .iter()
+                    .any(|s| s.file == "caller.ts" && s.line == line),
+                "{shape}"
+            );
+        }
+        // Status alone cannot turn a lexical match into graph coverage.
+        pack.status = Status::Ok;
+        assert_eq!(
+            evidence_budget(&input, Some(&chunks[0]), &pack),
+            40,
+            "{shape}"
+        );
+    }
+}
+
+#[test]
+fn providers_context_git_commented_declarations_do_not_hide_callers() {
+    let s = Sandbox::new();
+    let cwd = s.checkout();
+    init(&s, &cwd);
+    let declaration = "export function changed() {}";
+    fs::write(
+        cwd.join("api.ts"),
+        format!("{declaration}\n/*\n{declaration}\n*/\n"),
+    )
+    .unwrap();
+    fs::write(
+        cwd.join("caller.ts"),
+        "import { changed } from './api';\nchanged();\n",
+    )
+    .unwrap();
+    let head = commit(&s, &cwd, "commented declaration");
+    let mut input = input(&cwd, &head, &head, &["api.ts"]);
+    input.hunks.push(hunk(
+        "api.ts",
+        &format!("+{declaration}\n /*\n {declaration}\n */"),
+        1,
+    ));
     let provider = GitContextProvider::new(&env(&s));
     let (chunks, pack) = ordinary_evidence(&s, &input, &input, |request| {
         provider.caller_evidence(request).unwrap()
     });
-    assert_eq!(pack.symbols[0].sites.len(), 1);
+    let sites = &pack.symbols[0].sites;
+    assert_eq!(sites.len(), 1);
+    assert_eq!((sites[0].file.as_str(), sites[0].line), ("caller.ts", 2));
     assert_eq!(evidence_budget(&input, Some(&chunks[0]), &pack), 40);
-    // A live checkout must not substitute for the pinned post-image.
-    fs::write(
-        cwd.join("api.ts"),
-        format!("// real export\n{declaration}\n"),
-    )
-    .unwrap();
-    let (chunks, pack) = ordinary_evidence(&s, &input, &input, |request| {
-        provider.caller_evidence(request).unwrap()
-    });
-    assert_eq!(evidence_budget(&input, Some(&chunks[0]), &pack), 40);
-    input.head_sha = commit(&s, &cwd, "genuine export");
-    let (chunks, pack) = ordinary_evidence(&s, &input, &input, |request| {
-        provider.caller_evidence(request).unwrap()
-    });
-    assert_eq!(pack.status, Status::Ok);
-    assert_eq!(evidence_budget(&input, Some(&chunks[0]), &pack), 6);
-    assert_eq!(evidence_budget(&input, None, &pack), 40);
 }
 
 #[test]
@@ -1666,7 +1800,7 @@ fn providers_context_git_distinct_same_name_declarations_are_ambiguous() {
         evidence
             .symbols
             .iter()
-            .all(|s| s.missing && s.truncated && s.sites.is_empty())
+            .all(|s| s.missing && s.sites.is_empty())
     );
     assert_eq!(evidence_budget(&input, None, &evidence.into_pack()), 40);
 }
@@ -1738,7 +1872,7 @@ fn providers_context_caller_rendered_byte_floor() {
                 assert_eq!(pack.suppressed, cap < minimum);
                 assert_eq!(evidence_budget(input, None, &pack), 40);
             } else if count == 1 {
-                let (chunks, verified_pack) = ordinary_evidence(&s, input, input, |request| {
+                let (chunks, lexical_pack) = ordinary_evidence(&s, input, input, |request| {
                     provider
                         .caller_evidence(EvidenceRequest {
                             limits: EvidenceLimits {
@@ -1749,7 +1883,7 @@ fn providers_context_caller_rendered_byte_floor() {
                         })
                         .unwrap()
                 });
-                assert_eq!(evidence_budget(input, Some(&chunks[0]), &verified_pack), 6);
+                assert_eq!(evidence_budget(input, Some(&chunks[0]), &lexical_pack), 40);
             }
         }
     }
@@ -1797,9 +1931,12 @@ async fn providers_context_body_tasks_require_owned_declaration_evidence() {
     use std::collections::BTreeMap;
     use support::stages::FakeRunner;
     use tokio_util::sync::CancellationToken;
-    for (discovered, unaccounted, budget) in
-        [(false, false, 40), (true, false, 6), (true, true, 40)]
-    {
+    for (discovered, unaccounted, sibling_deletion, budget) in [
+        (false, false, false, 40),
+        (true, false, false, 6),
+        (true, true, false, 40),
+        (true, false, true, 6),
+    ] {
         let (s, mut input, analyzer, _) = private_snapshot_fixture();
         let cwd = Path::new(&input.cwd);
         let first = format!(
@@ -1817,18 +1954,25 @@ async fn providers_context_body_tasks_require_owned_declaration_evidence() {
         );
         let source = format!("{first}{second}");
         let second_line = first.lines().count() as u64 + 1;
+        if sibling_deletion {
+            fs::write(
+                cwd.join("api.ts"),
+                "export function prSymbol() {\n  retired();\n}\n",
+            )
+            .unwrap();
+            input.base_sha = commit(&s, cwd, "old first declaration");
+        }
         fs::write(cwd.join("api.ts"), &source).unwrap();
         fs::write(cwd.join("caller.ts"), "prSymbol();\nsecondSymbol();\n").unwrap();
         input.head_sha = commit(&s, cwd, "large added declarations");
-        input.hunks = vec![hunk(
-            "api.ts",
-            &source
-                .lines()
-                .map(|line| format!("+{line}"))
-                .collect::<Vec<_>>()
-                .join("\n"),
-            1,
-        )];
+        let mut rows = source
+            .lines()
+            .map(|line| format!("+{line}"))
+            .collect::<Vec<_>>();
+        if sibling_deletion {
+            rows.insert(1, "-  retired();".into());
+        }
+        input.hunks = vec![hunk("api.ts", &rows.join("\n"), 1)];
         let fake = fs::read_to_string(&analyzer.cli).unwrap().replace(
             "kind='Function', line=2)",
             &format!("kind='Function', line={second_line})"),
@@ -1908,8 +2052,24 @@ async fn providers_context_body_tasks_require_owned_declaration_evidence() {
                 Some(file_level),
                 &evidence[&file_level.chunk.wire.id]
             ),
-            budget
+            if sibling_deletion { 40 } else { budget }
         );
+        if sibling_deletion {
+            let first_body = chunks
+                .iter()
+                .find(|chunk| {
+                    chunk.chunk.wire.id != body_id && matches!(chunk.work, ChunkWork::Body { .. })
+                })
+                .unwrap();
+            assert_eq!(
+                evidence_budget(
+                    &input,
+                    Some(first_body),
+                    &evidence[&first_body.chunk.wire.id]
+                ),
+                40
+            );
+        }
         // Missing body identities cannot be replaced by complete evidence from
         // another task, even if the chunk ID is reused.
         let mut unidentified = body.clone();
