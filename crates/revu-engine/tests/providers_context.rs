@@ -270,7 +270,7 @@ fn providers_context_git_excludes_declarations_outside_requested_files() {
             .iter()
             .map(|site| (site.file.as_str(), site.line))
             .collect::<Vec<_>>(),
-        [("caller.ts", 2)]
+        [("a-other.ts", 2)]
     );
     assert_eq!(evidence_budget(&scoped, Some(&chunks[0]), &pack), 40);
 
@@ -347,8 +347,13 @@ fn providers_context_git_preserves_real_references_on_declaration_lines() {
     )
     .unwrap();
     fs::write(
-        cwd.join("unrelated.ts"),
+        cwd.join("a-unrelated.ts"),
         "export function changed() { return changed(); }\n",
+    )
+    .unwrap();
+    fs::write(
+        cwd.join("z-shadowed.ts"),
+        "import { changed as local } from './api';\nfunction shadow(local: () => void) { local(); }\n",
     )
     .unwrap();
     fs::write(
@@ -382,15 +387,18 @@ fn providers_context_git_preserves_real_references_on_declaration_lines() {
             .unwrap()
     });
     assert_eq!(pack.status, Status::Partial);
-    assert_eq!(
-        pack.symbols[0]
-            .sites
-            .iter()
-            .map(|site| (site.file.as_str(), site.line))
-            .collect::<Vec<_>>(),
-        [("other.ts", 2)]
-    );
+    assert_eq!(pack.symbols[0].sites[0].file, "a-unrelated.ts");
+    assert_eq!(pack.symbols[0].sites[0].line, 1);
     assert_eq!(evidence_budget(&input, Some(&chunks[0]), &pack), 40);
+    let evidence = provider.caller_evidence(callers(&input)).unwrap();
+    let sites = evidence
+        .sites
+        .iter()
+        .map(|site| (site.file.as_str(), site.line))
+        .collect::<Vec<_>>();
+    assert_eq!(sites[0], ("a-unrelated.ts", 1));
+    assert!(sites.contains(&("other.ts", 2)), "{sites:?}");
+    assert!(sites.windows(2).all(|pair| pair[0] < pair[1]), "{sites:?}");
 }
 
 #[test]
@@ -635,12 +643,14 @@ fn providers_context_caller_rendered_bound_skips_escaped_oversize_excerpt() {
         .caller_evidence(EvidenceRequest {
             limits: EvidenceLimits {
                 max_bytes: cap,
+                max_sites_per_symbol: 1,
                 ..request.limits
             },
             ..request
         })
         .unwrap();
     assert!(evidence.symbols[0].truncated);
+    assert!(!evidence.symbols[0].missing);
     assert_eq!(evidence.sites.len(), 1);
     assert_eq!(evidence.sites[0].file, "z.ts");
     let stats =
@@ -1608,6 +1618,64 @@ fn providers_context_gitnexus_reuses_only_complete_symbol_work() {
 }
 
 #[test]
+fn providers_context_gitnexus_session_output_cap_keeps_completed_symbols() {
+    let (s, mut input, analyzer, _) = private_snapshot_fixture();
+    let cwd = Path::new(&input.cwd);
+    fs::write(
+        cwd.join("api.ts"),
+        "export function prSymbol() {}\nexport function secondSymbol() {}\n",
+    )
+    .unwrap();
+    input.head_sha = commit(&s, cwd, "two large graph responses");
+    input
+        .hunks
+        .push(hunk("api.ts", "+export function secondSymbol() {}", 2));
+    for (mode, after_first, after_retry, targets) in [
+        (
+            "large-impacts",
+            [1, -1],
+            [1, 1],
+            "function:api\nfunction:second\nfunction:second\n",
+        ),
+        (
+            "oversized-first-impact",
+            [-1, -1],
+            [-1, 1],
+            "function:api\nfunction:second\nfunction:api\n",
+        ),
+    ] {
+        let (provider, binding) = fixture_graph_provider(&s, &input, &analyzer);
+        let home = snapshot_home(&s);
+        fs::write(home.join(mode), "").unwrap();
+        fs::write(home.join("recover-second"), "").unwrap();
+
+        for expected in [after_first, after_retry] {
+            let risk = provider.risk_report(&input).unwrap();
+            assert_eq!(
+                risk.status,
+                if expected == [1, 1] {
+                    Status::Ok
+                } else {
+                    Status::Partial
+                }
+            );
+            assert_eq!(
+                risk.entries
+                    .iter()
+                    .map(|row| row.fan_in)
+                    .collect::<Vec<_>>(),
+                expected
+            );
+        }
+        assert_eq!(
+            fs::read_to_string(home.join("impact-targets")).unwrap(),
+            targets
+        );
+        binding.dispose().unwrap();
+    }
+}
+
+#[test]
 fn providers_context_gitnexus_location_only_impact_requires_target_line() {
     let (s, mut input, analyzer, _) = private_snapshot_fixture();
     let cwd = Path::new(&input.cwd);
@@ -1673,6 +1741,54 @@ fn providers_context_gitnexus_counts_distinct_direct_callers() {
             if complete { 6 } else { 40 }
         );
     }
+    binding.dispose().unwrap();
+}
+
+#[test]
+fn providers_context_gitnexus_retains_later_caller_under_site_and_byte_caps() {
+    use revu_engine::input::pack::caller_evidence_stats;
+    let (s, input, analyzer, _) = private_snapshot_fixture();
+    for variant in ["oversized", "escaped"] {
+        let (provider, binding) = fixture_graph_provider(&s, &input, &analyzer);
+        fs::write(snapshot_home(&s).join("caller-rows"), variant).unwrap();
+        let request = callers(&input);
+        let evidence = provider
+            .caller_evidence(EvidenceRequest {
+                limits: EvidenceLimits {
+                    max_sites_per_symbol: 1,
+                    max_bytes: 1200,
+                    ..request.limits
+                },
+                ..request
+            })
+            .unwrap();
+        assert_eq!(evidence.status, CallerStatus::Partial);
+        assert!(evidence.symbols[0].truncated && !evidence.symbols[0].missing);
+        assert_eq!(evidence.sites.len(), 1);
+        assert_eq!(evidence.sites[0].line, 2);
+        assert!(
+            caller_evidence_stats(Some(&evidence.into_pack()))
+                .unwrap()
+                .bytes
+                <= 1200
+        );
+        binding.dispose().unwrap();
+    }
+}
+
+#[test]
+fn providers_context_gitnexus_contradictory_zero_is_unknown() {
+    let (s, input, analyzer, _) = private_snapshot_fixture();
+    let (provider, binding) = fixture_graph_provider(&s, &input, &analyzer);
+    let home = snapshot_home(&s);
+    fs::write(home.join("zero-with-caller"), "").unwrap();
+    let report = provider.risk_report(&input).unwrap();
+    assert_eq!(report.status, Status::Partial);
+    assert_eq!(report.entries[0].fan_in, -1);
+    let evidence = provider.caller_evidence(callers(&input)).unwrap();
+    assert_eq!(evidence.status, CallerStatus::Partial);
+    assert!(!evidence.graph_verified);
+    assert_eq!(evidence.sites.len(), 1);
     binding.dispose().unwrap();
 }
 
@@ -1790,16 +1906,22 @@ fn providers_context_git_lexical_shapes_never_discount_the_budget() {
             Some(1),
         ),
         (
-            "same-name parameter",
+            "same-name parameter is an advisory name match",
             "function changed(changed: string) {}\n",
-            None,
+            Some(1),
         ),
-        ("property access", "unrelated.changed();\n", None),
         (
-            "external import",
-            "import { changed } from 'external';\nchanged();\n",
+            "property access is an advisory name match",
+            "unrelated.changed();\n",
+            Some(1),
+        ),
+        (
+            "external import does not resolve its alias",
+            "import { changed as local } from 'external';\nlocal();\n",
             None,
         ),
+        ("comment", "/* changed(); */\n", None),
+        ("string", "const text = 'changed';\n", None),
         (
             "aliased import",
             "import { changed as local } from './api';\nlocal();\n",
@@ -1815,7 +1937,7 @@ fn providers_context_git_lexical_shapes_never_discount_the_budget() {
             "import { changed as local } from './api';\nconst callback = local;\n",
             Some(2),
         ),
-        ("regex literal", "export default /changed/;\n", None),
+        ("regex literal", "const pattern = /changed/;\n", None),
         ("unimported same name", "changed();\n", Some(1)),
     ] {
         fs::write(cwd.join("caller.ts"), text).unwrap();
@@ -1834,17 +1956,22 @@ fn providers_context_git_lexical_shapes_never_discount_the_budget() {
             "{shape}"
         );
         if let Some(line) = expected_line {
-            let site = pack.symbols[0]
-                .sites
-                .iter()
-                .find(|s| s.file == "caller.ts" && s.line == line)
-                .unwrap_or_else(|| panic!("{shape}: missing caller site at line {line}"));
+            let [site] = pack.symbols[0].sites.as_slice() else {
+                panic!("{shape}: expected exactly one caller site");
+            };
+            assert_eq!(
+                (site.file.as_str(), site.line),
+                ("caller.ts", line),
+                "{shape}"
+            );
             let use_line = text.lines().nth(line as usize - 1).unwrap();
             let excerpt_line = format!("{line}: {use_line}");
             assert!(
                 site.excerpt.lines().any(|row| row == excerpt_line),
                 "{shape}"
             );
+        } else {
+            assert!(pack.symbols[0].sites.is_empty(), "{shape}");
         }
         // Status alone cannot turn a lexical match into graph coverage.
         pack.status = Status::Ok;
@@ -1887,6 +2014,35 @@ fn providers_context_git_commented_declarations_do_not_hide_callers() {
     assert_eq!(sites.len(), 1);
     assert_eq!((sites[0].file.as_str(), sites[0].line), ("caller.ts", 2));
     assert_eq!(evidence_budget(&input, Some(&chunks[0]), &pack), 40);
+}
+
+#[test]
+fn providers_context_gitnexus_keeps_enclosing_declaration_for_template_text() {
+    let (s, mut input, analyzer, _) = private_snapshot_fixture();
+    let cwd = Path::new(&input.cwd);
+    let prefix = "export function prSymbol() {\n  return `\n";
+    let suffix = "  `;\n}\n";
+    fs::write(cwd.join("api.ts"), format!("{prefix}{suffix}")).unwrap();
+    input.base_sha = commit(&s, cwd, "template before insertion");
+    fs::write(
+        cwd.join("api.ts"),
+        format!("{prefix}export function phantom() {{}}\n{suffix}"),
+    )
+    .unwrap();
+    input.head_sha = commit(&s, cwd, "declaration-like template text");
+    input.hunks = vec![hunk("api.ts", "+export function phantom() {}", 3)];
+    let (provider, binding) = fixture_graph_provider(&s, &input, &analyzer);
+    let (chunks, pack) = ordinary_evidence(&s, &input, &input, |request| {
+        assert!(!request.symbols_complete);
+        assert!(request.symbols.is_empty());
+        provider.caller_evidence(request).unwrap()
+    });
+    assert_eq!(pack.status, Status::Partial);
+    assert_eq!(pack.symbols.len(), 1);
+    assert_eq!(pack.symbols[0].symbol, "prSymbol");
+    assert_eq!(pack.symbols[0].sites[0].file, "caller.ts");
+    assert_eq!(evidence_budget(&input, Some(&chunks[0]), &pack), 40);
+    binding.dispose().unwrap();
 }
 
 #[test]
@@ -2193,14 +2349,27 @@ async fn providers_context_body_tasks_require_owned_declaration_evidence() {
         fs::write(cwd.join("api.ts"), &source).unwrap();
         fs::write(cwd.join("caller.ts"), "prSymbol();\nsecondSymbol();\n").unwrap();
         input.head_sha = commit(&s, cwd, "large added declarations");
-        let mut rows = source
-            .lines()
-            .map(|line| format!("+{line}"))
-            .collect::<Vec<_>>();
-        if sibling_deletion {
-            rows.insert(1, "-  retired();".into());
-        }
-        input.hunks = vec![hunk("api.ts", &rows.join("\n"), 1)];
+        input.hunks = if sibling_deletion {
+            let diff = git(
+                &s,
+                cwd,
+                &["diff", &input.base_sha, &input.head_sha, "--", "api.ts"],
+            );
+            let hunks = revu_engine::diff::parse::parse_unified_diff(&diff).unwrap();
+            assert!(
+                hunks[0]
+                    .text
+                    .contains("\n export function prSymbol() {\n-  retired();")
+            );
+            assert!(!hunks[0].added_lines.contains(&1));
+            hunks
+        } else {
+            let rows = source
+                .lines()
+                .map(|line| format!("+{line}"))
+                .collect::<Vec<_>>();
+            vec![hunk("api.ts", &rows.join("\n"), 1)]
+        };
         let fake = fs::read_to_string(&analyzer.cli).unwrap().replace(
             "kind='Function', line=2)",
             &format!("kind='Function', line={second_line})"),

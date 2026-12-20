@@ -238,22 +238,25 @@ impl GitNexusContextProvider {
         if cache.as_ref().is_some_and(|cached| &cached.input != input) {
             *cache = None;
         }
-        let (cached_discovery, cached_impacts) = match cache.as_ref().map(|cached| &cached.work) {
-            Some(CachedGraph::Complete(analysis)) => {
-                // Recheck provenance without opening a new MCP session.
-                binding.validate_cached(Some(&cancel))?;
-                let analysis = analysis.clone();
-                check(Some(&cancel))?;
-                if !binding.is_usable() {
-                    return Err("snapshot graph unavailable".into());
+        let (cached_discovery, cached_impacts, retry_first) =
+            match cache.as_ref().map(|cached| &cached.work) {
+                Some(CachedGraph::Complete(analysis)) => {
+                    // Recheck provenance without opening a new MCP session.
+                    binding.validate_cached(Some(&cancel))?;
+                    let analysis = analysis.clone();
+                    check(Some(&cancel))?;
+                    if !binding.is_usable() {
+                        return Err("snapshot graph unavailable".into());
+                    }
+                    return Ok(analysis);
                 }
-                return Ok(analysis);
-            }
-            Some(CachedGraph::Pending { discovery, impacts }) => {
-                (discovery.as_ref(), Some(impacts))
-            }
-            None => (None, None),
-        };
+                Some(CachedGraph::Pending {
+                    discovery,
+                    impacts,
+                    retry_first,
+                }) => (discovery.as_ref(), Some(impacts), *retry_first),
+                None => (None, None, None),
+            };
         let selected = input
             .changed_files
             .iter()
@@ -265,7 +268,7 @@ impl GitNexusContextProvider {
             .copied()
             .filter(|file| !binding.ingested(file))
             .collect::<Vec<_>>();
-        let (discovery, impacts, analysis) =
+        let (discovery, enriched) =
             binding.with_session(RISK_TIMEOUT, RISK_OUTPUT, Some(&cancel), |session| {
                 let discovery = if let Some(discovery) = cached_discovery {
                     discovery.clone()
@@ -281,10 +284,16 @@ impl GitNexusContextProvider {
                     }
                     discovery
                 };
-                let (analysis, impacts) =
-                    enrich(session, &discovery, self.escalate_fan_in, cached_impacts)?;
-                Ok((discovery, impacts, analysis))
+                let enriched = enrich(
+                    session,
+                    &discovery,
+                    self.escalate_fan_in,
+                    cached_impacts,
+                    retry_first,
+                )?;
+                Ok((discovery, enriched))
             })?;
+        let (analysis, impacts, retry_first) = enriched;
         check(Some(&cancel))?;
         if !binding.is_usable() {
             return Err("snapshot graph unavailable".into());
@@ -299,6 +308,7 @@ impl GitNexusContextProvider {
                 CachedGraph::Pending {
                     discovery: discovery.exact.then_some(discovery),
                     impacts,
+                    retry_first,
                 }
             },
         });
@@ -414,14 +424,11 @@ impl ContextProvider for GitNexusContextProvider {
                 symbol: candidate.name,
                 declaration_line: candidate.line.unwrap_or(0),
                 sites: vec![],
-                truncated: !coverage_complete
-                    || !located
-                    || !callers_complete
-                    || rows.len() > request.limits.max_sites_per_symbol,
+                truncated: !coverage_complete || !located || !callers_complete,
                 missing: true,
                 note: None,
             };
-            for row in rows.into_iter().take(request.limits.max_sites_per_symbol) {
+            for row in rows {
                 if row.text.len() > request.limits.max_bytes {
                     symbol.truncated = true;
                     continue;
@@ -530,6 +537,7 @@ enum CachedGraph {
     Pending {
         discovery: Option<Discovery>,
         impacts: BTreeMap<Candidate, SymbolImpact>,
+        retry_first: Option<usize>,
     },
     Complete(Analysis),
 }
@@ -682,24 +690,47 @@ impl SymbolImpact {
     }
 }
 
+type ImpactBatch = (Analysis, BTreeMap<Candidate, SymbolImpact>, Option<usize>);
+
 fn enrich(
     session: &mut BoundSession<'_>,
     discovery: &Discovery,
     fan_in: i64,
     previous: Option<&BTreeMap<Candidate, SymbolImpact>>,
-) -> Result<(Analysis, BTreeMap<Candidate, SymbolImpact>), ProviderError> {
+    retry_first: Option<usize>,
+) -> Result<ImpactBatch, ProviderError> {
     let mut notes = discovery.notes.clone();
     let (mut completed, mut skipped) = (0, 0);
     let mut impacts = BTreeMap::new();
-    let mut entries = Vec::new();
-    let mut sites = Vec::new();
-    for candidate in &discovery.candidates {
+    let len = discovery.candidates.len();
+    // Resume where the last session stopped; a reply larger than an entire
+    // session must not starve the symbols after it.
+    let start = retry_first.filter(|&index| index < len).unwrap_or(0);
+    let mut results = Vec::with_capacity(len);
+    let mut overflow_at = None;
+    let mut retry_first = None;
+    for index in (start..len).chain(0..start) {
+        let candidate = &discovery.candidates[index];
         let impact = if let Some(impact) = previous.and_then(|cache| cache.get(candidate)) {
             impact.clone()
-        } else if session.remaining() >= Duration::from_millis(250) {
-            lookup_impact(session, candidate, fan_in)?
+        } else if overflow_at.is_none() && session.remaining() >= Duration::from_millis(250) {
+            match lookup_impact(session, candidate, fan_in) {
+                Ok(impact) => impact,
+                Err(error)
+                    if matches!(error.downcast_ref::<McpError>(), Some(McpError::Overflow)) =>
+                {
+                    // The session cannot consume more replies, but completed
+                    // symbols can still pass provenance checks and be reused.
+                    overflow_at = Some(index);
+                    SymbolImpact::unknown(candidate)
+                }
+                Err(error) => return Err(error),
+            }
         } else {
             skipped += 1;
+            if overflow_at.is_some() {
+                retry_first.get_or_insert(index);
+            }
             SymbolImpact::unknown(candidate)
         };
         if impact.entry.fan_in >= 0 {
@@ -708,18 +739,35 @@ fn enrich(
                 impacts.insert(candidate.clone(), impact.clone());
             }
         }
-        entries.push(impact.entry);
-        sites.push((candidate.clone(), impact.callers, impact.callers_complete));
+        results.push(impact);
     }
+    results.rotate_right(start);
+    let (entries, sites): (Vec<_>, Vec<_>) = discovery
+        .candidates
+        .iter()
+        .zip(results)
+        .map(|(candidate, impact)| {
+            (
+                impact.entry,
+                (candidate.clone(), impact.callers, impact.callers_complete),
+            )
+        })
+        .unzip();
     let attempted = entries.len() - skipped;
     let degraded = entries.len() - completed;
     notes.push(format!(
         "GitNexus impact: attempted={attempted} completed={completed} degraded={degraded}"
     ));
+    if overflow_at.is_some() {
+        notes.push("GitNexus impact: session output limit exceeded".into());
+    }
     if skipped > 0 {
-        notes.push(format!(
-            "GitNexus impact: skipped={skipped} (session deadline)"
-        ));
+        let reason = if overflow_at.is_some() {
+            "session output limit"
+        } else {
+            "session deadline"
+        };
+        notes.push(format!("GitNexus impact: skipped={skipped} ({reason})"));
     }
     let status = if discovery.exact && degraded == 0 {
         Status::Ok
@@ -738,6 +786,7 @@ fn enrich(
             sites,
         },
         impacts,
+        retry_first.or(overflow_at),
     ))
 }
 
@@ -798,8 +847,14 @@ fn lookup_impact(
                 })
             })
             .collect();
-        impact.callers_complete = rows.is_some_and(|rows| rows.len() == impact.callers.len())
-            && direct == impact.callers.len() as u64;
+        let located = impact.callers.len() as u64;
+        if located > direct {
+            impact.entry.fan_in = -1;
+            impact.entry.priority = RiskPriority::Medium;
+        } else {
+            impact.callers_complete =
+                rows.is_some_and(|rows| rows.len() == impact.callers.len()) && direct == located;
+        }
     }
     Ok(impact)
 }

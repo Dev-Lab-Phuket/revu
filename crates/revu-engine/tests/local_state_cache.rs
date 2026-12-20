@@ -482,11 +482,41 @@ async fn local_evidence_budget_case(large_caller: bool, declaration: &str) {
         0,
         "warm reviewer dispatched"
     );
-    assert!(
-        reviews
+    for request in &reviews {
+        let body: Value = serde_json::from_str(request).unwrap();
+        let section = body["messages"]
+            .as_array()
+            .unwrap()
             .iter()
-            .all(|r| r.contains("Caller evidence (untrusted)"))
-    );
+            .filter_map(|message| message["content"].as_str())
+            .find_map(|content| content.split_once("## Caller evidence (untrusted)\n"))
+            .expect("reviewer request missing caller evidence")
+            .1;
+        let mut lines = section.lines();
+        let fence = lines.next().unwrap().strip_suffix("json").unwrap();
+        let json = lines
+            .take_while(|line| *line != fence)
+            .collect::<Vec<_>>()
+            .join("\n");
+        let evidence: Value = serde_json::from_str(&json).unwrap();
+        assert!(
+            evidence["symbols"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|symbol| {
+                    symbol["sites"].as_array().unwrap().iter().any(|site| {
+                        site["file"] == "caller.ts"
+                            && site["line"] == 1
+                            && site["excerpt"]
+                                .as_str()
+                                .unwrap()
+                                .starts_with("1: inspect();")
+                    })
+                }),
+            "caller.ts:1 excerpt missing"
+        );
+    }
     assert!(
         reviews
             .iter()

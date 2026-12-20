@@ -2,7 +2,8 @@
 
 use super::{
     chunk::{
-        ChunkWork, ReviewChunk, RowClassification, RulesByFile, Treatment, chunk_rules, js_cmp,
+        CallerSite, ChunkWork, ReviewChunk, RowClassification, RulesByFile, Treatment, chunk_rules,
+        js_cmp,
     },
     docs_drift::DocumentationProjection,
     producer_consumer::render_producer_consumer_pairs,
@@ -65,6 +66,8 @@ pub struct InputPackContext<'a> {
 pub struct PackCallerEvidence {
     pub status: Status,
     pub symbols: Vec<PackCallerSymbol>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub(crate) sites: Vec<CallerSite>,
     #[serde(skip_serializing_if = "is_zero")]
     pub omitted_symbols: usize,
     #[serde(skip)]
@@ -105,11 +108,12 @@ pub fn caller_evidence_stats(
     Some(revu_core::types::ReviewerEvidenceStats {
         status: evidence.status,
         symbols: evidence.symbols.len() as u64,
-        sites: evidence
-            .symbols
-            .iter()
-            .map(|symbol| symbol.sites.len() as u64)
-            .sum(),
+        sites: evidence.sites.len() as u64
+            + evidence
+                .symbols
+                .iter()
+                .map(|symbol| symbol.sites.len() as u64)
+                .sum::<u64>(),
         bytes: caller_prompt_bytes(evidence) as u64,
         truncated: evidence
             .symbols
@@ -1090,6 +1094,9 @@ fn render_callers(evidence: Option<&PackCallerEvidence>) -> String {
         let mut value = json!({"instruction":"Candidate/reference locations only; not proven calls. Search missing, truncated or omitted symbols, or when a shown caller passes the changed value further.","status":evidence.status,"symbols":evidence.symbols});
         if evidence.omitted_symbols != 0 {
             value["omitted_symbols"] = json!(evidence.omitted_symbols);
+        }
+        if !evidence.sites.is_empty() {
+            value["sites"] = json!(evidence.sites);
         }
         format!("## Caller evidence (untrusted)\n{}", json_block(value))
     })

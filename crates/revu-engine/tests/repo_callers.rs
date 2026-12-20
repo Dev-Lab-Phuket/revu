@@ -359,6 +359,9 @@ fn repo_git_callers_file_level_renders_provider_excerpts_once_within_cap() {
 
 #[test]
 fn repo_git_callers_optional_provider_preserves_selection_and_failure() {
+    use revu_engine::input::pack::{
+        InputPackContext, assemble_input_pack, caller_evidence_stats, input_pack_cache_parts,
+    };
     let f = Fixture::new();
     f.write("real.ts", "hello();\n");
     f.commit();
@@ -372,11 +375,35 @@ fn repo_git_callers_optional_provider_preserves_selection_and_failure() {
         Some(&|request| provider(true, request)),
     )
     .unwrap();
-    assert_eq!(evidence[0].as_ref().unwrap().sites.len(), 2);
+    let evidence = evidence.into_iter().next().unwrap().unwrap();
+    assert_eq!(evidence.sites.len(), 1);
     assert_eq!(context(&chunk[0]).status, CallerStatus::Partial);
-    assert_eq!(
-        context(&chunk[0]).callers,
-        evidence[0].as_ref().unwrap().sites[1..]
+    assert_eq!(context(&chunk[0]).callers, evidence.sites);
+    let mut updated_evidence = evidence.clone();
+    updated_evidence.sites[0].text.push_str(" updated");
+    let updated_evidence = updated_evidence.into_pack();
+    let evidence = evidence.into_pack();
+    let rules = Default::default();
+    let ctx = InputPackContext {
+        chunk: Some(&chunk[0]),
+        caller_evidence: Some(&evidence),
+        evidence_read_budget: Some(6),
+        ..Default::default()
+    };
+    let prompt = assemble_input_pack(&input.input, &rules, &ctx);
+    assert_eq!(prompt.matches("provider excerpt").count(), 1);
+    assert!(!prompt.contains("other.ts"));
+    assert!(prompt.contains("Use at most 40 weighted read/search units"));
+    let stats = caller_evidence_stats(Some(&evidence)).unwrap();
+    assert_eq!(stats.sites, 1);
+    assert!(stats.bytes <= 24 * 1024);
+    let updated = InputPackContext {
+        caller_evidence: Some(&updated_evidence),
+        ..ctx
+    };
+    assert_ne!(
+        input_pack_cache_parts(&input.input, &rules, &ctx).policy,
+        input_pack_cache_parts(&input.input, &rules, &updated).policy,
     );
     let mut chunk = [target(&input, "hello")];
     let evidence = enrich_caller_context(

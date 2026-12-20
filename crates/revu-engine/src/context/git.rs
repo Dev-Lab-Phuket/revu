@@ -455,10 +455,6 @@ impl ContextProvider for GitContextProvider {
             let candidates = caller_rows(cwd, &raw, &row, test_chunk, cancelled)?;
             row.truncated = candidates.partial;
             for (path, line) in candidates.sites {
-                if row.sites.len() >= limits.max_sites_per_symbol {
-                    row.truncated = true;
-                    break;
-                }
                 process::check(cancelled)?;
                 let text = source_excerpt(&candidates.sources[path], line, 8);
                 if text.len() > limits.max_bytes {

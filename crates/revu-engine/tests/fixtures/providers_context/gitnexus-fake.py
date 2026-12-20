@@ -102,6 +102,8 @@ with (home / 'calls').open('a') as log:
                         result['target']['line'] = 2
                     if (home / 'correct-target-line').exists():
                         result['target']['line'] = 1
+                if (home / 'zero-with-caller').exists():
+                    result['summary']['direct'] = result['byDepthCounts']['1'] = 0
                 if (home / 'caller-rows').exists():
                     caller = result['byDepth']['1'][0]
                     second = dict(caller, excerpt='second excerpt')
@@ -109,10 +111,18 @@ with (home / 'calls').open('a') as log:
                     if variant == 'same-node':
                         caller['id'] = second['id'] = 'function:caller'
                         second['line'] = 2
-                    elif variant == 'distinct':
+                    elif variant in ('distinct', 'oversized', 'escaped'):
                         second['line'] = 2
+                        if variant == 'oversized':
+                            caller['excerpt'] = 'x' * 2000
+                        if variant == 'escaped':
+                            caller['excerpt'] = '\\' * 580
                     result['summary']['direct'] = result['byDepthCounts']['1'] = 2
                     result['byDepth']['1'].append(second)
+            if (home / 'large-impacts').exists():
+                result['padding'] = 'x' * (600 * 1024)
+            if lookup == 'function:api' and (home / 'oversized-first-impact').exists():
+                result['padding'] = 'x' * (2 * 1024 * 1024)
         elif name in ['impact', 'context']:
             assert args.get('target', args.get('name')) == label
             assert not args.get('include_content')

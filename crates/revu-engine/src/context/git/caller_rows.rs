@@ -117,38 +117,23 @@ pub(super) fn caller_rows<'a>(
                 .filter_map(|m| m.get(1))
                 .map(|name| name.range())
                 .collect();
-            let mut name_match = false;
-            let mut import_match = false;
-            for token in IDENTIFIER.find_iter(code) {
-                if declarations.contains(&token.range()) {
-                    continue;
-                }
-                name_match |= token.as_str() == target.symbol && hit;
-                import_match |= is_import_reference(&bindings, code, &token, &target.symbol);
-                if import_match {
-                    break;
-                }
-            }
-            if name_match || import_match {
-                references.push((path, line, import_match));
+            if IDENTIFIER.find_iter(code).any(|token| {
+                !declarations.contains(&token.range())
+                    && (hit && token.as_str() == target.symbol
+                        || is_import_reference(&bindings, code, &token, &target.symbol))
+            }) {
+                references.push((path, line));
             }
         }
         if references.len() != first {
             result.sources.insert(path, source);
         }
     }
-    // Explicit local imports make a better excerpt, not a coverage claim.
-    references.sort_by(|a, b| {
-        b.2.cmp(&a.2)
-            .then_with(|| locale_cmp(a.0, b.0))
-            .then(a.1.cmp(&b.1))
-    });
+    // All lexical matches are advisory, including those found through aliases.
+    references.sort_by(|a, b| locale_cmp(a.0, b.0).then(a.1.cmp(&b.1)));
     result.partial |= references.len() > MAX_MATCHES;
-    result.sites = references
-        .into_iter()
-        .take(MAX_MATCHES)
-        .map(|(path, line, _)| (path, line))
-        .collect();
+    references.truncate(MAX_MATCHES);
+    result.sites = references;
     Ok(result)
 }
 

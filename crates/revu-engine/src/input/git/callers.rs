@@ -67,6 +67,11 @@ impl CallerEvidence {
                 CallerStatus::Partial => revu_core::types::Status::Partial,
                 CallerStatus::Unavailable => revu_core::types::Status::Unavailable,
             },
+            sites: if self.symbols.is_empty() {
+                self.sites
+            } else {
+                Vec::new()
+            },
             symbols: self.symbols,
             omitted_symbols: self.omitted_symbols,
             graph_verified: self.graph_verified,
@@ -78,21 +83,42 @@ impl CallerEvidence {
     /// Bound the actual pretty-printed prompt block, not just the raw excerpts.
     /// Reserve metadata first, then keep sites in order when their rendered bytes fit.
     pub(crate) fn bound(mut self, limits: EvidenceLimits) -> Self {
-        use crate::input::pack::{PackCallerEvidence, caller_prompt_bytes};
+        use crate::input::pack::caller_prompt_bytes;
         use revu_core::types::Status;
-        let mut pack = PackCallerEvidence {
-            status: match self.status {
-                CallerStatus::Ok => Status::Ok,
-                CallerStatus::Partial => Status::Partial,
-                CallerStatus::Unavailable => Status::Unavailable,
-            },
+        let sites_only = self.symbols.is_empty() && !self.sites.is_empty();
+        let mut pack = Self {
             symbols: std::mem::take(&mut self.symbols),
-            omitted_symbols: self.omitted_symbols,
-            graph_verified: self.graph_verified,
+            sites: std::mem::take(&mut self.sites),
             inventory: None,
-            suppressed: self.suppressed,
-        };
-        if caller_prompt_bytes(&pack) > limits.max_bytes {
+            ..self
+        }
+        .into_pack();
+        if sites_only {
+            pack.status = Status::Partial;
+            pack.graph_verified = false;
+            let mut counts = BTreeMap::new();
+            for site in std::mem::take(&mut pack.sites) {
+                if site.text.len() > limits.max_bytes {
+                    continue;
+                }
+                let count = counts.entry(site.export_name.clone()).or_insert(0);
+                if *count >= limits.max_sites_per_symbol || pack.sites.len() >= TOTAL_LIMIT {
+                    continue;
+                }
+                pack.sites.push(site);
+                if caller_prompt_bytes(&pack) > limits.max_bytes {
+                    pack.sites.pop();
+                } else {
+                    *count += 1;
+                }
+            }
+        }
+        if pack
+            .symbols
+            .iter()
+            .any(|row| row.sites.len() > limits.max_sites_per_symbol)
+            || caller_prompt_bytes(&pack) > limits.max_bytes
+        {
             if !pack.symbols.is_empty() {
                 pack.status = Status::Partial;
             }
@@ -122,6 +148,9 @@ impl CallerEvidence {
                 let total = sites.len();
                 for site in sites {
                     let row = &mut pack.symbols[index];
+                    if row.sites.len() == limits.max_sites_per_symbol {
+                        break;
+                    }
                     row.sites.push(site);
                     row.missing = missing;
                     row.truncated = truncated || row.sites.len() != total;
@@ -143,18 +172,21 @@ impl CallerEvidence {
         } else {
             self.status
         };
-        self.sites = self
-            .symbols
-            .iter()
-            .flat_map(|symbol| {
-                symbol.sites.iter().map(|site| CallerSite {
-                    export_name: symbol.symbol.clone(),
-                    file: site.file.clone(),
-                    line: site.line,
-                    text: site.excerpt.clone(),
+        self.sites = if sites_only {
+            pack.sites
+        } else {
+            self.symbols
+                .iter()
+                .flat_map(|symbol| {
+                    symbol.sites.iter().map(|site| CallerSite {
+                        export_name: symbol.symbol.clone(),
+                        file: site.file.clone(),
+                        line: site.line,
+                        text: site.excerpt.clone(),
+                    })
                 })
-            })
-            .collect();
+                .collect()
+        };
         self
     }
 }
@@ -403,6 +435,22 @@ fn provider_evidence(
         check_cancelled(options.cancelled)?;
         let mut inventory = declaration_symbols(chunks, &chunks[index]);
         let chunk = &mut chunks[index];
+        // An isolated added row can look like a declaration inside a comment
+        // or string. Validate before this inventory can exclude graph candidates.
+        if inventory.complete && matches!(chunk.work, ChunkWork::Ordinary { .. }) {
+            let count = inventory.symbols.len();
+            for symbol in &inventory.symbols {
+                check_cancelled(options.cancelled)?;
+                if !declarations.contains_key(&symbol.file) {
+                    let validated = reviewed_declarations(reader, input, &symbol.file, options)?;
+                    declarations.insert(symbol.file.clone(), validated);
+                }
+            }
+            inventory.symbols.retain(|symbol| {
+                declarations[&symbol.file].contains(&(symbol.symbol.clone(), symbol.line))
+            });
+            inventory.complete = inventory.symbols.len() == count;
+        }
         let limits = EvidenceLimits {
             max_symbols: 12,
             max_sites_per_symbol: 3,
@@ -420,27 +468,15 @@ fn provider_evidence(
         });
         check_cancelled(options.cancelled)?;
         let mut result = match result {
-            Ok(result) => {
-                if let ChunkWork::FileLevel {
-                    exports, callers, ..
-                } = &mut chunk.work
+            Ok(mut result) => {
+                if let ChunkWork::FileLevel { exports, .. } = &chunk.work
+                    && result.symbols.is_empty()
                 {
-                    *callers = CallerContext {
-                        status: result.status,
-                        callers: result
-                            .sites
-                            .iter()
-                            .filter(|site| exports.iter().any(|item| item.name == site.export_name))
-                            .take(TOTAL_LIMIT)
-                            .cloned()
-                            .map(|mut site| {
-                                site.text = bounded(&site.text);
-                                site
-                            })
-                            .collect(),
-                    };
+                    result
+                        .sites
+                        .retain(|site| exports.iter().any(|item| item.name == site.export_name));
                 }
-                result
+                result.bound(limits)
             }
             Err(GitError::Cancelled) => return Err(GitError::Cancelled),
             Err(_) => CallerEvidence {
@@ -454,23 +490,26 @@ fn provider_evidence(
             }
             .bound(limits),
         };
-        // Pinned-source validation is needed for a graph discount, not for
-        // advisory Git excerpts.
-        if result.graph_verified
-            && inventory.complete
-            && matches!(chunk.work, ChunkWork::Ordinary { .. })
+        if let ChunkWork::FileLevel {
+            exports, callers, ..
+        } = &mut chunk.work
         {
-            for symbol in &inventory.symbols {
-                check_cancelled(options.cancelled)?;
-                if !declarations.contains_key(&symbol.file) {
-                    let validated = reviewed_declarations(reader, input, &symbol.file, options)?;
-                    declarations.insert(symbol.file.clone(), validated);
-                }
-                inventory.complete &=
-                    declarations[&symbol.file].contains(&(symbol.symbol.clone(), symbol.line));
-            }
-            check_cancelled(options.cancelled)?;
+            *callers = CallerContext {
+                status: result.status,
+                callers: result
+                    .sites
+                    .iter()
+                    .filter(|site| exports.iter().any(|item| item.name == site.export_name))
+                    .take(TOTAL_LIMIT)
+                    .cloned()
+                    .map(|mut site| {
+                        site.text = bounded(&site.text);
+                        site
+                    })
+                    .collect(),
+            };
         }
+        check_cancelled(options.cancelled)?;
         result.inventory = Some(inventory);
         evidence.push(Some(result));
     }
