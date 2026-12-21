@@ -145,6 +145,7 @@ fn callers<'a>(input: &'a ReviewInput) -> EvidenceRequest<'a> {
         },
         cancelled: None,
         risk_report: None,
+        risk_search_attempts: None,
     }
 }
 
@@ -164,7 +165,10 @@ fn providers_context_git() {
     input
         .hunks
         .push(hunk("api.ts", "+export function changed() {}", 2));
-    let rg = sandbox.fake("rg", "if [ \"$1\" = --version ]; then exit 0; fi\nprintf '%s\\n' './api.ts:export function changed() {}' './caller.ts:changed();'");
+    let rg = sandbox.fake(
+        "rg",
+        "if [ \"$1\" = --version ]; then exit 0; fi\nprintf './api.ts\\0001\\n./caller.ts\\0001\\n'",
+    );
     let provider = GitContextProvider::new(&env(&sandbox)).with_executables("/usr/bin/git", rg);
     assert_eq!(provider.check(&cwd).detail, "git and rg available");
     assert_eq!(
@@ -337,7 +341,7 @@ fn providers_context_git_fallback_shares_file_hints_between_chunks() {
     assert_eq!(chunks.len(), 2);
     let rg = s.fake(
         "file-hints-rg",
-        "if [ \"$1\" = --version ]; then exit 0; fi\nprintf '%s\\n' 'calls.ts:first();'",
+        "if [ \"$1\" = --version ]; then exit 0; fi\nprintf './calls.ts\\0001\\n'",
     );
     let provider = GitNexusContextProvider::new(
         GitContextProvider::new(&env(&s)).with_executables("/usr/bin/git", rg),
@@ -770,79 +774,195 @@ fn providers_context_git_fallback_reuses_comparison_searches() {
 }
 
 #[test]
-fn providers_context_git_fallback_retries_failed_comparison_search() {
+fn providers_context_git_fallback_retries_failures_only_on_next_packing_pass() {
     use revu_core::types::RiskReport;
+    use revu_engine::input::{
+        chunk::{ChunkLimits, ChunkOptions, Treatment, chunk_review_input},
+        git::callers::enrich_caller_context_for_input,
+    };
+    use std::collections::BTreeMap;
+
+    for scoped in [false, true] {
+        let s = Sandbox::new();
+        let cwd = s.checkout();
+        init(&s, &cwd);
+        let files = ["a.ts", "b.ts", "c.ts"];
+        for (file, name) in files.into_iter().zip(["alpha", "beta", "gamma"]) {
+            fs::write(
+                cwd.join(file),
+                format!("function {name}() {{}}\n\n// edited\n"),
+            )
+            .unwrap();
+        }
+        fs::write(cwd.join("calls.ts"), "alpha();\nbeta();\ngamma();\n").unwrap();
+        let head = commit(&s, &cwd, "three changed functions");
+        let mut input = input(&cwd, &head, &head, &files);
+        input.hunks = vec![
+            hunk("a.ts", "+function alpha() {}", 1),
+            hunk("b.ts", "+function beta() {}", 1),
+            hunk("c.ts", "+function gamma() {}", 1),
+            hunk("a.ts", "+// edited", 3),
+            hunk("b.ts", "+// edited", 3),
+        ];
+        let comparison = if scoped {
+            let mut comparison = input.clone();
+            comparison
+                .changed_files
+                .extend((0..100).map(|i| format!("extra{i}.ts")));
+            comparison
+        } else {
+            input.clone()
+        };
+        let rg = s.fake(
+            "retry-rg",
+            r#"if [ "$1" = --version ]; then printf 'probe\n' >> probes; exit 0; fi
+printf './calls.ts\0001\n'
+while [ "$#" -gt 2 ]; do shift; done
+printf '%s\n' "$1" >> searches
+case "$1" in
+    alpha) exit 2;;
+    beta) if [ ! -f failed-beta ]; then : > failed-beta; exit 2; fi;;
+esac"#,
+        );
+        let provider = GitContextProvider::new(&env(&s)).with_executables("/usr/bin/git", rg);
+        let git = Git::new(&env(&s));
+        let collect = |risk_report: Option<&RiskReport>| {
+            let mut chunks = chunk_review_input(
+                &input,
+                &Default::default(),
+                ChunkLimits {
+                    max_files: 3,
+                    max_diff_lines: 100,
+                },
+                ChunkOptions {
+                    hunk_treatments: Some(&BTreeMap::from([
+                        (3, Treatment::Light),
+                        (4, Treatment::Light),
+                    ])),
+                    ..Default::default()
+                },
+            );
+            assert_eq!(chunks[0].chunk.wire.files, files);
+            assert_eq!(chunks[1].chunk.wire.files, files[..2]);
+            assert_eq!(chunks.len(), 2);
+            enrich_caller_context_for_input(
+                &git,
+                &comparison,
+                &head,
+                &mut chunks,
+                Default::default(),
+                Some(&|mut request| {
+                    assert!(!request.symbols_complete);
+                    request.limits.max_symbols = 1;
+                    Ok(provider
+                        .caller_evidence(EvidenceRequest {
+                            risk_report,
+                            ..request
+                        })
+                        .unwrap())
+                }),
+            )
+            .unwrap()
+            .into_iter()
+            .map(Option::unwrap)
+            .collect::<Vec<_>>()
+        };
+        let searches = || fs::read_to_string(cwd.join("searches")).unwrap();
+        let first = collect(None);
+        assert_eq!(searches(), "alpha\nbeta\ngamma\n", "scoped={scoped}");
+        assert_eq!(first[0].symbols[0].symbol, "gamma");
+        assert_eq!(first[0].symbols[0].sites[0].file, "calls.ts");
+        assert!(first[1].symbols.is_empty());
+        assert!(first.iter().all(|row| row.omitted_symbols == 0));
+
+        let second = collect(None);
+        assert_eq!(searches(), "alpha\nbeta\ngamma\nalpha\nbeta\n");
+        for (row, omitted) in second.iter().zip([1, 0]) {
+            assert_eq!(row.symbols.len(), 1);
+            assert_eq!(row.symbols[0].symbol, "beta");
+            assert_eq!(row.symbols[0].sites[0].file, "calls.ts");
+            assert_eq!(row.omitted_symbols, omitted);
+        }
+        assert_eq!(collect(None), second);
+        assert_eq!(searches(), "alpha\nbeta\ngamma\nalpha\nbeta\nalpha\n");
+        assert_eq!(fs::read_to_string(cwd.join("probes")).unwrap(), "probe\n");
+
+        if !scoped {
+            // Even valid-looking output on exit 2 stays out of the report, and
+            // an earlier incomplete report must not mask the recovered result.
+            fs::remove_file(cwd.join("failed-beta")).unwrap();
+            let stage = provider.risk_report(&input).unwrap();
+            assert_eq!(stage.status, Status::Partial);
+            assert_eq!(stage.entries.len(), 1);
+            assert_eq!(stage.entries[0].symbol, "gamma");
+            assert_eq!(collect(Some(&stage)), second);
+        }
+    }
+}
+
+#[test]
+fn providers_context_git_risk_counts_long_matching_lines() {
+    use revu_engine::context::PROVIDER_READ_CAP_BYTES;
 
     let s = Sandbox::new();
     let cwd = s.checkout();
     init(&s, &cwd);
-    fs::write(cwd.join("a.ts"), "function alpha() {}\n").unwrap();
-    fs::write(cwd.join("b.ts"), "function beta() {}\n").unwrap();
-    fs::write(cwd.join("calls.ts"), "alpha();\nbeta();\n").unwrap();
-    let head = commit(&s, &cwd, "two changed functions");
-    let mut input = input(&cwd, &head, &head, &["a.ts", "b.ts"]);
-    input.hunks = vec![
-        hunk("a.ts", "+function alpha() {}", 1),
-        hunk("b.ts", "+function beta() {}", 1),
-    ];
+    let path = "api:one.ts";
+    fs::write(cwd.join(path), "function changed() {}\n").unwrap();
+    let head = commit(&s, &cwd, "reviewed");
+    let mut input = input(&cwd, &head, &head, &[path]);
+    input.hunks.push(hunk(path, "+function changed() {}", 1));
     let rg = s.fake(
-        "retry-rg",
-        r#"if [ "$1" = --version ]; then printf 'probe\n' >> probes; exit 0; fi
-symbol=${11}
-printf '%s\n' "$symbol" >> searches
-printf 'calls.ts:%s();\n' "$symbol"
-if [ "$symbol" = alpha ] && [ ! -f failed-alpha ]; then
-    : > failed-alpha
-    exit 2
-fi"#,
+        "count-rg",
+        r#"if [ "$1" = --version ]; then exit 0; fi
+printf 'search\n' >> searches
+case " $* " in
+    *' --count --null '*)
+        count=$(/usr/bin/wc -l < api:one.ts)
+        printf './api:one.ts\000%d\n' "$((count + 0))";;
+    *) /bin/cat api:one.ts;;
+esac"#,
     );
-    let provider = GitContextProvider::new(&env(&s)).with_executables("/usr/bin/git", rg);
-    let collect = |risk_report: Option<&RiskReport>| {
-        let (_, pack) = ordinary_evidence(&s, &input, &input, |mut request| {
-            assert!(!request.symbols_complete);
-            request.limits.max_symbols = 1;
-            provider
-                .caller_evidence(EvidenceRequest {
-                    risk_report,
-                    ..request
-                })
+    let line = |size| format!("changed changed {}\n", "x".repeat(size));
+    for (size, count, priority, ambiguous) in [
+        (PROVIDER_READ_CAP_BYTES + 1, 1, RiskPriority::Low, false),
+        (PROVIDER_READ_CAP_BYTES / 40, 50, RiskPriority::Low, false),
+        (PROVIDER_READ_CAP_BYTES / 40, 51, RiskPriority::Medium, true),
+    ] {
+        fs::write(cwd.join(path), line(size).repeat(count)).unwrap();
+        fs::write(cwd.join("searches"), "").unwrap();
+        let provider = GitContextProvider::new(&env(&s)).with_executables("/usr/bin/git", &rg);
+        let report = provider.risk_report(&input).unwrap();
+        assert_eq!(
+            report.entries.len(),
+            1,
+            "{count} matching lines: {report:?}"
+        );
+        assert_eq!(report.entries[0].priority, priority);
+        assert_eq!(report.entries[0].fan_in, -1);
+        assert_eq!(
+            report
+                .notes
                 .unwrap()
-        });
-        assert_eq!(pack.status, Status::Partial);
-        assert_eq!(pack.symbols.len(), 1);
-        assert_eq!(pack.symbols[0].sites.len(), 1);
-        assert_eq!(pack.symbols[0].sites[0].file, "calls.ts");
-        pack
-    };
-    let first = collect(None);
-    assert_eq!(
-        first.symbols[0].symbol, "beta",
-        "failed alpha must not rank"
-    );
-    assert_eq!(first.omitted_symbols, 0);
-    assert_eq!(
-        fs::read_to_string(cwd.join("searches")).unwrap(),
-        "alpha\nbeta\n"
-    );
-    let second = collect(None);
-    assert_eq!(second.symbols[0].symbol, "alpha");
-    assert_eq!(second.omitted_symbols, 1);
-    let third = collect(None);
-    assert_eq!(third.symbols, second.symbols);
-    assert_eq!(third.omitted_symbols, second.omitted_symbols);
-    assert_eq!(
-        fs::read_to_string(cwd.join("searches")).unwrap(),
-        "alpha\nbeta\nalpha\n"
-    );
-    assert_eq!(fs::read_to_string(cwd.join("probes")).unwrap(), "probe\n");
+                .iter()
+                .any(|note| note == "ambiguous name: changed"),
+            ambiguous
+        );
 
-    // An earlier incomplete stage report must not mask the recovered comparison.
-    fs::remove_file(cwd.join("failed-alpha")).unwrap();
-    let stage = provider.risk_report(&input).unwrap();
-    assert_eq!(stage.status, Status::Partial);
-    assert_eq!(stage.entries.len(), 1);
-    assert_eq!(stage.entries[0].symbol, "beta");
-    assert_eq!(collect(Some(&stage)).symbols, second.symbols);
+        let collect = || {
+            ordinary_evidence(&s, &input, &input, |request| {
+                provider.caller_evidence(request).unwrap()
+            })
+            .1
+        };
+        let pack = collect();
+        assert_eq!(pack.symbols[0].symbol, "changed");
+        assert_eq!(collect().symbols, pack.symbols);
+        assert_eq!(
+            fs::read_to_string(cwd.join("searches")).unwrap(),
+            "search\nsearch\n"
+        );
+    }
 }
 
 #[test]

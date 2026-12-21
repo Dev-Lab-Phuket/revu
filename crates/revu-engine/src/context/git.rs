@@ -11,7 +11,7 @@ use crate::{
         chunk::CallerStatus,
         git::{
             Git, GitError, GitOptions,
-            callers::{CallerEvidence, EXPORT, EvidenceRequest},
+            callers::{CallerEvidence, EXPORT, EvidenceRequest, RiskSearchAttempts},
             git_options, is_git_object_id,
         },
         pack::{PackCallerSite, PackCallerSymbol},
@@ -129,7 +129,7 @@ impl GitContextProvider {
         input: &ReviewInput,
         cancelled: process::Cancel<'_>,
     ) -> Result<RiskReport, ProviderError> {
-        self.collect_risk(input, &mut RiskWork::default(), true, cancelled)
+        self.collect_risk(input, &mut RiskWork::default(), true, None, cancelled)
             .map(|result| result.report)
     }
 
@@ -137,6 +137,7 @@ impl GitContextProvider {
         &self,
         comparison: &ReviewInput,
         scoped: &ReviewInput,
+        attempts: Option<&RiskSearchAttempts>,
         cancelled: process::Cancel<'_>,
     ) -> Result<RiskReport, ProviderError> {
         let mut cache = loop {
@@ -170,7 +171,7 @@ impl GitContextProvider {
                 return Ok(report);
             }
             let RiskCollection { report, complete } =
-                self.collect_risk(scoped, &mut cached.work, false, cancelled)?;
+                self.collect_risk(scoped, &mut cached.work, false, attempts, cancelled)?;
             process::check(cancelled)?;
             if comparison_wide && complete {
                 cached.comparison_report = Some(report.clone());
@@ -188,6 +189,7 @@ impl GitContextProvider {
         input: &ReviewInput,
         work: &mut RiskWork,
         keep_missing_test_hints: bool,
+        attempts: Option<&RiskSearchAttempts>,
         cancelled: process::Cancel<'_>,
     ) -> Result<RiskCollection, ProviderError> {
         process::check(cancelled)?;
@@ -262,9 +264,15 @@ impl GitContextProvider {
                 .and_then(|m| m.get(1))
                 .map_or_else(|| stem(&file).to_owned(), |m| m.as_str().to_owned());
             let key = (file, symbol);
-            let (priority, note) = match work.searches.get(&key) {
-                Some(found) => found.clone(),
-                None => match self.risk_search(cwd, &key.0, &key.1, cancelled)? {
+            let (priority, note) = if let Some(found) = work.searches.get(&key) {
+                found.clone()
+            } else {
+                // No cached result means an earlier attempt in this pass failed.
+                if attempts.is_some_and(|seen| !seen.borrow_mut().insert(key.clone())) {
+                    complete = false;
+                    continue;
+                }
+                match self.risk_search(cwd, &key.0, &key.1, cancelled)? {
                     Ok(found) => {
                         work.searches.insert(key.clone(), found.clone());
                         found
@@ -279,7 +287,7 @@ impl GitContextProvider {
                         }
                         (RiskPriority::Low, None)
                     }
-                },
+                }
             };
             notes.extend(note);
             let (file, symbol) = key;
@@ -324,7 +332,8 @@ impl GitContextProvider {
             &[
                 "--fixed-strings",
                 "--with-filename",
-                "--no-heading",
+                "--count",
+                "--null",
                 "--glob",
                 "!test/**",
                 "--glob",
@@ -338,39 +347,33 @@ impl GitContextProvider {
             cancelled,
         );
         process::check(cancelled)?;
-        Ok(match search {
-            Ok((status, text, false)) if status.success() => {
-                let rows = String::from_utf8_lossy(&text);
-                let mut rows = rows.lines().filter(|row| !row.is_empty());
-                if rows.clone().take(51).count() > 50 {
-                    Ok((
-                        RiskPriority::Medium,
-                        Some(format!("ambiguous name: {symbol}")),
-                    ))
-                } else if rows.any(|row| {
-                    !row.strip_prefix("./")
-                        .unwrap_or(row)
-                        .starts_with(&format!("{file}:"))
-                }) {
-                    Ok((RiskPriority::Medium, None))
-                } else {
-                    Ok((RiskPriority::Low, None))
+        let executable_missing = match search {
+            Ok((status, output, false)) if status.success() => {
+                if let Some((lines, other_file)) = count_matches(&output, file) {
+                    let priority = if lines > 50 || other_file {
+                        RiskPriority::Medium
+                    } else {
+                        RiskPriority::Low
+                    };
+                    let note = (lines > 50).then(|| format!("ambiguous name: {symbol}"));
+                    return Ok(Ok((priority, note)));
                 }
+                false
             }
-            Ok((status, _, false)) if status.code() == Some(1) => Ok((RiskPriority::Low, None)),
-            failure => {
-                let executable_missing =
-                    failure.is_err_and(|error| error.kind() == io::ErrorKind::NotFound);
-                let mut note = format!("{SEARCH_UNAVAILABLE}{symbol}");
-                if executable_missing {
-                    note.push_str(&format!(": Executable not found in $PATH: {:?}", self.rg));
-                }
-                Err(SearchFailure {
-                    note: bound_provider_text(note, 200),
-                    executable_missing,
-                })
+            Ok((status, _, false)) if status.code() == Some(1) => {
+                return Ok(Ok((RiskPriority::Low, None)));
             }
-        })
+            Err(error) => error.kind() == io::ErrorKind::NotFound,
+            _ => false,
+        };
+        let mut note = format!("{SEARCH_UNAVAILABLE}{symbol}");
+        if executable_missing {
+            note.push_str(&format!(": Executable not found in $PATH: {:?}", self.rg));
+        }
+        Ok(Err(SearchFailure {
+            note: bound_provider_text(note, 200),
+            executable_missing,
+        }))
     }
 
     fn check_cancellable(
@@ -472,6 +475,7 @@ impl ContextProvider for GitContextProvider {
             limits,
             cancelled,
             risk_report,
+            risk_search_attempts,
         } = request;
         process::check(cancelled)?;
         let mut selected = Vec::new();
@@ -534,9 +538,9 @@ impl ContextProvider for GitContextProvider {
                 Some(report)
             } else {
                 let result = if chunk.is_some() {
-                    self.fallback_risk_report(input, risk_input, cancelled)
+                    self.fallback_risk_report(input, risk_input, risk_search_attempts, cancelled)
                 } else {
-                    self.collect_risk(risk_input, &mut RiskWork::default(), false, cancelled)
+                    self.collect_risk(risk_input, &mut RiskWork::default(), false, None, cancelled)
                         .map(|result| result.report)
                 };
                 process::check(cancelled)?;
@@ -655,6 +659,25 @@ impl ContextProvider for GitContextProvider {
         }
         .bound(limits))
     }
+}
+
+fn count_matches(mut output: &[u8], file: &str) -> Option<(usize, bool)> {
+    let mut lines = 0usize;
+    let mut other_file = false;
+    while !output.is_empty() {
+        // A path can itself contain a newline; only the count ends at one.
+        let mut row = output.splitn(2, |&byte| byte == 0);
+        let path = row.next()?;
+        let mut tail = row.next()?.splitn(2, |&byte| byte == b'\n');
+        let count = std::str::from_utf8(tail.next()?).ok()?.parse().ok()?;
+        output = tail.next()?;
+        if path.is_empty() || count == 0 {
+            return None;
+        }
+        lines = lines.saturating_add(count);
+        other_file |= path.strip_prefix(b"./").unwrap_or(path) != file.as_bytes();
+    }
+    (lines > 0).then_some((lines, other_file))
 }
 
 fn clean_files<'a>(paths: impl Iterator<Item = &'a str>) -> BTreeSet<String> {
