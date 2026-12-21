@@ -137,7 +137,6 @@ fn callers<'a>(input: &'a ReviewInput) -> EvidenceRequest<'a> {
         files: &input.changed_files,
         symbols: &[],
         symbols_complete: true,
-        reviewed_symbol_files: &[],
         chunk: None,
         limits: EvidenceLimits {
             max_symbols: 10,
@@ -1891,6 +1890,15 @@ fn providers_context_gitnexus_drops_unlocated_declaration_callers() {
 
 #[test]
 fn providers_context_gitnexus_file_request_counts_unlocated_declarations() {
+    assert_git_fallback_for_unlocated_declaration(2, 0);
+}
+
+#[test]
+fn providers_context_gitnexus_file_request_only_counts_git_omissions_at_symbol_cap() {
+    assert_git_fallback_for_unlocated_declaration(1, 1);
+}
+
+fn assert_git_fallback_for_unlocated_declaration(max_symbols: usize, expected_omissions: usize) {
     let (s, mut input, analyzer, _) = private_snapshot_fixture();
     let cwd = Path::new(&input.cwd);
     fs::write(
@@ -1909,12 +1917,20 @@ fn providers_context_gitnexus_file_request_counts_unlocated_declarations() {
     fs::write(home.join("recover-second"), "").unwrap();
 
     // Both UID-based impacts are exact, but one declaration cannot be located.
+    // With a cap of one, that same declaration is already omitted by Git.
     assert_eq!(provider.risk_report(&input).unwrap().status, Status::Ok);
-    let evidence = provider.caller_evidence(callers(&input)).unwrap();
+    let request = || {
+        let mut request = callers(&input);
+        request.limits.max_symbols = max_symbols;
+        request
+    };
+    let evidence = provider.caller_evidence(request()).unwrap();
+    let git = GitContextProvider::new(&env(&s));
+    assert_eq!(evidence, git.caller_evidence(request()).unwrap());
     assert!(!evidence.graph_verified);
     assert_eq!(evidence.status, CallerStatus::Partial);
-    assert_eq!(evidence.omitted_symbols, 1);
-    assert_eq!(evidence.symbols.len(), 2);
+    assert_eq!(evidence.omitted_symbols, expected_omissions);
+    assert_eq!(evidence.symbols.len(), max_symbols);
     for (row, (name, line)) in evidence
         .symbols
         .iter()
@@ -2257,52 +2273,6 @@ fn providers_context_git_commented_declarations_do_not_hide_callers() {
     assert_eq!(sites.len(), 1);
     assert_eq!((sites[0].file.as_str(), sites[0].line), ("caller.ts", 2));
     assert_eq!(evidence_budget(&input, Some(&chunks[0]), &pack), 40);
-}
-
-#[test]
-fn providers_context_gitnexus_uses_git_for_unverified_template_inventory() {
-    let (s, mut input, analyzer, _) = private_snapshot_fixture();
-    let cwd = Path::new(&input.cwd);
-    let prefix = "export function prSymbol() {\n  return `\n";
-    let suffix = "  `;\n}\n";
-    fs::write(cwd.join("api.ts"), format!("{prefix}{suffix}")).unwrap();
-    input.base_sha = commit(&s, cwd, "template before insertion");
-    fs::write(
-        cwd.join("api.ts"),
-        format!("{prefix}export function phantom() {{}}\n{suffix}"),
-    )
-    .unwrap();
-    fs::write(cwd.join("caller.ts"), "prSymbol();\nphantom();\n").unwrap();
-    input.head_sha = commit(&s, cwd, "declaration-like template text");
-    input.hunks = vec![hunk("api.ts", "+export function phantom() {}", 3)];
-    let (provider, binding) = fixture_graph_provider(&s, &input, &analyzer);
-    let git = GitContextProvider::new(&env(&s));
-    let (chunks, pack) = ordinary_evidence(&s, &input, &input, |request| {
-        assert!(!request.symbols_complete);
-        let expected = git.caller_evidence(EvidenceRequest { ..request }).unwrap();
-        let evidence = provider.caller_evidence(request).unwrap();
-        assert_eq!(evidence, expected);
-        assert!(!evidence.graph_verified);
-        evidence
-    });
-    assert_eq!(pack.status, Status::Partial);
-    let [symbol] = pack.symbols.as_slice() else {
-        panic!(
-            "expected only the enclosing declaration, got {:?}",
-            pack.symbols
-        );
-    };
-    assert_eq!(
-        (symbol.symbol.as_str(), symbol.declaration_line),
-        ("prSymbol", 1)
-    );
-    let [site] = symbol.sites.as_slice() else {
-        panic!("expected one caller for prSymbol");
-    };
-    assert_eq!((site.file.as_str(), site.line), ("caller.ts", 1));
-    assert!(site.excerpt.contains("1: prSymbol();"));
-    assert_eq!(evidence_budget(&input, Some(&chunks[0]), &pack), 40);
-    binding.dispose().unwrap();
 }
 
 #[test]

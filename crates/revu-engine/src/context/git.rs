@@ -326,7 +326,6 @@ impl ContextProvider for GitContextProvider {
             files,
             symbols,
             symbols_complete,
-            reviewed_symbol_files,
             chunk,
             limits,
             cancelled,
@@ -354,10 +353,8 @@ impl ContextProvider for GitContextProvider {
             process::check(cancelled)?;
             add(&symbol.file, &symbol.symbol, symbol.line, false);
         }
-        let unreviewed =
-            |file: &String| files.contains(file) && !reviewed_symbol_files.contains(file);
-        if (chunk.is_none() || !symbols_complete) && files.iter().any(unreviewed) {
-            for hunk in input.hunks.iter().filter(|hunk| unreviewed(&hunk.file)) {
+        if !files.is_empty() && (chunk.is_none() || !symbols_complete) {
+            for hunk in input.hunks.iter().filter(|hunk| files.contains(&hunk.file)) {
                 process::check(cancelled)?;
                 let mut line = hunk.new_start;
                 for row in hunk.text.lines() {
@@ -373,27 +370,21 @@ impl ContextProvider for GitContextProvider {
                 }
             }
             let scoped;
-            let risk_input = if reviewed_symbol_files.is_empty()
-                && !input.changed_files.is_empty()
-                && input.changed_files.len() <= MAX_ENTRIES
-            {
-                input
-            } else {
-                scoped = input.with_changes(
+            let risk_input =
+                if !input.changed_files.is_empty() && input.changed_files.len() <= MAX_ENTRIES {
                     input
-                        .hunks
-                        .iter()
-                        .filter(|h| unreviewed(&h.file))
-                        .cloned()
-                        .collect(),
-                    files
-                        .iter()
-                        .filter(|file| unreviewed(file))
-                        .cloned()
-                        .collect(),
-                );
-                &scoped
-            };
+                } else {
+                    scoped = input.with_changes(
+                        input
+                            .hunks
+                            .iter()
+                            .filter(|h| files.contains(&h.file))
+                            .cloned()
+                            .collect(),
+                        files.to_vec(),
+                    );
+                    &scoped
+                };
             let discovered;
             let risk = if risk_input == input
                 && risk_report.is_some_and(|report| report.status != Status::Unavailable)
@@ -413,7 +404,7 @@ impl ContextProvider for GitContextProvider {
                     RiskPriority::Low => 2,
                 });
                 for entry in entries {
-                    if unreviewed(&entry.file) && IDENT.is_match(&entry.symbol) {
+                    if files.contains(&entry.file) && IDENT.is_match(&entry.symbol) {
                         add(&entry.file, &entry.symbol, 0, false);
                     }
                 }

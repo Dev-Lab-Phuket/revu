@@ -351,24 +351,19 @@ impl ContextProvider for GitNexusContextProvider {
             cancelled: Some(&cancelled),
             ..request
         };
-        let fallback = |unlocated| {
+        let fallback = || {
             check(request.cancelled)?;
-            let mut evidence = self.local.caller_evidence(EvidenceRequest {
+            // Omissions belong to the selected source, just like caller sites.
+            self.local.caller_evidence(EvidenceRequest {
                 risk_report: None,
                 ..request
-            })?;
-            if unlocated > 0 {
-                evidence.omitted_symbols += unlocated;
-                evidence.status = CallerStatus::Partial;
-                evidence = evidence.bound(request.limits);
-            }
-            Ok(evidence)
+            })
         };
         if !request.symbols_complete || (request.chunk.is_some() && request.symbols.is_empty()) {
-            return fallback(0);
+            return fallback();
         }
         let Ok(analysis) = self.analyze(request.input, request.cancelled) else {
-            return fallback(0);
+            return fallback();
         };
 
         // Select the source before applying display limits. Only a unique,
@@ -380,7 +375,6 @@ impl ContextProvider for GitNexusContextProvider {
             .collect();
         let mut covered = BTreeSet::new();
         let mut graph = Vec::new();
-        let mut unlocated = 0;
         let mut complete_coverage = analysis.discovery_exact;
         for (candidate, rows, complete) in &analysis.sites {
             check(request.cancelled)?;
@@ -391,7 +385,7 @@ impl ContextProvider for GitNexusContextProvider {
                 // A file-only request includes every discovered declaration in
                 // that file, even if there is no line to anchor its evidence.
                 if required.is_empty() {
-                    unlocated += 1;
+                    complete_coverage = false;
                 }
                 continue;
             };
@@ -413,8 +407,8 @@ impl ContextProvider for GitNexusContextProvider {
         } else {
             covered == required
         };
-        if !complete_coverage || unlocated > 0 || graph.is_empty() || !covers_request {
-            return fallback(unlocated);
+        if !complete_coverage || graph.is_empty() || !covers_request {
+            return fallback();
         }
 
         let omitted_symbols = graph.len().saturating_sub(request.limits.max_symbols);
