@@ -351,24 +351,25 @@ impl ContextProvider for GitNexusContextProvider {
             cancelled: Some(&cancelled),
             ..request
         };
-        let fallback = || {
+        let fallback = |unlocated| {
             check(request.cancelled)?;
-            self.local.caller_evidence(EvidenceRequest {
+            let mut evidence = self.local.caller_evidence(EvidenceRequest {
                 risk_report: None,
                 ..request
-            })
+            })?;
+            if unlocated > 0 {
+                evidence.omitted_symbols += unlocated;
+                evidence.status = CallerStatus::Partial;
+                evidence = evidence.bound(request.limits);
+            }
+            Ok(evidence)
         };
         if !request.symbols_complete || (request.chunk.is_some() && request.symbols.is_empty()) {
-            return fallback();
+            return fallback(0);
         }
         let Ok(analysis) = self.analyze(request.input, request.cancelled) else {
-            return fallback();
+            return fallback(0);
         };
-        // A partial impact on an unrelated declaration does not invalidate
-        // this chunk's verified sites, but incomplete discovery still can.
-        if !analysis.discovery_exact {
-            return fallback();
-        }
 
         // Select the source before applying display limits. Only a unique,
         // located graph row with a verified UID can cover a declaration.
@@ -379,21 +380,30 @@ impl ContextProvider for GitNexusContextProvider {
             .collect();
         let mut covered = BTreeSet::new();
         let mut graph = Vec::new();
+        let mut unlocated = 0;
+        let mut complete_coverage = analysis.discovery_exact;
         for (candidate, rows, complete) in &analysis.sites {
             check(request.cancelled)?;
+            if !request.files.contains(&candidate.file) {
+                continue;
+            }
             let Some(line) = candidate.line else {
+                // A file-only request includes every discovered declaration in
+                // that file, even if there is no line to anchor its evidence.
+                if required.is_empty() {
+                    unlocated += 1;
+                }
                 continue;
             };
             let key = (candidate.file.as_str(), candidate.name.as_str(), line);
-            if !request.files.contains(&candidate.file)
-                || (!required.is_empty() && !required.contains(&key))
-            {
+            if !required.is_empty() && !required.contains(&key) {
                 continue;
             }
             if !complete || candidate.uid.is_none() || !covered.insert(key) {
-                return fallback();
+                complete_coverage = false;
+            } else {
+                graph.push((key, rows));
             }
-            graph.push((key, rows));
         }
         let covers_request = if required.is_empty() {
             request
@@ -403,8 +413,8 @@ impl ContextProvider for GitNexusContextProvider {
         } else {
             covered == required
         };
-        if graph.is_empty() || !covers_request {
-            return fallback();
+        if !complete_coverage || unlocated > 0 || graph.is_empty() || !covers_request {
+            return fallback(unlocated);
         }
 
         let omitted_symbols = graph.len().saturating_sub(request.limits.max_symbols);
@@ -804,8 +814,11 @@ fn map_impact(data: &Value, candidate: &Candidate, threshold: i64) -> SymbolImpa
                     .as_u64()
                     .filter(|&line| (1..=MAX_SAFE_INTEGER).contains(&line)),
             );
-        ids.extend(id);
-        locations.extend(location);
+        if let Some(id) = id {
+            ids.insert(id);
+        } else {
+            locations.extend(location);
+        }
         if let Some(((file, line), text)) = location.zip(
             row["excerpt"]
                 .as_str()
@@ -820,8 +833,8 @@ fn map_impact(data: &Value, candidate: &Candidate, threshold: i64) -> SymbolImpa
             });
         }
     }
-    // UIDs and locations can describe the same callers, even when no row
-    // links them. Either set independently establishes a lower bound.
+    // Different sites can share one UID, and UID-less sites can overlap the
+    // UID set. Count only UID-less locations and never add the two sets.
     let identified = ids.len().max(locations.len());
     let direct = data["summary"]["direct"]
         .as_u64()

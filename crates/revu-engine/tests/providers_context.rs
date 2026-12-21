@@ -137,6 +137,7 @@ fn callers<'a>(input: &'a ReviewInput) -> EvidenceRequest<'a> {
         files: &input.changed_files,
         symbols: &[],
         symbols_complete: true,
+        reviewed_symbol_files: &[],
         chunk: None,
         limits: EvidenceLimits {
             max_symbols: 10,
@@ -1889,6 +1890,48 @@ fn providers_context_gitnexus_drops_unlocated_declaration_callers() {
 }
 
 #[test]
+fn providers_context_gitnexus_file_request_counts_unlocated_declarations() {
+    let (s, mut input, analyzer, _) = private_snapshot_fixture();
+    let cwd = Path::new(&input.cwd);
+    fs::write(
+        cwd.join("api.ts"),
+        "export function prSymbol() {}\nexport function secondSymbol() {}\n",
+    )
+    .unwrap();
+    fs::write(cwd.join("caller.ts"), "prSymbol();\nsecondSymbol();\n").unwrap();
+    input.head_sha = commit(&s, cwd, "two declarations with callers");
+    input
+        .hunks
+        .push(hunk("api.ts", "+export function secondSymbol() {}", 2));
+    let (provider, binding) = fixture_graph_provider(&s, &input, &analyzer);
+    let home = snapshot_home(&s);
+    fs::write(home.join("unlocated-declaration"), "second").unwrap();
+    fs::write(home.join("recover-second"), "").unwrap();
+
+    // Both UID-based impacts are exact, but one declaration cannot be located.
+    assert_eq!(provider.risk_report(&input).unwrap().status, Status::Ok);
+    let evidence = provider.caller_evidence(callers(&input)).unwrap();
+    assert!(!evidence.graph_verified);
+    assert_eq!(evidence.status, CallerStatus::Partial);
+    assert_eq!(evidence.omitted_symbols, 1);
+    assert_eq!(evidence.symbols.len(), 2);
+    for (row, (name, line)) in evidence
+        .symbols
+        .iter()
+        .zip([("prSymbol", 1), ("secondSymbol", 2)])
+    {
+        assert_eq!((row.symbol.as_str(), row.declaration_line), (name, line));
+        let [site] = row.sites.as_slice() else {
+            panic!("expected one Git caller for {name}");
+        };
+        assert_eq!((site.file.as_str(), site.line), ("caller.ts", line));
+        assert!(site.excerpt.contains(&format!("{line}: {name}();")));
+    }
+    assert_eq!(evidence_budget(&input, None, &evidence.into_pack()), 40);
+    binding.dispose().unwrap();
+}
+
+#[test]
 fn providers_context_gitnexus_does_not_add_uid_only_and_location_only_callers() {
     let (s, input, analyzer, _) = private_snapshot_fixture();
     let (provider, binding) = fixture_graph_provider(&s, &input, &analyzer);
@@ -1964,15 +2007,31 @@ fn providers_context_gitnexus_caller_without_excerpt_contradicts_zero() {
 #[test]
 fn providers_context_gitnexus_verified_lower_bound_keeps_high_priority() {
     let (s, input, analyzer, _) = private_snapshot_fixture();
-    let (provider, binding) = fixture_graph_provider(&s, &input, &analyzer);
-    let home = snapshot_home(&s);
-    fs::write(home.join("caller-lower-bound"), "").unwrap();
-    let report = provider.risk_report(&input).unwrap();
-    assert_eq!(report.status, Status::Partial);
-    assert_eq!(report.entries[0].fan_in, -1);
-    // Five distinct UIDs establish the threshold even though some share a
-    // location, have no excerpt, or have no location.
-    assert_eq!(report.entries[0].priority, RiskPriority::High);
+    let (_, binding) = fixture_graph_provider(&s, &input, &analyzer);
+    let marker = snapshot_home(&s).join("caller-lower-bound");
+    for (variant, threshold, priority) in [
+        ("distinct-uids", 5, RiskPriority::High),
+        ("distinct-locations", 5, RiskPriority::High),
+        ("same-uid", 1, RiskPriority::High),
+        ("same-uid", 2, RiskPriority::Medium),
+        ("same-uid", 5, RiskPriority::Medium),
+    ] {
+        fs::write(&marker, variant).unwrap();
+        let provider = GitNexusContextProvider::new(
+            GitContextProvider::new(&env(&s)),
+            Some(binding.clone()),
+            None,
+            threshold,
+            Arc::new(AtomicBool::new(false)),
+        );
+        let report = provider.risk_report(&input).unwrap();
+        assert_eq!(report.status, Status::Partial);
+        assert_eq!(report.entries[0].fan_in, -1);
+        assert_eq!(
+            report.entries[0].priority, priority,
+            "{variant}, {threshold}"
+        );
+    }
     binding.dispose().unwrap();
 }
 
@@ -2213,19 +2272,35 @@ fn providers_context_gitnexus_uses_git_for_unverified_template_inventory() {
         format!("{prefix}export function phantom() {{}}\n{suffix}"),
     )
     .unwrap();
+    fs::write(cwd.join("caller.ts"), "prSymbol();\nphantom();\n").unwrap();
     input.head_sha = commit(&s, cwd, "declaration-like template text");
     input.hunks = vec![hunk("api.ts", "+export function phantom() {}", 3)];
     let (provider, binding) = fixture_graph_provider(&s, &input, &analyzer);
     let git = GitContextProvider::new(&env(&s));
     let (chunks, pack) = ordinary_evidence(&s, &input, &input, |request| {
         assert!(!request.symbols_complete);
-        assert!(request.symbols.is_empty());
         let expected = git.caller_evidence(EvidenceRequest { ..request }).unwrap();
         let evidence = provider.caller_evidence(request).unwrap();
         assert_eq!(evidence, expected);
+        assert!(!evidence.graph_verified);
         evidence
     });
     assert_eq!(pack.status, Status::Partial);
+    let [symbol] = pack.symbols.as_slice() else {
+        panic!(
+            "expected only the enclosing declaration, got {:?}",
+            pack.symbols
+        );
+    };
+    assert_eq!(
+        (symbol.symbol.as_str(), symbol.declaration_line),
+        ("prSymbol", 1)
+    );
+    let [site] = symbol.sites.as_slice() else {
+        panic!("expected one caller for prSymbol");
+    };
+    assert_eq!((site.file.as_str(), site.line), ("caller.ts", 1));
+    assert!(site.excerpt.contains("1: prSymbol();"));
     assert_eq!(evidence_budget(&input, Some(&chunks[0]), &pack), 40);
     binding.dispose().unwrap();
 }

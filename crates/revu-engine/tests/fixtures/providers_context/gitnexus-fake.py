@@ -69,8 +69,11 @@ with (home / 'calls').open('a') as log:
             if (home / 'location-only').exists():
                 del result['changed_symbols'][0]['uid']
             if (home / 'unlocated-declaration').exists():
-                if (home / 'unlocated-declaration').read_text() == 'zero':
+                variant = (home / 'unlocated-declaration').read_text()
+                if variant == 'zero':
                     result['changed_symbols'][0]['line'] = 0
+                elif variant == 'second':
+                    del result['changed_symbols'][1]['line']
                 else:
                     del result['changed_symbols'][0]['line']
         elif name == 'impact' and ('target_uid' in args or 'line' in args):
@@ -132,16 +135,24 @@ with (home / 'calls').open('a') as log:
                     ]
                     result['summary']['direct'] = result['byDepthCounts']['1'] = 4
                 if (home / 'caller-lower-bound').exists():
-                    result['byDepth']['1'].extend([
-                        dict(uid='function:one', filePath='caller.ts', line=2, excerpt='one()'),
-                        dict(uid='function:two', filePath='caller.ts', line=2),
-                        dict(uid='function:one', filePath='caller.ts', line=3),
-                        dict(uid='function:three'),
-                        dict(uid='function:four'),
-                        dict(uid='function:five'),
-                        dict(filePath='caller.ts', line=4),
-                        dict(filePath='caller.ts', line=4),
-                    ])
+                    variant = (home / 'caller-lower-bound').read_text()
+                    if variant == 'distinct-uids':
+                        result['byDepth']['1'].extend([
+                            dict(uid='function:one', filePath='caller.ts', line=2, excerpt='one()'),
+                            dict(uid='function:two', filePath='caller.ts', line=2),
+                            dict(uid='function:one', filePath='caller.ts', line=3),
+                            dict(uid='function:three'),
+                            dict(uid='function:four'),
+                            dict(uid='function:five'),
+                        ])
+                    else:
+                        result['byDepth']['1'] = [
+                            dict(filePath='caller.ts', line=line, excerpt=label + '()')
+                            for line in range(1, 6)
+                        ]
+                        if variant == 'same-uid':
+                            for caller in result['byDepth']['1']:
+                                caller['uid'] = 'function:one'
             if (home / 'no-excerpts').exists():
                 for caller in result.get('byDepth', {}).get('1', []):
                     caller.pop('excerpt', None)

@@ -7,12 +7,13 @@ use crate::input::chunk::{
     CallerContext, CallerSite, CallerStatus, ChunkWork, DiffRowKind, ReviewChunk, hunk_rows,
     js_cmp, locale_cmp,
 };
+use crate::input::producer_consumer::Lexer;
 use crate::input::reviewed_source::{
     BaseTreeReader, REVIEWED_SOURCE_BYTES, ReviewedSource, TREE_LIST_BYTES, read_reviewed_source,
 };
 use revu_core::input::{
     ReviewInput,
-    declarations::{DeclarationParse, parse_declarations},
+    declarations::{DeclarationKind, DeclarationParse, parse_declarations},
 };
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -197,6 +198,8 @@ pub struct EvidenceRequest<'a> {
     pub files: &'a [String],
     pub symbols: &'a [CallerSymbol],
     pub symbols_complete: bool,
+    /// Files whose reviewed-source inventory supersedes raw diff and risk hints.
+    pub reviewed_symbol_files: &'a [String],
     /// The actual scoped work, when collecting evidence for a review chunk.
     pub chunk: Option<&'a ReviewChunk>,
     pub limits: EvidenceLimits,
@@ -435,22 +438,18 @@ fn provider_evidence(
         check_cancelled(options.cancelled)?;
         let mut inventory = declaration_symbols(chunks, &chunks[index]);
         let chunk = &mut chunks[index];
-        // An isolated added row can look like a declaration inside a comment
-        // or string. Validate before this inventory can exclude graph candidates.
-        if inventory.complete && matches!(chunk.work, ChunkWork::Ordinary { .. }) {
-            let count = inventory.symbols.len();
-            for symbol in &inventory.symbols {
-                check_cancelled(options.cancelled)?;
-                if !declarations.contains_key(&symbol.file) {
-                    let validated = reviewed_declarations(reader, input, &symbol.file, options)?;
-                    declarations.insert(symbol.file.clone(), validated);
-                }
-            }
-            inventory.symbols.retain(|symbol| {
-                declarations[&symbol.file].contains(&(symbol.symbol.clone(), symbol.line))
-            });
-            inventory.complete = inventory.symbols.len() == count;
-        }
+        let reviewed_symbol_files = if matches!(chunk.work, ChunkWork::Ordinary { .. }) {
+            validate_ordinary_inventory(
+                reader,
+                input,
+                chunk,
+                options,
+                &mut declarations,
+                &mut inventory,
+            )?
+        } else {
+            Vec::new()
+        };
         let limits = EvidenceLimits {
             max_symbols: 12,
             max_sites_per_symbol: 3,
@@ -462,6 +461,7 @@ fn provider_evidence(
             files: &chunk.chunk.wire.files,
             symbols: &inventory.symbols,
             symbols_complete: inventory.complete,
+            reviewed_symbol_files: &reviewed_symbol_files,
             chunk: Some(chunk),
             limits,
             cancelled: options.cancelled,
@@ -516,15 +516,83 @@ fn provider_evidence(
     Ok(evidence)
 }
 
-/// Validate declaration locations using the bounded pinned post-image, not
-/// individual diff rows (which may be inside comments or other syntax).
+struct ReviewedDeclarations {
+    // Keep only names and line ranges in the cross-chunk memo, not signatures.
+    symbols: Vec<(String, u64, u64)>,
+    strict: bool,
+}
+
+fn validate_ordinary_inventory(
+    reader: &BaseTreeReader<'_>,
+    input: &ReviewInput,
+    chunk: &ReviewChunk,
+    options: GitOptions<'_>,
+    cache: &mut BTreeMap<String, Option<ReviewedDeclarations>>,
+    inventory: &mut DeclarationInventory,
+) -> Result<Vec<String>, GitError> {
+    let mut reviewed = Vec::new();
+    let mut selected = BTreeSet::new();
+    let mut by_file = BTreeMap::<_, BTreeSet<_>>::new();
+    for candidate in &inventory.symbols {
+        by_file
+            .entry(&candidate.file)
+            .or_default()
+            .insert(candidate);
+    }
+    for (file, candidates) in by_file {
+        check_cancelled(options.cancelled)?;
+        if !cache.contains_key(file) {
+            cache.insert(
+                file.clone(),
+                reviewed_declarations(reader, input, file, options)?,
+            );
+        }
+        let Some(source) = &cache[file] else {
+            inventory.complete = false;
+            selected.extend(candidates.into_iter().cloned());
+            continue;
+        };
+        let added: BTreeSet<_> = chunk
+            .input
+            .hunks
+            .iter()
+            .filter(|h| &h.file == file)
+            .flat_map(|h| h.added_lines.iter().copied())
+            .collect();
+        let mut confirmed = 0;
+        for (name, start, end) in &source.symbols {
+            check_cancelled(options.cancelled)?;
+            if added.range(start..=end).next().is_none() {
+                continue;
+            }
+            let symbol = CallerSymbol {
+                file: file.clone(),
+                symbol: name.clone(),
+                line: *start,
+            };
+            if source.strict && start == end && candidates.contains(&symbol) {
+                confirmed += 1;
+            } else {
+                inventory.complete = false;
+            }
+            selected.insert(symbol);
+        }
+        inventory.complete &= confirmed == candidates.len();
+        reviewed.push(file.clone());
+    }
+    inventory.symbols = selected.into_iter().collect();
+    Ok(reviewed)
+}
+
+/// Read the pinned post-image so declaration-like text on an added line cannot
+/// masquerade as a declaration inside a comment or literal.
 fn reviewed_declarations(
     reader: &BaseTreeReader<'_>,
     input: &ReviewInput,
     file: &str,
     options: GitOptions<'_>,
-) -> Result<BTreeSet<(String, u64)>, GitError> {
-    let source = read_reviewed_source(
+) -> Result<Option<ReviewedDeclarations>, GitError> {
+    let ReviewedSource::Ok { text } = read_reviewed_source(
         reader,
         file,
         &input.hunks,
@@ -533,17 +601,39 @@ fn reviewed_declarations(
             .unwrap_or(SEARCH_TIMEOUT)
             .min(SEARCH_TIMEOUT),
         options.cancelled,
-    )?;
-    if let ReviewedSource::Ok { text } = source
-        && let DeclarationParse::Ok { declarations } = parse_declarations(file, &text)
+    )?
+    else {
+        return Ok(None);
+    };
+    let strict = parse_declarations(file, &text);
+    let (parsed, strict) = if matches!(strict, DeclarationParse::Unsupported) && text.contains('`')
     {
-        return Ok(declarations
+        // The strict parser rejects templates. Mask literal contents to recover
+        // enclosing declarations for advisory Git search only.
+        let mut lexer = Lexer::new(false);
+        let mut masked = String::with_capacity(text.len());
+        for line in text.split_terminator('\n') {
+            check_cancelled(options.cancelled)?;
+            masked.push_str(&lexer.mask(line).0.replace('§', "x"));
+            masked.push('\n');
+        }
+        (parse_declarations(file, &masked), false)
+    } else {
+        (strict, true)
+    };
+    let declarations = match parsed {
+        DeclarationParse::Ok { declarations } => declarations,
+        DeclarationParse::NoDeclarations => vec![],
+        DeclarationParse::Unsupported => return Ok(None),
+    };
+    Ok(Some(ReviewedDeclarations {
+        symbols: declarations
             .into_iter()
-            .filter(|d| d.exported && d.start == d.end)
-            .map(|d| (d.name, d.start as u64))
-            .collect());
-    }
-    Ok(BTreeSet::new())
+            .filter(|d| d.exported || !strict && d.kind != DeclarationKind::Import)
+            .map(|d| (d.name, d.start as u64, d.end as u64))
+            .collect(),
+        strict,
+    }))
 }
 
 /// Independent inventory: graph discovery and lexical caller search are not proof
