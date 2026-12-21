@@ -51,18 +51,115 @@ with (home / 'calls').open('a') as log:
             result = [row]
         elif name == 'detect_changes':
             assert args['scope'] == 'compare'
+            if (home / 'fail-detect').exists():
+                (home / 'fail-detect').unlink()
+                print(json.dumps(dict(jsonrpc='2.0', id=request['id'], error=dict(code=-32603, message='fixture failure'))), flush=True)
+                continue
+            if (home / 'cancel-detect').exists():
+                (home / 'cancel-detect').unlink()
+                (home / 'cancelled').touch()
+                import time
+                time.sleep(60)
             result = {'changed_symbols': [dict(uid='function:api', file='api.ts', name=label, kind='Function', line=1)]}
+            if (home / 'partial-detect').exists():
+                (home / 'partial-detect').unlink()
+                result['partial'] = True
             if 'secondSymbol' in source:
                 result['changed_symbols'].append(dict(uid='function:second', file='api.ts', name='secondSymbol', kind='Function', line=2))
-        elif name == 'impact' and 'target_uid' in args:
-            if args['target_uid'] == 'function:second':
+            if (home / 'location-only').exists():
+                del result['changed_symbols'][0]['uid']
+            if (home / 'unlocated-declaration').exists():
+                variant = (home / 'unlocated-declaration').read_text()
+                if variant == 'zero':
+                    result['changed_symbols'][0]['line'] = 0
+                elif variant == 'second':
+                    del result['changed_symbols'][1]['line']
+                else:
+                    del result['changed_symbols'][0]['line']
+        elif name == 'impact' and ('target_uid' in args or 'line' in args):
+            lookup = args.get('target_uid', 'location')
+            with (home / 'impact-targets').open('a') as targets:
+                targets.write(lookup + '\n')
+            if lookup == 'function:second':
+                if (home / 'cancel-impact').exists():
+                    (home / 'cancel-impact').unlink()
+                    (home / 'cancelled').touch()
                 result = {'isError': True}
+                if (home / 'recover-second').exists():
+                    result = dict(target=dict(id='function:second'), epistemic='exact', risk='LOW',
+                                  summary=dict(direct=1), byDepthCounts={'1': 1}, affected_processes=[],
+                                  byDepth={'1': [dict(filePath='caller.ts', line=2, excerpt='secondSymbol()')]})
             else:
                 result = dict(target=dict(id='function:api'), epistemic='exact', risk='LOW',
                               summary=dict(direct=1), byDepthCounts={'1': 1}, affected_processes=[],
                               byDepth={'1': [dict(filePath='caller.ts', line=1, excerpt=label + '()')]})
-                if 'count_missing' in source:
+                if (home / 'wrong-impact').exists():
+                    (home / 'wrong-impact').unlink()
+                    result['target']['id'] = 'function:wrong'
+                    result['affected_processes'] = [dict(id='wrong', label='Wrong flow')]
+                if (home / 'partial-impact').exists():
+                    (home / 'partial-impact').unlink()
+                    result['partial'] = True
+                if (home / 'count-missing').exists():
+                    (home / 'count-missing').unlink()
                     del result['summary']['direct']
+                if lookup == 'location':
+                    assert args['file_path'] == 'api.ts' and args['line'] == 1
+                    result['target'] = dict(name=label, filePath='api.ts', type='Function')
+                    if (home / 'wrong-target-line').exists():
+                        result['target']['line'] = 2
+                    if (home / 'correct-target-line').exists():
+                        result['target']['line'] = 1
+                if (home / 'zero-with-caller').exists():
+                    result['summary']['direct'] = result['byDepthCounts']['1'] = 0
+                if (home / 'caller-rows').exists():
+                    caller = result['byDepth']['1'][0]
+                    second = dict(caller, excerpt='second excerpt')
+                    variant = (home / 'caller-rows').read_text()
+                    if variant == 'same-node':
+                        caller['id'] = second['id'] = 'function:caller'
+                        second['line'] = 2
+                    elif variant in ('distinct', 'oversized', 'escaped'):
+                        second['line'] = 2
+                        if variant == 'oversized':
+                            caller['excerpt'] = 'x' * 2000
+                        if variant == 'escaped':
+                            caller['excerpt'] = '\\' * 580
+                    result['summary']['direct'] = result['byDepthCounts']['1'] = 2
+                    result['byDepth']['1'].append(second)
+                if (home / 'split-caller-identities').exists():
+                    result['byDepth']['1'] = [
+                        row
+                        for line in range(1, 5)
+                        for row in [dict(uid=f'function:caller{line}'), dict(filePath='caller.ts', line=line)]
+                    ]
+                    result['summary']['direct'] = result['byDepthCounts']['1'] = 4
+                if (home / 'caller-lower-bound').exists():
+                    variant = (home / 'caller-lower-bound').read_text()
+                    if variant == 'distinct-uids':
+                        result['byDepth']['1'].extend([
+                            dict(uid='function:one', filePath='caller.ts', line=2, excerpt='one()'),
+                            dict(uid='function:two', filePath='caller.ts', line=2),
+                            dict(uid='function:one', filePath='caller.ts', line=3),
+                            dict(uid='function:three'),
+                            dict(uid='function:four'),
+                            dict(uid='function:five'),
+                        ])
+                    else:
+                        result['byDepth']['1'] = [
+                            dict(filePath='caller.ts', line=line, excerpt=label + '()')
+                            for line in range(1, 6)
+                        ]
+                        if variant == 'same-uid':
+                            for caller in result['byDepth']['1']:
+                                caller['uid'] = 'function:one'
+            if (home / 'no-excerpts').exists():
+                for caller in result.get('byDepth', {}).get('1', []):
+                    caller.pop('excerpt', None)
+            if (home / 'large-impacts').exists():
+                result['padding'] = 'x' * (600 * 1024)
+            if lookup == 'function:api' and (home / 'oversized-first-impact').exists():
+                result['padding'] = 'x' * (2 * 1024 * 1024)
         elif name in ['impact', 'context']:
             assert args.get('target', args.get('name')) == label
             assert not args.get('include_content')

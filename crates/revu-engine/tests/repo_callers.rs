@@ -1,6 +1,7 @@
 use revu_core::child_env::ChildEnv;
 use revu_core::input::declarations::DeclarationKind;
 use revu_core::test_support::TestContext;
+use revu_engine::context::{ContextProvider, GitContextProvider};
 use revu_engine::input::chunk::{
     CallerContext, CallerSite, CallerStatus, ChunkMeta, ChunkWork, ExportRef, ReviewChunk,
     RuntimeChunkMeta,
@@ -45,6 +46,16 @@ impl Fixture {
     fn commit(&self) {
         self.run(&["add", "-A"]);
         self.run(&["commit", "-m", "fixture"]);
+    }
+    fn provider(&self) -> GitContextProvider {
+        GitContextProvider::new(&ChildEnv::from([
+            ("PATH".into(), "/usr/bin:/bin".into()),
+            ("HOME".into(), self.test.home.as_path().into()),
+            (
+                "XDG_CONFIG_HOME".into(),
+                self.test.xdg_config.as_path().into(),
+            ),
+        ]))
     }
     fn context(&self) -> PrepareContext<'_> {
         PrepareContext {
@@ -192,7 +203,7 @@ fn repo_git_callers_bounds_and_no_callers_are_distinct() {
 
 fn provider(available: bool, request: EvidenceRequest<'_>) -> Result<CallerEvidence, GitError> {
     assert_eq!(request.files, ["exports.ts"]);
-    assert!(request.symbols.is_empty() && request.symbols_complete);
+    assert!(request.symbols.is_empty() && !request.symbols_complete);
     assert_eq!(
         request.limits,
         EvidenceLimits {
@@ -206,6 +217,11 @@ fn provider(available: bool, request: EvidenceRequest<'_>) -> Result<CallerEvide
     }
     Ok(CallerEvidence {
         status: CallerStatus::Partial,
+        symbols: vec![],
+        omitted_symbols: 0,
+        graph_verified: false,
+        inventory: None,
+        suppressed: false,
         sites: vec![
             CallerSite {
                 export_name: "other".into(),
@@ -224,7 +240,128 @@ fn provider(available: bool, request: EvidenceRequest<'_>) -> Result<CallerEvide
 }
 
 #[test]
+fn repo_git_callers_prioritize_changed_exports_before_the_lookup_cap() {
+    use revu_engine::input::{
+        chunk::{ChunkLimits, ChunkOptions, chunk_review_input},
+        git::callers::enrich_caller_context_for_input,
+        reviewed_source::ReviewedSource,
+    };
+    let f = Fixture::new();
+    f.commit();
+    let body = "  let n = 1;\n".repeat(33);
+    let mut source = (0..12)
+        .map(|i| format!("function a{i:02}() {{\n{body}}}\n"))
+        .collect::<String>();
+    source.push_str("export function zExport() {}\n");
+    f.write("exports.ts", &source);
+    f.write("caller.ts", "zExport();\n");
+    f.commit();
+    let prepared = prepare_commit_input(f.context(), &f.test.repo, "HEAD").unwrap();
+    let input = prepared.input.with_changes(
+        vec![
+            prepared
+                .input
+                .hunks
+                .iter()
+                .find(|h| h.file == "exports.ts")
+                .unwrap()
+                .clone(),
+        ],
+        vec!["exports.ts".into()],
+    );
+    let sources = [("exports.ts".into(), ReviewedSource::Ok { text: source })].into();
+    let mut chunks = chunk_review_input(
+        &input,
+        &Default::default(),
+        ChunkLimits {
+            max_files: 10,
+            max_diff_lines: 100,
+        },
+        ChunkOptions {
+            sources: Some(&sources),
+            ..Default::default()
+        },
+    );
+    assert!(
+        chunks
+            .iter()
+            .any(|c| matches!(c.work, ChunkWork::Body { .. }))
+    );
+    let provider = f.provider();
+    let evidence = enrich_caller_context_for_input(
+        &f.git,
+        &input,
+        &prepared.reviewed_tree,
+        &mut chunks,
+        GitOptions::default(),
+        Some(&|request| Ok(provider.caller_evidence(request).unwrap())),
+    )
+    .unwrap();
+    let evidence = chunks
+        .iter()
+        .zip(evidence)
+        .find_map(|(chunk, evidence)| {
+            matches!(chunk.work, ChunkWork::FileLevel { .. }).then_some(evidence)
+        })
+        .flatten()
+        .unwrap();
+    assert!(evidence.omitted_symbols > 0);
+    assert_eq!(evidence.symbols[0].symbol, "zExport");
+    assert_eq!(evidence.symbols[0].sites[0].file, "caller.ts");
+    prepared.cleanup(&f.git).unwrap();
+}
+
+#[test]
+fn repo_git_callers_file_level_renders_provider_excerpts_once_within_cap() {
+    use revu_engine::input::pack::{InputPackContext, assemble_input_pack, caller_evidence_stats};
+    let f = Fixture::new();
+    const MARKER: &str = "caller-excerpt-unique-marker";
+    f.write("caller.ts", format!("hello(); // {MARKER}\n"));
+    f.commit();
+    let input = prepare_commit_input(f.context(), &f.test.repo, "HEAD").unwrap();
+    let mut chunk = [target(&input, "hello")];
+    let provider = f.provider();
+    let evidence = enrich_caller_context(
+        &f.git,
+        &input,
+        &mut chunk,
+        GitOptions::default(),
+        Some(&|request| Ok(provider.caller_evidence(request).unwrap())),
+    )
+    .unwrap()
+    .remove(0)
+    .unwrap()
+    .into_pack();
+    assert_eq!(context(&chunk[0]).callers.len(), 1);
+    let rules = Default::default();
+    let pack = assemble_input_pack(
+        &input.input,
+        &rules,
+        &InputPackContext {
+            chunk: Some(&chunk[0]),
+            caller_evidence: Some(&evidence),
+            ..Default::default()
+        },
+    );
+    assert_eq!(pack.matches(MARKER).count(), 1);
+    assert!(!pack.contains("### Caller evidence"));
+    let (_, section) = pack
+        .split_once("\n\n## Caller evidence (untrusted)")
+        .unwrap();
+    let bytes = "\n\n## Caller evidence (untrusted)".len() + section.len();
+    assert_eq!(
+        bytes as u64,
+        caller_evidence_stats(Some(&evidence)).unwrap().bytes
+    );
+    assert!(bytes <= 24 * 1024);
+    input.cleanup(&f.git).unwrap();
+}
+
+#[test]
 fn repo_git_callers_optional_provider_preserves_selection_and_failure() {
+    use revu_engine::input::pack::{
+        InputPackContext, assemble_input_pack, caller_evidence_stats, input_pack_cache_parts,
+    };
     let f = Fixture::new();
     f.write("real.ts", "hello();\n");
     f.commit();
@@ -238,11 +375,35 @@ fn repo_git_callers_optional_provider_preserves_selection_and_failure() {
         Some(&|request| provider(true, request)),
     )
     .unwrap();
-    assert_eq!(evidence[0].as_ref().unwrap().sites.len(), 2);
+    let evidence = evidence.into_iter().next().unwrap().unwrap();
+    assert_eq!(evidence.sites.len(), 1);
     assert_eq!(context(&chunk[0]).status, CallerStatus::Partial);
-    assert_eq!(
-        context(&chunk[0]).callers,
-        evidence[0].as_ref().unwrap().sites[1..]
+    assert_eq!(context(&chunk[0]).callers, evidence.sites);
+    let mut updated_evidence = evidence.clone();
+    updated_evidence.sites[0].text.push_str(" updated");
+    let updated_evidence = updated_evidence.into_pack();
+    let evidence = evidence.into_pack();
+    let rules = Default::default();
+    let ctx = InputPackContext {
+        chunk: Some(&chunk[0]),
+        caller_evidence: Some(&evidence),
+        evidence_read_budget: Some(6),
+        ..Default::default()
+    };
+    let prompt = assemble_input_pack(&input.input, &rules, &ctx);
+    assert_eq!(prompt.matches("provider excerpt").count(), 1);
+    assert!(!prompt.contains("other.ts"));
+    assert!(prompt.contains("Use at most 40 weighted read/search units"));
+    let stats = caller_evidence_stats(Some(&evidence)).unwrap();
+    assert_eq!(stats.sites, 1);
+    assert!(stats.bytes <= 24 * 1024);
+    let updated = InputPackContext {
+        caller_evidence: Some(&updated_evidence),
+        ..ctx
+    };
+    assert_ne!(
+        input_pack_cache_parts(&input.input, &rules, &ctx).policy,
+        input_pack_cache_parts(&input.input, &rules, &updated).policy,
     );
     let mut chunk = [target(&input, "hello")];
     let evidence = enrich_caller_context(

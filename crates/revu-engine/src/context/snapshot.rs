@@ -465,17 +465,23 @@ impl SnapshotBinding {
         &self.identity
     }
     pub fn cache_identity(&self) -> Option<String> {
-        let deadline = Instant::now() + Duration::from_secs(10);
         let cancelled = || !self.is_usable();
-        let cancel = Some(&cancelled as &dyn Fn() -> bool);
-        let _guard = self.session_lock(deadline, cancel).ok()?;
+        self.validate_cached(Some(&cancelled)).ok()?;
+        self.is_usable().then(|| self.identity.digest())
+    }
+
+    pub(super) fn validate_cached(&self, cancel: Cancel<'_>) -> Result<(), ProviderError> {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let _guard = self.session_lock(deadline, cancel)?;
+        if !self.is_usable() {
+            return Err("snapshot graph unavailable".into());
+        }
         let mut budget = Budget {
             deadline,
             output: SNAPSHOT_MAX_OUTPUT_BYTES,
             cancelled: cancel,
         };
-        self.validate(&Git::new(&self.env), &mut budget).ok()?;
-        self.is_usable().then(|| self.identity.digest())
+        self.validate(&Git::new(&self.env), &mut budget)
     }
     pub fn is_usable(&self) -> bool {
         self.live.load(Ordering::Acquire)

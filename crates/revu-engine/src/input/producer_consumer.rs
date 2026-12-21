@@ -147,7 +147,7 @@ enum Frame {
     Code(Code),
     Literal(Literal),
 }
-struct Lexer {
+pub(crate) struct Lexer {
     dart: bool,
     frames: Vec<Frame>,
     comment: usize,
@@ -189,7 +189,7 @@ fn identifier(byte: u8) -> bool {
 }
 
 impl Lexer {
-    fn new(dart: bool) -> Self {
+    pub(crate) fn new(dart: bool) -> Self {
         Self {
             dart,
             frames: vec![Frame::Code(Code::default())],
@@ -198,7 +198,7 @@ impl Lexer {
         }
     }
 
-    fn mask(&mut self, text: &str) -> (String, bool) {
+    pub(crate) fn mask(&mut self, text: &str) -> (String, bool) {
         let source = text.as_bytes();
         let mut masked = source.to_vec();
         let mut completions = Vec::new();

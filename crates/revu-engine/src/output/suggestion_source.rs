@@ -20,13 +20,22 @@ pub fn read_suggestion_source(
     path: &str,
     expected_blob: Option<&str>,
 ) -> Option<String> {
-    read_source(root, path, expected_blob, |_, _| {})
+    read_source(root, path, expected_blob, None, |_, _| {})
+}
+
+pub(crate) fn read_source_with_budget(
+    root: &Path,
+    path: &str,
+    remaining: &mut usize,
+) -> Option<String> {
+    read_source(root, path, None, Some(remaining), |_, _| {})
 }
 
 fn read_source(
     root: &Path,
     path: &str,
     expected_blob: Option<&str>,
+    remaining: Option<&mut usize>,
     mut opened: impl FnMut(&Path, bool),
 ) -> Option<String> {
     if !valid_path(path) || expected_blob.is_some_and(|blob| !is_git_object_id(blob)) {
@@ -55,11 +64,16 @@ fn read_source(
     if !before.is_file() || before.len() > MAX_BYTES {
         return None;
     }
-    let mut bytes = Vec::with_capacity(before.len() as usize + 1);
-    (&file)
-        .take(before.len() + 1)
-        .read_to_end(&mut bytes)
-        .ok()?;
+    let read_limit = if let Some(remaining) = remaining {
+        // Reserve bytes on the opened regular file before reading, even if
+        // validation or decoding subsequently fails.
+        *remaining = remaining.checked_sub(before.len() as usize)?;
+        before.len()
+    } else {
+        before.len() + 1
+    };
+    let mut bytes = Vec::with_capacity(read_limit as usize);
+    (&file).take(read_limit).read_to_end(&mut bytes).ok()?;
     opened(Path::new(leaf), true);
     let after = file.metadata().ok()?;
     let stamp = |m: &std::fs::Metadata| {
@@ -176,7 +190,7 @@ mod tests {
         fs::create_dir(&outside).unwrap();
         fs::write(root.join("sub/code"), "reviewed").unwrap();
         fs::write(outside.join("code"), "unreviewed").unwrap();
-        let read = read_source(&root, "sub/code", None, |part, leaf| {
+        let read = read_source(&root, "sub/code", None, None, |part, leaf| {
             if part == Path::new("sub") && !leaf {
                 fs::rename(root.join("sub"), root.join("original")).unwrap();
                 symlink(&outside, root.join("sub")).unwrap();
@@ -184,7 +198,7 @@ mod tests {
         });
         assert_eq!(read.as_deref(), Some("reviewed"));
         assert_eq!(read_suggestion_source(&root, "sub/code", None), None);
-        let read = read_source(&root, "original/code", None, |_, leaf| {
+        let read = read_source(&root, "original/code", None, None, |_, leaf| {
             if leaf {
                 fs::write(root.join("original/code"), "content changed").unwrap();
             }

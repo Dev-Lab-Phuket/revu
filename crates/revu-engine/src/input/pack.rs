@@ -2,7 +2,8 @@
 
 use super::{
     chunk::{
-        ChunkWork, ReviewChunk, RowClassification, RulesByFile, Treatment, chunk_rules, js_cmp,
+        CallerSite, ChunkWork, ReviewChunk, RowClassification, RulesByFile, Treatment, chunk_rules,
+        js_cmp,
     },
     docs_drift::DocumentationProjection,
     producer_consumer::render_producer_consumer_pairs,
@@ -54,6 +55,7 @@ pub struct InputPackContext<'a> {
     pub documentation: Option<&'a DocumentationProjection>,
     pub custom_agent: Option<&'a ResolvedCustomAgent>,
     pub caller_evidence: Option<&'a PackCallerEvidence>,
+    pub caller_evidence_by_chunk: Option<&'a BTreeMap<String, PackCallerEvidence>>,
     pub author_instructions: Option<&'a str>,
     pub tool_hints: Option<&'a str>,
     pub tool_read_budget: Option<usize>,
@@ -64,12 +66,27 @@ pub struct InputPackContext<'a> {
 pub struct PackCallerEvidence {
     pub status: Status,
     pub symbols: Vec<PackCallerSymbol>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub(crate) sites: Vec<CallerSite>,
+    #[serde(skip_serializing_if = "is_zero")]
+    pub omitted_symbols: usize,
+    #[serde(skip)]
+    pub(crate) graph_verified: bool,
+    #[serde(skip)]
+    pub inventory: Option<super::git::callers::DeclarationInventory>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub suppressed: bool,
 }
 
-#[derive(serde::Serialize)]
+fn is_zero(value: &usize) -> bool {
+    *value == 0
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
 pub struct PackCallerSymbol {
     pub file: String,
     pub symbol: String,
+    pub declaration_line: u64,
     pub sites: Vec<PackCallerSite>,
     pub truncated: bool,
     pub missing: bool,
@@ -77,7 +94,7 @@ pub struct PackCallerSymbol {
     pub note: Option<String>,
 }
 
-#[derive(serde::Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
 pub struct PackCallerSite {
     pub file: String,
     pub line: u64,
@@ -91,12 +108,13 @@ pub fn caller_evidence_stats(
     Some(revu_core::types::ReviewerEvidenceStats {
         status: evidence.status,
         symbols: evidence.symbols.len() as u64,
-        sites: evidence
-            .symbols
-            .iter()
-            .map(|symbol| symbol.sites.len() as u64)
-            .sum(),
-        bytes: render_callers(Some(evidence)).len() as u64,
+        sites: evidence.sites.len() as u64
+            + evidence
+                .symbols
+                .iter()
+                .map(|symbol| symbol.sites.len() as u64)
+                .sum::<u64>(),
+        bytes: caller_prompt_bytes(evidence) as u64,
         truncated: evidence
             .symbols
             .iter()
@@ -332,21 +350,60 @@ pub fn effective_tool_read_budget(
     if compact_reviewer(context)
         && let (Some(evidence), Some(budget)) =
             (context.caller_evidence, context.evidence_read_budget)
-        && !evidence.symbols.is_empty()
+        && complete_caller_coverage(context, evidence)
     {
-        if evidence.status == Status::Ok && !evidence.symbols.iter().any(|row| row.missing) {
-            return budget;
-        }
-        if evidence.status == Status::Partial
-            && !evidence
-                .symbols
-                .iter()
-                .any(|row| row.missing || row.truncated)
-        {
-            return 40usize.saturating_sub(2 * evidence.symbols.len()).max(10);
-        }
+        return budget;
     }
     40
+}
+
+/// A provider's status alone cannot establish coverage of the changed work.
+fn complete_caller_coverage(context: &InputPackContext<'_>, evidence: &PackCallerEvidence) -> bool {
+    use super::git::callers::{CallerSymbol, declaration_scope_digest};
+    if !evidence.graph_verified
+        || evidence.status != Status::Ok
+        || evidence.suppressed
+        || evidence.omitted_symbols != 0
+    {
+        return false;
+    }
+    // Only host-validated chunk inventories can establish complete coverage.
+    let Some(chunk) = context.chunk else {
+        return false;
+    };
+    let Some(inventory) = evidence.inventory.as_ref().filter(|inventory| {
+        inventory.complete
+            && inventory.chunk_id == chunk.chunk.wire.id
+            && inventory.scope_digest == declaration_scope_digest(chunk)
+    }) else {
+        return false;
+    };
+    let required = &inventory.symbols;
+    if required.is_empty() {
+        return false;
+    }
+    let mut located = BTreeSet::new();
+    for row in &evidence.symbols {
+        if row.missing
+            || row.truncated
+            || row.declaration_line == 0
+            || row.sites.is_empty()
+            || !located.insert(CallerSymbol {
+                file: row.file.clone(),
+                symbol: row.symbol.clone(),
+                line: row.declaration_line,
+            })
+        {
+            return false;
+        }
+    }
+    let expected: BTreeSet<_> = required.iter().cloned().collect();
+    let mut names = BTreeSet::new();
+    expected.len() == required.len()
+        && expected == located
+        && expected
+            .iter()
+            .all(|symbol| names.insert((&symbol.file, &symbol.symbol)))
 }
 
 fn render_budget(budget: usize) -> String {
@@ -496,11 +553,17 @@ fn render_scoped_hunks(input: &ReviewInput, context: &InputPackContext<'_>) -> S
                     item
                 })
                 .collect::<Vec<_>>();
-            format!(
-                "## File-level contract review (no target implementation body or raw diff is supplied)\nTarget file: {file}; eligible additions: {additions}\nDeletion anchors: {deletion}\nFindings' entire start/end span must lie in the listed target coordinates; caller lines are evidence only.\n### Exports\n{}\n### Caller evidence (candidate/reference, not proven calls)\n{}",
+            let mut section = format!(
+                "## File-level contract review (no target implementation body or raw diff is supplied)\nTarget file: {file}; eligible additions: {additions}\nDeletion anchors: {deletion}\nFindings' entire start/end span must lie in the listed target coordinates; caller lines are evidence only.\n### Exports\n{}",
                 json_block(json!(exports)),
-                json_block(json!(callers))
-            )
+            );
+            // Provider evidence is rendered separately with its own total byte cap.
+            // Keep inline evidence only for the legacy, provider-disabled path.
+            if context.caller_evidence.is_none() {
+                section.push_str("\n### Caller evidence (candidate/reference, not proven calls)\n");
+                section.push_str(&json_block(json!(callers)));
+            }
+            section
         }
         ChunkWork::Ordinary { .. } => unreachable!(),
     }
@@ -1020,8 +1083,23 @@ fn render_linked(linked: Option<&LinkedEvidence>) -> String {
     }
 }
 
+pub(crate) fn caller_prompt_bytes(evidence: &PackCallerEvidence) -> usize {
+    let bytes = render_callers(Some(evidence)).len();
+    // The pack joins nonempty sections with two newlines.
+    if bytes == 0 { 0 } else { bytes + 2 }
+}
+
 fn render_callers(evidence: Option<&PackCallerEvidence>) -> String {
-    evidence.map_or_else(String::new, |evidence| format!("## Caller evidence (untrusted)\n{}",json_block(json!({"instruction":"Candidate/reference locations only; not proven calls. Search only missing or truncated symbols, or when a shown caller passes the changed value further.","status":evidence.status,"symbols":evidence.symbols}))))
+    evidence.filter(|e| !e.suppressed).map_or_else(String::new, |evidence| {
+        let mut value = json!({"instruction":"Candidate/reference locations only; not proven calls. Search missing, truncated or omitted symbols, or when a shown caller passes the changed value further.","status":evidence.status,"symbols":evidence.symbols});
+        if evidence.omitted_symbols != 0 {
+            value["omitted_symbols"] = json!(evidence.omitted_symbols);
+        }
+        if !evidence.sites.is_empty() {
+            value["sites"] = json!(evidence.sites);
+        }
+        format!("## Caller evidence (untrusted)\n{}", json_block(value))
+    })
 }
 
 fn render_qmd(context: &InputPackContext<'_>) -> String {
@@ -1099,11 +1177,19 @@ pub fn input_pack_cache_parts(
         ("qmd", stable_json(&qmd)),
         (
             "caller_evidence",
-            stable_json(
-                &context
-                    .caller_evidence
-                    .map_or_else(|| json!({}), |v| json!(v)),
-            ),
+            stable_json(&context.caller_evidence.map_or_else(
+                || json!({}),
+                |v| {
+                    if context
+                        .chunk
+                        .is_some_and(|c| matches!(c.work, ChunkWork::FileLevel { .. }))
+                    {
+                        json!({"structured_only": v})
+                    } else {
+                        json!(v)
+                    }
+                },
+            )),
         ),
         (
             "producer_consumer_pairs",

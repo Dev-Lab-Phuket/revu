@@ -376,22 +376,161 @@ async fn local_config_optional_context_and_custom_agents_reach_review_tasks() {
         requests.iter().any(|r| r.contains("inspect-fixture-agent")),
         "custom agent missing"
     );
-    // The legacy config keys remain accepted but do not change reviewer budgets.
     assert!(
         requests
             .iter()
-            .all(|r| !r.contains("Caller evidence (untrusted)"))
+            .any(|r| r.contains("Caller evidence (untrusted)")),
+        "caller evidence missing"
     );
-    assert!(
-        requests
+    fixture.assert_clean();
+}
+
+#[tokio::test]
+async fn local_config_lexical_caller_evidence_keeps_full_budget() {
+    local_evidence_budget_case(false, "export function inspect() {}").await;
+}
+
+#[tokio::test]
+async fn local_config_unreadable_caller_keeps_full_budget() {
+    local_evidence_budget_case(true, "export function inspect() {}").await;
+}
+
+#[tokio::test]
+async fn local_config_multi_declarator_keeps_full_budget() {
+    local_evidence_budget_case(false, "export const inspect = 1, second = 2;").await;
+}
+
+async fn local_evidence_budget_case(large_caller: bool, declaration: &str) {
+    let fixture = Fixture::new();
+    // One newly declared symbol and a caller outside the reviewed diff. The
+    // standard profile's default budget is not reduced by lexical evidence.
+    fs::write(fixture.context.repo.join("sample.ts"), "// fixture\n").unwrap();
+    fixture.git_write(&["add", "sample.ts"]);
+    fs::write(fixture.context.repo.join("caller.ts"), "inspect();\n").unwrap();
+    fixture.git_write(&["add", "caller.ts"]);
+    if large_caller {
+        fs::write(
+            fixture.context.repo.join("large.ts"),
+            format!("inspect();\n{}\n", "x".repeat(1024 * 1024)),
+        )
+        .unwrap();
+        fixture.git_write(&["add", "large.ts"]);
+    }
+    fixture.git_write(&[
+        "-c",
+        "user.name=Fixture",
+        "-c",
+        "user.email=fixture@example.invalid",
+        "commit",
+        "-qm",
+        "caller",
+    ]);
+    fs::write(
+        fixture.context.repo.join("sample.ts"),
+        format!("// fixture\n{declaration}\n"),
+    )
+    .unwrap();
+    fixture.git_write(&["add", "sample.ts"]);
+    let endpoint = Endpoint::start(false);
+    let config = parse_config(&(CONFIG.replace("@ENDPOINT@", &format!("http://127.0.0.1:{}/v1", endpoint.port)) + "\n[profiles.standard]\nreviewers=['correctness']\n[review]\ncaller_evidence=true\nevidence_read_budget=6\n"), Some(&fixture.context.home), &fixture.context.repo).unwrap();
+    let overrides = ModelStats::new();
+    let mut opts = fixture.options(&config, &overrides, Mode::Staged);
+    opts.profile = Some("standard");
+    let mut state = StateDb::open(&fixture.context.state).unwrap();
+    let mut output = Vec::new();
+    let result = run_local(
+        &opts,
+        CallbackInput {
+            run_id: "evidence-budget",
+            cancel: &CancellationToken::new(),
+            state: Some(&mut state),
+        },
+        &mut output,
+        &|_| {},
+    )
+    .await
+    .unwrap();
+    assert_eq!(result.exit_code, 0);
+    let cold = stream(&output);
+    let mut endpoint = endpoint;
+    let cold_requests: Vec<_> = std::iter::from_fn(|| endpoint.requests.try_recv().ok()).collect();
+    let mut warm = Vec::new();
+    let result = run_local(
+        &opts,
+        CallbackInput {
+            run_id: "evidence-budget-warm",
+            cancel: &CancellationToken::new(),
+            state: Some(&mut state),
+        },
+        &mut warm,
+        &|_| {},
+    )
+    .await
+    .unwrap();
+    assert_eq!(result.exit_code, 0);
+    let warm = stream(&warm);
+    assert_eq!(
+        warm.last().unwrap()["stats"]["tasks_reused"],
+        cold.last().unwrap()["stats"]["tasks_total"]
+    );
+    assert_eq!(warm[0]["rerun"], cold[0]["rerun"]);
+    let is_reviewer = |r: &&String| r.contains("## Role instructions: correctness");
+    let reviews: Vec<_> = cold_requests.iter().filter(is_reviewer).collect();
+    assert_eq!(reviews.len(), 2, "two cold correctness samples");
+    assert_eq!(
+        endpoint.finish().iter().filter(is_reviewer).count(),
+        0,
+        "warm reviewer dispatched"
+    );
+    for request in &reviews {
+        let body: Value = serde_json::from_str(request).unwrap();
+        let section = body["messages"]
+            .as_array()
+            .unwrap()
             .iter()
-            .any(|r| r.contains("Use at most 40 weighted read/search units"))
-    );
+            .filter_map(|message| message["content"].as_str())
+            .find_map(|content| content.split_once("## Caller evidence (untrusted)\n"))
+            .expect("reviewer request missing caller evidence")
+            .1;
+        let mut lines = section.lines();
+        let fence = lines.next().unwrap().strip_suffix("json").unwrap();
+        let json = lines
+            .take_while(|line| *line != fence)
+            .collect::<Vec<_>>()
+            .join("\n");
+        let evidence: Value = serde_json::from_str(&json).unwrap();
+        assert!(
+            evidence["symbols"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|symbol| {
+                    symbol["sites"].as_array().unwrap().iter().any(|site| {
+                        site["file"] == "caller.ts"
+                            && site["line"] == 1
+                            && site["excerpt"]
+                                .as_str()
+                                .unwrap()
+                                .starts_with("1: inspect();")
+                    })
+                }),
+            "caller.ts:1 excerpt missing"
+        );
+    }
     assert!(
-        requests
+        reviews
             .iter()
-            .all(|r| !r.contains("Use at most 6 weighted read/search units"))
+            .all(|r| r.contains("Use at most 40 weighted read/search units")),
+        "incorrect evidence budget"
     );
+    if large_caller {
+        assert!(
+            reviews
+                .iter()
+                .all(|r| r.contains("\\\"truncated\\\": true")),
+            "incomplete coverage not reported"
+        );
+    }
     fixture.assert_clean();
 }
 
@@ -1323,10 +1462,10 @@ async fn local_config_risk_discovery_can_be_cancelled_on_current_thread() {
     );
     let endpoint = Endpoint::start(false);
     let config = parse_config(
-        &CONFIG.replace(
+        &(CONFIG.replace(
             "@ENDPOINT@",
             &format!("http://127.0.0.1:{}/v1", endpoint.port),
-        ),
+        ) + "\n[review]\ncaller_evidence=true\n"),
         Some(&fixture.context.home),
         &fixture.context.repo,
     )
@@ -1379,6 +1518,92 @@ async fn local_config_risk_discovery_can_be_cancelled_on_current_thread() {
         "risk discovery cancellation took {cancellation_latency:?}"
     );
     assert!(endpoint.finish().is_empty());
+    fixture.assert_clean();
+}
+
+#[tokio::test]
+async fn local_config_caller_cancellation_preserves_completed_gate_accounting() {
+    use std::os::unix::fs::PermissionsExt;
+    let mut fixture = Fixture::new();
+    let root = fixture.context.root();
+    let git = root.join("git");
+    let searches = root.join("treated-searches");
+    // Only stall the caller grep after the gate response has been sent.
+    fs::write(&git, "#!/bin/sh\nif [ -f \"$HOME/../gate-responded\" ]; then\n  for arg in \"$@\"; do\n    if [ \"$arg\" = grep ]; then\n      printf '%s\\n' \"$$\" >> \"$HOME/../treated-searches\"\n      exec /bin/sleep 60\n    fi\n  done\nfi\nexec /usr/bin/git \"$@\"\n").unwrap();
+    fs::set_permissions(&git, fs::Permissions::from_mode(0o700)).unwrap();
+    fixture.env.insert(
+        "PATH".into(),
+        format!("{}:/usr/bin:/bin", root.display()).into(),
+    );
+    let marker = root.join("gate-responded");
+    let endpoint = Endpoint::start_with(false, move |_| {
+        fs::write(&marker, "").unwrap();
+        json!({"choices":[{"message":{"content":json!([{"path":"sample.ts","treatment":"full","reason":"fixture gate"}]).to_string()},"finish_reason":"stop"}],"usage":{"prompt_tokens":7,"completion_tokens":3}}).to_string()
+    });
+    let config = parse_config(
+        &(CONFIG.replace(
+            "@ENDPOINT@",
+            &format!("http://127.0.0.1:{}/v1", endpoint.port),
+        ) + "\n[review]\ngate='on'\ncaller_evidence=true\n"),
+        Some(&fixture.context.home),
+        &fixture.context.repo,
+    )
+    .unwrap();
+    let overrides = ModelStats::new();
+    let opts = fixture.options(&config, &overrides, Mode::Staged);
+    let cancel = CancellationToken::new();
+    let mut output = Vec::new();
+    let mut state = StateDb::open(&fixture.context.state).unwrap();
+    let review = run_local(
+        &opts,
+        CallbackInput {
+            run_id: "treated-caller-cancel",
+            cancel: &cancel,
+            state: Some(&mut state),
+        },
+        &mut output,
+        &|_| {},
+    );
+    let cancel_when_searching = async {
+        tokio::time::timeout(TEST_WATCHDOG, async {
+            while !fs::read_to_string(&searches).is_ok_and(|s| s.ends_with('\n')) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("treated caller search did not start");
+        cancel.cancel();
+    };
+    let (result, ()) = tokio::join!(review, cancel_when_searching);
+    assert!(matches!(result, Err(CallbackError::Cancelled)));
+    let requests = endpoint.finish();
+    assert_eq!(requests.len(), 1, "only the gate should dispatch");
+    assert!(!requests[0].contains("## Role instructions"));
+    let events = stream(&output);
+    let tasks: Vec<_> = events
+        .iter()
+        .filter(|e| e["type"] == "task.completed")
+        .collect();
+    assert_eq!(tasks.len(), 1);
+    assert_eq!(tasks[0]["chunk_id"], "gate");
+    assert_eq!(tasks[0]["failed"], false);
+    assert_eq!(tasks[0]["tokens_est"], 10);
+    let terminal = events.last().unwrap();
+    assert_eq!(terminal["type"], "run.failed");
+    assert_eq!(terminal["status"], "aborted");
+    let stats = &terminal["stats"];
+    assert_eq!(stats["attempts"], 1);
+    assert_eq!(stats["steps"], 1);
+    assert_eq!(stats["tokens_input"], 7);
+    assert_eq!(stats["tokens_output"], 3);
+    assert_eq!(
+        state
+            .get_run("treated-caller-cancel")
+            .unwrap()
+            .unwrap()
+            .status,
+        "aborted"
+    );
     fixture.assert_clean();
 }
 
