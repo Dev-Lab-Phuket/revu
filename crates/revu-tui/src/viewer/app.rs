@@ -93,6 +93,8 @@ pub struct Viewer {
     run: Option<String>,
     row: usize,
     row_scroll: usize,
+    run_filter: String,
+    run_filter_editing: bool,
     finding: usize,
     finding_scroll: usize,
     detail_scroll: usize,
@@ -129,10 +131,54 @@ impl Viewer {
         self.parent
     }
     pub fn selected_run(&self) -> Option<&RunRow> {
+        self.visible_runs().nth(self.row)
+    }
+
+    pub fn replace_runs(&mut self, rows: Vec<RunRow>) {
+        let selected = self.selected_run().map(|row| row.id.clone());
+        self.dashboard.rows = rows;
+        self.restore_run_selection(selected.as_deref());
+    }
+
+    fn visible_runs(&self) -> impl Iterator<Item = &RunRow> {
+        let query = self.run_filter.to_lowercase();
         self.dashboard
             .rows
-            .get(self.row.min(self.dashboard.rows.len().saturating_sub(1)))
+            .iter()
+            .filter(move |row| query.is_empty() || row.matches(&query))
     }
+
+    fn restore_run_selection(&mut self, id: Option<&str>) {
+        self.row = id
+            .and_then(|id| self.visible_runs().position(|row| row.id == id))
+            .unwrap_or(0);
+    }
+
+    fn edit_run_filter(&mut self, edit: impl FnOnce(&mut String)) {
+        let selected = self.selected_run().map(|row| row.id.clone());
+        edit(&mut self.run_filter);
+        self.restore_run_selection(selected.as_deref());
+    }
+
+    fn run_filter_key(&mut self, key: KeyCode) {
+        match key {
+            KeyCode::Esc => {
+                self.run_filter_editing = false;
+                self.edit_run_filter(String::clear);
+            }
+            KeyCode::Enter => self.run_filter_editing = false,
+            KeyCode::Backspace if !self.run_filter.is_empty() => {
+                self.edit_run_filter(|query| {
+                    query.pop();
+                });
+            }
+            KeyCode::Char(ch) if !ch.is_control() => {
+                self.edit_run_filter(|query| query.push(ch));
+            }
+            _ => (),
+        }
+    }
+
     pub fn set_finding_outcome(
         &mut self,
         run: &str,
@@ -224,6 +270,10 @@ impl Viewer {
         if !plain(key) {
             return Command::None;
         }
+        if self.page == Page::Dashboard && self.run_filter_editing {
+            self.run_filter_key(key.code);
+            return Command::None;
+        }
         if let Some(input) = &mut self.filter_input {
             match key.code {
                 KeyCode::Esc => self.filter_input = None,
@@ -249,6 +299,10 @@ impl Viewer {
             }
             KeyCode::Esc | KeyCode::Char('q') if self.help => {
                 self.help = false;
+                return Command::None;
+            }
+            KeyCode::Esc if self.page == Page::Dashboard && !self.run_filter.is_empty() => {
+                self.edit_run_filter(String::clear);
                 return Command::None;
             }
             KeyCode::Char('q') | KeyCode::Esc => {
@@ -283,15 +337,14 @@ impl Viewer {
             _ => None,
         };
         match (self.page, key.code, movement) {
+            (Page::Dashboard, KeyCode::Char('/'), _) => self.run_filter_editing = true,
             (Page::Dashboard, KeyCode::Enter, _) => {
                 return self
-                    .dashboard
-                    .rows
-                    .get(self.row.min(self.dashboard.rows.len().saturating_sub(1)))
+                    .selected_run()
                     .map_or(Command::None, |row| Command::Open(row.id.clone()));
             }
             (Page::Dashboard, _, Some(delta)) => {
-                self.row = move_by(self.row, delta, self.dashboard.rows.len())
+                self.row = move_by(self.row, delta, self.visible_runs().count());
             }
             (Page::Progress, KeyCode::Enter, _) if !self.progress.findings().is_empty() => {
                 self.page = Page::Findings
@@ -392,7 +445,7 @@ impl Viewer {
                         "j/k or arrows: move".into(),
                         "enter: open".into(),
                         "tab: focus list/detail/excerpt".into(),
-                        "/: filter findings".into(),
+                        "/: filter runs or findings".into(),
                         "e: compact/full".into(),
                         StyledLine::from("?: help   q: back/quit").fg("muted"),
                     ],
@@ -432,7 +485,11 @@ impl Viewer {
             return "esc / q / ?  close help".into();
         }
         match self.page {
-            Page::Dashboard => format!("{HINTS}  l learnings"),
+            Page::Dashboard if self.run_filter_editing => "enter keep filter  esc clear".into(),
+            Page::Dashboard if !self.run_filter.is_empty() => {
+                format!("/ edit  esc clear  {HINTS}  l learnings")
+            }
+            Page::Dashboard => format!("/ filter  {HINTS}  l learnings"),
             Page::Progress => format!(
                 "q {}  enter findings  ?  help",
                 if self.parent { "back" } else { "quit" }
@@ -486,8 +543,10 @@ impl Viewer {
         } else {
             &self.dashboard.doctor
         };
-        let no_rows = self.dashboard.rows.is_empty();
-        let heading = if no_rows {
+        let count = self.visible_runs().count();
+        let filtering = self.run_filter_editing || !self.run_filter.is_empty();
+        let no_runs = !filtering && self.dashboard.rows.is_empty();
+        let heading = if no_runs {
             "No runs yet. Run `revu branch` or `revu staged` to start one."
         } else {
             "Runs (recent + in-flight)"
@@ -505,10 +564,38 @@ impl Viewer {
                     .bold(true),
                 StyledLine::from(doctor).fg("muted"),
                 "".into(),
-                StyledLine::from(heading).bold(!no_rows),
+                StyledLine::from(heading).bold(!no_runs),
             ],
             width,
         ));
+        let height = usize::from(area.height);
+        if filtering {
+            // Keep the filter and at least one result (or the empty message) in view.
+            lines.truncate(height.saturating_sub(2));
+            let counts = format!(" ({count} of {})", self.dashboard.rows.len());
+            let prefix = if self.run_filter_editing {
+                "filter: /"
+            } else {
+                "filter: "
+            };
+            let query = clip(
+                &self.run_filter,
+                width.saturating_sub(prefix.len() + counts.len()),
+                true,
+            );
+            lines.push(
+                StyledLine::from(format!("{prefix}{query}{counts}"))
+                    .fg(if self.run_filter_editing {
+                        "accent"
+                    } else {
+                        "muted"
+                    })
+                    .bold(true),
+            );
+            if count == 0 {
+                lines.push(StyledLine::from("No runs match").fg("muted"));
+            }
+        }
         let mut footer = vec!["".into(), StyledLine::from("Learnings by repo").bold(true)];
         if self.dashboard.learning_counts.is_empty() {
             footer.push("  none recorded".into());
@@ -516,20 +603,18 @@ impl Viewer {
         for (repo, n) in &self.dashboard.learning_counts {
             footer.push(format!("  {repo}: {n}").into());
         }
-        let remaining = usize::from(area.height).saturating_sub(lines.len());
-        footer.truncate(remaining.saturating_sub(usize::from(!no_rows)));
+        let remaining = height.saturating_sub(lines.len());
+        let reserved = if filtering {
+            count
+        } else {
+            usize::from(!no_runs)
+        };
+        footer.truncate(remaining.saturating_sub(reserved));
         let max_rows = remaining.saturating_sub(footer.len());
-        self.row = self.row.min(self.dashboard.rows.len().saturating_sub(1));
-        self.row_scroll = keep(
-            self.row_scroll,
-            self.row,
-            self.dashboard.rows.len(),
-            max_rows,
-        );
+        self.row = self.row.min(count.saturating_sub(1));
+        self.row_scroll = keep(self.row_scroll, self.row, count, max_rows);
         for (i, row) in self
-            .dashboard
-            .rows
-            .iter()
+            .visible_runs()
             .enumerate()
             .skip(self.row_scroll)
             .take(max_rows)
@@ -930,6 +1015,24 @@ fn excerpt_lines(
         offset += raw.len() + 1;
     }
     out
+}
+
+impl RunRow {
+    fn matches(&self, query: &str) -> bool {
+        [
+            self.id.as_str(),
+            &self.repo,
+            &self.mode,
+            &self.profile,
+            &self.status,
+        ]
+        .into_iter()
+        .any(|field| field.to_lowercase().contains(query))
+            || self.pr.is_some_and(|pr| {
+                let reference = format!("{}#{pr}", self.repo.to_lowercase());
+                reference.contains(query)
+            })
+    }
 }
 
 fn run_row(row: &RunRow, selected: bool, w: usize) -> StyledLine {

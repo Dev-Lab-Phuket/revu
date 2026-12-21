@@ -17,7 +17,7 @@ use revu_engine::{
     memory::{learning_context::LearningMode, learnings::LearningStore},
     state::StateDb,
 };
-use revu_tui::viewer::{Dashboard, Progress, ProgressState, RunRow};
+use revu_tui::viewer::{Progress, ProgressState, RunRow, Viewer};
 use tokio_util::sync::CancellationToken;
 
 use super::{
@@ -34,7 +34,7 @@ impl Projection {
     pub fn poll(
         &mut self,
         db: &StateDb,
-        model: &mut Dashboard,
+        viewer: &mut Viewer,
         mut warn: impl FnMut(String),
     ) -> Result<bool, Error> {
         let now = chrono::DateTime::<Utc>::from(std::time::SystemTime::now());
@@ -101,10 +101,10 @@ impl Projection {
             })
             .collect::<Vec<_>>();
         self.0.retain(|id, _| ids.contains(id));
-        if model.rows == rows {
+        if viewer.dashboard.rows == rows {
             return Ok(false);
         }
-        model.rows = rows;
+        viewer.replace_runs(rows);
         Ok(true)
     }
 }

@@ -355,7 +355,7 @@ fn tui_replay_follow_preserves_existing_finding_storage() {
 
 #[test]
 fn tui_replay_dashboard_keeps_polling_other_rows_and_skips_ask() {
-    use revu_tui::viewer::Dashboard;
+    use revu_tui::viewer::{KeyCode, KeyEvent, Viewer};
     use std::time::{Duration, Instant};
     let (_context, db) = db();
     let now = chrono::DateTime::<chrono::Utc>::from(std::time::SystemTime::now()).to_rfc3339();
@@ -376,20 +376,28 @@ fn tui_replay_dashboard_keeps_polling_other_rows_and_skips_ask() {
             ("other", 1, raw(start(), "other")),
         )
         .unwrap();
-    let mut dashboard = Dashboard::default();
+    db.connection()
+        .execute("UPDATE runs SET repo='owner/queue' WHERE id='other'", [])
+        .unwrap();
+    let mut viewer = Viewer::default();
     let mut projection = super::dashboard::Projection::default();
     assert!(
         projection
-            .poll(&db, &mut dashboard, |_| panic!("no errors yet"))
+            .poll(&db, &mut viewer, |_| panic!("no errors yet"))
             .unwrap()
     );
     assert!(
         !projection
-            .poll(&db, &mut dashboard, |_| panic!("no errors yet"))
+            .poll(&db, &mut viewer, |_| panic!("no errors yet"))
             .unwrap()
     );
-    assert_eq!(dashboard.rows.len(), 2);
-    let other = dashboard.rows.iter().find(|row| row.id == "other").unwrap();
+    assert_eq!(viewer.dashboard.rows.len(), 2);
+    let other = viewer
+        .dashboard
+        .rows
+        .iter()
+        .find(|row| row.id == "other")
+        .unwrap();
     assert_eq!(
         (
             other.findings,
@@ -400,6 +408,11 @@ fn tui_replay_dashboard_keeps_polling_other_rows_and_skips_ask() {
         (2, 10, Some(0.1), false)
     );
     assert_eq!(other.progress.unwrap().planned, 1);
+    for ch in "/owner/queue".chars() {
+        viewer.key(KeyEvent::from(KeyCode::Char(ch)));
+    }
+    viewer.key(KeyEvent::from(KeyCode::Enter));
+    assert_eq!(viewer.selected_run().unwrap().id, "other");
     let (mut viewing, mut state) = Follow::open(&db, ID).unwrap();
     insert(
         &db,
@@ -426,11 +439,12 @@ fn tui_replay_dashboard_keeps_polling_other_rows_and_skips_ask() {
         .unwrap();
     assert!(
         projection
-            .poll(&db, &mut dashboard, |_| panic!("no errors yet"))
+            .poll(&db, &mut viewer, |_| panic!("no errors yet"))
             .unwrap()
     );
     assert_eq!(
-        dashboard
+        viewer
+            .dashboard
             .rows
             .iter()
             .find(|r| r.id == "other")
@@ -440,6 +454,28 @@ fn tui_replay_dashboard_keeps_polling_other_rows_and_skips_ask() {
             .completed,
         1
     );
+    assert_eq!(viewer.selected_run().unwrap().id, "other");
+    db.connection()
+        .execute("UPDATE runs SET repo='owner/queue' WHERE id=?", [ID])
+        .unwrap();
+    assert!(
+        projection
+            .poll(&db, &mut viewer, |_| panic!("no errors yet"))
+            .unwrap()
+    );
+    assert_eq!(viewer.selected_run().unwrap().id, "other");
+    db.connection()
+        .execute(
+            "UPDATE runs SET repo='owner/unrelated' WHERE id='other'",
+            [],
+        )
+        .unwrap();
+    assert!(
+        projection
+            .poll(&db, &mut viewer, |_| panic!("no errors yet"))
+            .unwrap()
+    );
+    assert_eq!(viewer.selected_run().unwrap().id, ID);
     let now = Instant::now();
     let mut timer = super::follow::Interval::new(now, super::follow::POLL);
     assert!(!timer.due(now + Duration::from_millis(499)));

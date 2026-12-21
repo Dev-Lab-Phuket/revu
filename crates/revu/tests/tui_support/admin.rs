@@ -26,6 +26,65 @@ fn frame_contains(out: &[u8], size: PtySize, needle: &str) -> bool {
 }
 
 #[test]
+fn tui_render_binary_dashboard_live_filter() -> Result<()> {
+    let context = TestContext::new()?;
+    let mut db = StateDb::open(&context.state)?;
+    for (id, repo) in [
+        ("match-id", "owner/clarix"),
+        ("other-id", "owner/unrelated"),
+    ] {
+        db.start_run(StartRun {
+            id,
+            repo,
+            pr: None,
+            mode: "branch",
+            started_at: None,
+            pid: None,
+            metrics: Default::default(),
+        })?;
+        db.finish_run(
+            id,
+            FinishRun {
+                status: RunStatus::Completed,
+                ..Default::default()
+            },
+        )?;
+    }
+    drop(db);
+    let size = PtySize {
+        cols: 130,
+        rows: 16,
+        ..PtySize::default()
+    };
+    let (code, output) = pty_steps(
+        &context,
+        &["tui"],
+        size,
+        &[
+            (b"/", &|out| {
+                Ok(frame_contains(out, size, "owner/clarix")
+                    && frame_contains(out, size, "owner/unrelated"))
+            }),
+            (b"cLaRiX", &|out| {
+                Ok(frame_contains(out, size, "filter: / (2 of 2)"))
+            }),
+            (b"\r", &|out| {
+                Ok(frame_contains(out, size, "filter: /cLaRiX (1 of 2)")
+                    && frame_contains(out, size, "owner/clarix")
+                    && !frame_contains(out, size, "owner/unrelated"))
+            }),
+            (b"q", &|out| {
+                Ok(frame_contains(out, size, "filter: cLaRiX (1 of 2)")
+                    && frame_contains(out, size, "match-id")
+                    && !frame_contains(out, size, "other-id"))
+            }),
+        ],
+    )?;
+    assert_eq!(code, 0, "{}", screen_text(&output));
+    Ok(())
+}
+
+#[test]
 fn tui_actions_triage_undo_and_learning_promotion_follow_authoritative_receipts() -> Result<()> {
     use revu_core::types::{LearningKind, LearningScope, LearningSource, Outcome};
     use revu_engine::memory::learnings::{AddLearning, LearningStore};
