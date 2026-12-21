@@ -130,7 +130,7 @@ impl Viewer {
         self.parent
     }
     pub fn selected_run(&self) -> Option<&RunRow> {
-        self.visible_runs().nth(self.row)
+        self.visible_runs().take(self.row.saturating_add(1)).last()
     }
 
     pub fn replace_runs(&mut self, rows: Vec<RunRow>) {
@@ -579,7 +579,7 @@ impl Viewer {
         };
         let counts = format!(" ({count} of {})", self.dashboard.rows.len());
         let available = width.saturating_sub(prefix.len() + 1);
-        let counts = if counts.len() < available {
+        let counts = if counts.len() + super::text::width(&self.run_filter) <= available {
             &counts
         } else {
             ""
@@ -668,14 +668,15 @@ impl Viewer {
         };
         footer.truncate(remaining.saturating_sub(reserved));
         let max_rows = remaining.saturating_sub(footer.len());
-        self.row_scroll = keep(self.row_scroll, self.row, count, max_rows);
+        let selected = self.row.min(count.saturating_sub(1));
+        self.row_scroll = keep(self.row_scroll, selected, count, max_rows);
         for (i, row) in self
             .visible_runs()
             .enumerate()
             .skip(self.row_scroll)
             .take(max_rows)
         {
-            lines.push(run_row(row, i == self.row, width));
+            lines.push(run_row(row, i == selected, width));
         }
         lines.extend(footer);
         let results = if show_input {
