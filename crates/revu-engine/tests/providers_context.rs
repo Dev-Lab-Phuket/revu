@@ -300,6 +300,80 @@ fn providers_context_git_excludes_declarations_outside_requested_files() {
 }
 
 #[test]
+fn providers_context_git_fallback_only_names_declarations_in_each_chunk() {
+    use revu_engine::input::{
+        chunk::{ChunkLimits, ChunkOptions, Treatment, chunk_review_input},
+        git::callers::enrich_caller_context_for_input,
+    };
+    use std::collections::BTreeMap;
+
+    let s = Sandbox::new();
+    let cwd = s.checkout();
+    init(&s, &cwd);
+    fs::write(
+        cwd.join("api.ts"),
+        "export function first() {}\nfirst();\n\n\nexport function second() {}\nsecond();\n",
+    )
+    .unwrap();
+    let head = commit(&s, &cwd, "two declarations in one file");
+    let mut input = input(&cwd, &head, &head, &["api.ts"]);
+    input.hunks = vec![
+        hunk("api.ts", "+export function first() {}\n+first();", 1),
+        hunk("api.ts", "+export function second() {}\n+second();", 5),
+    ];
+    let mut chunks = chunk_review_input(
+        &input,
+        &Default::default(),
+        ChunkLimits {
+            max_files: 10,
+            max_diff_lines: 100,
+        },
+        ChunkOptions {
+            hunk_treatments: Some(&BTreeMap::from([(1, Treatment::Light)])),
+            ..Default::default()
+        },
+    );
+    assert_eq!(chunks.len(), 2);
+    let provider = GitNexusContextProvider::new(
+        GitContextProvider::new(&env(&s)),
+        None,
+        None,
+        5,
+        Arc::default(),
+    );
+    let evidence = enrich_caller_context_for_input(
+        &Git::new(&env(&s)),
+        &input,
+        &head,
+        &mut chunks,
+        Default::default(),
+        Some(&|request| {
+            assert!(!request.symbols_complete);
+            Ok(provider.caller_evidence(request).unwrap())
+        }),
+    )
+    .unwrap();
+    for ((evidence, chunk), (name, line, budget)) in evidence
+        .into_iter()
+        .zip(&chunks)
+        .zip([("first", 1, 40), ("second", 5, 8)])
+    {
+        assert_eq!(chunk.input.hunks.len(), 1);
+        let pack = evidence.unwrap().into_pack();
+        assert_eq!(pack.status, Status::Partial);
+        assert_eq!(pack.omitted_symbols, 0);
+        assert_eq!(
+            pack.symbols
+                .iter()
+                .map(|row| (row.symbol.as_str(), row.declaration_line))
+                .collect::<Vec<_>>(),
+            [(name, line)]
+        );
+        assert_eq!(evidence_budget(&chunk.input, Some(chunk), &pack), budget);
+    }
+}
+
+#[test]
 fn providers_context_git_competing_declarations_are_advisory() {
     let s = Sandbox::new();
     let cwd = s.checkout();
@@ -585,6 +659,108 @@ fn providers_context_git_reuses_corresponding_risk_report() {
         fs::read_to_string(cwd.join("searches")).unwrap(),
         "search\n"
     );
+}
+
+#[test]
+fn providers_context_git_fallback_reuses_comparison_searches() {
+    use revu_engine::input::{
+        chunk::{ChunkLimits, ChunkOptions, chunk_review_input},
+        git::callers::enrich_caller_context_for_input,
+    };
+
+    let s = Sandbox::new();
+    let cwd = s.checkout();
+    init(&s, &cwd);
+    let files = ["a.ts", "b.ts", "c.ts"];
+    let mut hunks = Vec::new();
+    for (file, name) in files.into_iter().zip(["alpha", "beta", "gamma"]) {
+        let declaration = format!("function {name}() {{}}");
+        fs::write(cwd.join(file), format!("{declaration}\n")).unwrap();
+        hunks.push(hunk(file, &format!("+{declaration}"), 1));
+    }
+    fs::write(cwd.join("calls.ts"), "alpha();\nbeta();\ngamma();\n").unwrap();
+    let head = commit(&s, &cwd, "three changed files");
+    let mut input = input(&cwd, &head, &head, &files);
+    input.hunks = hunks;
+    let rg = s.fake(
+        "count-fallback-rg",
+        "if [ \"$1\" = --version ]; then printf 'probe\\n' >> probes; exit 0; fi\nprintf 'search\\n' >> searches\nexit 1",
+    );
+    let git = Git::new(&env(&s));
+    let local = || GitContextProvider::new(&env(&s)).with_executables("/usr/bin/git", &rg);
+    let graph = || GitNexusContextProvider::new(local(), None, None, 5, Arc::default());
+    let provider = graph();
+    let graph_risk = provider.risk_report(&input).unwrap();
+    assert_eq!(graph_risk.status, Status::Unavailable);
+    let collect = |provider: &GitNexusContextProvider, input: &ReviewInput| {
+        let mut chunks = chunk_review_input(
+            input,
+            &Default::default(),
+            ChunkLimits {
+                max_files: 1,
+                max_diff_lines: 100,
+            },
+            ChunkOptions::default(),
+        );
+        assert_eq!(chunks.len(), 3);
+        enrich_caller_context_for_input(
+            &git,
+            input,
+            &head,
+            &mut chunks,
+            Default::default(),
+            Some(&|request| {
+                assert!(!request.symbols_complete);
+                Ok(provider
+                    .caller_evidence(EvidenceRequest {
+                        risk_report: Some(&graph_risk),
+                        ..request
+                    })
+                    .unwrap())
+            }),
+        )
+        .unwrap()
+    };
+    let evidence = collect(&provider, &input);
+    let count = |log| fs::read_to_string(cwd.join(log)).unwrap().lines().count();
+    for row in &evidence {
+        let row = row.as_ref().unwrap();
+        assert_eq!(row.status, CallerStatus::Partial);
+        assert_eq!(row.symbols.len(), 1);
+        assert_eq!(row.symbols[0].sites.len(), 1);
+    }
+    assert_eq!(count("searches"), 3, "one risk search per comparison file");
+    assert_eq!(count("probes"), 1);
+    assert_eq!(collect(&provider, &input), evidence);
+    assert_eq!(count("searches"), 3, "reuse across packing passes");
+    assert_eq!(collect(&graph(), &input), evidence);
+    assert_eq!(count("searches"), 6, "a new run must not reuse the report");
+    input.hunks[0] = hunk("a.ts", "+function another() {}", 1);
+    let changed = collect(&provider, &input);
+    assert_eq!(
+        count("searches"),
+        9,
+        "changed input must not reuse the report"
+    );
+    assert_eq!(changed[0].as_ref().unwrap().symbols[0].symbol, "another");
+
+    // Crossing the report cap must keep each chunk's own files eligible
+    // without repeating comparison-wide work on the next packing pass.
+    input
+        .changed_files
+        .extend((0..100).map(|i| format!("{i}.ts")));
+    let capped = collect(&provider, &input);
+    for (capped, original) in capped.iter().zip(&changed) {
+        assert_eq!(
+            capped.as_ref().unwrap().symbols,
+            original.as_ref().unwrap().symbols
+        );
+    }
+    assert_eq!(count("searches"), 12);
+    assert_eq!(count("probes"), 4);
+    assert_eq!(collect(&provider, &input), capped);
+    assert_eq!(count("searches"), 12);
+    assert_eq!(count("probes"), 4);
 }
 
 #[test]

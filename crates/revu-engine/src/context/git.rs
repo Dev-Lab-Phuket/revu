@@ -8,7 +8,7 @@ use super::{
 use crate::{
     diff::parse::safe_source_path,
     input::{
-        chunk::CallerStatus,
+        chunk::{CallerStatus, ChunkWork},
         git::{
             Git, GitError, GitOptions,
             callers::{CallerEvidence, EXPORT, EvidenceRequest},
@@ -23,10 +23,15 @@ use regex::Regex;
 use revu_core::{
     child_env::{ChildEnv, sanitized_child_env},
     control::locale_cmp,
-    types::{HasTest, ReviewInput, RiskEntry, RiskPriority, RiskReport, Status},
+    types::{DiffHunk, HasTest, ReviewInput, RiskEntry, RiskPriority, RiskReport, Status},
 };
 use std::{
-    collections::BTreeSet, ffi::OsString, io, path::Path, process::Command, sync::LazyLock,
+    collections::{BTreeMap, BTreeSet},
+    ffi::OsString,
+    io,
+    path::Path,
+    process::Command,
+    sync::{LazyLock, Mutex, TryLockError},
     time::Duration,
 };
 
@@ -41,10 +46,27 @@ static IDENT: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^[A-Za-z_$][A-Za-z0-9_$]*$").unwrap());
 const MAX_ENTRIES: usize = 100;
 
+type RiskSearch = (RiskPriority, Option<String>);
+
+#[derive(Default)]
+struct RiskWork {
+    availability: Option<Availability>,
+    tests: Option<io::Result<Vec<String>>>,
+    searches: BTreeMap<(String, String), RiskSearch>,
+}
+
+struct FallbackRisk {
+    input: ReviewInput,
+    work: RiskWork,
+    comparison_report: Option<RiskReport>,
+}
+
 pub struct GitContextProvider {
     git: Git,
     env: ChildEnv,
     rg: OsString,
+    // Review pipelines create a provider per run and share it across packing passes.
+    fallback_risk: Mutex<Option<FallbackRisk>>,
 }
 
 impl Default for GitContextProvider {
@@ -59,11 +81,13 @@ impl GitContextProvider {
             git: Git::new(env),
             env: sanitized_child_env(env),
             rg: "rg".into(),
+            fallback_risk: Mutex::new(None),
         }
     }
     pub fn with_executables(mut self, git: impl Into<OsString>, rg: impl Into<OsString>) -> Self {
         self.git = self.git.with_executable(git);
         self.rg = rg.into();
+        self.fallback_risk = Mutex::new(None);
         self
     }
 
@@ -91,6 +115,65 @@ impl GitContextProvider {
         input: &ReviewInput,
         cancelled: process::Cancel<'_>,
     ) -> Result<RiskReport, ProviderError> {
+        self.collect_risk(input, &mut RiskWork::default(), cancelled)
+    }
+
+    fn fallback_risk_report(
+        &self,
+        comparison: &ReviewInput,
+        scoped: &ReviewInput,
+        cancelled: process::Cancel<'_>,
+    ) -> Result<RiskReport, ProviderError> {
+        let mut cache = loop {
+            process::check(cancelled)?;
+            match self.fallback_risk.try_lock() {
+                Ok(guard) => break guard,
+                Err(TryLockError::WouldBlock) => std::thread::sleep(Duration::from_millis(5)),
+                Err(TryLockError::Poisoned(_)) => {
+                    return Err("Git fallback cache unavailable".into());
+                }
+            }
+        };
+        if cache
+            .as_ref()
+            .is_some_and(|cached| &cached.input != comparison)
+        {
+            *cache = None;
+        }
+        let cached = cache.get_or_insert_with(|| FallbackRisk {
+            input: comparison.clone(),
+            work: RiskWork::default(),
+            comparison_report: None,
+        });
+        // The large/unknown-file-list path keeps its existing per-scope cap,
+        // but still shares traversal and repeated (path, symbol) searches.
+        let comparison_wide = std::ptr::eq(comparison, scoped);
+        let report = match &cached.comparison_report {
+            Some(report) if comparison_wide => Ok(report.clone()),
+            _ => self
+                .collect_risk(scoped, &mut cached.work, cancelled)
+                .inspect(|report| {
+                    if comparison_wide && report.status != Status::Unavailable {
+                        cached.comparison_report = Some(report.clone());
+                    }
+                }),
+        };
+        let report = report.and_then(|report| {
+            process::check(cancelled)?;
+            Ok(report)
+        });
+        if report.is_err() {
+            *cache = None;
+        }
+        report
+    }
+
+    fn collect_risk(
+        &self,
+        input: &ReviewInput,
+        work: &mut RiskWork,
+        cancelled: process::Cancel<'_>,
+    ) -> Result<RiskReport, ProviderError> {
         process::check(cancelled)?;
         let cwd = Path::new(&input.cwd);
         if !cwd.is_absolute() {
@@ -99,7 +182,12 @@ impl GitContextProvider {
                 "git worktree must be absolute",
             ));
         }
-        let availability = self.check_cancellable(cwd, cancelled)?;
+        let availability = match &work.availability {
+            Some(availability) => availability,
+            None => work
+                .availability
+                .insert(self.check_cancellable(cwd, cancelled)?),
+        };
         let options = GitOptions {
             cancelled,
             ..git_options(PROVIDER_READ_CAP_BYTES)
@@ -135,7 +223,9 @@ impl GitContextProvider {
         if files.len() > MAX_ENTRIES {
             notes.push("changed file limit reached".into());
         }
-        let tests = discover_tests(cwd, cancelled);
+        let tests = work
+            .tests
+            .get_or_insert_with(|| discover_tests(cwd, cancelled));
         process::check(cancelled)?;
         if tests.is_err() {
             notes.push("test files unavailable".into());
@@ -143,66 +233,19 @@ impl GitContextProvider {
         let mut entries = Vec::new();
         for file in files.into_iter().take(MAX_ENTRIES) {
             process::check(cancelled)?;
-            let symbol = input
-                .hunks
-                .iter()
-                .find(|h| h.file == file)
-                .and_then(|h| DECL.captures(&h.text))
-                .and_then(|m| m.get(1))
-                .map_or_else(|| stem(&file).to_owned(), |m| m.as_str().to_owned());
-            let search = self.rg(
-                cwd,
-                &[
-                    "--fixed-strings",
-                    "--with-filename",
-                    "--no-heading",
-                    "--glob",
-                    "!test/**",
-                    "--glob",
-                    "!tests/**",
-                    "--glob",
-                    "!spec/**",
-                    "--",
-                    &symbol,
-                    ".",
-                ],
-                cancelled,
-            );
-            process::check(cancelled)?;
-            let priority = match search {
-                Ok((status, text, false)) if status.success() => {
-                    let rows = String::from_utf8_lossy(&text);
-                    let mut rows = rows.lines().filter(|row| !row.is_empty());
-                    if rows.clone().take(51).count() > 50 {
-                        notes.push(format!("ambiguous name: {symbol}"));
-                        RiskPriority::Medium
-                    } else if rows.any(|row| {
-                        !row.strip_prefix("./")
-                            .unwrap_or(row)
-                            .starts_with(&format!("{file}:"))
-                    }) {
-                        RiskPriority::Medium
-                    } else {
-                        RiskPriority::Low
-                    }
-                }
-                Ok((status, _, false)) if status.code() == Some(1) => RiskPriority::Low,
-                Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                    notes.push(bound_provider_text(
-                        format!("caller search unavailable for {symbol}: Executable not found in $PATH: {:?}", self.rg),
-                        200,
-                    ));
-                    RiskPriority::Low
-                }
-                _ => {
-                    notes.push(bound_provider_text(
-                        format!("caller search unavailable for {symbol}"),
-                        200,
-                    ));
-                    RiskPriority::Medium
+            let symbol = risk_symbol(&file, &input.hunks).0.to_owned();
+            let key = (file, symbol);
+            let (priority, note) = match work.searches.get(&key) {
+                Some(found) => found.clone(),
+                None => {
+                    let found = self.risk_search(cwd, &key.0, &key.1, cancelled)?;
+                    work.searches.insert(key.clone(), found.clone());
+                    found
                 }
             };
-            let has_test = match &tests {
+            notes.extend(note);
+            let (file, symbol) = key;
+            let has_test = match tests {
                 Ok(tests) if has_named_test(&file, tests) => HasTest::Yes,
                 Ok(_) => HasTest::No,
                 Err(_) => HasTest::Unknown,
@@ -228,6 +271,72 @@ impl GitContextProvider {
             ),
             entries,
             notes: Some(notes),
+        })
+    }
+
+    fn risk_search(
+        &self,
+        cwd: &Path,
+        file: &str,
+        symbol: &str,
+        cancelled: process::Cancel<'_>,
+    ) -> io::Result<RiskSearch> {
+        let search = self.rg(
+            cwd,
+            &[
+                "--fixed-strings",
+                "--with-filename",
+                "--no-heading",
+                "--glob",
+                "!test/**",
+                "--glob",
+                "!tests/**",
+                "--glob",
+                "!spec/**",
+                "--",
+                symbol,
+                ".",
+            ],
+            cancelled,
+        );
+        process::check(cancelled)?;
+        Ok(match search {
+            Ok((status, text, false)) if status.success() => {
+                let rows = String::from_utf8_lossy(&text);
+                let mut rows = rows.lines().filter(|row| !row.is_empty());
+                if rows.clone().take(51).count() > 50 {
+                    (
+                        RiskPriority::Medium,
+                        Some(format!("ambiguous name: {symbol}")),
+                    )
+                } else if rows.any(|row| {
+                    !row.strip_prefix("./")
+                        .unwrap_or(row)
+                        .starts_with(&format!("{file}:"))
+                }) {
+                    (RiskPriority::Medium, None)
+                } else {
+                    (RiskPriority::Low, None)
+                }
+            }
+            Ok((status, _, false)) if status.code() == Some(1) => (RiskPriority::Low, None),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => (
+                RiskPriority::Low,
+                Some(bound_provider_text(
+                    format!(
+                        "caller search unavailable for {symbol}: Executable not found in $PATH: {:?}",
+                        self.rg
+                    ),
+                    200,
+                )),
+            ),
+            _ => (
+                RiskPriority::Medium,
+                Some(bound_provider_text(
+                    format!("caller search unavailable for {symbol}"),
+                    200,
+                )),
+            ),
         })
     }
 
@@ -354,15 +463,24 @@ impl ContextProvider for GitContextProvider {
             add(&symbol.file, &symbol.symbol, symbol.line, false);
         }
         if !files.is_empty() && (chunk.is_none() || !symbols_complete) {
-            for hunk in input.hunks.iter().filter(|hunk| files.contains(&hunk.file)) {
+            let hunks = chunk.map_or(input.hunks.as_slice(), |chunk| &chunk.input.hunks);
+            let ranges = chunk.and_then(|chunk| match &chunk.work {
+                ChunkWork::Body { ranges, .. } => Some(ranges),
+                _ => None,
+            });
+            let includes_line =
+                |line| ranges.is_none_or(|ranges| ranges.iter().any(|range| range.contains(line)));
+            for hunk in hunks.iter().filter(|hunk| files.contains(&hunk.file)) {
                 process::check(cancelled)?;
                 let mut line = hunk.new_start;
                 for row in hunk.text.lines() {
                     process::check(cancelled)?;
-                    if let Some(m) = EXPORT.captures(row) {
-                        add(&hunk.file, &m[2], line, false);
-                    } else if EXPORT_ANY.is_match(row) {
-                        add(&hunk.file, "<unsupported export>", line, true);
+                    if includes_line(line) {
+                        if let Some(m) = EXPORT.captures(row) {
+                            add(&hunk.file, &m[2], line, false);
+                        } else if EXPORT_ANY.is_match(row) {
+                            add(&hunk.file, "<unsupported export>", line, true);
+                        }
                     }
                     if row.starts_with(['+', ' ']) {
                         line = line.saturating_add(1);
@@ -375,8 +493,7 @@ impl ContextProvider for GitContextProvider {
                     input
                 } else {
                     scoped = input.with_changes(
-                        input
-                            .hunks
+                        hunks
                             .iter()
                             .filter(|h| files.contains(&h.file))
                             .cloned()
@@ -391,7 +508,11 @@ impl ContextProvider for GitContextProvider {
             {
                 risk_report
             } else {
-                let result = self.risk_report_cancellable(risk_input, cancelled);
+                let result = if chunk.is_some() {
+                    self.fallback_risk_report(input, risk_input, cancelled)
+                } else {
+                    self.risk_report_cancellable(risk_input, cancelled)
+                };
                 process::check(cancelled)?;
                 discovered = result.ok();
                 discovered.as_ref()
@@ -404,9 +525,31 @@ impl ContextProvider for GitContextProvider {
                     RiskPriority::Low => 2,
                 });
                 for entry in entries {
-                    if files.contains(&entry.file) && IDENT.is_match(&entry.symbol) {
-                        add(&entry.file, &entry.symbol, 0, false);
+                    process::check(cancelled)?;
+                    if !files.contains(&entry.file) || !IDENT.is_match(&entry.symbol) {
+                        continue;
                     }
+                    if chunk.is_some() {
+                        // A risk hint has no location. Keep it only if its source
+                        // declaration belongs to this chunk, not a sibling hunk.
+                        let (symbol, location) = risk_symbol(&entry.file, &risk_input.hunks);
+                        let owned = match location {
+                            Some((hunk, line)) => hunks.contains(hunk) && includes_line(line),
+                            // Preserve filename-based hints when the chunk owns the
+                            // whole file diff (including file-only changes).
+                            None => {
+                                ranges.is_none()
+                                    && input
+                                        .hunks
+                                        .iter()
+                                        .all(|hunk| hunk.file != entry.file || hunks.contains(hunk))
+                            }
+                        };
+                        if symbol != entry.symbol || !owned {
+                            continue;
+                        }
+                    }
+                    add(&entry.file, &entry.symbol, 0, false);
                 }
             }
         }
@@ -515,6 +658,29 @@ fn clean_files<'a>(paths: impl Iterator<Item = &'a str>) -> BTreeSet<String> {
         .filter(|p| safe_source_path(p))
         .map(str::to_owned)
         .collect()
+}
+
+fn risk_symbol<'a>(file: &'a str, hunks: &'a [DiffHunk]) -> (&'a str, Option<(&'a DiffHunk, u64)>) {
+    let Some((hunk, name)) = hunks
+        .iter()
+        .find(|hunk| hunk.file == file)
+        .and_then(|hunk| {
+            DECL.captures(&hunk.text)
+                .and_then(|m| m.get(1))
+                .map(|name| (hunk, name))
+        })
+    else {
+        return (stem(file), None);
+    };
+    let line = hunk.text[..name.start()]
+        .lines()
+        .filter(|row| row.starts_with(['+', ' ']))
+        .count()
+        .saturating_sub(1) as u64;
+    (
+        name.as_str(),
+        Some((hunk, hunk.new_start.saturating_add(line))),
+    )
 }
 
 fn stem(file: &str) -> &str {
