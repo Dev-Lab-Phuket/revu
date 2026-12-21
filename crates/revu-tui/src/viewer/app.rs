@@ -147,6 +147,12 @@ impl Viewer {
             .filter(move |row| query.is_empty() || row.matches(&query))
     }
 
+    fn clamp_run_selection(&mut self) -> usize {
+        let count = self.visible_runs().count();
+        self.row = self.row.min(count.saturating_sub(1));
+        count
+    }
+
     fn restore_run_selection(&mut self, id: Option<&str>) {
         self.row = id
             .and_then(|id| self.visible_runs().position(|row| row.id == id))
@@ -335,6 +341,11 @@ impl Viewer {
             KeyCode::Up | KeyCode::Char('k') => Some(-1),
             _ => None,
         };
+        let run_count = if self.page == Page::Dashboard {
+            self.clamp_run_selection()
+        } else {
+            0
+        };
         match (self.page, key.code, movement) {
             (Page::Dashboard, KeyCode::Char('/'), _) => {
                 self.run_filter_editing = true;
@@ -345,7 +356,7 @@ impl Viewer {
                     .map_or(Command::None, |row| Command::Open(row.id.clone()));
             }
             (Page::Dashboard, _, Some(delta)) => {
-                self.row = move_by(self.row, delta, self.visible_runs().count());
+                self.row = move_by(self.row, delta, run_count);
             }
             (Page::Progress, KeyCode::Enter, _) if !self.progress.findings().is_empty() => {
                 self.page = Page::Findings
@@ -406,10 +417,15 @@ impl Viewer {
             height: area.height.saturating_sub(1),
             ..area
         };
+        let run_count = if self.page == Page::Dashboard {
+            self.clamp_run_selection()
+        } else {
+            0
+        };
         let editing_runs = self.page == Page::Dashboard && self.run_filter_editing;
         if editing_runs && body.is_empty() {
             // The sole terminal row belongs to the input, not the footer.
-            self.paint_run_filter(frame, area, self.visible_runs().count());
+            self.paint_run_filter(frame, area, run_count);
             return;
         }
         let hint = self.hint(width, usize::from(body.height));
@@ -431,7 +447,7 @@ impl Viewer {
         );
         if width < 60 {
             let notice = if editing_runs {
-                self.paint_run_filter(frame, body, self.visible_runs().count());
+                self.paint_run_filter(frame, body, run_count);
                 below(body, 1)
             } else {
                 body
@@ -469,7 +485,7 @@ impl Viewer {
             return;
         }
         match self.page {
-            Page::Dashboard => self.render_dashboard(frame, body),
+            Page::Dashboard => self.render_dashboard(frame, body, run_count),
             Page::Progress => {
                 let rows = usize::from(body.height);
                 let mut lines = self.diagnostic.as_ref().map_or_else(Vec::new, |error| {
@@ -597,14 +613,13 @@ impl Viewer {
         );
     }
 
-    fn render_dashboard(&mut self, frame: &mut Frame<'_>, area: Rect) {
+    fn render_dashboard(&mut self, frame: &mut Frame<'_>, area: Rect, count: usize) {
         let width = usize::from(area.width);
         let doctor = if self.dashboard.doctor.is_empty() {
             "doctor: no data"
         } else {
             &self.dashboard.doctor
         };
-        let count = self.visible_runs().count();
         let filtering = self.run_filter_editing || !self.run_filter.is_empty();
         let no_runs = !filtering && self.dashboard.rows.is_empty();
         let heading = if no_runs {
@@ -668,15 +683,14 @@ impl Viewer {
         };
         footer.truncate(remaining.saturating_sub(reserved));
         let max_rows = remaining.saturating_sub(footer.len());
-        let selected = self.row.min(count.saturating_sub(1));
-        self.row_scroll = keep(self.row_scroll, selected, count, max_rows);
+        self.row_scroll = keep(self.row_scroll, self.row, count, max_rows);
         for (i, row) in self
             .visible_runs()
             .enumerate()
             .skip(self.row_scroll)
             .take(max_rows)
         {
-            lines.push(run_row(row, i == selected, width));
+            lines.push(run_row(row, i == self.row, width));
         }
         lines.extend(footer);
         let results = if show_input {

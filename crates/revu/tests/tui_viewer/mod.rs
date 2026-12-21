@@ -516,6 +516,8 @@ fn tui_render_dashboard_filter_clamps_selection_after_rows_are_truncated() {
         Command::Open("remaining".into())
     );
     assert!(frame(&mut viewer, 80, 10).contains("▸ completed remainin "));
+    key(&mut viewer, KeyCode::Up);
+    assert_eq!(viewer.selected_run().unwrap().id, "first");
 }
 
 #[test]
