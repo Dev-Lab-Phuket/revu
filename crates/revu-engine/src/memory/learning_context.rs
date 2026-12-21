@@ -1,7 +1,6 @@
 //! Resolve storage ownership separately from Git-root-relative promotion coordinates.
 
 use std::path::{Path, PathBuf};
-use std::time::Duration;
 
 use revu_core::{
     config::{Config, resolve_repo_runtime_config},
@@ -10,8 +9,8 @@ use revu_core::{
 
 use super::learnings::{LearningError, LearningStore};
 use crate::{
-    cli::local_repo::{local_review_root, safe_repo_key},
-    input::git::{Git, GitOptions},
+    cli::local_repo::{optional_review_root, safe_repo_key},
+    input::git::{Git, git_options},
 };
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -50,28 +49,20 @@ pub fn resolve_learning_context(
         None,
         &std::env::current_dir()?,
     );
-    let git_options = GitOptions {
-        timeout: Some(Duration::from_secs(1)),
-        stdout_limit: Some(16_384),
-        ..Default::default()
+    let git_options = git_options(16_384);
+    let git_root =
+        optional_review_root(git, &invoked_path, git_options).map_err(std::io::Error::other)?;
+    let key = |cwd: &Path| safe_repo_key(git, cwd, git_options).map_err(std::io::Error::other);
+    let repo_path = match (options.canonical, git_root.as_ref(), options.repo_key) {
+        (true, Some(root), None) => root.clone(),
+        (true, Some(root), Some(requested)) if key(root)? == requested => root.clone(),
+        _ => invoked_path.clone(),
     };
-    let git_root = local_review_root(git, &invoked_path, git_options).ok();
-    let key = |cwd: &Path| safe_repo_key(git, cwd, git_options);
-    let repo_path = git_root
-        .as_ref()
-        .filter(|root| {
-            options.canonical
-                && options
-                    .repo_key
-                    .is_none_or(|requested| key(root).is_ok_and(|key| key == requested))
-        })
-        .unwrap_or(&invoked_path)
-        .clone();
     let policy_path = repo_path.clone();
-    let repo_key = options.repo_key.map_or_else(
-        || key(&repo_path).map_err(|error| LearningError::Io(std::io::Error::other(error))),
-        |requested| Ok(requested.to_owned()),
-    )?;
+    let repo_key = match options.repo_key {
+        Some(requested) => requested.to_owned(),
+        None => key(&repo_path)?,
+    };
     let configured = config["repos"]
         .as_array()
         .into_iter()

@@ -484,8 +484,28 @@ async fn stages_pack_review_calibrated_sample_decision_controls_dispatch_and_pre
     }
 }
 
+#[test]
+fn stages_pack_review_overlapping_body_and_file_tasks_enforce_reportable_spans() {
+    use revu_core::test_support::{ChildLimits, TestContext};
+    use std::ffi::OsStr;
+
+    let context = TestContext::new().unwrap();
+    let exe = std::env::current_exe().unwrap();
+    let args = ["--ignored", "--exact", "overlapping_tasks_probe"].map(OsStr::new);
+    let output = context
+        .spawn(exe, &args, ChildLimits::default())
+        .unwrap()
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success() && String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+        "{output:?}"
+    );
+}
+
 #[tokio::test]
-async fn stages_pack_review_overlapping_body_and_file_tasks_enforce_reportable_spans() {
+#[ignore = "launched by the isolated finding-grouping fixture"]
+async fn overlapping_tasks_probe() {
     use revu_core::types::{EffectiveProfile, Effort, LineRange, ReviewTestsPolicy, Reviewer};
     use revu_engine::{
         input::chunk::{CallerContext, CallerStatus, SourceSlice},
@@ -496,24 +516,21 @@ async fn stages_pack_review_overlapping_body_and_file_tasks_enforce_reportable_s
         },
     };
     let (_, mut input, _) = fixture();
-    let root = tempfile::tempdir().unwrap();
-    std::fs::create_dir(root.path().join("src")).unwrap();
-    std::fs::write(root.path().join("src/example.ts"), "context\nnew\n").unwrap();
-    input.cwd = root.path().to_string_lossy().into_owned();
+    let sandbox = revu_core::test_support::TestContext::new().unwrap();
+    std::fs::create_dir(sandbox.repo.join("src")).unwrap();
+    std::fs::write(sandbox.repo.join("src/example.ts"), "context\nnew\n").unwrap();
+    input.cwd = sandbox.repo.to_string_lossy().into_owned();
     // Prepared PRs carry the canonical Git root here, not the GitHub slug.
     input.repo = input.cwd.clone();
     input.mode = revu_core::types::ReviewMode::Pr;
-    let git = revu_engine::input::git::Git::default();
-    for args in [
-        &["init", "-q"][..],
-        &[
+    sandbox.git(&["init", "-q"]).unwrap();
+    sandbox
+        .git(&[
             "config",
             "remote.origin.url",
             "https://github.com/fixture/revu.git",
-        ],
-    ] {
-        git.text(root.path(), args, Default::default()).unwrap();
-    }
+        ])
+        .unwrap();
     let file = "src/example.ts".to_owned();
     input.hunks[0] = DiffHunk {
         file: file.clone(),
@@ -561,7 +578,7 @@ async fn stages_pack_review_overlapping_body_and_file_tasks_enforce_reportable_s
     let profile:EffectiveProfile=serde_json::from_value(json!({"name":"standard","source":"cli","reason":"fixture","reviewers":["correctness"],"samples":{"correctness":1,"guidelines":1,"security":1},"samples_explicit":true,"chunk_max_files":1,"chunk_max_lines":100,"max_tool_reads":40,"verifier_effort":"low","correctness_model":"correctness","verify":true,"max_parallel":1})).unwrap();
     let decisions = DecisionCancellation::default();
     let routing = ReviewRouting::default();
-    let plan = plan_review_tasks(&ReviewPlanInput {
+    let plan = ReviewPlanInput {
         chunks: &chunks,
         reviewers: &reviewers,
         profile: &profile,
@@ -576,8 +593,7 @@ async fn stages_pack_review_overlapping_body_and_file_tasks_enforce_reportable_s
         custom_reviewer: None,
         decisions: None,
         cancellation: &decisions,
-    })
-    .await;
+    };
     let make_response = |title: &str| {
         let mut valid = serde_json::from_str::<Vec<Value>>(&row(&file, "correctness", "bug"))
             .unwrap()
@@ -596,25 +612,23 @@ async fn stages_pack_review_overlapping_body_and_file_tasks_enforce_reportable_s
     ]);
     let cancel = CancellationToken::new();
     let rules = BTreeMap::new();
-    let result = run_configured_reviews(
-        plan,
-        &mut [&mut runner],
-        &ReviewRunOptions {
-            input: &input,
-            rules: &rules,
-            profile: &profile,
-            pack: InputPackContext::default(),
-            run_id: None,
-            cancel: &cancel,
-            timeout: Duration::from_secs(1),
-            max_parallel: None,
-            reused: None,
-            build_pack: None,
-            on_reviewer_output: None,
-        },
-    )
-    .await
-    .unwrap();
+    let options = ReviewRunOptions {
+        input: &input,
+        rules: &rules,
+        profile: &profile,
+        pack: InputPackContext::default(),
+        run_id: None,
+        cancel: &cancel,
+        timeout: Duration::from_secs(1),
+        max_parallel: None,
+        reused: None,
+        build_pack: None,
+        on_reviewer_output: None,
+    };
+    let result =
+        run_configured_reviews(plan_review_tasks(&plan).await, &mut [&mut runner], &options)
+            .await
+            .unwrap();
     assert_eq!(result.attempts, 2);
     assert_eq!(result.findings.len(), 1);
     let finding = &result.findings[0];
@@ -649,6 +663,43 @@ async fn stages_pack_review_overlapping_body_and_file_tasks_enforce_reportable_s
     );
     assert!(!runner.calls[0].prompt.contains("+new"));
     assert!(runner.calls[1].prompt.contains("Body target projection"));
+
+    // A direct caller still accounts for completed attempts if finding identity fails.
+    let mut runner = FakeRunner::new(["File finding", "Body finding"].map(|title| {
+        Ok(RunResult {
+            text: make_response(title),
+            meta: RunMeta {
+                usage: revu_engine::runner::contracts::RunUsage {
+                    input: 12,
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        })
+    }));
+    let bad_input = ReviewInput {
+        repo: sandbox.repo.join("missing").to_string_lossy().into_owned(),
+        ..input.clone()
+    };
+    let stopped = run_configured_reviews(
+        plan_review_tasks(&plan).await,
+        &mut [&mut runner],
+        &ReviewRunOptions {
+            input: &bad_input,
+            ..options
+        },
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        stopped
+            .message
+            .starts_with("cannot resolve repository identity: ")
+    );
+    assert!(!stopped.partial.complete);
+    assert!(stopped.partial.findings.is_empty());
+    assert_eq!(stopped.partial.attempts, 2);
+    assert_eq!(stopped.partial.usage.input, 24);
 }
 
 #[tokio::test]

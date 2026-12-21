@@ -1,8 +1,8 @@
 use revu_core::child_env::ChildEnv;
 use revu_core::input::{ReviewMode, repo_contracts::ChangeStatus};
-use revu_core::test_support::{TEST_WATCHDOG, TestContext, shell_fixture};
+use revu_core::test_support::{TEST_WATCHDOG, TestContext, origin_git_shim, shell_fixture};
 use revu_engine::cli::local_repo::{
-    legacy_review_directories_for_test, local_review_root, safe_repo_key,
+    legacy_review_directories_for_test, local_review_root, optional_review_root, safe_repo_key,
 };
 use revu_engine::input::git::local::{
     PrepareContext, PreparedInput, prepare_all_changes_input, prepare_branch_input,
@@ -11,7 +11,7 @@ use revu_engine::input::git::local::{
 use revu_engine::input::git::snapshot::{
     RecordedSnapshotCapture, SnapshotUnavailable, capture_index_snapshot, snapshot_digest,
 };
-use revu_engine::input::git::{Git, GitOptions};
+use revu_engine::input::git::{Git, GitError, GitOptions};
 use revu_engine::input::pr::base_recovery::ensure_base_commit;
 use revu_engine::input::pr::{PrRequest, PrScope, PreparePrOptions, prepare_pr_input};
 use revu_engine::input::pr_provider::{PrInfo, PrRef, ProviderError, VcsProvider};
@@ -139,6 +139,7 @@ fn repo_git_identity_and_legacy_aliases() {
         );
     }
     for origin in [
+        "",
         "https://other.invalid/Owner/Repo",
         "https://github.com/-owner/Repo",
         "https://github.com/Owner/../Repo",
@@ -163,6 +164,111 @@ fn repo_git_identity_and_legacy_aliases() {
         "{error}"
     );
     f.assert_clean();
+}
+
+#[test]
+fn repo_git_identity_accepts_an_ordinary_non_checkout() {
+    let f = Fixture::new();
+    let dir = f.test.root();
+    let root = optional_review_root(&f.git, dir, Default::default()).unwrap();
+    assert_eq!(root, None);
+    assert_eq!(
+        safe_repo_key(&f.git, dir, Default::default()).unwrap(),
+        revu_core::input::repo_identity::repo_key(dir, None)
+    );
+    let git = wrapper(
+        &f,
+        r#"if [ "$7 $8" = 'rev-parse --show-toplevel' ]; then
+    [ "$LC_ALL" = C ] || exit 99
+    printf '%s\n' 'fatal: not a git repository (or any parent up to mount point /)' 'Stopping at filesystem boundary (GIT_DISCOVERY_ACROSS_FILESYSTEM not set).' >&2
+    exit 128
+fi"#,
+    );
+    assert_eq!(
+        optional_review_root(&git, dir, Default::default()).unwrap(),
+        None
+    );
+}
+
+#[test]
+fn repo_git_identity_propagates_origin_lookup_failures() {
+    let f = Fixture::new();
+    let bin = f.test.root().join("bin");
+    let mut env = ChildEnv::from([("HOME".into(), f.test.home.as_os_str().into())]);
+    env.insert(
+        "XDG_CONFIG_HOME".into(),
+        f.test.xdg_config.as_os_str().into(),
+    );
+    env.insert(
+        "PATH".into(),
+        format!("{}:/usr/bin:/bin", bin.display()).into(),
+    );
+    let git = Git::new(&env);
+    let default = GitOptions::default();
+    let check = |git: &Git, options, cause: &str| {
+        let error = safe_repo_key(git, f.repo(), options).unwrap_err();
+        let message = error.to_string();
+        assert!(message.starts_with("cannot resolve repository identity: "));
+        assert!(message.contains(cause), "{error}");
+        match error {
+            GitError::RepositoryIdentity(source) => *source,
+            error => panic!("{error:?}"),
+        }
+    };
+    origin_git_shim(&bin, "exec /bin/sleep 30").unwrap();
+    let short = GitOptions {
+        timeout: Some(Duration::from_millis(100)),
+        ..default
+    };
+    assert!(matches!(
+        check(&git, short, "timed out"),
+        GitError::Timeout { .. }
+    ));
+    let cancelled = GitOptions {
+        cancelled: Some(&|| true),
+        ..default
+    };
+    assert!(matches!(
+        safe_repo_key(&git, f.repo(), cancelled),
+        Err(GitError::Cancelled)
+    ));
+    origin_git_shim(&bin, "printf 'too long'; exit 0").unwrap();
+    let capped = GitOptions {
+        stdout_limit: Some(3),
+        ..default
+    };
+    assert!(matches!(
+        check(&git, capped, "output limit"),
+        GitError::OutputLimit(_)
+    ));
+    let missing = git.clone().with_executable(bin.join("missing"));
+    let spawn = check(&missing, default, "No such file or directory");
+    assert!(matches!(spawn, GitError::Io(error) if error.kind() == io::ErrorKind::NotFound));
+    for (action, code) in [
+        ("printf 'unreadable config' >&2; exit 1", 1),
+        ("printf 'invalid config' >&2; exit 128", 128),
+        ("kill -TERM $$", -1),
+    ] {
+        origin_git_shim(&bin, action).unwrap();
+        let source = check(&git, default, &format!("exit {code}"));
+        assert!(matches!(source, GitError::Exit { code: actual, .. } if actual == code));
+    }
+}
+
+#[test]
+fn repo_git_identity_does_not_treat_other_root_exit_128_as_absence() {
+    let f = Fixture::new();
+    let git = wrapper(
+        &f,
+        r#"
+if [ "$7 $8" = 'rev-parse --show-toplevel' ]; then
+    printf 'fatal: repository root unavailable\n' >&2
+    exit 128
+fi"#,
+    );
+    let error = optional_review_root(&git, f.repo(), Default::default()).unwrap_err();
+    assert!(matches!(error, GitError::RepositoryIdentity(source)
+        if matches!(*source, GitError::Exit { code: 128, .. })));
 }
 
 fn initial_changes(f: &Fixture) -> String {

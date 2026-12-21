@@ -102,6 +102,7 @@ pub struct CacheHit {
 
 pub struct LocalCachePlan<'p, 'a> {
     planned: &'p PlannedReviews<'a>,
+    repo: String,
     pub active: bool,
     pub groups: Vec<LocalCacheGroup<'p, 'a>>,
     pub hits: Vec<CacheHit>,
@@ -139,6 +140,7 @@ pub fn prepare_local_cache<'p, 'a>(
         .collect();
     let inactive = |reason: &str, failure| LocalCachePlan {
         planned: plan,
+        repo: args.repo.to_owned(),
         profile_samples: args.profile.samples.clone(),
         active: false,
         groups: vec![],
@@ -204,6 +206,7 @@ fn prepare_active<'p, 'a>(
         .ok_or_else(|| PreparationFailure::unavailable("direct signature unavailable"))?;
     let mut plan = LocalCachePlan {
         planned,
+        repo: args.repo.to_owned(),
         profile_samples: args.profile.samples.clone(),
         active: true,
         groups: Vec::new(),

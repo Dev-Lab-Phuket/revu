@@ -11,7 +11,7 @@ use revu_core::{
 };
 use revu_engine::{
     cli::{
-        local_repo::{local_review_root, safe_repo_key},
+        local_repo::{optional_review_root, safe_repo_key},
         local_review::{self as review, Mode, Options, new_run_id},
         local_runtime::{CallbackError, CallbackInput, with_prepare_context},
     },
@@ -88,7 +88,9 @@ async fn run(
         cancelled: Some(&cancelled),
         ..GitOptions::default()
     };
-    let root = local_review_root(&git, &path, git_options).unwrap_or(path);
+    let root = optional_review_root(&git, &path, git_options)
+        .map_err(|error| review_error(error, cancel))?
+        .unwrap_or(path);
     let format = args.map_or(OutputFormat::Text, local::output_format);
     let overrides = value("model")
         .filter(|s| !s.is_empty())

@@ -9,7 +9,7 @@ use crate::{
         chunk::Treatment,
         docs_contract::{DOCS_CONTRACT_CHUNK_PREFIX, DocsContract, docs_contract_owns},
         docs_drift::ChunkDocumentation,
-        git::{Git, git_options},
+        git::{Git, GitError, git_options},
         reviewed_source::{CheckoutSource, read_checkout_source},
     },
     rules::{config::PathGlob, custom_agents::ResolvedCustomAgent},
@@ -1222,7 +1222,7 @@ pub async fn run_configured_reviews(
     runners: &mut [&mut dyn Runner],
     options: &ReviewRunOptions<'_>,
 ) -> Result<ReviewStageResult, ReviewStopped> {
-    run_planned_reviews(&plan, runners, options).await
+    run_planned_reviews(&plan, runners, options, None).await
 }
 
 /// Borrow the routing plan so cache completion uses the same task identities.
@@ -1230,6 +1230,7 @@ pub(crate) async fn run_planned_reviews(
     plan: &PlannedReviews<'_>,
     runners: &mut [&mut dyn Runner],
     options: &ReviewRunOptions<'_>,
+    resolved_repo: Option<&str>,
 ) -> Result<ReviewStageResult, ReviewStopped> {
     let tasks = plan.tasks.as_slice();
     let mut stage = ReviewStageResult {
@@ -1428,11 +1429,32 @@ pub(crate) async fn run_planned_reviews(
     } else {
         None
     };
-    collect_findings(&mut stage, options.input, options.profile, &runnable, raw);
+    let identity_error = if raw.is_empty() {
+        None
+    } else {
+        match resolved_repo.map_or_else(
+            || finding_repo(&options.input.repo).map(Cow::Owned),
+            |repo| Ok(Cow::Borrowed(repo)),
+        ) {
+            Ok(repo) => {
+                collect_findings(
+                    &mut stage,
+                    options.input,
+                    &repo,
+                    options.profile,
+                    &runnable,
+                    raw,
+                );
+                None
+            }
+            Err(error) => Some(error.to_string()),
+        }
+    };
     let error = terminal.or_else(|| options.cancel.is_cancelled().then_some(RunError::Aborted));
     if let Some(message) = error
         .as_ref()
         .map(|error| pack::bounded(&error.to_string(), 800))
+        .or(identity_error)
         .or_else(|| {
             required
                 .values()
@@ -1937,9 +1959,22 @@ pub(crate) fn attribution_ranges(chunk: &chunk::ReviewChunk) -> BTreeMap<&str, V
     by_file
 }
 
+fn finding_repo(repo: &str) -> Result<String, GitError> {
+    if let Ok(key) = normalize_repo(repo) {
+        return Ok(key);
+    }
+    let root = Path::new(repo);
+    if root.is_absolute() {
+        safe_repo_key(&Git::default(), root, git_options(4096))
+    } else {
+        Ok(repo_key(root, None))
+    }
+}
+
 fn collect_findings(
     stage: &mut ReviewStageResult,
     input: &ReviewInput,
+    repo: &str,
     profile: &EffectiveProfile,
     tasks: &[&PlannedReviewTask<'_>],
     raw: Vec<(&PlannedReviewTask<'_>, Finding)>,
@@ -1952,15 +1987,6 @@ fn collect_findings(
     if raw.is_empty() {
         return;
     }
-    let repo = normalize_repo(&input.repo).unwrap_or_else(|_| {
-        let root = Path::new(&input.repo);
-        if root.is_absolute() {
-            safe_repo_key(&Git::default(), root, git_options(4096))
-                .unwrap_or_else(|_| repo_key(root, None))
-        } else {
-            repo_key(root, None)
-        }
-    });
     let mut ownership = BTreeMap::new();
     for task in tasks.iter().filter(|task| task.docs_contract.is_none()) {
         ownership
@@ -1997,7 +2023,7 @@ fn collect_findings(
                 .filter(|s| !s.trim_matches(js_whitespace).is_empty())
                 .and_then(|line| {
                     finding_fingerprint(FingerprintInput {
-                        repo: &repo,
+                        repo,
                         file: &finding.file,
                         rule_id: finding.rule_id.as_deref(),
                         kind: kind_name(&finding),

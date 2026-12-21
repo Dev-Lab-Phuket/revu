@@ -9,7 +9,7 @@ use std::{
     time::Instant,
 };
 
-use revu_core::test_support::{ChildLimits, TestChild};
+use revu_core::test_support::{ChildLimits, TestChild, origin_git_shim};
 use revu_engine::state::{
     StateDb,
     db::{
@@ -652,6 +652,70 @@ fn pipeline_pr_cli_reviewer_diagnostics_and_skips() {
         2
     );
     assert!(!root.join("writes").exists());
+}
+
+#[test]
+fn pipeline_pr_uses_resolved_key_for_grouping_without_a_late_origin_probe() {
+    let fixture = Fixture::new();
+    let listener = listener();
+    let mut child = launch(
+        &fixture,
+        &listener,
+        "",
+        &["--dry-run", "--profile", "triage"],
+    );
+    let root = child.root().to_owned();
+    seed_previous_review(&fixture, &root);
+    fs::write(root.join("fixture-ready"), "").unwrap();
+    model_turn(&listener, &mut child, |_| {
+        // The request proves PR preparation is done. Only a late lookup can hit this shim.
+        origin_git_shim(
+            &fixture.bin,
+            "touch \"${0%/*}/late-origin\"; printf 'origin unavailable' >&2; exit 128",
+        )
+        .unwrap();
+        let finding = json!({
+            "id":"00000000-0000-4000-8000-000000000001", "source":"correctness",
+            "kind":"bug", "severity":"high", "file":"api.ts", "line":1,
+            "title":"Wrong value", "body":"The new helper returns an incorrect value.",
+            "confidence":0.99, "verdict":"n/a"
+        });
+        let mut duplicate = finding.clone();
+        duplicate["id"] = json!("00000000-0000-4000-8000-000000000002");
+        duplicate["title"] = json!("Incorrect return value");
+        format!("{LENSES}\n```json\n{}\n```", json!([finding, duplicate]))
+    });
+    let output = child.wait_output().unwrap();
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    assert!(
+        !fixture.bin.join("late-origin").exists(),
+        "late origin probe"
+    );
+    let records = events(&output.stdout);
+    let review = records
+        .iter()
+        .find(|event| event["type"] == "stage.completed" && event["stage"] == "review")
+        .unwrap();
+    assert_eq!(review["counts"]["findings"], 1);
+    let rows: Vec<_> = records
+        .iter()
+        .filter(|event| event["type"] == "finding.added")
+        .collect();
+    let key = revu_core::state::finding_fingerprint(revu_core::state::FingerprintInput {
+        repo: REPO,
+        file: "api.ts",
+        rule_id: None,
+        kind: "bug",
+        line_text: "export function prSymbol() {}",
+    })
+    .unwrap();
+    assert_eq!(
+        rows.iter()
+            .filter(|event| event["finding"]["fingerprint"] == key)
+            .count(),
+        1,
+        "{rows:?}"
+    );
 }
 
 #[test]

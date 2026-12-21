@@ -20,7 +20,7 @@ use revu_core::{
 
 use crate::{
     cli::{
-        local_repo::{local_review_root, safe_repo_key},
+        local_repo::{optional_review_root, safe_repo_key},
         local_runtime::{CallbackError, CallbackInput, run_review_callback, with_prepare_context},
     },
     input::{
@@ -203,8 +203,15 @@ async fn run(
     let root = if scan.is_some() {
         options.repo.to_owned()
     } else {
-        local_review_root(options.git, options.repo, git_options)
-            .unwrap_or_else(|_| options.repo.to_owned())
+        optional_review_root(options.git, options.repo, git_options)
+            .map_err(|error| {
+                if cancelled() {
+                    CallbackError::Cancelled
+                } else {
+                    review_error(error)
+                }
+            })?
+            .unwrap_or_else(|| options.repo.to_owned())
     };
     let repo = safe_repo_key(options.git, &root, git_options);
     let human = |text: &str| {
