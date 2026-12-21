@@ -290,13 +290,6 @@ impl ContextProvider for GitContextProvider {
         self.risk_report_cancellable(input, cancelled)
     }
 
-    fn caller_evidence(
-        &self,
-        request: EvidenceRequest<'_>,
-    ) -> Result<CallerEvidence, ProviderError> {
-        self.caller_evidence_with_discovery(request.files, request)
-    }
-
     fn excerpt(
         &self,
         cwd: &Path,
@@ -323,12 +316,9 @@ impl ContextProvider for GitContextProvider {
             detail: "git unavailable",
         })
     }
-}
 
-impl GitContextProvider {
-    pub(super) fn caller_evidence_with_discovery(
+    fn caller_evidence(
         &self,
-        discovery_files: &[String],
         request: EvidenceRequest<'_>,
     ) -> Result<CallerEvidence, ProviderError> {
         let EvidenceRequest {
@@ -363,14 +353,8 @@ impl GitContextProvider {
             process::check(cancelled)?;
             add(&symbol.file, &symbol.symbol, symbol.line, false);
         }
-        // Graph fallback can request explicit symbols without rediscovering
-        // other declarations in the same file.
-        if !discovery_files.is_empty() && (chunk.is_none() || !symbols_complete) {
-            for hunk in input
-                .hunks
-                .iter()
-                .filter(|hunk| discovery_files.contains(&hunk.file))
-            {
+        if !files.is_empty() && (chunk.is_none() || !symbols_complete) {
+            for hunk in input.hunks.iter().filter(|hunk| files.contains(&hunk.file)) {
                 process::check(cancelled)?;
                 let mut line = hunk.new_start;
                 for row in hunk.text.lines() {
@@ -394,10 +378,10 @@ impl GitContextProvider {
                         input
                             .hunks
                             .iter()
-                            .filter(|h| discovery_files.contains(&h.file))
+                            .filter(|h| files.contains(&h.file))
                             .cloned()
                             .collect(),
-                        discovery_files.to_vec(),
+                        files.to_vec(),
                     );
                     &scoped
                 };
@@ -420,7 +404,7 @@ impl GitContextProvider {
                     RiskPriority::Low => 2,
                 });
                 for entry in entries {
-                    if discovery_files.contains(&entry.file) && IDENT.is_match(&entry.symbol) {
+                    if files.contains(&entry.file) && IDENT.is_match(&entry.symbol) {
                         add(&entry.file, &entry.symbol, 0, false);
                     }
                 }

@@ -1150,8 +1150,7 @@ fn providers_context_gitnexus() {
     assert_eq!(evidence.sites[0].text, "prSymbol()");
     assert_eq!(evidence.symbols[0].symbol, "prSymbol");
     assert_eq!(evidence.symbols[0].sites[0].excerpt, "prSymbol()");
-    // Both the graph-provided rows and requests with no graph location share
-    // the same record and rendered byte budgets.
+    // Uncovered requests take the same bounded path as Git-only evidence.
     let requested: Vec<_> = (0..2000)
         .map(|i| revu_engine::input::git::callers::CallerSymbol {
             file: "api.ts".into(),
@@ -1169,7 +1168,7 @@ fn providers_context_gitnexus() {
     assert_eq!(evidence.status, CallerStatus::Partial);
     assert!(evidence.symbols.len() <= 10);
     assert_eq!(evidence.symbols.len() + evidence.omitted_symbols, 2001);
-    assert_eq!(evidence.sites.len(), 1);
+    assert!(evidence.sites.is_empty());
     let pack = evidence.into_pack();
     assert!(
         revu_engine::input::pack::caller_evidence_stats(Some(&pack))
@@ -1289,18 +1288,11 @@ fn providers_context_gitnexus_falls_back_for_requested_file() {
     assert_eq!(evidence.sites[0].file, "other-caller.ts");
     assert!(evidence.sites[0].text.contains("otherSymbol();"));
 
-    let mixed = provider.caller_evidence(callers(&input)).unwrap();
-    assert_eq!(mixed.status, CallerStatus::Partial);
-    assert_eq!(mixed.symbols.len(), 2);
-    assert!(mixed.symbols.iter().all(|row| row.truncated));
-    assert_eq!(mixed.sites.len(), 2);
-    assert!(mixed.sites.iter().any(|site| site.file == "caller.ts"));
-    assert!(
-        mixed
-            .sites
-            .iter()
-            .any(|site| site.file == "other-caller.ts")
-    );
+    let git = GitContextProvider::new(&env);
+    let fallback = provider.caller_evidence(callers(&input)).unwrap();
+    assert_eq!(fallback, git.caller_evidence(callers(&input)).unwrap());
+    assert_eq!(fallback.symbols.len(), 2);
+    assert_eq!(fallback.sites.len(), 2);
 
     let request = callers(&input);
     let bounded = provider
@@ -1390,12 +1382,11 @@ fn providers_context_gitnexus_requires_matching_declaration_location() {
                     ..request
                 })
                 .unwrap();
-            assert_eq!(evidence.sites.len(), if line == 12 { 1 } else { 2 });
+            assert!(!evidence.sites.is_empty());
+            assert_eq!(evidence.sites[0].text == "prSymbol()", line == 12);
             evidence
         });
         assert_eq!(pack.status, expected_status, "declaration line {line}");
-        assert_eq!(pack.symbols.len(), if line == 12 { 1 } else { 2 });
-        assert_eq!(pack.symbols.iter().any(|row| row.missing), line == 0);
         assert_eq!(
             effective_tool_read_budget(
                 &input,
@@ -1696,23 +1687,28 @@ fn providers_context_gitnexus_overflow_keeps_git_fallback() {
     fs::write(home.join("large-impacts"), "").unwrap();
     fs::write(home.join("recover-second"), "").unwrap();
 
+    let git = GitContextProvider::new(&env(&s));
     let (chunks, pack) = ordinary_evidence(&s, &input, &input, |request| {
+        let expected = git.caller_evidence(EvidenceRequest { ..request }).unwrap();
         let evidence = provider.caller_evidence(request).unwrap();
-        assert!(!evidence.graph_verified);
+        assert_eq!(evidence, expected);
         evidence
     });
     assert_eq!(pack.status, Status::Partial);
     assert_eq!(evidence_budget(&input, Some(&chunks[0]), &pack), 40);
     assert_eq!(pack.symbols.len(), 2);
-    let graph = &pack.symbols[0];
-    assert_eq!(graph.symbol, "prSymbol");
-    assert_eq!(graph.sites[0].excerpt, "prSymbol()");
-    let fallback = &pack.symbols[1];
-    assert_eq!(fallback.symbol, "secondSymbol");
-    assert_eq!(fallback.sites.len(), 1, "expected a Git caller excerpt");
-    assert_eq!(fallback.sites[0].file, "caller.ts");
-    assert_eq!(fallback.sites[0].line, 2);
-    assert!(fallback.sites[0].excerpt.contains("secondSymbol();"));
+    for (row, (symbol, line)) in pack
+        .symbols
+        .iter()
+        .zip([("prSymbol", 1), ("secondSymbol", 2)])
+    {
+        assert_eq!(row.symbol, symbol);
+        let [site] = row.sites.as_slice() else {
+            panic!("expected one Git caller for {symbol}");
+        };
+        assert_eq!((site.file.as_str(), site.line), ("caller.ts", line));
+        assert!(site.excerpt.contains(&format!("{line}: {symbol}();")));
+    }
     binding.dispose().unwrap();
 }
 
@@ -1794,8 +1790,8 @@ fn providers_context_gitnexus_location_only_impact_requires_target_line() {
             let evidence = provider.caller_evidence(request).unwrap();
             assert_eq!(evidence.sites.len(), 1);
             assert_eq!(evidence.sites[0].file, "caller.ts");
-            assert_eq!(evidence.sites[0].text == "prSymbol()", verified_line);
-            assert!(!evidence.graph_verified); // the budget still requires a UID
+            assert_eq!(evidence.sites[0].text, "1: prSymbol()\n2: ");
+            assert!(!evidence.graph_verified); // graph source selection requires a UID
             evidence
         });
         assert_eq!(evidence_budget(&input, Some(&chunks[0]), &pack), 40);
@@ -1806,9 +1802,9 @@ fn providers_context_gitnexus_location_only_impact_requires_target_line() {
 #[test]
 fn providers_context_gitnexus_counts_distinct_direct_callers() {
     let (s, input, analyzer, _) = private_snapshot_fixture();
-    let (provider, binding) = fixture_graph_provider(&s, &input, &analyzer);
-    let home = snapshot_home(&s);
     for variant in ["same-location", "same-node", "distinct"] {
+        let (provider, binding) = fixture_graph_provider(&s, &input, &analyzer);
+        let home = snapshot_home(&s);
         fs::write(home.join("caller-rows"), variant).unwrap();
         let complete = variant == "distinct";
         let (chunks, pack) = ordinary_evidence(&s, &input, &input, |request| {
@@ -1833,7 +1829,74 @@ fn providers_context_gitnexus_counts_distinct_direct_callers() {
             evidence_budget(&input, Some(&chunks[0]), &pack),
             if complete { 6 } else { 40 }
         );
+        binding.dispose().unwrap();
     }
+}
+
+#[test]
+fn providers_context_gitnexus_drops_unlocated_declaration_callers() {
+    use revu_engine::input::git::callers::CallerSymbol;
+
+    let (s, mut input, analyzer, _) = private_snapshot_fixture();
+    let cwd = Path::new(&input.cwd);
+    fs::write(
+        cwd.join("api.ts"),
+        "export function prSymbol() {}\nnamespace Other { export function prSymbol() {} }\n",
+    )
+    .unwrap();
+    fs::write(cwd.join("caller.ts"), "\nprSymbol();\n").unwrap();
+    input.head_sha = commit(
+        &s,
+        cwd,
+        "same-named declarations and a different Git caller line",
+    );
+    let symbols = [1, 2].map(|line| CallerSymbol {
+        file: "api.ts".into(),
+        symbol: "prSymbol".into(),
+        line,
+    });
+    let request = || EvidenceRequest {
+        symbols: &symbols,
+        ..callers(&input)
+    };
+    let git = GitContextProvider::new(&env(&s));
+    let expected = git.caller_evidence(request()).unwrap();
+    assert_eq!(expected.symbols.len(), 2);
+    assert_eq!(expected.symbols[0].sites[0].line, 2);
+
+    for marker in ["zero", "missing"] {
+        let (provider, binding) = fixture_graph_provider(&s, &input, &analyzer);
+        fs::write(snapshot_home(&s).join("unlocated-declaration"), marker).unwrap();
+        let risk = provider.risk_report(&input).unwrap();
+        assert_eq!(risk.status, Status::Ok);
+        assert_eq!(risk.entries[0].fan_in, 1);
+        assert_eq!(
+            provider.caller_evidence(request()).unwrap(),
+            expected,
+            "{marker}"
+        );
+        let first = || EvidenceRequest {
+            symbols: &symbols[..1],
+            ..request()
+        };
+        assert_eq!(
+            provider.caller_evidence(first()).unwrap(),
+            git.caller_evidence(first()).unwrap(),
+            "{marker}: name alone must not cover even one requested declaration"
+        );
+        binding.dispose().unwrap();
+    }
+}
+
+#[test]
+fn providers_context_gitnexus_does_not_add_uid_only_and_location_only_callers() {
+    let (s, input, analyzer, _) = private_snapshot_fixture();
+    let (provider, binding) = fixture_graph_provider(&s, &input, &analyzer);
+    fs::write(snapshot_home(&s).join("split-caller-identities"), "").unwrap();
+    let report = provider.risk_report(&input).unwrap();
+    assert_eq!(report.status, Status::Partial);
+    assert_eq!(report.entries[0].fan_in, -1);
+    assert_eq!(report.entries[0].priority, RiskPriority::Medium);
     binding.dispose().unwrap();
 }
 
@@ -1907,8 +1970,8 @@ fn providers_context_gitnexus_verified_lower_bound_keeps_high_priority() {
     let report = provider.risk_report(&input).unwrap();
     assert_eq!(report.status, Status::Partial);
     assert_eq!(report.entries[0].fan_in, -1);
-    // Two UIDs at the same location count separately; a duplicate UID or
-    // location does not. Neither a missing excerpt nor a UID-only row erases a caller.
+    // Five distinct UIDs establish the threshold even though some share a
+    // location, have no excerpt, or have no location.
     assert_eq!(report.entries[0].priority, RiskPriority::High);
     binding.dispose().unwrap();
 }
@@ -2138,7 +2201,7 @@ fn providers_context_git_commented_declarations_do_not_hide_callers() {
 }
 
 #[test]
-fn providers_context_gitnexus_keeps_enclosing_declaration_for_template_text() {
+fn providers_context_gitnexus_uses_git_for_unverified_template_inventory() {
     let (s, mut input, analyzer, _) = private_snapshot_fixture();
     let cwd = Path::new(&input.cwd);
     let prefix = "export function prSymbol() {\n  return `\n";
@@ -2153,15 +2216,16 @@ fn providers_context_gitnexus_keeps_enclosing_declaration_for_template_text() {
     input.head_sha = commit(&s, cwd, "declaration-like template text");
     input.hunks = vec![hunk("api.ts", "+export function phantom() {}", 3)];
     let (provider, binding) = fixture_graph_provider(&s, &input, &analyzer);
+    let git = GitContextProvider::new(&env(&s));
     let (chunks, pack) = ordinary_evidence(&s, &input, &input, |request| {
         assert!(!request.symbols_complete);
         assert!(request.symbols.is_empty());
-        provider.caller_evidence(request).unwrap()
+        let expected = git.caller_evidence(EvidenceRequest { ..request }).unwrap();
+        let evidence = provider.caller_evidence(request).unwrap();
+        assert_eq!(evidence, expected);
+        evidence
     });
     assert_eq!(pack.status, Status::Partial);
-    assert_eq!(pack.symbols.len(), 1);
-    assert_eq!(pack.symbols[0].symbol, "prSymbol");
-    assert_eq!(pack.symbols[0].sites[0].file, "caller.ts");
     assert_eq!(evidence_budget(&input, Some(&chunks[0]), &pack), 40);
     binding.dispose().unwrap();
 }
@@ -2243,16 +2307,20 @@ fn providers_context_gitnexus_requires_every_changed_declaration() {
             .collect();
         assert_eq!(requests, [("prSymbol", 1), ("secondSymbol", 2)]);
         assert_eq!(evidence.symbols.len(), 2);
-        let second = evidence
-            .symbols
-            .iter()
-            .find(|row| row.symbol == "secondSymbol")
-            .unwrap();
-        assert!(!second.missing);
-        assert_eq!(
-            second.sites[0].excerpt.contains("secondSymbol();"),
-            !discovered
-        );
+        assert_eq!(evidence.graph_verified, expected_budget == 6);
+        for (row, (name, line)) in evidence.symbols.iter().zip(requests) {
+            assert_eq!((row.symbol.as_str(), row.declaration_line), (name, line));
+            assert!(!row.missing);
+            let [site] = row.sites.as_slice() else {
+                panic!("expected one caller for {name}");
+            };
+            assert_eq!((site.file.as_str(), site.line), ("caller.ts", line));
+            if expected_budget == 6 {
+                assert_eq!(site.excerpt, format!("{name}()"));
+            } else {
+                assert!(site.excerpt.contains(&format!("{line}: {name}();")));
+            }
+        }
         let pack = evidence.into_pack();
         assert_eq!(
             evidence_budget(&input, Some(&chunks[0]), &pack),

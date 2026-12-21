@@ -368,14 +368,18 @@ fn pipeline_pr_cli_incremental_dispatch_includes_pinned_graph_and_linked_evidenc
     let prompt = messages(&request);
     assert!(prompt.contains("fixture-pr-qmd"));
     let (_, callers) = prompt.split_once("## Caller evidence (untrusted)").unwrap();
-    assert!(
-        callers.contains("prSymbol") && callers.contains("caller.ts"),
-        "{callers}"
-    );
-    assert!(
-        !callers.contains("earlierSymbol") && !callers.contains("callerSymbol"),
-        "{callers}"
-    );
+    let (_, callers) = callers.split_once("```json\n").unwrap();
+    let (callers, _) = callers.split_once("\n```").unwrap();
+    let callers: Value = serde_json::from_str(callers).unwrap();
+    // Discovery includes a symbol outside the incremental scope. Keep the
+    // verified impact for risk, but use only Git for the caller block.
+    assert_eq!(callers["status"], "partial");
+    let [symbol] = callers["symbols"].as_array().unwrap().as_slice() else {
+        panic!("expected a single in-scope declaration: {callers}");
+    };
+    assert_eq!(symbol["symbol"], "prSymbol");
+    assert_eq!(symbol["sites"], json!([]));
+    assert_eq!(symbol["missing"], true);
     // The explicit quick profile takes precedence over the evidence budget.
     assert!(prompt.contains("Use at most 8 weighted read/search units"));
     let (_, scoped) = prompt.split_once("## Diff hunks in scope").unwrap();
