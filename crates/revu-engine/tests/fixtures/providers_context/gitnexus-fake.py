@@ -119,6 +119,18 @@ with (home / 'calls').open('a') as log:
                             caller['excerpt'] = '\\' * 580
                     result['summary']['direct'] = result['byDepthCounts']['1'] = 2
                     result['byDepth']['1'].append(second)
+                if (home / 'caller-lower-bound').exists():
+                    result['byDepth']['1'].extend([
+                        dict(uid='function:one', filePath='caller.ts', line=2, excerpt='one()'),
+                        dict(uid='function:two', filePath='caller.ts', line=2),
+                        dict(uid='function:one', filePath='caller.ts', line=3),
+                        dict(uid='function:three'),
+                        dict(filePath='caller.ts', line=4),
+                        dict(filePath='caller.ts', line=4),
+                    ])
+            if (home / 'no-excerpts').exists():
+                for caller in result.get('byDepth', {}).get('1', []):
+                    caller.pop('excerpt', None)
             if (home / 'large-impacts').exists():
                 result['padding'] = 'x' * (600 * 1024)
             if lookup == 'function:api' and (home / 'oversized-first-impact').exists():

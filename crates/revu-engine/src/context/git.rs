@@ -294,6 +294,43 @@ impl ContextProvider for GitContextProvider {
         &self,
         request: EvidenceRequest<'_>,
     ) -> Result<CallerEvidence, ProviderError> {
+        self.caller_evidence_with_discovery(request.files, request)
+    }
+
+    fn excerpt(
+        &self,
+        cwd: &Path,
+        file: &str,
+        line: u64,
+        radius: u64,
+    ) -> Result<String, ProviderError> {
+        if !cwd.is_absolute()
+            || !safe_source_path(file)
+            || file
+                .split('/')
+                .any(|part| part.eq_ignore_ascii_case(".git"))
+            || line == 0
+        {
+            return Err("invalid excerpt location".into());
+        }
+        let text = read_suggestion_source(cwd, file, None).ok_or("source excerpt unavailable")?;
+        Ok(source_excerpt(&text, line, radius))
+    }
+
+    fn check(&self, cwd: &Path) -> Availability {
+        self.check_cancellable(cwd, None).unwrap_or(Availability {
+            ok: false,
+            detail: "git unavailable",
+        })
+    }
+}
+
+impl GitContextProvider {
+    pub(super) fn caller_evidence_with_discovery(
+        &self,
+        discovery_files: &[String],
+        request: EvidenceRequest<'_>,
+    ) -> Result<CallerEvidence, ProviderError> {
         let EvidenceRequest {
             input,
             files,
@@ -326,10 +363,14 @@ impl ContextProvider for GitContextProvider {
             process::check(cancelled)?;
             add(&symbol.file, &symbol.symbol, symbol.line, false);
         }
-        // Use comparison-wide lexical discovery only when a scoped inventory
-        // does not already identify the changed declarations.
-        if chunk.is_none() || !symbols_complete {
-            for hunk in input.hunks.iter().filter(|hunk| files.contains(&hunk.file)) {
+        // Graph fallback can request explicit symbols without rediscovering
+        // other declarations in the same file.
+        if !discovery_files.is_empty() && (chunk.is_none() || !symbols_complete) {
+            for hunk in input
+                .hunks
+                .iter()
+                .filter(|hunk| discovery_files.contains(&hunk.file))
+            {
                 process::check(cancelled)?;
                 let mut line = hunk.new_start;
                 for row in hunk.text.lines() {
@@ -353,10 +394,10 @@ impl ContextProvider for GitContextProvider {
                         input
                             .hunks
                             .iter()
-                            .filter(|h| files.contains(&h.file))
+                            .filter(|h| discovery_files.contains(&h.file))
                             .cloned()
                             .collect(),
-                        files.to_vec(),
+                        discovery_files.to_vec(),
                     );
                     &scoped
                 };
@@ -379,7 +420,7 @@ impl ContextProvider for GitContextProvider {
                     RiskPriority::Low => 2,
                 });
                 for entry in entries {
-                    if IDENT.is_match(&entry.symbol) {
+                    if discovery_files.contains(&entry.file) && IDENT.is_match(&entry.symbol) {
                         add(&entry.file, &entry.symbol, 0, false);
                     }
                 }
@@ -482,33 +523,6 @@ impl ContextProvider for GitContextProvider {
             suppressed: false,
         }
         .bound(limits))
-    }
-
-    fn excerpt(
-        &self,
-        cwd: &Path,
-        file: &str,
-        line: u64,
-        radius: u64,
-    ) -> Result<String, ProviderError> {
-        if !cwd.is_absolute()
-            || !safe_source_path(file)
-            || file
-                .split('/')
-                .any(|part| part.eq_ignore_ascii_case(".git"))
-            || line == 0
-        {
-            return Err("invalid excerpt location".into());
-        }
-        let text = read_suggestion_source(cwd, file, None).ok_or("source excerpt unavailable")?;
-        Ok(source_excerpt(&text, line, radius))
-    }
-
-    fn check(&self, cwd: &Path) -> Availability {
-        self.check_cancellable(cwd, None).unwrap_or(Availability {
-            ok: false,
-            detail: "git unavailable",
-        })
     }
 }
 

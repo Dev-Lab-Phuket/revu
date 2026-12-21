@@ -9,7 +9,7 @@ use crate::{
     diff::parse::safe_source_path,
     input::{
         chunk::{CallerSite, CallerStatus, js_cmp},
-        git::callers::{CallerEvidence, EvidenceLimits, EvidenceRequest},
+        git::callers::{CallerEvidence, CallerSymbol, EvidenceRequest},
         pack::{PackCallerSite, PackCallerSymbol},
         pr_provider::ProviderError,
     },
@@ -357,64 +357,82 @@ impl ContextProvider for GitNexusContextProvider {
                 ..request
             });
         };
-        // Candidates elsewhere in the comparison cannot cover this chunk.
-        analysis
-            .sites
-            .retain(|(candidate, _, _)| request.files.contains(&candidate.file));
+        // Scope graph candidates to this chunk. A same-name unlocated
+        // candidate is ambiguous, so retain it and let the coverage gate reject it.
+        analysis.sites.retain(|(candidate, _, _)| {
+            request.files.contains(&candidate.file)
+                && (request.chunk.is_none()
+                    || !request.symbols_complete
+                    || request.symbols.iter().any(|symbol| {
+                        symbol.file == candidate.file
+                            && symbol.symbol == candidate.name
+                            && candidate.line.is_none_or(|line| symbol.line == line)
+                    }))
+        });
         if analysis.sites.is_empty() {
             return self.local.caller_evidence(EvidenceRequest {
                 risk_report: None,
                 ..request
             });
         }
-        // Scope located graph candidates to the requested declarations. A
-        // same-name unlocated candidate is ambiguous, so retain it and let the
-        // coverage gate reject it. Do not fall back to lexical evidence simply
-        // because the graph found a different declaration in this file.
-        let graph_files: BTreeSet<_> = analysis
-            .sites
-            .iter()
-            .map(|(candidate, _, _)| candidate.file.clone())
-            .collect();
-        if request.chunk.is_some() && request.symbols_complete {
-            analysis.sites.retain(|(candidate, _, _)| {
-                request.symbols.iter().any(|symbol| {
-                    symbol.file == candidate.file
-                        && symbol.symbol == candidate.name
-                        && candidate.line.is_none_or(|line| symbol.line == line)
-                })
-            });
-        }
         let uncovered_files: Vec<_> = request
             .files
             .iter()
-            .filter(|file| !graph_files.contains(*file))
+            .filter(|file| {
+                !analysis
+                    .sites
+                    .iter()
+                    .any(|(candidate, _, complete)| *complete && &candidate.file == *file)
+            })
+            .cloned()
+            .collect();
+        // Only a unique, complete, located graph row covers an explicit
+        // declaration. An unrelated complete row in the same file cannot.
+        let mut locations = BTreeMap::new();
+        for (candidate, _, complete) in &analysis.sites {
+            let key = (
+                candidate.file.clone(),
+                candidate.name.clone(),
+                candidate.line.unwrap_or(0),
+            );
+            locations
+                .entry(key)
+                .and_modify(|covered| *covered = false)
+                .or_insert(*complete);
+        }
+        let requested_fallbacks: Vec<_> = request
+            .symbols
+            .iter()
+            .filter(|symbol| {
+                request.files.contains(&symbol.file)
+                    && (symbol.line == 0
+                        || locations.get(&(
+                            symbol.file.clone(),
+                            symbol.symbol.clone(),
+                            symbol.line,
+                        )) != Some(&true))
+            })
             .cloned()
             .collect();
         let mut graph_verified = true;
         let coverage_complete = analysis.report.status == Status::Ok
             && request.symbols_complete
             && (request.chunk.is_none() || !request.symbols.is_empty())
-            && uncovered_files.is_empty();
+            && uncovered_files.is_empty()
+            && requested_fallbacks.is_empty();
         let mut symbols = Vec::new();
         let mut omitted_symbols = 0;
-        // The graph may have multiple declarations with the same name, or
-        // different UIDs at the same location. Only a unique located match
-        // can account for an explicit declaration request.
-        let mut locations = BTreeMap::new();
-        for (candidate, _, _) in &analysis.sites {
-            if let Some(line) = candidate.line {
-                *locations
-                    .entry((candidate.file.clone(), candidate.name.clone(), line))
-                    .or_insert(0usize) += 1;
-            }
-        }
-        for (candidate, rows, callers_complete) in analysis.sites {
+        let mut fallback_symbols = Vec::new();
+        let mut fallback_rows = BTreeMap::new();
+        for (candidate, rows, _) in analysis.sites {
             check(request.cancelled)?;
             graph_verified &= candidate.uid.is_some();
-            let located = candidate.line.is_some_and(|line| {
-                locations.get(&(candidate.file.clone(), candidate.name.clone(), line)) == Some(&1)
-            });
+            let key = (
+                candidate.file.clone(),
+                candidate.name.clone(),
+                candidate.line.unwrap_or(0),
+            );
+            let covered = candidate.line.is_some() && locations.get(&key) == Some(&true);
             if symbols.len() >= request.limits.max_symbols {
                 omitted_symbols += 1;
                 continue;
@@ -424,7 +442,7 @@ impl ContextProvider for GitNexusContextProvider {
                 symbol: candidate.name,
                 declaration_line: candidate.line.unwrap_or(0),
                 sites: vec![],
-                truncated: !coverage_complete || !located || !callers_complete,
+                truncated: !coverage_complete || !covered,
                 missing: true,
                 note: None,
             };
@@ -440,50 +458,56 @@ impl ContextProvider for GitNexusContextProvider {
                 });
             }
             symbol.missing = symbol.sites.is_empty();
+            if !covered {
+                fallback_symbols.push(CallerSymbol {
+                    file: symbol.file.clone(),
+                    symbol: symbol.symbol.clone(),
+                    line: symbol.declaration_line,
+                });
+                fallback_rows.insert(key, symbols.len());
+            }
             symbols.push(symbol);
         }
-        // In mixed chunks use Git for files with no graph candidates, sharing
-        // the remaining limits and keeping the combined coverage partial.
-        if !uncovered_files.is_empty() {
-            let fallback = self.local.caller_evidence(EvidenceRequest {
-                files: &uncovered_files,
-                risk_report: None,
-                limits: EvidenceLimits {
-                    max_symbols: request.limits.max_symbols.saturating_sub(symbols.len()),
-                    ..request.limits
+        // Incomplete symbols need Git even when another declaration in the
+        // same file has complete graph evidence. Merge into the existing slot
+        // so an unknown graph row cannot crowd out its own fallback.
+        fallback_symbols.extend(requested_fallbacks);
+        if !uncovered_files.is_empty() || !fallback_symbols.is_empty() {
+            let fallback = self.local.caller_evidence_with_discovery(
+                &uncovered_files,
+                EvidenceRequest {
+                    symbols: &fallback_symbols,
+                    risk_report: None,
+                    ..request
                 },
-                ..request
-            })?;
+            )?;
             omitted_symbols += fallback.omitted_symbols;
-            symbols.extend(fallback.symbols.into_iter().map(|mut row| {
+            for mut row in fallback.symbols {
+                check(request.cancelled)?;
                 row.truncated = true;
-                row
-            }));
-        }
-        let mut seen = BTreeSet::new();
-        for requested in request.symbols.iter().filter(|symbol| {
-            request.files.contains(&symbol.file) && !uncovered_files.contains(&symbol.file)
-        }) {
-            check(request.cancelled)?;
-            let key = (
-                requested.file.clone(),
-                requested.symbol.clone(),
-                requested.line,
-            );
-            if !locations.contains_key(&key) && seen.insert(key) {
-                if symbols.len() >= request.limits.max_symbols {
+                let key = (row.file.clone(), row.symbol.clone(), row.declaration_line);
+                let index = fallback_rows
+                    .remove(&key)
+                    .or_else(|| fallback_rows.remove(&(row.file.clone(), row.symbol.clone(), 0)));
+                if let Some(index) = index {
+                    let graph = &mut symbols[index];
+                    let mut locations: BTreeSet<_> = row
+                        .sites
+                        .iter()
+                        .map(|site| (site.file.clone(), site.line))
+                        .collect();
+                    row.sites.extend(
+                        std::mem::take(&mut graph.sites)
+                            .into_iter()
+                            .filter(|site| locations.insert((site.file.clone(), site.line))),
+                    );
+                    row.missing = row.declaration_line == 0 || row.sites.is_empty();
+                    *graph = row;
+                } else if symbols.len() < request.limits.max_symbols {
+                    symbols.push(row);
+                } else {
                     omitted_symbols += 1;
-                    continue;
                 }
-                symbols.push(PackCallerSymbol {
-                    file: requested.file.clone(),
-                    symbol: requested.symbol.clone(),
-                    declaration_line: requested.line,
-                    sites: vec![],
-                    truncated: true,
-                    missing: true,
-                    note: Some("GitNexus locations unavailable".into()),
-                });
             }
         }
         check(request.cancelled)?;
@@ -670,10 +694,13 @@ fn normalize(row: &Value) -> Option<Candidate> {
 struct SymbolImpact {
     entry: RiskEntry,
     callers: Vec<CallerSite>,
-    callers_complete: bool,
 }
 
 impl SymbolImpact {
+    fn is_complete(&self) -> bool {
+        self.entry.fan_in >= 0
+    }
+
     fn unknown(candidate: &Candidate) -> Self {
         Self {
             entry: RiskEntry {
@@ -685,7 +712,6 @@ impl SymbolImpact {
                 priority: RiskPriority::Medium,
             },
             callers: vec![],
-            callers_complete: false,
         }
     }
 }
@@ -700,7 +726,7 @@ fn enrich(
     retry_first: Option<usize>,
 ) -> Result<ImpactBatch, ProviderError> {
     let mut notes = discovery.notes.clone();
-    let (mut completed, mut skipped) = (0, 0);
+    let mut skipped = 0;
     let mut impacts = BTreeMap::new();
     let len = discovery.candidates.len();
     // Resume where the last session stopped; a reply larger than an entire
@@ -733,11 +759,8 @@ fn enrich(
             }
             SymbolImpact::unknown(candidate)
         };
-        if impact.entry.fan_in >= 0 {
-            completed += 1;
-            if impact.callers_complete {
-                impacts.insert(candidate.clone(), impact.clone());
-            }
+        if impact.is_complete() {
+            impacts.insert(candidate.clone(), impact.clone());
         }
         results.push(impact);
     }
@@ -747,13 +770,12 @@ fn enrich(
         .iter()
         .zip(results)
         .map(|(candidate, impact)| {
-            (
-                impact.entry,
-                (candidate.clone(), impact.callers, impact.callers_complete),
-            )
+            let complete = impact.is_complete();
+            (impact.entry, (candidate.clone(), impact.callers, complete))
         })
         .unzip();
     let attempted = entries.len() - skipped;
+    let completed = impacts.len();
     let degraded = entries.len() - completed;
     notes.push(format!(
         "GitNexus impact: attempted={attempted} completed={completed} degraded={degraded}"
@@ -776,7 +798,7 @@ fn enrich(
     };
     Ok((
         Analysis {
-            completed: status == Status::Ok && impacts.len() == entries.len(),
+            completed: status == Status::Ok,
             report: RiskReport {
                 status,
                 summary: format!("{} changed symbols", entries.len()),
@@ -795,7 +817,6 @@ fn lookup_impact(
     candidate: &Candidate,
     fan_in: i64,
 ) -> Result<SymbolImpact, ProviderError> {
-    let mut impact = SymbolImpact::unknown(candidate);
     let mut args = json!({"direction":"upstream","mode":"callgraph","relationTypes":["CALLS"],"includeTests":false,"maxDepth":3,"limit":100});
     if let Some(uid) = &candidate.uid {
         args["target_uid"] = json!(uid);
@@ -808,63 +829,22 @@ fn lookup_impact(
     let raw = match session.call("impact", args) {
         Ok(raw) => raw,
         Err(error) if matches!(error.downcast_ref::<McpError>(), Some(McpError::Tool)) => {
-            return Ok(impact);
+            return Ok(SymbolImpact::unknown(candidate));
         }
         Err(error) => return Err(error),
     };
     let Ok(data) = unwrap_result(raw, None) else {
-        return Ok(impact);
+        return Ok(SymbolImpact::unknown(candidate));
     };
-    let data = data.get("impact").unwrap_or(&data);
-    if let Some(direct) = map_impact(data, candidate, &mut impact.entry, fan_in) {
-        let rows = data["byDepth"]["1"].as_array();
-        let mut ids = BTreeSet::new();
-        let mut locations = BTreeSet::new();
-        impact.callers = rows
-            .into_iter()
-            .flatten()
-            .filter_map(|row| {
-                let file = row["filePath"]
-                    .as_str()
-                    .filter(|path| safe_source_path(path))?;
-                let line = row["line"]
-                    .as_u64()
-                    .filter(|&line| (1..=MAX_SAFE_INTEGER).contains(&line))?;
-                let text = row["excerpt"].as_str()?;
-                let id = row["id"]
-                    .as_str()
-                    .or_else(|| row["uid"].as_str())
-                    .filter(|id| !id.is_empty());
-                // Excerpt differences do not make another caller. Without an
-                // ID, a repeated location cannot prove a distinct caller.
-                let new_id = id.is_none_or(|id| ids.insert(id));
-                let new_location = locations.insert((file, line));
-                (new_id && new_location).then(|| CallerSite {
-                    export_name: candidate.name.clone(),
-                    file: file.into(),
-                    line,
-                    text: text.into(),
-                })
-            })
-            .collect();
-        let located = impact.callers.len() as u64;
-        if located > direct {
-            impact.entry.fan_in = -1;
-            impact.entry.priority = RiskPriority::Medium;
-        } else {
-            impact.callers_complete =
-                rows.is_some_and(|rows| rows.len() == impact.callers.len()) && direct == located;
-        }
-    }
-    Ok(impact)
+    Ok(map_impact(
+        data.get("impact").unwrap_or(&data),
+        candidate,
+        fan_in,
+    ))
 }
 
-fn map_impact(
-    data: &Value,
-    candidate: &Candidate,
-    entry: &mut RiskEntry,
-    threshold: i64,
-) -> Option<u64> {
+fn map_impact(data: &Value, candidate: &Candidate, threshold: i64) -> SymbolImpact {
+    let mut impact = SymbolImpact::unknown(candidate);
     let target = &data["target"];
     let matching = if let Some(uid) = &candidate.uid {
         target["id"] == uid.as_str()
@@ -880,8 +860,49 @@ fn map_impact(
             })
     };
     if !matching {
-        return None;
+        return impact;
     }
+    let rows = data["byDepth"]["1"].as_array();
+    let mut ids = BTreeSet::new();
+    let mut uid_locations = BTreeSet::new();
+    let mut anonymous_locations = BTreeSet::new();
+    let mut rendered = BTreeSet::new();
+    for row in rows.into_iter().flatten() {
+        let id = ["uid", "id"]
+            .into_iter()
+            .filter_map(|key| row[key].as_str())
+            .find(|id| !id.is_empty());
+        let location = row["filePath"]
+            .as_str()
+            .filter(|path| safe_source_path(path))
+            .zip(
+                row["line"]
+                    .as_u64()
+                    .filter(|&line| (1..=MAX_SAFE_INTEGER).contains(&line)),
+            );
+        if let Some(id) = id {
+            ids.insert(id);
+            uid_locations.extend(location);
+        } else {
+            anonymous_locations.extend(location);
+        }
+        if let Some(((file, line), text)) = location.zip(
+            row["excerpt"]
+                .as_str()
+                .filter(|text| !text.trim().is_empty()),
+        ) && rendered.insert(id.map_or((None, Some((file, line))), |id| (Some(id), None)))
+        {
+            impact.callers.push(CallerSite {
+                export_name: candidate.name.clone(),
+                file: file.into(),
+                line,
+                text: text.into(),
+            });
+        }
+    }
+    // UID rows and location-only rows can describe the same caller. Count each
+    // identity once, without requiring a usable excerpt for the lower bound.
+    let identified = ids.len() + anonymous_locations.difference(&uid_locations).count();
     let direct = data["summary"]["direct"]
         .as_u64()
         .filter(|&n| n <= MAX_SAFE_INTEGER);
@@ -899,30 +920,34 @@ fn map_impact(
             };
             let key = flow["id"].as_str().map_or((false, label), |id| (true, id));
             if seen.insert(key) {
-                entry.flows.push(label.into());
+                impact.entry.flows.push(label.into());
             }
             true
         })
     });
-    let complete = data["epistemic"] == "exact"
-        && data["partial"] != true
-        && data["truncated"] != true
-        && risk != "UNKNOWN"
+    let exact = data["epistemic"] == "exact"
+        && ["partial", "truncated"]
+            .into_iter()
+            .all(|flag| data.get(flag).is_none_or(|v| v == false))
+        && matches!(risk, "LOW" | "MEDIUM" | "HIGH" | "CRITICAL")
         && direct == generation
+        && direct == Some(identified as u64)
+        && rows.is_some_and(|rows| rows.len() == identified)
+        && impact.callers.len() == identified
         && flows_exact;
-    let direct = direct.filter(|_| complete)?;
-    entry.fan_in = direct as i64;
-    entry.priority = if matches!(risk, "HIGH" | "CRITICAL")
-        || entry.fan_in >= threshold
-        || entry.flows.len() >= 3
+    if exact {
+        impact.entry.fan_in = identified as i64;
+    }
+    impact.entry.priority = if (identified as i64 >= threshold && (identified > 0 || exact))
+        || (exact && (matches!(risk, "HIGH" | "CRITICAL") || impact.entry.flows.len() >= 3))
     {
         RiskPriority::High
-    } else if risk == "LOW" {
+    } else if exact && risk == "LOW" {
         RiskPriority::Low
     } else {
         RiskPriority::Medium
     };
-    Some(direct)
+    impact
 }
 
 fn listed<'a>(items: impl Iterator<Item = &'a str>) -> String {

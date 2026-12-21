@@ -1390,12 +1390,12 @@ fn providers_context_gitnexus_requires_matching_declaration_location() {
                     ..request
                 })
                 .unwrap();
-            assert_eq!(evidence.sites.len(), 1);
+            assert_eq!(evidence.sites.len(), if line == 12 { 1 } else { 2 });
             evidence
         });
         assert_eq!(pack.status, expected_status, "declaration line {line}");
         assert_eq!(pack.symbols.len(), if line == 12 { 1 } else { 2 });
-        assert_eq!(pack.symbols.iter().any(|row| row.missing), line != 12);
+        assert_eq!(pack.symbols.iter().any(|row| row.missing), line == 0);
         assert_eq!(
             effective_tool_read_budget(
                 &input,
@@ -1676,6 +1676,97 @@ fn providers_context_gitnexus_session_output_cap_keeps_completed_symbols() {
 }
 
 #[test]
+fn providers_context_gitnexus_overflow_keeps_git_fallback() {
+    let (s, mut input, analyzer, _) = private_snapshot_fixture();
+    let cwd = Path::new(&input.cwd);
+    fs::write(
+        cwd.join("api.ts"),
+        "export function prSymbol() {}\nexport function secondSymbol() {}\n",
+    )
+    .unwrap();
+    fs::write(cwd.join("caller.ts"), "prSymbol();\nsecondSymbol();\n").unwrap();
+    input.head_sha = commit(&s, cwd, "two declarations with callers");
+    input.hunks = vec![hunk(
+        "api.ts",
+        "+export function prSymbol() {}\n+export function secondSymbol() {}",
+        1,
+    )];
+    let (provider, binding) = fixture_graph_provider(&s, &input, &analyzer);
+    let home = snapshot_home(&s);
+    fs::write(home.join("large-impacts"), "").unwrap();
+    fs::write(home.join("recover-second"), "").unwrap();
+
+    let (chunks, pack) = ordinary_evidence(&s, &input, &input, |request| {
+        let evidence = provider.caller_evidence(request).unwrap();
+        assert!(!evidence.graph_verified);
+        evidence
+    });
+    assert_eq!(pack.status, Status::Partial);
+    assert_eq!(evidence_budget(&input, Some(&chunks[0]), &pack), 40);
+    assert_eq!(pack.symbols.len(), 2);
+    let graph = &pack.symbols[0];
+    assert_eq!(graph.symbol, "prSymbol");
+    assert_eq!(graph.sites[0].excerpt, "prSymbol()");
+    let fallback = &pack.symbols[1];
+    assert_eq!(fallback.symbol, "secondSymbol");
+    assert_eq!(fallback.sites.len(), 1, "expected a Git caller excerpt");
+    assert_eq!(fallback.sites[0].file, "caller.ts");
+    assert_eq!(fallback.sites[0].line, 2);
+    assert!(fallback.sites[0].excerpt.contains("secondSymbol();"));
+    binding.dispose().unwrap();
+}
+
+#[test]
+fn providers_context_gitnexus_output_limited_incomplete_counts_stay_unknown() {
+    let (s, mut input, analyzer, _) = private_snapshot_fixture();
+    let cwd = Path::new(&input.cwd);
+    fs::write(
+        cwd.join("api.ts"),
+        "export function prSymbol() {}\nexport function secondSymbol() {}\n",
+    )
+    .unwrap();
+    input.head_sha = commit(&s, cwd, "two large incomplete graph responses");
+    input
+        .hunks
+        .push(hunk("api.ts", "+export function secondSymbol() {}", 2));
+    let (provider, binding) = fixture_graph_provider(&s, &input, &analyzer);
+    let home = snapshot_home(&s);
+    for marker in ["large-impacts", "recover-second", "no-excerpts"] {
+        fs::write(home.join(marker), "").unwrap();
+    }
+
+    for _ in 0..2 {
+        let risk = provider.risk_report(&input).unwrap();
+        assert_eq!(risk.status, Status::Partial);
+        assert_eq!(risk.entries.len(), 2);
+        assert!(
+            risk.entries.iter().all(|entry| entry.fan_in == -1),
+            "{risk:?}"
+        );
+    }
+    assert_eq!(
+        fs::read_to_string(home.join("impact-targets")).unwrap(),
+        "function:api\nfunction:second\nfunction:second\nfunction:api\n"
+    );
+
+    // Only a later complete reply can establish exact fan-in and be reused.
+    for marker in ["large-impacts", "no-excerpts"] {
+        fs::remove_file(home.join(marker)).unwrap();
+    }
+    for _ in 0..2 {
+        let risk = provider.risk_report(&input).unwrap();
+        assert_eq!(risk.status, Status::Ok);
+        assert_eq!(risk.entries.len(), 2);
+        assert!(risk.entries.iter().all(|entry| entry.fan_in == 1));
+    }
+    assert_eq!(
+        fs::read_to_string(home.join("impact-targets")).unwrap(),
+        "function:api\nfunction:second\nfunction:second\nfunction:api\nfunction:api\nfunction:second\n"
+    );
+    binding.dispose().unwrap();
+}
+
+#[test]
 fn providers_context_gitnexus_location_only_impact_requires_target_line() {
     let (s, mut input, analyzer, _) = private_snapshot_fixture();
     let cwd = Path::new(&input.cwd);
@@ -1701,7 +1792,9 @@ fn providers_context_gitnexus_location_only_impact_requires_target_line() {
         );
         let (chunks, pack) = ordinary_evidence(&s, &input, &input, |request| {
             let evidence = provider.caller_evidence(request).unwrap();
-            assert_eq!(evidence.sites.len(), usize::from(verified_line));
+            assert_eq!(evidence.sites.len(), 1);
+            assert_eq!(evidence.sites[0].file, "caller.ts");
+            assert_eq!(evidence.sites[0].text == "prSymbol()", verified_line);
             assert!(!evidence.graph_verified); // the budget still requires a UID
             evidence
         });
@@ -1789,6 +1882,34 @@ fn providers_context_gitnexus_contradictory_zero_is_unknown() {
     assert_eq!(evidence.status, CallerStatus::Partial);
     assert!(!evidence.graph_verified);
     assert_eq!(evidence.sites.len(), 1);
+    binding.dispose().unwrap();
+}
+
+#[test]
+fn providers_context_gitnexus_caller_without_excerpt_contradicts_zero() {
+    let (s, input, analyzer, _) = private_snapshot_fixture();
+    let (provider, binding) = fixture_graph_provider(&s, &input, &analyzer);
+    let home = snapshot_home(&s);
+    fs::write(home.join("zero-with-caller"), "").unwrap();
+    fs::write(home.join("no-excerpts"), "").unwrap();
+    let report = provider.risk_report(&input).unwrap();
+    assert_eq!(report.status, Status::Partial);
+    assert_eq!(report.entries[0].fan_in, -1);
+    binding.dispose().unwrap();
+}
+
+#[test]
+fn providers_context_gitnexus_verified_lower_bound_keeps_high_priority() {
+    let (s, input, analyzer, _) = private_snapshot_fixture();
+    let (provider, binding) = fixture_graph_provider(&s, &input, &analyzer);
+    let home = snapshot_home(&s);
+    fs::write(home.join("caller-lower-bound"), "").unwrap();
+    let report = provider.risk_report(&input).unwrap();
+    assert_eq!(report.status, Status::Partial);
+    assert_eq!(report.entries[0].fan_in, -1);
+    // Two UIDs at the same location count separately; a duplicate UID or
+    // location does not. Neither a missing excerpt nor a UID-only row erases a caller.
+    assert_eq!(report.entries[0].priority, RiskPriority::High);
     binding.dispose().unwrap();
 }
 
@@ -2122,7 +2243,16 @@ fn providers_context_gitnexus_requires_every_changed_declaration() {
             .collect();
         assert_eq!(requests, [("prSymbol", 1), ("secondSymbol", 2)]);
         assert_eq!(evidence.symbols.len(), 2);
-        assert_eq!(evidence.symbols.iter().any(|row| row.missing), !discovered);
+        let second = evidence
+            .symbols
+            .iter()
+            .find(|row| row.symbol == "secondSymbol")
+            .unwrap();
+        assert!(!second.missing);
+        assert_eq!(
+            second.sites[0].excerpt.contains("secondSymbol();"),
+            !discovered
+        );
         let pack = evidence.into_pack();
         assert_eq!(
             evidence_budget(&input, Some(&chunks[0]), &pack),
