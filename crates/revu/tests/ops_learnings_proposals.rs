@@ -5,7 +5,7 @@ use std::{
     process::Command,
 };
 
-use revu_core::test_support::{ChildLimits, TestContext};
+use revu_core::test_support::{ChildLimits, TestContext, origin_git_shim};
 use revu_engine::{
     output::protocol::OutputEvent,
     state::{
@@ -37,13 +37,23 @@ fn git(repo: &Path, args: &[&str]) -> String {
 }
 
 fn cli(context: &TestContext, state: &Path, args: &[&str], code: i32) -> Value {
-    // The harness supplies a new state path for each child. Use an explicitly owned
-    // fixture path consistently across the offline workflow.
+    cli_with_path(context, state, args, code, Path::new("/usr/bin"))
+}
+
+fn cli_with_path(
+    context: &TestContext,
+    state: &Path,
+    args: &[&str],
+    code: i32,
+    bin: &Path,
+) -> Value {
+    // Keep one owned state path across children; the shim is opt-in per invocation.
     let mut command = vec![
         OsStr::new("-c"),
-        OsStr::new("REVU_STATE_PATH=\"$1\"; export REVU_STATE_PATH; shift; exec \"$@\""),
+        OsStr::new(r#"export REVU_STATE_PATH="$1" PATH="$2:$PATH"; shift 2; exec "$@""#),
         OsStr::new("fixture"),
         state.as_os_str(),
+        bin.as_os_str(),
         OsStr::new(env!("CARGO_BIN_EXE_revu")),
         OsStr::new("--config"),
         OsStr::new("config.toml"),
@@ -188,12 +198,36 @@ fn ops_learnings_cli_proposal_confirm_and_offline_replay() {
         json!({"version":1,"status":"failed","error":"--confirm must equal the exact proposal digest","exitCode":1})
     );
     assert!(!learning.exists());
-    let applied = cli(
-        &test,
-        &state,
-        &["apply", "proposal.json", "--confirm", digest],
-        0,
+    let apply = ["apply", "proposal.json", "--confirm", digest];
+    let bin = test.root().join("slow-git");
+    origin_git_shim(&bin, "exec /bin/sleep 30").unwrap();
+    let failed = cli_with_path(&test, &state, &apply, 1, &bin);
+    assert_eq!(failed["exitCode"], 1);
+    let error = failed["error"].as_str().unwrap();
+    assert!(
+        error.starts_with("cannot resolve repository identity: git timed out"),
+        "{error}"
     );
+    assert!(error.ends_with("config --get remote.origin.url"), "{error}");
+
+    let set_origin = |url| git(&test.repo, &["config", "remote.origin.url", url]);
+    set_origin("https://github.com/other/repo");
+    assert_eq!(
+        cli(&test, &state, &apply, 1)["error"],
+        "proposal repository mismatch"
+    );
+    assert!(!learning.exists());
+    let snapshot = StateDb::open_read_only(&state).unwrap();
+    let db = snapshot.state();
+    assert_eq!(
+        db.triage_request_phase(&format!("cli:{digest}")).unwrap(),
+        None
+    );
+    let saved = db.read_local_finding(REPO, "local-finding", "f1").unwrap();
+    assert_eq!(saved.revision, 0);
+    drop(snapshot);
+    set_origin("https://github.com/fixture/repo.git");
+    let applied = cli(&test, &state, &apply, 0);
     assert_eq!(applied["version"], 1);
     assert_eq!(applied["phase"], "committed");
     assert_eq!(applied["retention"], "local-only");

@@ -1,6 +1,6 @@
 //! Canonical repository discovery and bounded legacy alias lookup.
 
-use crate::input::git::{Git, GitError, GitOptions};
+use crate::input::git::{Git, GitError, GitOptions, git_options};
 use revu_core::input::repo_identity::repo_key;
 use std::fs;
 use std::io;
@@ -16,32 +16,77 @@ pub fn local_review_root(
     cwd: &Path,
     options: GitOptions<'_>,
 ) -> Result<PathBuf, GitError> {
-    let defaults = crate::input::git::git_options(16_384);
-    let output = git.text(
-        cwd,
-        &["rev-parse", "--show-toplevel"],
-        GitOptions {
-            timeout: options.timeout.or(defaults.timeout),
-            stdout_limit: options.stdout_limit.or(defaults.stdout_limit),
-            ..options
-        },
-    )?;
+    let output = git
+        .text(
+            cwd,
+            &["rev-parse", "--show-toplevel"],
+            with_identity_limits(options),
+        )?
+        .ok_or(GitError::OutputLimit("rev-parse --show-toplevel"))?;
     let path = output
-        .as_deref()
-        .and_then(|s| s.strip_suffix('\n'))
+        .strip_suffix('\n')
         .filter(|s| !s.is_empty())
         .ok_or_else(|| io::Error::other("invalid Git root output"))?;
     let path = PathBuf::from(path);
     Ok(path.canonicalize().unwrap_or(path))
 }
 
+/// Only ordinary non-checkouts may use a directory in place of a Git root.
+pub fn optional_review_root(
+    git: &Git,
+    cwd: &Path,
+    options: GitOptions<'_>,
+) -> Result<Option<PathBuf>, GitError> {
+    match local_review_root(&git.with_c_locale(), cwd, options) {
+        Ok(root) => Ok(Some(root)),
+        Err(GitError::Exit {
+            code: 128, stderr, ..
+        }) if stderr.trim_end()
+            == "fatal: not a git repository (or any of the parent directories): .git"
+            || (stderr
+                .starts_with("fatal: not a git repository (or any parent up to mount point ")
+                && stderr.trim_end().ends_with(
+                    ")\nStopping at filesystem boundary (GIT_DISCOVERY_ACROSS_FILESYSTEM not set).",
+                )) =>
+        {
+            Ok(None)
+        }
+        Err(error) => Err(identity_error(error)),
+    }
+}
+
 pub fn safe_repo_key(git: &Git, root: &Path, options: GitOptions<'_>) -> Result<String, GitError> {
-    let origin = match git.text(root, &["config", "--get", "remote.origin.url"], options) {
-        Ok(origin) => origin,
-        Err(error) if error.is_cancelled() => return Err(error),
-        Err(_) => None,
+    const COMMAND: &str = "config --get remote.origin.url";
+    let origin = match git.text(
+        root,
+        &["config", "--get", "remote.origin.url"],
+        with_identity_limits(options),
+    ) {
+        Ok(Some(origin)) => Some(origin),
+        Err(GitError::Exit {
+            code: 1, stderr, ..
+        }) if stderr.is_empty() => None,
+        Ok(None) => return Err(identity_error(GitError::OutputLimit(COMMAND))),
+        Err(error) => return Err(identity_error(error)),
     };
     Ok(repo_key(root, origin.as_deref()))
+}
+
+fn identity_error(error: GitError) -> GitError {
+    if error.is_cancelled() {
+        error
+    } else {
+        GitError::RepositoryIdentity(Box::new(error))
+    }
+}
+
+fn with_identity_limits(options: GitOptions<'_>) -> GitOptions<'_> {
+    let defaults = git_options(16_384);
+    GitOptions {
+        timeout: options.timeout.or(defaults.timeout),
+        stdout_limit: options.stdout_limit.or(defaults.stdout_limit),
+        ..options
+    }
 }
 
 pub fn legacy_review_directories(git: &Git, root: &Path) -> Vec<PathBuf> {

@@ -25,6 +25,20 @@ pub fn shell_fixture(path: &Path, body: impl AsRef<[u8]>) -> io::Result<()> {
     fs::write(PathBuf::from(data), body)
 }
 
+/// Install a child-PATH Git shim that records calls and intercepts only the origin query.
+pub fn origin_git_shim(bin: &Path, action: &str) -> io::Result<()> {
+    fs::create_dir_all(bin)?;
+    shell_fixture(
+        &bin.join("git"),
+        format!(
+            "touch \"${{0%/*}}/git-called\"\n\
+             if [ \"$7 $8 $9\" = 'config --get remote.origin.url' ]; then\n\
+             {action}\n\
+             fi\nexec /usr/bin/git \"$@\"\n"
+        ),
+    )
+}
+
 use std::fs;
 use std::io;
 use std::os::unix::fs::PermissionsExt;

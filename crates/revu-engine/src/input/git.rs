@@ -34,6 +34,10 @@ pub enum GitError {
     },
     #[error("git timed out after {millis}ms: {command}")]
     Timeout { millis: u128, command: String },
+    #[error("git {0} exceeded its output limit")]
+    OutputLimit(&'static str),
+    #[error("cannot resolve repository identity: {0}")]
+    RepositoryIdentity(#[source] Box<GitError>),
     #[error("git preparation cancelled")]
     Cancelled,
     #[error("could not resolve revision {revision:?}: {source}")]
@@ -96,6 +100,12 @@ impl Git {
             env: sanitized_git_env(env),
             executable: "git".into(),
         }
+    }
+
+    pub(crate) fn with_c_locale(&self) -> Self {
+        let mut git = self.clone();
+        git.env.insert("LC_ALL".into(), "C".into());
+        git
     }
 
     /// Use an explicit trusted executable, e.g. a controlled fixture child.

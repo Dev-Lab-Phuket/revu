@@ -1,7 +1,8 @@
 use std::{ffi::OsStr, fs, net::TcpListener, path::Path};
 
 use regex::Regex;
-use revu_core::test_support::{ChildLimits, TestContext};
+use revu_core::test_support::{ChildLimits, TestContext, origin_git_shim};
+use revu_engine::state::StateDb;
 use serde::Deserialize;
 
 use super::local::{CONFIG, SETUP};
@@ -42,6 +43,46 @@ pub fn run() {
         );
     };
     setup(&["-c", SETUP], &fixture.repo);
+    let bin = fixture.root().join("bin");
+    origin_git_shim(&bin, "printf 'origin unavailable\\n' >&2; exit 128").unwrap();
+    let args: Vec<_> = [
+        "-c",
+        r#"export PATH="$1:$PATH"; shift; exec "$@""#,
+        "identity-preflight",
+        bin.to_str().unwrap(),
+        env!("CARGO_BIN_EXE_revu"),
+        "--config",
+        config.to_str().unwrap(),
+        "staged",
+        "--output-format",
+        "stream-json",
+    ]
+    .into_iter()
+    .map(OsStr::new)
+    .collect();
+    let mut child = fixture
+        .spawn_in("/bin/sh", &args, ChildLimits::default(), &fixture.repo)
+        .unwrap();
+    let state = child.root().join("state.db");
+    let output = child.wait_output().unwrap();
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    assert!(output.stdout.is_empty(), "{output:?}");
+    assert_eq!(
+        String::from_utf8(output.stderr).unwrap().trim_end(),
+        "cannot resolve repository identity: git config --get remote.origin.url failed (exit 128): origin unavailable"
+    );
+    let snapshot = StateDb::open_read_only(&state).unwrap();
+    let runs: i64 = snapshot
+        .state()
+        .connection()
+        .query_row("SELECT count(*) FROM runs", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(runs, 0);
+    assert!(
+        endpoint
+            .accept()
+            .is_err_and(|error| error.kind() == std::io::ErrorKind::WouldBlock)
+    );
     let id = Regex::new(r#"("run_id":")[0-9a-f-]{36}"#).unwrap();
     let ts = Regex::new(r#"("ts":")[^"\n]+"#).unwrap();
     let local_key = Regex::new(r"local/[0-9a-f]{12}").unwrap();

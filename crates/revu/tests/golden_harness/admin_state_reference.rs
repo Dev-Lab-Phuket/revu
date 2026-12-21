@@ -2,7 +2,7 @@
 
 use std::{ffi::OsStr, fs, path::Path, process::Output};
 
-use revu_core::test_support::{ChildLimits, TestContext};
+use revu_core::test_support::{ChildLimits, TestContext, origin_git_shim};
 use revu_engine::state::StateDb;
 use serde_json::{Value, json};
 
@@ -190,6 +190,58 @@ fn compare(case: &Value, name: &str, out: Output, child: &Path, repo: &Path) {
 }
 
 #[test]
+fn admin_state_scoped_clear_fails_closed_on_origin_timeout() {
+    let ctx = TestContext::new().unwrap();
+    ctx.git(&["init", "-q"]).unwrap();
+    ctx.git(&["config", "remote.origin.url", "https://github.com/O/R.git"])
+        .unwrap();
+    seed(&ctx.state, false);
+    let bin = ctx.root().join("bin");
+    origin_git_shim(&bin, "exec /bin/sleep 30").unwrap();
+    let clear = |path: &Path, scope: &[&str]| {
+        let mut command = vec![
+            OsStr::new("-c"),
+            OsStr::new(r#"export REVU_STATE_PATH="$1" PATH="$2:$PATH"; shift 2; exec "$@""#),
+            OsStr::new("cache-clear"),
+            ctx.state.as_os_str(),
+            path.as_os_str(),
+            OsStr::new(env!("CARGO_BIN_EXE_revu")),
+            OsStr::new("cache"),
+            OsStr::new("clear"),
+        ];
+        command.extend(scope.iter().map(OsStr::new));
+        ctx.spawn_in("/bin/sh", &command, ChildLimits::default(), &ctx.repo)
+            .unwrap()
+            .output()
+            .unwrap()
+    };
+    let scoped = ["--repo", "."];
+    let failed = clear(&bin, &scoped);
+    assert_eq!(failed.status.code(), Some(1), "{failed:?}");
+    assert!(failed.stdout.is_empty());
+    let error = String::from_utf8(failed.stderr).unwrap();
+    assert!(error.starts_with("cannot resolve repository identity: git timed out"));
+    assert!(error.trim_end().ends_with("config --get remote.origin.url"));
+    let both = json!([["cache-old"], ["cache-other"]]);
+    assert_eq!(persisted(&ctx.state)["cache"], both);
+
+    let retry = clear(Path::new("/usr/bin"), &scoped);
+    assert_eq!(retry.status.code(), Some(0), "{retry:?}");
+    assert_eq!(retry.stdout, b"cleared 1 cached result\n");
+    assert!(retry.stderr.is_empty());
+    assert_eq!(persisted(&ctx.state)["cache"], json!([["cache-other"]]));
+
+    let marker = bin.join("git-called");
+    fs::remove_file(&marker).unwrap();
+    let unscoped = clear(&bin, &[]);
+    assert_eq!(unscoped.status.code(), Some(0), "{unscoped:?}");
+    assert_eq!(unscoped.stdout, b"cleared 1 cached result\n");
+    assert!(unscoped.stderr.is_empty());
+    assert!(!marker.exists(), "unscoped clear invoked Git");
+    assert_eq!(persisted(&ctx.state)["cache"], json!([]));
+}
+
+#[test]
 fn admin_state_reference_cli_streams_and_effects() {
     let reference: Value =
         serde_json::from_str(include_str!("../golden/admin_state/reference.json")).unwrap();
@@ -260,6 +312,18 @@ fn admin_state_reference_cli_streams_and_effects() {
             assert!(!root.join("state.db-wal").exists());
             assert!(!root.join("state.db-shm").exists());
         }
-        compare(case, name, output, &root, &ctx.repo);
+        if name == "cache-clear-unmatched" {
+            // Unlike the TypeScript capture, a missing cwd is a spawn error, not no origin.
+            assert_eq!(output.status.code(), Some(1));
+            assert!(output.stdout.is_empty());
+            assert!(
+                String::from_utf8(output.stderr)
+                    .unwrap()
+                    .starts_with("cannot resolve repository identity: ")
+            );
+            assert_eq!(persisted(&root.join("state.db")), case["persisted"]);
+        } else {
+            compare(case, name, output, &root, &ctx.repo);
+        }
     }
 }
