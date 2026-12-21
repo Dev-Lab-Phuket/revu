@@ -251,6 +251,50 @@ fn tui_render_dashboard_filter_searches_unclipped_columns() {
 }
 
 #[test]
+fn tui_render_dashboard_filter_matches_all_sigma_forms() {
+    let profile = RunRow {
+        profile: "Build-ΟΣ".into(),
+        ..run_row("match", "owner/project")
+    };
+    let pr = RunRow {
+        pr: Some(843),
+        ..run_row("match", "owner/ΟΣ")
+    };
+    for (row, suffix) in [(profile, ""), (pr, "#843")] {
+        let mut viewer = Viewer::default();
+        viewer.replace_runs(vec![run_row("other", "owner/unrelated"), row]);
+        for sigma in ['Σ', 'σ', 'ς'] {
+            let query = format!("/{sigma}{suffix}");
+            type_run_query(&mut viewer, &query);
+            assert_eq!(
+                viewer.selected_run().map(|row| row.id.as_str()),
+                Some("match"),
+                "{query}"
+            );
+            assert_eq!(key(&mut viewer, KeyCode::Esc), Command::None);
+        }
+    }
+}
+
+#[test]
+fn tui_render_dashboard_filter_narrow_footer_reflects_editing_keys() {
+    let mut viewer = Viewer::default();
+    viewer.replace_runs(vec![run_row("match", "owner/query")]);
+    assert!(frame(&mut viewer, 80, 10).contains("/ filter"));
+    type_run_query(&mut viewer, "/");
+
+    let narrow = frame(&mut viewer, 59, 10);
+    let footer = narrow.lines().last().unwrap().trim();
+    assert_eq!(footer, "ctrl-c quit  enter keep  esc clear");
+    type_run_query(&mut viewer, "q");
+    assert!(frame(&mut viewer, 80, 10).contains("filter: /q (1 of 1)"));
+
+    assert_eq!(key(&mut viewer, KeyCode::Enter), Command::None);
+    let narrow = frame(&mut viewer, 59, 10);
+    assert_eq!(narrow.lines().last().unwrap().trim(), "q quit");
+}
+
+#[test]
 fn tui_render_dashboard_filter_cells_in_short_and_monochrome_terminals() {
     use revu_tui::theme::{Capability, Resolver};
     for no_color in [false, true] {

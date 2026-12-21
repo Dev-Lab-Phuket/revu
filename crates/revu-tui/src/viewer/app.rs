@@ -141,7 +141,7 @@ impl Viewer {
     }
 
     fn visible_runs(&self) -> impl Iterator<Item = &RunRow> {
-        let query = self.run_filter.to_lowercase();
+        let query = normalize_run_filter(&self.run_filter);
         self.dashboard
             .rows
             .iter()
@@ -479,7 +479,11 @@ impl Viewer {
 
     fn hint(&self, width: usize, rows: usize) -> String {
         if width < 60 {
-            return "q quit".into();
+            return if self.page == Page::Dashboard && self.run_filter_editing {
+                "ctrl-c quit  enter keep  esc clear".into()
+            } else {
+                "q quit".into()
+            };
         }
         if self.help {
             return "esc / q / ?  close help".into();
@@ -1017,6 +1021,14 @@ fn excerpt_lines(
     out
 }
 
+fn normalize_run_filter(text: &str) -> String {
+    // Treat both lowercase sigma forms alike so matching is independent of word position.
+    text.chars()
+        .flat_map(char::to_lowercase)
+        .map(|ch| if ch == 'ς' { 'σ' } else { ch })
+        .collect()
+}
+
 impl RunRow {
     fn matches(&self, query: &str) -> bool {
         [
@@ -1027,10 +1039,10 @@ impl RunRow {
             &self.status,
         ]
         .into_iter()
-        .any(|field| field.to_lowercase().contains(query))
+        .any(|field| normalize_run_filter(field).contains(query))
             || self.pr.is_some_and(|pr| {
-                let reference = format!("{}#{pr}", self.repo.to_lowercase());
-                reference.contains(query)
+                let reference = format!("{}#{pr}", self.repo);
+                normalize_run_filter(&reference).contains(query)
             })
     }
 }
