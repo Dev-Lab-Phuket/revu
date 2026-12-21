@@ -523,10 +523,24 @@ mod lifecycle {
 
     #[tokio::test]
     async fn decisions_bundle_late_inference_retains_slot_and_close_discards_waiters() {
+        use std::task::{Context, Waker};
+        use tokio::time::{advance, pause, resume, timeout};
+
+        const WATCHDOG: Duration = Duration::from_secs(10);
+        const INFERENCE_TIMEOUT: Duration = Duration::from_secs(60);
+        // Keep handshake watchdogs on real time. Move the inference clock only
+        // after observing that the request has reached the state under test.
+        let expire_inference = || async {
+            pause();
+            advance(INFERENCE_TIMEOUT).await;
+            resume();
+        };
+
         for close_while_active in [false, true] {
             let fixture = TestContext::new().unwrap();
             let mut options = options(&fixture);
-            options.timeout = Duration::from_millis(150);
+            options.load_timeout = WATCHDOG;
+            options.timeout = INFERENCE_TIMEOUT;
             let closes = Arc::new(AtomicUsize::new(0));
             let calls = Arc::new(AtomicUsize::new(0));
             let (started_tx, started_rx) = oneshot::channel();
@@ -537,8 +551,12 @@ mod lifecycle {
                 calls: calls.clone(),
                 infer: Box::new(move || {
                     if let Some((started, release)) = blocked.take() {
-                        started.send(()).unwrap();
-                        release.recv_timeout(Duration::from_secs(2)).unwrap();
+                        started
+                            .send(())
+                            .expect("test dropped inference-start signal");
+                        release
+                            .recv_timeout(WATCHDOG)
+                            .expect("test did not release inference");
                     }
                     Ok(answer(42))
                 }),
@@ -547,31 +565,86 @@ mod lifecycle {
             let q = questions();
             let state = Map::new();
             let never = DecisionCancellation::default();
-            let (active, ()) = tokio::join!(client.decide(&state, &q, &never), async {
-                started_rx.await.unwrap();
-                let queued = DecisionCancellation::default();
-                let (result, ()) = tokio::join!(client.decide(&state, &q, &queued), async {
-                    tokio::task::yield_now().await;
-                    if close_while_active {
-                        client.close();
-                    } else {
-                        queued.cancel();
-                    }
-                });
-                assert!(result.is_none());
-                assert_eq!(calls.load(Ordering::SeqCst), 1);
-            });
-            assert!(active.is_none());
-            assert!(client.decide(&state, &q, &never).await.is_none());
+            let mut active = client.decide(&state, &q, &never);
+            tokio::select! {
+                biased;
+                started = timeout(WATCHDOG, started_rx) => {
+                    started.expect("fake inference did not start").expect("inference-start signal dropped");
+                }
+                _ = &mut active => panic!("active request finished before fake inference started"),
+            }
+
+            let queued_cancel = DecisionCancellation::default();
+            let mut queued = client.decide(&state, &q, &queued_cancel);
+            assert!(
+                queued
+                    .as_mut()
+                    .poll(&mut Context::from_waker(Waker::noop()))
+                    .is_pending(),
+                "queued request did not wait for the active inference slot"
+            );
+            if close_while_active {
+                client.close();
+            } else {
+                queued_cancel.cancel();
+            }
+            let result = timeout(WATCHDOG, queued)
+                .await
+                .expect("queued request did not exit");
+            assert!(result.is_none());
+            assert_eq!(calls.load(Ordering::SeqCst), 1);
+            if !close_while_active {
+                assert!(
+                    active
+                        .as_mut()
+                        .poll(&mut Context::from_waker(Waker::noop()))
+                        .is_pending(),
+                    "active request finished before its deadline"
+                );
+                expire_inference().await;
+            }
+            let result = timeout(WATCHDOG, active)
+                .await
+                .expect("active request did not exit");
+            assert!(result.is_none());
+
+            let mut next = client.decide(&state, &q, &never);
+            if !close_while_active {
+                assert!(
+                    next.as_mut()
+                        .poll(&mut Context::from_waker(Waker::noop()))
+                        .is_pending(),
+                    "timed-out inference relinquished its slot before finishing"
+                );
+                expire_inference().await;
+            }
+            let result = timeout(WATCHDOG, next)
+                .await
+                .expect("follow-up request did not exit");
+            assert!(result.is_none());
             assert_eq!(calls.load(Ordering::SeqCst), 1);
             assert_eq!(closes.load(Ordering::SeqCst), 0);
-            release_tx.send(()).unwrap();
+            release_tx
+                .send(())
+                .expect("fake inference stopped before release");
             if !close_while_active {
-                assert!(client.decide(&state, &q, &never).await.is_some());
+                assert!(
+                    timeout(WATCHDOG, client.decide(&state, &q, &never))
+                        .await
+                        .expect("inference slot was not reusable after release")
+                        .is_some()
+                );
                 assert_eq!(calls.load(Ordering::SeqCst), 2);
                 client.close();
             }
-            wait_closed(&closes).await;
+            timeout(WATCHDOG, async {
+                while closes.load(Ordering::SeqCst) == 0 {
+                    tokio::time::sleep(Duration::from_millis(2)).await;
+                }
+            })
+            .await
+            .expect("native session did not close");
+            assert_eq!(closes.load(Ordering::SeqCst), 1);
         }
     }
 

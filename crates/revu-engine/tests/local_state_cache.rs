@@ -309,11 +309,13 @@ fn local_state_cache_pinned_inputs() {
 
 #[tokio::test]
 async fn local_config_optional_context_and_custom_agents_reach_review_tasks() {
-    use std::os::unix::fs::PermissionsExt;
     let mut fixture = Fixture::new();
     let qmd = fixture.context.root().join("qmd");
-    fs::write(&qmd, "#!/bin/sh\nprintf '%s\\n' '[{\"file\":\"fixture.md\",\"snippet\":\"fixture-qmd-evidence\"}]'\n").unwrap();
-    fs::set_permissions(&qmd, fs::Permissions::from_mode(0o700)).unwrap();
+    shell_fixture(
+        &qmd,
+        r#"printf '%s\n' '[{"file":"fixture.md","snippet":"fixture-qmd-evidence"}]'"#,
+    )
+    .unwrap();
     fixture.env.insert(
         "PATH".into(),
         format!("{}:/usr/bin:/bin", fixture.context.root().display()).into(),
@@ -352,8 +354,11 @@ async fn local_config_optional_context_and_custom_agents_reach_review_tasks() {
     assert_eq!(config["review"]["evidence_read_budget"], 6);
     let mut opts = fixture.options(&config, &overrides, Mode::Changes);
     opts.profile = Some("standard");
+    // The local pipeline emits optional-context warnings only in text mode.
+    opts.format = OutputFormat::Text;
     let mut state = StateDb::open(&fixture.context.state).unwrap();
     let mut output = Vec::new();
+    let diagnostics = std::cell::RefCell::new(Vec::new());
     let result = run_local(
         &opts,
         CallbackInput {
@@ -362,7 +367,7 @@ async fn local_config_optional_context_and_custom_agents_reach_review_tasks() {
             state: Some(&mut state),
         },
         &mut output,
-        &|_| {},
+        &|message| diagnostics.borrow_mut().push(message.to_owned()),
     )
     .await
     .unwrap();
@@ -370,7 +375,8 @@ async fn local_config_optional_context_and_custom_agents_reach_review_tasks() {
     assert_eq!(result.exit_code, 0, "{}", String::from_utf8_lossy(&output));
     assert!(
         requests.iter().any(|r| r.contains("fixture-qmd-evidence")),
-        "qmd evidence missing"
+        "qmd evidence missing; diagnostics: {:?}",
+        diagnostics.into_inner()
     );
     assert!(
         requests.iter().any(|r| r.contains("inspect-fixture-agent")),
