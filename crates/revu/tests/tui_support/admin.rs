@@ -12,7 +12,9 @@ use revu_engine::{
 };
 use serde_json::json;
 
-use super::fixtures::{complete_styled_screen, pty_steps, pty_steps_with_colors, screen_text};
+use super::fixtures::{
+    complete_styled_screen, pty_steps, pty_steps_with_colors, pty_steps_with_resize, screen_text,
+};
 
 fn frame_contains(out: &[u8], size: PtySize, needle: &str) -> bool {
     complete_styled_screen(out, size).is_some_and(|cells| {
@@ -23,6 +25,202 @@ fn frame_contains(out: &[u8], size: PtySize, needle: &str) -> bool {
                 .contains(needle)
         })
     })
+}
+
+#[test]
+fn tui_render_binary_dashboard_live_filter() -> Result<()> {
+    let context = TestContext::new()?;
+    let mut db = StateDb::open(&context.state)?;
+    for (id, repo) in [
+        ("match-id", "owner/clarix"),
+        ("other-id", "owner/unrelated"),
+    ] {
+        db.start_run(StartRun {
+            id,
+            repo,
+            pr: None,
+            mode: "branch",
+            started_at: None,
+            pid: None,
+            metrics: Default::default(),
+        })?;
+        db.finish_run(
+            id,
+            FinishRun {
+                status: RunStatus::Completed,
+                ..Default::default()
+            },
+        )?;
+    }
+    drop(db);
+    let size = PtySize {
+        cols: 130,
+        rows: 16,
+        ..PtySize::default()
+    };
+    let (code, output) = pty_steps(
+        &context,
+        &["tui"],
+        size,
+        &[
+            (b"/", &|out| {
+                Ok(frame_contains(out, size, "owner/clarix")
+                    && frame_contains(out, size, "owner/unrelated"))
+            }),
+            (b"cLaRiX", &|out| {
+                Ok(frame_contains(out, size, "filter: / (2 of 2)"))
+            }),
+            (b"\r", &|out| {
+                Ok(frame_contains(out, size, "filter: /cLaRiX (1 of 2)")
+                    && frame_contains(out, size, "owner/clarix")
+                    && !frame_contains(out, size, "owner/unrelated"))
+            }),
+            (b"q", &|out| {
+                Ok(frame_contains(out, size, "filter: cLaRiX (1 of 2)")
+                    && frame_contains(out, size, "match-id")
+                    && !frame_contains(out, size, "other-id"))
+            }),
+        ],
+    )?;
+    assert_eq!(code, 0, "{}", screen_text(&output));
+    Ok(())
+}
+
+#[test]
+fn tui_render_binary_dashboard_learnings_use_repo_fallback() -> Result<()> {
+    let context = TestContext::new()?;
+    context.git(&["init", "-b", "main"])?;
+    context.git(&[
+        "remote",
+        "add",
+        "origin",
+        "https://github.com/owner/fallback.git",
+    ])?;
+    let size = PtySize {
+        cols: 130,
+        rows: 16,
+        ..PtySize::default()
+    };
+    let shown = |out: &[u8], text| frame_contains(out, size, text);
+    let learnings = |out: &[u8]| Ok(shown(out, "Learnings · owner/fallback"));
+    let mut db = StateDb::open(&context.state)?;
+    let (code, out) = pty_steps(
+        &context,
+        &["tui"],
+        size,
+        &[
+            (b"l", &|out| Ok(shown(out, "No runs yet"))),
+            (b"qq", &learnings),
+        ],
+    )?;
+    assert_eq!(code, 0, "{}", screen_text(&out));
+
+    db.start_run(StartRun {
+        id: "hidden",
+        repo: "owner/hidden",
+        pr: None,
+        mode: "branch",
+        started_at: None,
+        pid: None,
+        metrics: Default::default(),
+    })?;
+    db.finish_run(
+        "hidden",
+        FinishRun {
+            status: RunStatus::Completed,
+            ..Default::default()
+        },
+    )?;
+    drop(db);
+    let (code, out) = pty_steps(
+        &context,
+        &["tui"],
+        size,
+        &[
+            (b"/", &|out| Ok(shown(out, "▸ completed hidden"))),
+            (b"unmatched\r", &|out| Ok(shown(out, "filter: / (1 of 1)"))),
+            (b"\rl", &|out| {
+                Ok(shown(out, "filter: unmatched (0 of 1)") && shown(out, "No runs match"))
+            }),
+            (b"qq", &learnings),
+        ],
+    )?;
+    assert_eq!(code, 0, "{}", screen_text(&out));
+    Ok(())
+}
+
+#[test]
+fn tui_render_binary_dashboard_learnings_use_selected_repo_after_narrowing() -> Result<()> {
+    let context = TestContext::new()?;
+    context.git(&["init", "-b", "main"])?;
+    context.git(&[
+        "remote",
+        "add",
+        "origin",
+        "https://github.com/owner/launch.git",
+    ])?;
+    context.git(&["init", "-b", "main", "selected"])?;
+    context.git(&[
+        "-C",
+        "selected",
+        "remote",
+        "add",
+        "origin",
+        "https://github.com/owner/selected.git",
+    ])?;
+    let config = context.root().join("fixture.toml");
+    fs::write(
+        &config,
+        format!("[[repos]]\npath = {:?}\n", context.repo.join("selected")),
+    )?;
+    let mut db = StateDb::open(&context.state)?;
+    db.start_run(StartRun {
+        id: "sel-run",
+        repo: "owner/selected",
+        pr: None,
+        mode: "branch",
+        started_at: None,
+        pid: None,
+        metrics: Default::default(),
+    })?;
+    db.finish_run(
+        "sel-run",
+        FinishRun {
+            status: RunStatus::Completed,
+            ..Default::default()
+        },
+    )?;
+    drop(db);
+
+    let wide = PtySize {
+        cols: 130,
+        rows: 16,
+        ..PtySize::default()
+    };
+    let narrow = PtySize { cols: 59, ..wide };
+    let (code, out) = pty_steps_with_resize(
+        &context,
+        &["--config", config.to_str().unwrap(), "tui"],
+        wide,
+        &[
+            (b"/selected\r", &|out| {
+                Ok(frame_contains(out, wide, "▸ completed sel-run"))
+            }),
+            (b"", &|out| {
+                Ok(frame_contains(out, wide, "filter: selected (1 of 1)"))
+            }),
+            (b"l", &|out| {
+                Ok(frame_contains(out, narrow, "Terminal too narrow"))
+            }),
+            (b"qq", &|out| {
+                Ok(frame_contains(out, narrow, "Learnings · owner/selected"))
+            }),
+        ],
+        1,
+        narrow,
+    )?;
+    assert_eq!(code, 0, "{}", screen_text(&out));
+    Ok(())
 }
 
 #[test]
@@ -199,7 +397,7 @@ fn tui_render_learning_list_follows_selection_in_short_wide_terminal() -> Result
                 &["--config", config.to_str().unwrap(), "tui"],
                 size,
                 &[
-                    (b"l", &|out| Ok(shown(out, "revu — dashboard"))),
+                    (b"l", &|out| Ok(shown(out, "▸ completed"))),
                     (b"d", &|out| {
                         Ok(first_selected(out) && !shown(out, "trailing detail"))
                     }),
@@ -308,7 +506,7 @@ fn tui_render_learning_load_diagnostics_reachable_without_mutation() -> Result<(
                 &["--config", config.to_str().unwrap(), "tui"],
                 size,
                 &[
-                    (b"l", &|out| Ok(shown(out, "revu — dashboard"))),
+                    (b"l", &|out| Ok(shown(out, "▸ completed"))),
                     (b"d", &|out| Ok(list_ready(out))),
                     (b"jjjjjjjjjjjjjjjj", &|out| {
                         Ok(shown(out, "Learning details") && shown(out, "close · arrows: scroll"))

@@ -216,19 +216,19 @@ fn styled_screen(bytes: &[u8], size: PtySize) -> ratatui::buffer::Buffer {
     buffer
 }
 
-// Ratatui's apply_buffer_with_cursor flushes cell updates before hiding
-// the cursor (CSI ?25l). Initial alternate-screen setup also hides it, but
-// cannot satisfy the excerpt-content predicate. Decode only through the last
+// The cursor visibility command follows the cell updates, whether the
+// frame shows the editing cursor or hides it. Decode only through the last
 // complete boundary, excluding any partial subsequent frame.
 pub(super) fn complete_styled_screen(
     bytes: &[u8],
     size: PtySize,
 ) -> Option<ratatui::buffer::Buffer> {
-    let boundary = b"\x1b[?25l";
+    const HIDE_CURSOR: &[u8] = b"\x1b[?25l";
+    const SHOW_CURSOR: &[u8] = b"\x1b[?25h";
     let end = bytes
-        .windows(boundary.len())
-        .rposition(|window| window == boundary)?
-        + boundary.len();
+        .windows(HIDE_CURSOR.len())
+        .rposition(|window| window == HIDE_CURSOR || window == SHOW_CURSOR)?
+        + HIDE_CURSOR.len();
     Some(styled_screen(&bytes[..end], size))
 }
 
@@ -303,6 +303,11 @@ fn tui_render_pty_decoder_waits_for_complete_frame() {
     assert_eq!(complete[(6, 3)].symbol(), "/");
     assert!(complete[(6, 3)].modifier.contains(Modifier::ITALIC));
     assert_eq!(complete[(5, 4)].symbol(), "▸");
+
+    bytes.extend_from_slice(b"\x1b[6;1H/filter\x1b[?25h\x1b[6;8Hpartial");
+    let editing = complete_styled_screen(&bytes, size).unwrap();
+    assert_eq!(editing[(0, 5)].symbol(), "/");
+    assert_eq!(editing[(7, 5)].symbol(), " ");
 }
 
 #[test]
@@ -351,6 +356,28 @@ pub(super) fn pty_steps_with_colors(
     size: PtySize,
     steps: &[PtyStep<'_>],
     colors: &[(&str, &str)],
+) -> Result<(u32, Vec<u8>)> {
+    pty_session(context, args, size, steps, colors, None)
+}
+
+pub(super) fn pty_steps_with_resize(
+    context: &TestContext,
+    args: &[&str],
+    size: PtySize,
+    steps: &[PtyStep<'_>],
+    resize_at: usize,
+    new_size: PtySize,
+) -> Result<(u32, Vec<u8>)> {
+    pty_session(context, args, size, steps, &[], Some((resize_at, new_size)))
+}
+
+fn pty_session(
+    context: &TestContext,
+    args: &[&str],
+    size: PtySize,
+    steps: &[PtyStep<'_>],
+    colors: &[(&str, &str)],
+    resize: Option<(usize, PtySize)>,
 ) -> Result<(u32, Vec<u8>)> {
     let pair = native_pty_system().openpty(size)?;
     let mut reader = pair.master.try_clone_reader()?;
@@ -449,6 +476,9 @@ pub(super) fn pty_steps_with_colors(
                 let ready = bytes.windows(8).any(|window| window == b"\x1b[?1049h")
                     && ready_to_send(&bytes)?;
                 if ready {
+                    if let Some((_, size)) = resize.filter(|(step, _)| *step == sent) {
+                        pair.master.resize(size)?;
+                    }
                     writer.write_all(keys)?;
                     sent += 1;
                 }

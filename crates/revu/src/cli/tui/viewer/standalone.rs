@@ -73,7 +73,7 @@ pub(in crate::cli::tui) fn standalone(
         viewer.open(id, state, false);
         follow = Some(opened);
     } else {
-        projection.poll(&db, &mut viewer.dashboard, |_| ())?;
+        projection.poll(&db, &mut viewer, |_| ())?;
     }
     viewer.set_theme(appearance.theme.clone());
     screen.draw(|frame| viewer.render(frame))?;
@@ -153,8 +153,7 @@ pub(in crate::cli::tui) fn standalone(
         if timer.due(Instant::now()) {
             if dashboard_poll {
                 let mut diagnostic = None;
-                match projection.poll(&db, &mut viewer.dashboard, |error| diagnostic = Some(error))
-                {
+                match projection.poll(&db, &mut viewer, |error| diagnostic = Some(error)) {
                     Ok(changed) => redraw |= changed && viewer.run_id().is_none(),
                     Err(error) => {
                         dashboard_poll = false;

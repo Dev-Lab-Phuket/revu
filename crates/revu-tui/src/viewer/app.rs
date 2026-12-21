@@ -5,6 +5,7 @@ use ratatui::{
     Frame,
     layout::Rect,
     style::{Modifier, Style},
+    text::Span,
     widgets::{Block, Paragraph},
 };
 use revu_core::types::{
@@ -16,8 +17,6 @@ use super::{
     terminal::{is_interrupt, plain},
     text::pad,
 };
-
-const HINTS: &str = "j/k move  enter open  ?  help  t  theme  q  back/quit";
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Dashboard {
@@ -93,6 +92,8 @@ pub struct Viewer {
     run: Option<String>,
     row: usize,
     row_scroll: usize,
+    run_filter: String,
+    run_filter_editing: bool,
     finding: usize,
     finding_scroll: usize,
     detail_scroll: usize,
@@ -129,10 +130,60 @@ impl Viewer {
         self.parent
     }
     pub fn selected_run(&self) -> Option<&RunRow> {
+        self.visible_runs().take(self.row.saturating_add(1)).last()
+    }
+
+    pub fn replace_runs(&mut self, rows: Vec<RunRow>) {
+        let selected = self.selected_run().map(|row| row.id.clone());
+        self.dashboard.rows = rows;
+        self.restore_run_selection(selected.as_deref());
+    }
+
+    fn visible_runs(&self) -> impl Iterator<Item = &RunRow> {
+        let query = normalize_run_filter(&self.run_filter);
         self.dashboard
             .rows
-            .get(self.row.min(self.dashboard.rows.len().saturating_sub(1)))
+            .iter()
+            .filter(move |row| query.is_empty() || row.matches(&query))
     }
+
+    fn clamp_run_selection(&mut self) -> usize {
+        let count = self.visible_runs().count();
+        self.row = self.row.min(count.saturating_sub(1));
+        count
+    }
+
+    fn restore_run_selection(&mut self, id: Option<&str>) {
+        self.row = id
+            .and_then(|id| self.visible_runs().position(|row| row.id == id))
+            .unwrap_or(0);
+    }
+
+    fn edit_run_filter(&mut self, edit: impl FnOnce(&mut String)) {
+        let selected = self.selected_run().map(|row| row.id.clone());
+        edit(&mut self.run_filter);
+        self.restore_run_selection(selected.as_deref());
+    }
+
+    fn run_filter_key(&mut self, key: KeyCode) {
+        match key {
+            KeyCode::Esc => {
+                self.run_filter_editing = false;
+                self.edit_run_filter(String::clear);
+            }
+            KeyCode::Enter => self.run_filter_editing = false,
+            KeyCode::Backspace if !self.run_filter.is_empty() => {
+                self.edit_run_filter(|query| {
+                    query.pop();
+                });
+            }
+            KeyCode::Char(ch) if !ch.is_control() => {
+                self.edit_run_filter(|query| query.push(ch));
+            }
+            _ => (),
+        }
+    }
+
     pub fn set_finding_outcome(
         &mut self,
         run: &str,
@@ -224,6 +275,10 @@ impl Viewer {
         if !plain(key) {
             return Command::None;
         }
+        if self.page == Page::Dashboard && self.run_filter_editing {
+            self.run_filter_key(key.code);
+            return Command::None;
+        }
         if let Some(input) = &mut self.filter_input {
             match key.code {
                 KeyCode::Esc => self.filter_input = None,
@@ -249,6 +304,10 @@ impl Viewer {
             }
             KeyCode::Esc | KeyCode::Char('q') if self.help => {
                 self.help = false;
+                return Command::None;
+            }
+            KeyCode::Esc if self.page == Page::Dashboard && !self.run_filter.is_empty() => {
+                self.edit_run_filter(String::clear);
                 return Command::None;
             }
             KeyCode::Char('q') | KeyCode::Esc => {
@@ -282,16 +341,22 @@ impl Viewer {
             KeyCode::Up | KeyCode::Char('k') => Some(-1),
             _ => None,
         };
+        let run_count = if self.page == Page::Dashboard {
+            self.clamp_run_selection()
+        } else {
+            0
+        };
         match (self.page, key.code, movement) {
+            (Page::Dashboard, KeyCode::Char('/'), _) => {
+                self.run_filter_editing = true;
+            }
             (Page::Dashboard, KeyCode::Enter, _) => {
                 return self
-                    .dashboard
-                    .rows
-                    .get(self.row.min(self.dashboard.rows.len().saturating_sub(1)))
+                    .selected_run()
                     .map_or(Command::None, |row| Command::Open(row.id.clone()));
             }
             (Page::Dashboard, _, Some(delta)) => {
-                self.row = move_by(self.row, delta, self.dashboard.rows.len())
+                self.row = move_by(self.row, delta, run_count);
             }
             (Page::Progress, KeyCode::Enter, _) if !self.progress.findings().is_empty() => {
                 self.page = Page::Findings
@@ -352,6 +417,17 @@ impl Viewer {
             height: area.height.saturating_sub(1),
             ..area
         };
+        let run_count = if self.page == Page::Dashboard {
+            self.clamp_run_selection()
+        } else {
+            0
+        };
+        let editing_runs = self.page == Page::Dashboard && self.run_filter_editing;
+        if editing_runs && body.is_empty() {
+            // The sole terminal row belongs to the input, not the footer.
+            self.paint_run_filter(frame, area, run_count);
+            return;
+        }
         let hint = self.hint(width, usize::from(body.height));
         let hint = clip(&hint, width, false);
         let hint = format!(
@@ -370,9 +446,15 @@ impl Viewer {
             self.theme.as_ref(),
         );
         if width < 60 {
+            let notice = if editing_runs {
+                self.paint_run_filter(frame, body, run_count);
+                below(body, 1)
+            } else {
+                body
+            };
             paint(
                 frame,
-                body,
+                notice,
                 &[
                     StyledLine::from("Terminal too narrow (min 60 cols). Resize to continue.")
                         .fg("warning"),
@@ -392,7 +474,7 @@ impl Viewer {
                         "j/k or arrows: move".into(),
                         "enter: open".into(),
                         "tab: focus list/detail/excerpt".into(),
-                        "/: filter findings".into(),
+                        "/: filter runs or findings".into(),
                         "e: compact/full".into(),
                         StyledLine::from("?: help   q: back/quit").fg("muted"),
                     ],
@@ -403,7 +485,7 @@ impl Viewer {
             return;
         }
         match self.page {
-            Page::Dashboard => self.render_dashboard(frame, body),
+            Page::Dashboard => self.render_dashboard(frame, body, run_count),
             Page::Progress => {
                 let rows = usize::from(body.height);
                 let mut lines = self.diagnostic.as_ref().map_or_else(Vec::new, |error| {
@@ -426,13 +508,38 @@ impl Viewer {
 
     fn hint(&self, width: usize, rows: usize) -> String {
         if width < 60 {
-            return "q quit".into();
+            return if self.page == Page::Dashboard && self.run_filter_editing {
+                let full = "ctrl-c quit  enter keep  esc clear";
+                let short = "esc clear  enter keep";
+                if width >= full.len() {
+                    full
+                } else if width >= short.len() {
+                    short
+                } else {
+                    "esc clear"
+                }
+                .into()
+            } else {
+                "q quit".into()
+            };
         }
         if self.help {
             return "esc / q / ?  close help".into();
         }
         match self.page {
-            Page::Dashboard => format!("{HINTS}  l learnings"),
+            Page::Dashboard if self.run_filter_editing => "enter keep filter  esc clear".into(),
+            Page::Dashboard => {
+                let filter = if self.run_filter.is_empty() {
+                    "/ filter  "
+                } else {
+                    "/ edit  esc clear  "
+                };
+                if self.selected_run().is_some() {
+                    format!("{filter}j/k move  enter open  ? help  t theme  q quit  l learnings")
+                } else {
+                    format!("{filter}l learnings  ? help  t theme  q quit")
+                }
+            }
             Page::Progress => format!(
                 "q {}  enter findings  ?  help",
                 if self.parent { "back" } else { "quit" }
@@ -479,25 +586,62 @@ impl Viewer {
         )
     }
 
-    fn render_dashboard(&mut self, frame: &mut Frame<'_>, area: Rect) {
+    fn paint_run_filter(&self, frame: &mut Frame<'_>, area: Rect, count: usize) {
+        let width = usize::from(area.width);
+        let prefix = if width > "filter: /".len() + 1 {
+            "filter: /"
+        } else {
+            "/"
+        };
+        let counts = format!(" ({count} of {})", self.dashboard.rows.len());
+        let available = width.saturating_sub(prefix.len() + 1);
+        let counts = if counts.len() + super::text::width(&self.run_filter) <= available {
+            &counts
+        } else {
+            ""
+        };
+        let query = clip_query_tail(&self.run_filter, available - counts.len());
+        let cursor = (prefix.len() + super::text::width(&query)).min(width - 1);
+        frame.set_cursor_position((area.x + cursor as u16, area.y));
+        paint(
+            frame,
+            Rect { height: 1, ..area },
+            &[StyledLine::from(format!("{prefix}{query}{counts}"))
+                .fg("accent")
+                .bold(true)],
+            self.theme.as_ref(),
+        );
+    }
+
+    fn render_dashboard(&mut self, frame: &mut Frame<'_>, area: Rect, count: usize) {
         let width = usize::from(area.width);
         let doctor = if self.dashboard.doctor.is_empty() {
             "doctor: no data"
         } else {
             &self.dashboard.doctor
         };
-        let no_rows = self.dashboard.rows.is_empty();
-        let heading = if no_rows {
+        let filtering = self.run_filter_editing || !self.run_filter.is_empty();
+        let no_runs = !filtering && self.dashboard.rows.is_empty();
+        let heading = if no_runs {
             "No runs yet. Run `revu branch` or `revu staged` to start one."
         } else {
             "Runs (recent + in-flight)"
         };
+        let height = usize::from(area.height);
         let mut lines = self.diagnostic.as_ref().map_or_else(Vec::new, |error| {
             StyledLine::from(format!("Dashboard error: {error}"))
                 .fg("error")
                 .bold(true)
                 .wrap(width)
         });
+        // Editing captures keys, so reserve its input row before the error and
+        // result (or empty state). Otherwise the error and result take priority.
+        let show_input = self.run_filter_editing && height > 0;
+        let remaining = height - usize::from(show_input);
+        let error_rows = usize::from(!lines.is_empty());
+        let show_result = !no_runs && remaining > error_rows;
+        let show_filter = !show_input && filtering && remaining >= error_rows + 2;
+        let header_budget = remaining - usize::from(show_result) - usize::from(show_filter);
         lines.extend(styled_rows(
             &[
                 StyledLine::from("revu — dashboard")
@@ -505,10 +649,25 @@ impl Viewer {
                     .bold(true),
                 StyledLine::from(doctor).fg("muted"),
                 "".into(),
-                StyledLine::from(heading).bold(!no_rows),
+                StyledLine::from(heading).bold(!no_runs),
             ],
             width,
         ));
+        lines.truncate(header_budget);
+        if show_filter {
+            let counts = format!(" ({count} of {})", self.dashboard.rows.len());
+            let prefix = "filter: ";
+            let query_width = width.saturating_sub(prefix.len() + counts.len());
+            let query = clip(&self.run_filter, query_width, true);
+            lines.push(
+                StyledLine::from(format!("{prefix}{query}{counts}"))
+                    .fg("muted")
+                    .bold(true),
+            );
+        }
+        if filtering && count == 0 && lines.len() < remaining {
+            lines.push(StyledLine::from("No runs match").fg("muted"));
+        }
         let mut footer = vec!["".into(), StyledLine::from("Learnings by repo").bold(true)];
         if self.dashboard.learning_counts.is_empty() {
             footer.push("  none recorded".into());
@@ -516,20 +675,17 @@ impl Viewer {
         for (repo, n) in &self.dashboard.learning_counts {
             footer.push(format!("  {repo}: {n}").into());
         }
-        let remaining = usize::from(area.height).saturating_sub(lines.len());
-        footer.truncate(remaining.saturating_sub(usize::from(!no_rows)));
+        let remaining = remaining.saturating_sub(lines.len());
+        let reserved = if filtering {
+            count
+        } else {
+            usize::from(!no_runs)
+        };
+        footer.truncate(remaining.saturating_sub(reserved));
         let max_rows = remaining.saturating_sub(footer.len());
-        self.row = self.row.min(self.dashboard.rows.len().saturating_sub(1));
-        self.row_scroll = keep(
-            self.row_scroll,
-            self.row,
-            self.dashboard.rows.len(),
-            max_rows,
-        );
+        self.row_scroll = keep(self.row_scroll, self.row, count, max_rows);
         for (i, row) in self
-            .dashboard
-            .rows
-            .iter()
+            .visible_runs()
             .enumerate()
             .skip(self.row_scroll)
             .take(max_rows)
@@ -537,7 +693,13 @@ impl Viewer {
             lines.push(run_row(row, i == self.row, width));
         }
         lines.extend(footer);
-        paint(frame, area, &lines, self.theme.as_ref());
+        let results = if show_input {
+            self.paint_run_filter(frame, area, count);
+            below(area, 1)
+        } else {
+            area
+        };
+        paint(frame, results, &lines, self.theme.as_ref());
     }
 
     fn render_findings(&mut self, frame: &mut Frame<'_>, area: Rect) {
@@ -930,6 +1092,52 @@ fn excerpt_lines(
         offset += raw.len() + 1;
     }
     out
+}
+
+fn normalize_run_filter(text: &str) -> String {
+    // Treat both lowercase sigma forms alike so matching is independent of word position.
+    text.chars()
+        .flat_map(char::to_lowercase)
+        .map(|ch| if ch == 'ς' { 'σ' } else { ch })
+        .collect()
+}
+
+fn clip_query_tail(query: &str, limit: usize) -> String {
+    if limit == 0 {
+        return String::new();
+    }
+    let span = Span::raw(query);
+    if span.width() <= limit {
+        return query.into();
+    }
+    let mut remaining = span.width();
+    let mut start = 0;
+    for cell in span.styled_graphemes(Style::default()) {
+        remaining = remaining.saturating_sub(super::text::width(cell.symbol));
+        start += cell.symbol.len();
+        if remaining < limit {
+            break;
+        }
+    }
+    format!("…{}", &query[start..])
+}
+
+impl RunRow {
+    fn matches(&self, query: &str) -> bool {
+        [
+            self.id.as_str(),
+            &self.repo,
+            &self.mode,
+            &self.profile,
+            &self.status,
+        ]
+        .into_iter()
+        .any(|field| normalize_run_filter(field).contains(query))
+            || self.pr.is_some_and(|pr| {
+                let reference = format!("{}#{pr}", self.repo);
+                normalize_run_filter(&reference).contains(query)
+            })
+    }
 }
 
 fn run_row(row: &RunRow, selected: bool, w: usize) -> StyledLine {

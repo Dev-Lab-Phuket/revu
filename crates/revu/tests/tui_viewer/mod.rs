@@ -2,7 +2,7 @@
 use ratatui::{Terminal, backend::TestBackend};
 use revu_core::types::{Finding, FindingKind, FindingSource, Severity, Verdict};
 use revu_tui::viewer::{
-    Command, KeyCode, KeyEvent, Page, Progress, ProgressState, RunStart, Viewer, clip, wrap,
+    Command, KeyCode, KeyEvent, Page, Progress, ProgressState, RunRow, RunStart, Viewer, clip, wrap,
 };
 
 fn key(viewer: &mut Viewer, code: KeyCode) -> Command {
@@ -59,10 +59,7 @@ fn styled_frame(viewer: &mut Viewer, width: u16, height: u16) -> ratatui::buffer
 #[test]
 fn tui_render_dashboard_semantic_cells() {
     use ratatui::style::Modifier;
-    use revu_tui::{
-        theme::{Capability, Resolver},
-        viewer::RunRow,
-    };
+    use revu_tui::theme::{Capability, Resolver};
     for name in ["catppuccin", "default"] {
         let theme = Resolver {
             capability: Capability::Truecolor,
@@ -80,14 +77,16 @@ fn tui_render_dashboard_semantic_cells() {
             ("aborted", "warning"),
             ("refused", "warning"),
         ];
-        viewer.dashboard.rows = statuses
-            .iter()
-            .map(|(status, _)| RunRow {
-                status: (*status).into(),
-                id: (*status).into(),
-                ..Default::default()
-            })
-            .collect();
+        viewer.replace_runs(
+            statuses
+                .iter()
+                .map(|(status, _)| RunRow {
+                    status: (*status).into(),
+                    id: (*status).into(),
+                    ..Default::default()
+                })
+                .collect(),
+        );
         for width in [70, 100] {
             let buffer = styled_frame(&mut viewer, width, 20);
             assert_eq!(buffer[(0, 0)].fg, theme.terminal("heading"));
@@ -111,6 +110,476 @@ fn tui_render_dashboard_semantic_cells() {
             key(&mut viewer, KeyCode::Up);
         }
     }
+}
+
+fn run_row(id: &str, repo: &str) -> RunRow {
+    RunRow {
+        id: id.into(),
+        repo: repo.into(),
+        status: "completed".into(),
+        ..Default::default()
+    }
+}
+
+fn type_run_query(viewer: &mut Viewer, input: &str) {
+    for ch in input.chars() {
+        assert_eq!(key(viewer, KeyCode::Char(ch)), Command::None);
+    }
+}
+
+#[test]
+fn tui_render_dashboard_filter_captures_text_and_keeps_selection() {
+    use revu_tui::viewer::interrupt_key;
+
+    let mut viewer = Viewer::default();
+    viewer.replace_runs(vec![
+        run_row("first", "owner/Clarix.One"),
+        run_row("other", "owner/unrelated"),
+        run_row("last", "owner/Clarix.Two"),
+    ]);
+    key(&mut viewer, KeyCode::Down);
+    key(&mut viewer, KeyCode::Down);
+    assert_eq!(viewer.selected_run().unwrap().id, "last");
+    frame(&mut viewer, 80, 10);
+
+    type_run_query(&mut viewer, "/");
+    assert_eq!(key(&mut viewer, KeyCode::Backspace), Command::None);
+    type_run_query(&mut viewer, "CLARIX");
+    assert_eq!(viewer.selected_run().unwrap().id, "last");
+    type_run_query(&mut viewer, "qtl?j/a");
+    assert!(viewer.selected_run().is_none());
+    assert!(frame(&mut viewer, 80, 10).contains("filter: /CLARIXqtl?j/a (0 of 3)"));
+    for _ in "qtl?j/a".chars() {
+        assert_eq!(key(&mut viewer, KeyCode::Backspace), Command::None);
+    }
+    assert_eq!(viewer.selected_run().unwrap().id, "first");
+    assert_eq!(key(&mut viewer, KeyCode::Enter), Command::None);
+    assert_eq!(viewer.page(), Page::Dashboard);
+    assert!(frame(&mut viewer, 80, 10).contains("▸ completed first"));
+    assert_eq!(
+        key(&mut viewer, KeyCode::Enter),
+        Command::Open("first".into())
+    );
+    assert_eq!(key(&mut viewer, KeyCode::Char('j')), Command::None);
+    assert!(frame(&mut viewer, 80, 10).contains("▸ completed last"));
+    assert_eq!(
+        key(&mut viewer, KeyCode::Enter),
+        Command::Open("last".into())
+    );
+
+    type_run_query(&mut viewer, "/.One");
+    assert_eq!(viewer.selected_run().unwrap().id, "first");
+    assert!(frame(&mut viewer, 80, 10).contains("filter: /CLARIX.One (1 of 3)"));
+    assert_eq!(key(&mut viewer, KeyCode::Esc), Command::None);
+    assert!(!frame(&mut viewer, 80, 10).contains("filter:"));
+    type_run_query(&mut viewer, "/unrelated");
+    assert_eq!(key(&mut viewer, KeyCode::Enter), Command::None);
+    assert_eq!(viewer.selected_run().unwrap().id, "other");
+    assert_eq!(key(&mut viewer, KeyCode::Esc), Command::None);
+    assert_eq!(viewer.selected_run().unwrap().id, "other");
+    assert_eq!(key(&mut viewer, KeyCode::Down), Command::None);
+    assert_eq!(viewer.selected_run().unwrap().id, "last");
+    type_run_query(&mut viewer, "/");
+    assert_eq!(viewer.key(interrupt_key()), Command::Quit);
+}
+
+#[test]
+fn tui_render_dashboard_filter_searches_unclipped_columns() {
+    let mut viewer = Viewer::default();
+    viewer.replace_runs(vec![
+        run_row("other", "owner/unrelated"),
+        RunRow {
+            pr: Some(843),
+            mode: "incremental".into(),
+            profile: "unabridged-profile".into(),
+            status: "running-long-status".into(),
+            findings: 857,
+            tokens: 7250,
+            cost: Some(3.57),
+            progress: Some(Progress {
+                completed: 7,
+                planned: 13,
+            }),
+            counts: Some(revu_core::types::TaskCounts {
+                completed: 8,
+                planned: 14,
+                failed: 3,
+                successful: 5,
+            }),
+            ..run_row("selected-full-id", "owner/Café.full-repo")
+        },
+    ]);
+    let narrow = frame(&mut viewer, 70, 10);
+    for hidden in [
+        "Café.full-repo",
+        "#843",
+        "-full-id",
+        "incremental",
+        "-profile",
+    ] {
+        assert!(!narrow.contains(hidden), "{hidden}");
+    }
+    for query in [
+        "OWNER/CAFÉ.full-repo",
+        "CAFÉ.full-repo#843",
+        "#843",
+        "43",
+        "-full-id",
+        "INCREMENTAL",
+        "-profile",
+        "-long-status",
+    ] {
+        type_run_query(&mut viewer, "/");
+        type_run_query(&mut viewer, query);
+        assert_eq!(
+            viewer.selected_run().map(|row| row.id.as_str()),
+            Some("selected-full-id"),
+            "{query}"
+        );
+        assert_eq!(key(&mut viewer, KeyCode::Esc), Command::None);
+    }
+    for query in [
+        "857",
+        "7250",
+        "7.2k",
+        "$3.57*",
+        "7/13",
+        "done 8/14 failed 3",
+    ] {
+        type_run_query(&mut viewer, "/");
+        type_run_query(&mut viewer, query);
+        assert!(viewer.selected_run().is_none(), "{query}");
+        assert_eq!(key(&mut viewer, KeyCode::Esc), Command::None);
+    }
+}
+
+#[test]
+fn tui_render_dashboard_filter_matches_all_sigma_forms() {
+    let profile = RunRow {
+        profile: "Build-ΟΣ".into(),
+        ..run_row("match", "owner/project")
+    };
+    let pr = RunRow {
+        pr: Some(843),
+        ..run_row("match", "owner/ΟΣ")
+    };
+    for (row, suffix) in [(profile, ""), (pr, "#843")] {
+        let mut viewer = Viewer::default();
+        viewer.replace_runs(vec![run_row("other", "owner/unrelated"), row]);
+        frame(&mut viewer, 80, 10);
+        for sigma in ['Σ', 'σ', 'ς'] {
+            let query = format!("/{sigma}{suffix}");
+            type_run_query(&mut viewer, &query);
+            assert_eq!(
+                viewer.selected_run().map(|row| row.id.as_str()),
+                Some("match"),
+                "{query}"
+            );
+            assert_eq!(key(&mut viewer, KeyCode::Esc), Command::None);
+        }
+    }
+}
+
+#[test]
+fn tui_render_dashboard_filter_narrow_footer_reflects_editing_keys() {
+    let mut viewer = Viewer::default();
+    viewer.replace_runs(vec![run_row("match", "owner/query")]);
+    assert!(frame(&mut viewer, 80, 10).contains("/ filter"));
+    type_run_query(&mut viewer, "/");
+
+    let narrow = frame(&mut viewer, 59, 10);
+    assert!(narrow.starts_with("filter: / (1 of 1)"));
+    let footer = narrow.lines().last().unwrap().trim();
+    assert_eq!(footer, "ctrl-c quit  enter keep  esc clear");
+    let narrower = frame(&mut viewer, 24, 10);
+    assert_eq!(
+        narrower.lines().last().unwrap().trim(),
+        "esc clear  enter keep"
+    );
+    type_run_query(&mut viewer, "q");
+    assert!(frame(&mut viewer, 80, 10).contains("filter: /q (1 of 1)"));
+
+    assert_eq!(key(&mut viewer, KeyCode::Enter), Command::None);
+    let narrow = frame(&mut viewer, 59, 10);
+    assert!(narrow.starts_with("Terminal too narrow"));
+    assert_eq!(narrow.lines().last().unwrap().trim(), "q quit");
+}
+
+#[test]
+fn tui_render_dashboard_filter_cells_in_short_and_monochrome_terminals() {
+    use revu_tui::theme::{Capability, Resolver};
+    for no_color in [false, true] {
+        let theme = Resolver {
+            capability: Capability::Truecolor,
+            no_color,
+            ..Default::default()
+        }
+        .load("default")
+        .unwrap();
+        let mut viewer = Viewer::default();
+        viewer.set_theme(theme.clone());
+        viewer.replace_runs(vec![
+            run_row("match-a", "owner/clarix-a"),
+            run_row("other", "owner/unrelated"),
+            run_row("match-c", "owner/clarix-c"),
+        ]);
+        frame(&mut viewer, 70, 20);
+        type_run_query(&mut viewer, "/clarix");
+        let screen = frame(&mut viewer, 70, 20);
+        assert!(screen.contains("filter: /clarix (2 of 3)"));
+        assert!(screen.contains("match-a"));
+        assert!(screen.contains("match-c"));
+        assert!(!screen.contains("other"));
+        assert_eq!(
+            styled_frame(&mut viewer, 70, 20)[(0, 0)].fg,
+            theme.terminal("accent")
+        );
+        key(&mut viewer, KeyCode::Enter);
+        key(&mut viewer, KeyCode::Down);
+        let short = frame(&mut viewer, 70, 4);
+        assert!(short.contains("filter: clarix (2 of 3)"));
+        assert!(short.contains("▸ completed match-c"));
+        assert!(!short.contains("match-a"));
+        assert_eq!(
+            styled_frame(&mut viewer, 70, 4)[(0, 1)].fg,
+            theme.terminal("muted")
+        );
+        type_run_query(&mut viewer, "/*");
+        let empty = frame(&mut viewer, 70, 4);
+        assert!(empty.contains("filter: /clarix* (0 of 3)"));
+        assert!(empty.contains("No runs match"));
+        assert!(!empty.contains("match-c"));
+    }
+}
+
+#[test]
+fn tui_render_dashboard_learnings_use_the_filtered_selection() {
+    let mut viewer = Viewer::default();
+    let learnings = KeyEvent::from(KeyCode::Char('l'));
+    assert!(frame(&mut viewer, 80, 10).contains("l learnings"));
+    assert_eq!(viewer.key(learnings), Command::Shortcut(learnings));
+    assert!(viewer.selected_run().is_none());
+    assert_eq!(key(&mut viewer, KeyCode::Enter), Command::None);
+
+    viewer.replace_runs(vec![run_row("match", "other/repo")]);
+    frame(&mut viewer, 80, 10);
+    assert_eq!(viewer.key(learnings), Command::Shortcut(learnings));
+    assert_eq!(viewer.selected_run().unwrap().repo, "other/repo");
+    type_run_query(&mut viewer, "/unmatched");
+    assert_eq!(key(&mut viewer, KeyCode::Enter), Command::None);
+    assert_eq!(viewer.key(learnings), Command::Shortcut(learnings));
+    assert!(viewer.selected_run().is_none());
+    let screen = frame(&mut viewer, 80, 10);
+    assert!(screen.contains("No runs match"));
+    assert!(screen.contains("l learnings"));
+    assert_eq!(key(&mut viewer, KeyCode::Enter), Command::None);
+}
+
+#[test]
+fn tui_render_dashboard_filter_reserves_the_first_body_row_while_editing() {
+    use ratatui::backend::Backend;
+
+    let mut viewer = Viewer::default();
+    viewer.replace_runs(vec![run_row("match", "owner/query")]);
+    viewer.diagnostic = Some("cannot open run".into());
+    let expected = [
+        "filter: /q (1 of 1)",
+        "Dashboard error: cannot open run",
+        "▸ completed match",
+    ];
+    for height in 2..=4 {
+        frame(&mut viewer, 60, height);
+        type_run_query(&mut viewer, "/q");
+        let mut terminal = Terminal::new(TestBackend::new(60, height)).unwrap();
+        terminal.draw(|frame| viewer.render(frame)).unwrap();
+        let cursor = terminal.backend_mut().get_cursor_position().unwrap();
+        assert_eq!((cursor.x, cursor.y), ("filter: /q".len() as u16, 0));
+        for (y, &prefix) in expected.iter().take(usize::from(height - 1)).enumerate() {
+            let row: String = (0..60)
+                .map(|x| terminal.backend().buffer()[(x, y as u16)].symbol())
+                .collect();
+            assert!(row.starts_with(prefix), "row {y}: {row}");
+        }
+        assert_eq!(key(&mut viewer, KeyCode::Esc), Command::None);
+    }
+}
+
+#[test]
+fn tui_render_dashboard_filter_keeps_editing_through_a_one_row_resize() {
+    use ratatui::backend::Backend;
+
+    let mut viewer = Viewer::default();
+    viewer.replace_runs(vec![
+        run_row("first", "owner/queryq-a"),
+        run_row("selected", "owner/queryq-b"),
+    ]);
+    frame(&mut viewer, 80, 10);
+    assert_eq!(key(&mut viewer, KeyCode::Down), Command::None);
+    type_run_query(&mut viewer, "/query");
+    assert!(frame(&mut viewer, 80, 10).starts_with("filter: /query (2 of 2)"));
+
+    let mut one_row = Terminal::new(TestBackend::new(60, 1)).unwrap();
+    one_row.draw(|frame| viewer.render(frame)).unwrap();
+    type_run_query(&mut viewer, "q");
+    one_row.draw(|frame| viewer.render(frame)).unwrap();
+    let row: String = (0..60)
+        .map(|x| one_row.backend().buffer()[(x, 0)].symbol())
+        .collect();
+    assert!(row.starts_with("filter: /queryq (2 of 2)"), "{row}");
+    let cursor = one_row.backend_mut().get_cursor_position().unwrap();
+    assert_eq!((cursor.x, cursor.y), ("filter: /queryq".len() as u16, 0));
+    assert_eq!(viewer.selected_run().unwrap().id, "selected");
+
+    assert!(frame(&mut viewer, 80, 10).starts_with("filter: /queryq (2 of 2)"));
+    type_run_query(&mut viewer, "-b");
+    assert!(frame(&mut viewer, 80, 10).starts_with("filter: /queryq-b (1 of 2)"));
+    assert_eq!(viewer.selected_run().unwrap().id, "selected");
+}
+
+#[test]
+fn tui_render_dashboard_filter_can_start_in_a_one_row_terminal() {
+    let mut viewer = Viewer::default();
+    assert!(frame(&mut viewer, 60, 1).contains("/ filter"));
+    type_run_query(&mut viewer, "/q");
+    assert!(frame(&mut viewer, 60, 1).starts_with("filter: /q (0 of 0)"));
+    // Even the smallest nonempty terminal has a visible input cell.
+    assert!(frame(&mut viewer, 1, 1).starts_with('/'));
+}
+
+#[test]
+fn tui_render_dashboard_filter_keeps_the_editing_tail_visible() {
+    use ratatui::backend::Backend;
+
+    let mut viewer = Viewer::default();
+    frame(&mut viewer, 60, 10);
+    type_run_query(&mut viewer, &format!("/{}e\u{301}界q", "👩‍💻".repeat(32)));
+    assert!(frame(&mut viewer, 60, 10).contains("filter: /…"));
+    assert!(frame(&mut viewer, 60, 10).contains("界 q "));
+    assert_eq!(key(&mut viewer, KeyCode::Backspace), Command::None);
+
+    let mut terminal = Terminal::new(TestBackend::new(60, 10)).unwrap();
+    terminal.draw(|frame| viewer.render(frame)).unwrap();
+    let cursor = terminal.backend_mut().get_cursor_position().unwrap();
+    assert_eq!(
+        terminal.backend().buffer()[(cursor.x, cursor.y)].symbol(),
+        " "
+    );
+    assert_eq!(
+        terminal.backend().buffer()[(cursor.x - 2, cursor.y)].symbol(),
+        "界"
+    );
+    assert!(!frame(&mut viewer, 60, 10).contains("(0 of 0)"));
+}
+
+#[test]
+fn tui_render_dashboard_filter_prioritizes_query_and_cursor_at_20_columns() {
+    use ratatui::backend::Backend;
+
+    let mut viewer = Viewer::default();
+    viewer.replace_runs(vec![run_row("match", "owner/ab")]);
+    let mut terminal = Terminal::new(TestBackend::new(20, 4)).unwrap();
+    terminal.draw(|frame| viewer.render(frame)).unwrap();
+    type_run_query(&mut viewer, "/ab");
+    terminal.draw(|frame| viewer.render(frame)).unwrap();
+    let row: String = (0..20)
+        .map(|x| terminal.backend().buffer()[(x, 0)].symbol())
+        .collect();
+    assert_eq!(row.trim_end(), "filter: /ab");
+    let cursor = terminal.backend_mut().get_cursor_position().unwrap();
+    assert_eq!((cursor.x, cursor.y), (11, 0));
+
+    assert!(frame(&mut viewer, 80, 10).starts_with("filter: /ab (1 of 1)"));
+}
+
+#[test]
+fn tui_render_dashboard_filter_clamps_selection_after_rows_are_truncated() {
+    let mut viewer = Viewer::default();
+    viewer.replace_runs(vec![
+        run_row("first", "owner/query-a"),
+        run_row("remaining", "owner/query-b"),
+        run_row("unrelated", "owner/other"),
+        run_row("removed", "owner/query-c"),
+    ]);
+    type_run_query(&mut viewer, "/query");
+    assert_eq!(key(&mut viewer, KeyCode::Enter), Command::None);
+    key(&mut viewer, KeyCode::Down);
+    key(&mut viewer, KeyCode::Down);
+    assert_eq!(viewer.selected_run().unwrap().id, "removed");
+
+    viewer.dashboard.rows.truncate(3);
+    assert_eq!(
+        viewer.selected_run().map(|row| row.id.as_str()),
+        Some("remaining")
+    );
+    assert_eq!(
+        key(&mut viewer, KeyCode::Enter),
+        Command::Open("remaining".into())
+    );
+    assert!(frame(&mut viewer, 80, 10).contains("▸ completed remainin "));
+    key(&mut viewer, KeyCode::Up);
+    assert_eq!(viewer.selected_run().unwrap().id, "first");
+}
+
+#[test]
+fn tui_render_dashboard_filter_opens_a_match_regardless_of_terminal_size() {
+    let mut viewer = Viewer::default();
+    viewer.replace_runs(vec![run_row("match", "owner/query")]);
+    frame(&mut viewer, 60, 2);
+    type_run_query(&mut viewer, "/query");
+    assert_eq!(key(&mut viewer, KeyCode::Enter), Command::None);
+    assert!(frame(&mut viewer, 60, 2).contains("▸ completed match"));
+    assert_eq!(
+        key(&mut viewer, KeyCode::Enter),
+        Command::Open("match".into())
+    );
+    for (width, height) in [(60, 1), (59, 10)] {
+        let screen = frame(&mut viewer, width, height);
+        assert!(!screen.contains("▸ completed match"));
+        if width < 60 {
+            assert!(screen.contains("Terminal too narrow"));
+        }
+        assert_eq!(
+            key(&mut viewer, KeyCode::Enter),
+            Command::Open("match".into())
+        );
+    }
+
+    frame(&mut viewer, 60, 2);
+    type_run_query(&mut viewer, "/*");
+    assert_eq!(key(&mut viewer, KeyCode::Enter), Command::None);
+    assert!(frame(&mut viewer, 60, 2).contains("No runs match"));
+    assert_eq!(key(&mut viewer, KeyCode::Enter), Command::None);
+}
+
+#[test]
+fn tui_render_dashboard_filter_keeps_open_errors_visible() {
+    let mut viewer = Viewer::default();
+    viewer.replace_runs(vec![run_row("match", "owner/query")]);
+    frame(&mut viewer, 60, 2);
+    type_run_query(&mut viewer, "/query");
+    assert_eq!(key(&mut viewer, KeyCode::Enter), Command::None);
+    viewer.diagnostic = Some("cannot open run".into());
+    let tiny = frame(&mut viewer, 60, 2);
+    assert!(tiny.contains("Dashboard error: cannot open run"));
+    assert!(!tiny.contains("▸ completed match"));
+    assert_eq!(
+        key(&mut viewer, KeyCode::Enter),
+        Command::Open("match".into())
+    );
+
+    let short = frame(&mut viewer, 60, 3);
+    assert!(short.contains("Dashboard error: cannot open run"));
+    assert!(short.contains("▸ completed match"));
+    assert!(!short.contains("filter: query"));
+    assert_eq!(
+        key(&mut viewer, KeyCode::Enter),
+        Command::Open("match".into())
+    );
+
+    let taller = frame(&mut viewer, 60, 4);
+    assert!(taller.contains("Dashboard error: cannot open run"));
+    assert!(taller.contains("▸ completed match"));
+    assert!(taller.contains("filter: query"));
 }
 
 fn wait_for_syntax(mut ready: impl FnMut() -> bool, timeout: std::time::Duration) -> bool {
