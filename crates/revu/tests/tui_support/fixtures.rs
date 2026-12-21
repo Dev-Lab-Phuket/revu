@@ -357,6 +357,28 @@ pub(super) fn pty_steps_with_colors(
     steps: &[PtyStep<'_>],
     colors: &[(&str, &str)],
 ) -> Result<(u32, Vec<u8>)> {
+    pty_session(context, args, size, steps, colors, None)
+}
+
+pub(super) fn pty_steps_with_resize(
+    context: &TestContext,
+    args: &[&str],
+    size: PtySize,
+    steps: &[PtyStep<'_>],
+    resize_at: usize,
+    new_size: PtySize,
+) -> Result<(u32, Vec<u8>)> {
+    pty_session(context, args, size, steps, &[], Some((resize_at, new_size)))
+}
+
+fn pty_session(
+    context: &TestContext,
+    args: &[&str],
+    size: PtySize,
+    steps: &[PtyStep<'_>],
+    colors: &[(&str, &str)],
+    resize: Option<(usize, PtySize)>,
+) -> Result<(u32, Vec<u8>)> {
     let pair = native_pty_system().openpty(size)?;
     let mut reader = pair.master.try_clone_reader()?;
     let mut writer = pair.master.take_writer()?;
@@ -454,6 +476,9 @@ pub(super) fn pty_steps_with_colors(
                 let ready = bytes.windows(8).any(|window| window == b"\x1b[?1049h")
                     && ready_to_send(&bytes)?;
                 if ready {
+                    if let Some((_, size)) = resize.filter(|(step, _)| *step == sent) {
+                        pair.master.resize(size)?;
+                    }
                     writer.write_all(keys)?;
                     sent += 1;
                 }

@@ -92,9 +92,7 @@ pub struct Viewer {
     run: Option<String>,
     row: usize,
     row_scroll: usize,
-    rendered_run: Option<String>,
     run_filter: String,
-    run_filter_available: bool,
     run_filter_editing: bool,
     finding: usize,
     finding_scroll: usize,
@@ -133,12 +131,6 @@ impl Viewer {
     }
     pub fn selected_run(&self) -> Option<&RunRow> {
         self.visible_runs().nth(self.row)
-    }
-
-    /// The selected run, only if it was visible in the last dashboard frame.
-    pub fn rendered_selection(&self) -> Option<&RunRow> {
-        self.selected_run()
-            .filter(|row| self.rendered_run.as_deref() == Some(row.id.as_str()))
     }
 
     pub fn replace_runs(&mut self, rows: Vec<RunRow>) {
@@ -345,11 +337,11 @@ impl Viewer {
         };
         match (self.page, key.code, movement) {
             (Page::Dashboard, KeyCode::Char('/'), _) => {
-                self.run_filter_editing = self.run_filter_available;
+                self.run_filter_editing = true;
             }
             (Page::Dashboard, KeyCode::Enter, _) => {
                 return self
-                    .rendered_selection()
+                    .selected_run()
                     .map_or(Command::None, |row| Command::Open(row.id.clone()));
             }
             (Page::Dashboard, _, Some(delta)) => {
@@ -394,11 +386,6 @@ impl Viewer {
 
     pub fn render(&mut self, frame: &mut Frame<'_>) {
         let full = frame.area();
-        self.rendered_run = None;
-        self.run_filter_available = full.width >= 60 && full.height > 1;
-        if full.height <= 1 {
-            self.run_filter_editing = false;
-        }
         if self.closed || full.is_empty() {
             return;
         }
@@ -419,9 +406,11 @@ impl Viewer {
             height: area.height.saturating_sub(1),
             ..area
         };
-        // Paint the dashboard first so its footer advertises only visible actions.
-        if width >= 60 && !self.help && self.page == Page::Dashboard {
-            self.render_dashboard(frame, body);
+        let editing_runs = self.page == Page::Dashboard && self.run_filter_editing;
+        if editing_runs && body.is_empty() {
+            // The sole terminal row belongs to the input, not the footer.
+            self.paint_run_filter(frame, area, self.visible_runs().count());
+            return;
         }
         let hint = self.hint(width, usize::from(body.height));
         let hint = clip(&hint, width, false);
@@ -441,9 +430,15 @@ impl Viewer {
             self.theme.as_ref(),
         );
         if width < 60 {
+            let notice = if editing_runs {
+                self.paint_run_filter(frame, body, self.visible_runs().count());
+                below(body, 1)
+            } else {
+                body
+            };
             paint(
                 frame,
-                body,
+                notice,
                 &[
                     StyledLine::from("Terminal too narrow (min 60 cols). Resize to continue.")
                         .fg("warning"),
@@ -474,7 +469,7 @@ impl Viewer {
             return;
         }
         match self.page {
-            Page::Dashboard => {}
+            Page::Dashboard => self.render_dashboard(frame, body),
             Page::Progress => {
                 let rows = usize::from(body.height);
                 let mut lines = self.diagnostic.as_ref().map_or_else(Vec::new, |error| {
@@ -518,13 +513,12 @@ impl Viewer {
         match self.page {
             Page::Dashboard if self.run_filter_editing => "enter keep filter  esc clear".into(),
             Page::Dashboard => {
-                let filter = match (self.run_filter_available, self.run_filter.is_empty()) {
-                    (true, true) => "/ filter  ",
-                    (true, false) => "/ edit  esc clear  ",
-                    (false, true) => "",
-                    (false, false) => "esc clear  ",
+                let filter = if self.run_filter.is_empty() {
+                    "/ filter  "
+                } else {
+                    "/ edit  esc clear  "
                 };
-                if self.rendered_run.is_some() {
+                if self.selected_run().is_some() {
                     format!("{filter}j/k move  enter open  ? help  t theme  q quit  l learnings")
                 } else {
                     format!("{filter}l learnings  ? help  t theme  q quit")
@@ -576,6 +570,33 @@ impl Viewer {
         )
     }
 
+    fn paint_run_filter(&self, frame: &mut Frame<'_>, area: Rect, count: usize) {
+        let width = usize::from(area.width);
+        let prefix = if width > "filter: /".len() + 1 {
+            "filter: /"
+        } else {
+            "/"
+        };
+        let counts = format!(" ({count} of {})", self.dashboard.rows.len());
+        let available = width.saturating_sub(prefix.len() + 1);
+        let counts = if counts.len() < available {
+            &counts
+        } else {
+            ""
+        };
+        let query = clip_query_tail(&self.run_filter, available - counts.len());
+        let cursor = (prefix.len() + super::text::width(&query)).min(width - 1);
+        frame.set_cursor_position((area.x + cursor as u16, area.y));
+        paint(
+            frame,
+            Rect { height: 1, ..area },
+            &[StyledLine::from(format!("{prefix}{query}{counts}"))
+                .fg("accent")
+                .bold(true)],
+            self.theme.as_ref(),
+        );
+    }
+
     fn render_dashboard(&mut self, frame: &mut Frame<'_>, area: Rect) {
         let width = usize::from(area.width);
         let doctor = if self.dashboard.doctor.is_empty() {
@@ -604,8 +625,8 @@ impl Viewer {
         let remaining = height - usize::from(show_input);
         let error_rows = usize::from(!lines.is_empty());
         let show_result = !no_runs && remaining > error_rows;
-        let show_filter = show_input || (filtering && remaining >= error_rows + 2);
-        let header_budget = height - usize::from(show_result) - usize::from(show_filter);
+        let show_filter = !show_input && filtering && remaining >= error_rows + 2;
+        let header_budget = remaining - usize::from(show_result) - usize::from(show_filter);
         lines.extend(styled_rows(
             &[
                 StyledLine::from("revu — dashboard")
@@ -620,34 +641,16 @@ impl Viewer {
         lines.truncate(header_budget);
         if show_filter {
             let counts = format!(" ({count} of {})", self.dashboard.rows.len());
-            let prefix = if self.run_filter_editing {
-                "filter: /"
-            } else {
-                "filter: "
-            };
+            let prefix = "filter: ";
             let query_width = width.saturating_sub(prefix.len() + counts.len());
-            let query = if self.run_filter_editing {
-                let query = clip_query_tail(&self.run_filter, query_width);
-                let x = area.x + (prefix.len() + super::text::width(&query)) as u16;
-                frame.set_cursor_position((x, area.y));
-                query
-            } else {
-                clip(&self.run_filter, query_width, true)
-            };
-            let line = StyledLine::from(format!("{prefix}{query}{counts}"))
-                .fg(if self.run_filter_editing {
-                    "accent"
-                } else {
-                    "muted"
-                })
-                .bold(true);
-            if show_input {
-                lines.insert(0, line);
-            } else {
-                lines.push(line);
-            }
+            let query = clip(&self.run_filter, query_width, true);
+            lines.push(
+                StyledLine::from(format!("{prefix}{query}{counts}"))
+                    .fg("muted")
+                    .bold(true),
+            );
         }
-        if filtering && count == 0 && lines.len() < height {
+        if filtering && count == 0 && lines.len() < remaining {
             lines.push(StyledLine::from("No runs match").fg("muted"));
         }
         let mut footer = vec!["".into(), StyledLine::from("Learnings by repo").bold(true)];
@@ -657,7 +660,7 @@ impl Viewer {
         for (repo, n) in &self.dashboard.learning_counts {
             footer.push(format!("  {repo}: {n}").into());
         }
-        let remaining = height.saturating_sub(lines.len());
+        let remaining = remaining.saturating_sub(lines.len());
         let reserved = if filtering {
             count
         } else {
@@ -665,11 +668,7 @@ impl Viewer {
         };
         footer.truncate(remaining.saturating_sub(reserved));
         let max_rows = remaining.saturating_sub(footer.len());
-        self.row = self.row.min(count.saturating_sub(1));
         self.row_scroll = keep(self.row_scroll, self.row, count, max_rows);
-        if max_rows > 0 {
-            self.rendered_run = self.selected_run().map(|row| row.id.clone());
-        }
         for (i, row) in self
             .visible_runs()
             .enumerate()
@@ -679,7 +678,13 @@ impl Viewer {
             lines.push(run_row(row, i == self.row, width));
         }
         lines.extend(footer);
-        paint(frame, area, &lines, self.theme.as_ref());
+        let results = if show_input {
+            self.paint_run_filter(frame, area, count);
+            below(area, 1)
+        } else {
+            area
+        };
+        paint(frame, results, &lines, self.theme.as_ref());
     }
 
     fn render_findings(&mut self, frame: &mut Frame<'_>, area: Rect) {

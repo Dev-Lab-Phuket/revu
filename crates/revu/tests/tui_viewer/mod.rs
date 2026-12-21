@@ -288,6 +288,7 @@ fn tui_render_dashboard_filter_narrow_footer_reflects_editing_keys() {
     type_run_query(&mut viewer, "/");
 
     let narrow = frame(&mut viewer, 59, 10);
+    assert!(narrow.starts_with("filter: / (1 of 1)"));
     let footer = narrow.lines().last().unwrap().trim();
     assert_eq!(footer, "ctrl-c quit  enter keep  esc clear");
     let narrower = frame(&mut viewer, 24, 10);
@@ -300,6 +301,7 @@ fn tui_render_dashboard_filter_narrow_footer_reflects_editing_keys() {
 
     assert_eq!(key(&mut viewer, KeyCode::Enter), Command::None);
     let narrow = frame(&mut viewer, 59, 10);
+    assert!(narrow.starts_with("Terminal too narrow"));
     assert_eq!(narrow.lines().last().unwrap().trim(), "q quit");
 }
 
@@ -351,22 +353,22 @@ fn tui_render_dashboard_filter_cells_in_short_and_monochrome_terminals() {
 }
 
 #[test]
-fn tui_render_dashboard_learnings_without_a_rendered_run() {
+fn tui_render_dashboard_learnings_use_the_filtered_selection() {
     let mut viewer = Viewer::default();
     let learnings = KeyEvent::from(KeyCode::Char('l'));
     assert!(frame(&mut viewer, 80, 10).contains("l learnings"));
     assert_eq!(viewer.key(learnings), Command::Shortcut(learnings));
-    assert!(viewer.rendered_selection().is_none());
+    assert!(viewer.selected_run().is_none());
     assert_eq!(key(&mut viewer, KeyCode::Enter), Command::None);
 
     viewer.replace_runs(vec![run_row("match", "other/repo")]);
     frame(&mut viewer, 80, 10);
     assert_eq!(viewer.key(learnings), Command::Shortcut(learnings));
-    assert_eq!(viewer.rendered_selection().unwrap().repo, "other/repo");
+    assert_eq!(viewer.selected_run().unwrap().repo, "other/repo");
     type_run_query(&mut viewer, "/unmatched");
     assert_eq!(key(&mut viewer, KeyCode::Enter), Command::None);
     assert_eq!(viewer.key(learnings), Command::Shortcut(learnings));
-    assert!(viewer.rendered_selection().is_none());
+    assert!(viewer.selected_run().is_none());
     let screen = frame(&mut viewer, 80, 10);
     assert!(screen.contains("No runs match"));
     assert!(screen.contains("l learnings"));
@@ -400,10 +402,48 @@ fn tui_render_dashboard_filter_reserves_the_first_body_row_while_editing() {
         }
         assert_eq!(key(&mut viewer, KeyCode::Esc), Command::None);
     }
-    let one_line = frame(&mut viewer, 60, 1);
-    assert!(!one_line.contains("/ filter"));
-    assert_eq!(key(&mut viewer, KeyCode::Char('/')), Command::None);
-    assert_eq!(key(&mut viewer, KeyCode::Char('q')), Command::Quit);
+}
+
+#[test]
+fn tui_render_dashboard_filter_keeps_editing_through_a_one_row_resize() {
+    use ratatui::backend::Backend;
+
+    let mut viewer = Viewer::default();
+    viewer.replace_runs(vec![
+        run_row("first", "owner/queryq-a"),
+        run_row("selected", "owner/queryq-b"),
+    ]);
+    frame(&mut viewer, 80, 10);
+    assert_eq!(key(&mut viewer, KeyCode::Down), Command::None);
+    type_run_query(&mut viewer, "/query");
+    assert!(frame(&mut viewer, 80, 10).starts_with("filter: /query (2 of 2)"));
+
+    let mut one_row = Terminal::new(TestBackend::new(60, 1)).unwrap();
+    one_row.draw(|frame| viewer.render(frame)).unwrap();
+    type_run_query(&mut viewer, "q");
+    one_row.draw(|frame| viewer.render(frame)).unwrap();
+    let row: String = (0..60)
+        .map(|x| one_row.backend().buffer()[(x, 0)].symbol())
+        .collect();
+    assert!(row.starts_with("filter: /queryq (2 of 2)"), "{row}");
+    let cursor = one_row.backend_mut().get_cursor_position().unwrap();
+    assert_eq!((cursor.x, cursor.y), ("filter: /queryq".len() as u16, 0));
+    assert_eq!(viewer.selected_run().unwrap().id, "selected");
+
+    assert!(frame(&mut viewer, 80, 10).starts_with("filter: /queryq (2 of 2)"));
+    type_run_query(&mut viewer, "-b");
+    assert!(frame(&mut viewer, 80, 10).starts_with("filter: /queryq-b (1 of 2)"));
+    assert_eq!(viewer.selected_run().unwrap().id, "selected");
+}
+
+#[test]
+fn tui_render_dashboard_filter_can_start_in_a_one_row_terminal() {
+    let mut viewer = Viewer::default();
+    assert!(frame(&mut viewer, 60, 1).contains("/ filter"));
+    type_run_query(&mut viewer, "/q");
+    assert!(frame(&mut viewer, 60, 1).starts_with("filter: /q (0 of 0)"));
+    // Even the smallest nonempty terminal has a visible input cell.
+    assert!(frame(&mut viewer, 1, 1).starts_with('/'));
 }
 
 #[test]
@@ -432,7 +472,7 @@ fn tui_render_dashboard_filter_keeps_the_editing_tail_visible() {
 }
 
 #[test]
-fn tui_render_dashboard_filter_opens_only_a_rendered_run() {
+fn tui_render_dashboard_filter_opens_a_match_regardless_of_terminal_size() {
     let mut viewer = Viewer::default();
     viewer.replace_runs(vec![run_row("match", "owner/query")]);
     frame(&mut viewer, 60, 2);
@@ -444,8 +484,15 @@ fn tui_render_dashboard_filter_opens_only_a_rendered_run() {
         Command::Open("match".into())
     );
     for (width, height) in [(60, 1), (59, 10)] {
-        assert!(!frame(&mut viewer, width, height).contains("▸ completed match"));
-        assert_eq!(key(&mut viewer, KeyCode::Enter), Command::None);
+        let screen = frame(&mut viewer, width, height);
+        assert!(!screen.contains("▸ completed match"));
+        if width < 60 {
+            assert!(screen.contains("Terminal too narrow"));
+        }
+        assert_eq!(
+            key(&mut viewer, KeyCode::Enter),
+            Command::Open("match".into())
+        );
     }
 
     frame(&mut viewer, 60, 2);
@@ -466,7 +513,10 @@ fn tui_render_dashboard_filter_keeps_open_errors_visible() {
     let tiny = frame(&mut viewer, 60, 2);
     assert!(tiny.contains("Dashboard error: cannot open run"));
     assert!(!tiny.contains("▸ completed match"));
-    assert_eq!(key(&mut viewer, KeyCode::Enter), Command::None);
+    assert_eq!(
+        key(&mut viewer, KeyCode::Enter),
+        Command::Open("match".into())
+    );
 
     let short = frame(&mut viewer, 60, 3);
     assert!(short.contains("Dashboard error: cannot open run"));

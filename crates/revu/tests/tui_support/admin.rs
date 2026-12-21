@@ -12,7 +12,9 @@ use revu_engine::{
 };
 use serde_json::json;
 
-use super::fixtures::{complete_styled_screen, pty_steps, pty_steps_with_colors, screen_text};
+use super::fixtures::{
+    complete_styled_screen, pty_steps, pty_steps_with_colors, pty_steps_with_resize, screen_text,
+};
 
 fn frame_contains(out: &[u8], size: PtySize, needle: &str) -> bool {
     complete_styled_screen(out, size).is_some_and(|cells| {
@@ -142,6 +144,80 @@ fn tui_render_binary_dashboard_learnings_use_repo_fallback() -> Result<()> {
             }),
             (b"qq", &learnings),
         ],
+    )?;
+    assert_eq!(code, 0, "{}", screen_text(&out));
+    Ok(())
+}
+
+#[test]
+fn tui_render_binary_dashboard_learnings_use_selected_repo_after_narrowing() -> Result<()> {
+    let context = TestContext::new()?;
+    context.git(&["init", "-b", "main"])?;
+    context.git(&[
+        "remote",
+        "add",
+        "origin",
+        "https://github.com/owner/launch.git",
+    ])?;
+    context.git(&["init", "-b", "main", "selected"])?;
+    context.git(&[
+        "-C",
+        "selected",
+        "remote",
+        "add",
+        "origin",
+        "https://github.com/owner/selected.git",
+    ])?;
+    let config = context.root().join("fixture.toml");
+    fs::write(
+        &config,
+        format!("[[repos]]\npath = {:?}\n", context.repo.join("selected")),
+    )?;
+    let mut db = StateDb::open(&context.state)?;
+    db.start_run(StartRun {
+        id: "sel-run",
+        repo: "owner/selected",
+        pr: None,
+        mode: "branch",
+        started_at: None,
+        pid: None,
+        metrics: Default::default(),
+    })?;
+    db.finish_run(
+        "sel-run",
+        FinishRun {
+            status: RunStatus::Completed,
+            ..Default::default()
+        },
+    )?;
+    drop(db);
+
+    let wide = PtySize {
+        cols: 130,
+        rows: 16,
+        ..PtySize::default()
+    };
+    let narrow = PtySize { cols: 59, ..wide };
+    let (code, out) = pty_steps_with_resize(
+        &context,
+        &["--config", config.to_str().unwrap(), "tui"],
+        wide,
+        &[
+            (b"/selected\r", &|out| {
+                Ok(frame_contains(out, wide, "▸ completed sel-run"))
+            }),
+            (b"", &|out| {
+                Ok(frame_contains(out, wide, "filter: selected (1 of 1)"))
+            }),
+            (b"l", &|out| {
+                Ok(frame_contains(out, narrow, "Terminal too narrow"))
+            }),
+            (b"qq", &|out| {
+                Ok(frame_contains(out, narrow, "Learnings · owner/selected"))
+            }),
+        ],
+        1,
+        narrow,
     )?;
     assert_eq!(code, 0, "{}", screen_text(&out));
     Ok(())
