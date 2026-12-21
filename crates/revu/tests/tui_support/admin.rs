@@ -258,7 +258,7 @@ fn tui_render_learning_list_follows_selection_in_short_wide_terminal() -> Result
                 &["--config", config.to_str().unwrap(), "tui"],
                 size,
                 &[
-                    (b"l", &|out| Ok(shown(out, "revu — dashboard"))),
+                    (b"l", &|out| Ok(shown(out, "▸ completed"))),
                     (b"d", &|out| {
                         Ok(first_selected(out) && !shown(out, "trailing detail"))
                     }),
@@ -367,7 +367,7 @@ fn tui_render_learning_load_diagnostics_reachable_without_mutation() -> Result<(
                 &["--config", config.to_str().unwrap(), "tui"],
                 size,
                 &[
-                    (b"l", &|out| Ok(shown(out, "revu — dashboard"))),
+                    (b"l", &|out| Ok(shown(out, "▸ completed"))),
                     (b"d", &|out| Ok(list_ready(out))),
                     (b"jjjjjjjjjjjjjjjj", &|out| {
                         Ok(shown(out, "Learning details") && shown(out, "close · arrows: scroll"))

@@ -216,19 +216,19 @@ fn styled_screen(bytes: &[u8], size: PtySize) -> ratatui::buffer::Buffer {
     buffer
 }
 
-// Ratatui's apply_buffer_with_cursor flushes cell updates before hiding
-// the cursor (CSI ?25l). Initial alternate-screen setup also hides it, but
-// cannot satisfy the excerpt-content predicate. Decode only through the last
+// The cursor visibility command follows the cell updates, whether the
+// frame shows the editing cursor or hides it. Decode only through the last
 // complete boundary, excluding any partial subsequent frame.
 pub(super) fn complete_styled_screen(
     bytes: &[u8],
     size: PtySize,
 ) -> Option<ratatui::buffer::Buffer> {
-    let boundary = b"\x1b[?25l";
+    const HIDE_CURSOR: &[u8] = b"\x1b[?25l";
+    const SHOW_CURSOR: &[u8] = b"\x1b[?25h";
     let end = bytes
-        .windows(boundary.len())
-        .rposition(|window| window == boundary)?
-        + boundary.len();
+        .windows(HIDE_CURSOR.len())
+        .rposition(|window| window == HIDE_CURSOR || window == SHOW_CURSOR)?
+        + HIDE_CURSOR.len();
     Some(styled_screen(&bytes[..end], size))
 }
 
@@ -303,6 +303,11 @@ fn tui_render_pty_decoder_waits_for_complete_frame() {
     assert_eq!(complete[(6, 3)].symbol(), "/");
     assert!(complete[(6, 3)].modifier.contains(Modifier::ITALIC));
     assert_eq!(complete[(5, 4)].symbol(), "▸");
+
+    bytes.extend_from_slice(b"\x1b[6;1H/filter\x1b[?25h\x1b[6;8Hpartial");
+    let editing = complete_styled_screen(&bytes, size).unwrap();
+    assert_eq!(editing[(0, 5)].symbol(), "/");
+    assert_eq!(editing[(7, 5)].symbol(), " ");
 }
 
 #[test]

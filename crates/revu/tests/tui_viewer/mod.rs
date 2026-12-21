@@ -154,11 +154,13 @@ fn tui_render_dashboard_filter_captures_text_and_keeps_selection() {
     assert_eq!(viewer.selected_run().unwrap().id, "first");
     assert_eq!(key(&mut viewer, KeyCode::Enter), Command::None);
     assert_eq!(viewer.page(), Page::Dashboard);
+    assert!(frame(&mut viewer, 80, 10).contains("▸ completed first"));
     assert_eq!(
         key(&mut viewer, KeyCode::Enter),
         Command::Open("first".into())
     );
     assert_eq!(key(&mut viewer, KeyCode::Char('j')), Command::None);
+    assert!(frame(&mut viewer, 80, 10).contains("▸ completed last"));
     assert_eq!(
         key(&mut viewer, KeyCode::Enter),
         Command::Open("last".into())
@@ -286,6 +288,11 @@ fn tui_render_dashboard_filter_narrow_footer_reflects_editing_keys() {
     let narrow = frame(&mut viewer, 59, 10);
     let footer = narrow.lines().last().unwrap().trim();
     assert_eq!(footer, "ctrl-c quit  enter keep  esc clear");
+    let narrower = frame(&mut viewer, 24, 10);
+    assert_eq!(
+        narrower.lines().last().unwrap().trim(),
+        "esc clear  enter keep"
+    );
     type_run_query(&mut viewer, "q");
     assert!(frame(&mut viewer, 80, 10).contains("filter: /q (1 of 1)"));
 
@@ -338,6 +345,95 @@ fn tui_render_dashboard_filter_cells_in_short_and_monochrome_terminals() {
         assert!(empty.contains("No runs match"));
         assert!(!empty.contains("match-c"));
     }
+}
+
+#[test]
+fn tui_dashboard_learnings_requires_a_selected_run() {
+    let mut viewer = Viewer::default();
+    frame(&mut viewer, 80, 10);
+    assert_eq!(key(&mut viewer, KeyCode::Char('l')), Command::None);
+
+    viewer.replace_runs(vec![run_row("match", "other/repo")]);
+    frame(&mut viewer, 80, 10);
+    let learnings = KeyEvent::from(KeyCode::Char('l'));
+    assert_eq!(viewer.key(learnings), Command::Shortcut(learnings));
+    type_run_query(&mut viewer, "/unmatched");
+    assert_eq!(key(&mut viewer, KeyCode::Enter), Command::None);
+    assert!(frame(&mut viewer, 80, 10).contains("No runs match"));
+    assert_eq!(viewer.key(learnings), Command::None);
+}
+
+#[test]
+fn tui_render_dashboard_filter_keeps_the_editing_tail_visible() {
+    use ratatui::backend::Backend;
+
+    let mut viewer = Viewer::default();
+    type_run_query(&mut viewer, &format!("/{}e\u{301}界q", "👩‍💻".repeat(32)));
+    assert!(frame(&mut viewer, 60, 10).contains("filter: /…"));
+    assert!(frame(&mut viewer, 60, 10).contains("界 q (0 of 0)"));
+    assert_eq!(key(&mut viewer, KeyCode::Backspace), Command::None);
+    assert!(frame(&mut viewer, 60, 10).contains("界  (0 of 0)"));
+
+    let mut terminal = Terminal::new(TestBackend::new(60, 10)).unwrap();
+    terminal.draw(|frame| viewer.render(frame)).unwrap();
+    let cursor = terminal.backend_mut().get_cursor_position().unwrap();
+    assert_eq!(
+        terminal.backend().buffer()[(cursor.x, cursor.y)].symbol(),
+        " "
+    );
+    assert_eq!(
+        terminal.backend().buffer()[(cursor.x + 1, cursor.y)].symbol(),
+        "("
+    );
+}
+
+#[test]
+fn tui_render_dashboard_filter_opens_only_a_rendered_run() {
+    let mut viewer = Viewer::default();
+    viewer.replace_runs(vec![run_row("match", "owner/query")]);
+    type_run_query(&mut viewer, "/query");
+    assert_eq!(key(&mut viewer, KeyCode::Enter), Command::None);
+    assert!(frame(&mut viewer, 60, 2).contains("▸ completed match"));
+    assert_eq!(
+        key(&mut viewer, KeyCode::Enter),
+        Command::Open("match".into())
+    );
+    for (width, height) in [(60, 1), (59, 10)] {
+        assert!(!frame(&mut viewer, width, height).contains("▸ completed match"));
+        assert_eq!(key(&mut viewer, KeyCode::Enter), Command::None);
+    }
+
+    type_run_query(&mut viewer, "/*");
+    assert_eq!(key(&mut viewer, KeyCode::Enter), Command::None);
+    assert!(frame(&mut viewer, 60, 2).contains("No runs match"));
+    assert_eq!(key(&mut viewer, KeyCode::Enter), Command::None);
+}
+
+#[test]
+fn tui_render_dashboard_filter_keeps_open_errors_visible() {
+    let mut viewer = Viewer::default();
+    viewer.replace_runs(vec![run_row("match", "owner/query")]);
+    type_run_query(&mut viewer, "/query");
+    assert_eq!(key(&mut viewer, KeyCode::Enter), Command::None);
+    viewer.diagnostic = Some("cannot open run".into());
+    let tiny = frame(&mut viewer, 60, 2);
+    assert!(tiny.contains("Dashboard error: cannot open run"));
+    assert!(!tiny.contains("▸ completed match"));
+    assert_eq!(key(&mut viewer, KeyCode::Enter), Command::None);
+
+    let short = frame(&mut viewer, 60, 3);
+    assert!(short.contains("Dashboard error: cannot open run"));
+    assert!(short.contains("▸ completed match"));
+    assert!(!short.contains("filter: query"));
+    assert_eq!(
+        key(&mut viewer, KeyCode::Enter),
+        Command::Open("match".into())
+    );
+
+    let taller = frame(&mut viewer, 60, 4);
+    assert!(taller.contains("Dashboard error: cannot open run"));
+    assert!(taller.contains("▸ completed match"));
+    assert!(taller.contains("filter: query"));
 }
 
 fn wait_for_syntax(mut ready: impl FnMut() -> bool, timeout: std::time::Duration) -> bool {
