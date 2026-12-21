@@ -289,11 +289,21 @@ fn action_root(
                 revu_core::path::canonical_path(path, settings.home.as_deref(), &settings.cwd)
             }),
     );
+    let mut first_error = None;
     for invoked in candidates {
-        let Some(root) = optional_review_root(git, &invoked, limits)? else {
-            continue;
+        let candidate = optional_review_root(git, &invoked, limits).and_then(|root| {
+            root.map(|root| safe_repo_key(git, &root, limits).map(|key| (root, key)))
+                .transpose()
+        });
+        let (root, key) = match candidate {
+            Ok(Some(candidate)) => candidate,
+            Ok(None) => continue,
+            Err(error) if error.is_cancelled() => return Err(error.into()),
+            Err(error) => {
+                first_error.get_or_insert(error);
+                continue;
+            }
         };
-        let key = safe_repo_key(git, &root, limits)?;
         if key == repo
             || (repo.starts_with("local/")
                 && std::iter::once(invoked)
@@ -303,7 +313,10 @@ fn action_root(
             return Ok(root);
         }
     }
-    Err(format!("no configured repo path for {repo}").into())
+    Err(first_error.map_or_else(
+        || format!("no configured repo path for {repo}").into(),
+        Into::into,
+    ))
 }
 
 fn receipt_text<T>(receipt: Receipt<T>, success: impl FnOnce(T) -> String) -> StyledLine {
@@ -318,7 +331,7 @@ fn receipt_text<T>(receipt: Receipt<T>, success: impl FnOnce(T) -> String) -> St
 
 #[cfg(test)]
 #[test]
-fn tui_action_does_not_match_legacy_alias_after_origin_failure() {
+fn tui_action_skips_failed_candidates_without_matching_their_aliases() {
     use revu_core::{
         input::repo_identity::repo_key,
         test_support::{TestContext, origin_git_shim},
@@ -332,10 +345,22 @@ fn tui_action_does_not_match_legacy_alias_after_origin_failure() {
         "https://github.com/fixture/repo.git",
     ])
     .unwrap();
+    let healthy = ctx.repo.join("healthy");
+    std::fs::create_dir(&healthy).unwrap();
+    ctx.git(&["-C", "healthy", "init", "-q"]).unwrap();
+    ctx.git(&[
+        "-C",
+        "healthy",
+        "config",
+        "remote.origin.url",
+        "https://github.com/fixture/healthy.git",
+    ])
+    .unwrap();
     let nested = ctx.repo.join("nested");
     std::fs::create_dir(&nested).unwrap();
-    let settings = Configured {
-        config: revu_core::config::parse_config("", Some(&ctx.home), &nested).unwrap(),
+    let config = format!("[[repos]]\npath = {healthy:?}\n");
+    let mut settings = Configured {
+        config: revu_core::config::parse_config(&config, Some(&ctx.home), &nested).unwrap(),
         home: Some(ctx.home.clone()),
         cwd: nested.clone(),
         config_dir: ctx.xdg_config.clone(),
@@ -355,7 +380,19 @@ fn tui_action_does_not_match_legacy_alias_after_origin_failure() {
         action_root(&args, &settings, &git, &alias).unwrap(),
         ctx.repo
     );
-    origin_git_shim(&bin, "printf 'origin unavailable' >&2; exit 128").unwrap();
+    origin_git_shim(
+        &bin,
+        "if [ \"${PWD##*/}\" = repo ]; then printf 'origin unavailable' >&2; exit 128; fi",
+    )
+    .unwrap();
+    for cwd in [&nested, &ctx.root().join("missing")] {
+        settings.cwd = cwd.clone();
+        assert_eq!(
+            action_root(&args, &settings, &git, "fixture/healthy").unwrap(),
+            healthy
+        );
+    }
+    settings.cwd = nested;
     let error = action_root(&args, &settings, &git, &alias).unwrap_err();
     assert_eq!(
         error.to_string(),
