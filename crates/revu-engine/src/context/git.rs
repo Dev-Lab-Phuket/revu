@@ -11,7 +11,7 @@ use crate::{
         chunk::CallerStatus,
         git::{
             Git, GitError, GitOptions,
-            callers::{CallerEvidence, EXPORT, EvidenceRequest, RiskSearchAttempts},
+            callers::{CallerEvidence, EXPORT, EvidenceRequest},
             git_options, is_git_object_id,
         },
         pack::{PackCallerSite, PackCallerSymbol},
@@ -26,7 +26,7 @@ use revu_core::{
     types::{HasTest, ReviewInput, RiskEntry, RiskPriority, RiskReport, Status},
 };
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, btree_map::Entry},
     ffi::OsString,
     io,
     path::Path,
@@ -61,7 +61,8 @@ struct SearchFailure {
 struct RiskWork {
     available: bool,
     tests: Option<Vec<String>>,
-    searches: BTreeMap<(String, String), RiskSearch>,
+    // Errors record an attempted search, not a reusable caller result.
+    searches: BTreeMap<(String, String), Result<RiskSearch, SearchFailure>>,
 }
 
 struct FallbackRisk {
@@ -129,15 +130,14 @@ impl GitContextProvider {
         input: &ReviewInput,
         cancelled: process::Cancel<'_>,
     ) -> Result<RiskReport, ProviderError> {
-        self.collect_risk(input, &mut RiskWork::default(), true, None, cancelled)
-            .map(|result| result.report)
+        self.risk_report_for_input(input, input, true, cancelled)
     }
 
-    fn fallback_risk_report(
+    fn risk_report_for_input(
         &self,
         comparison: &ReviewInput,
         scoped: &ReviewInput,
-        attempts: Option<&RiskSearchAttempts>,
+        standalone: bool,
         cancelled: process::Cancel<'_>,
     ) -> Result<RiskReport, ProviderError> {
         let mut cache = loop {
@@ -165,15 +165,19 @@ impl GitContextProvider {
         // but still shares traversal and repeated (path, symbol) searches.
         let comparison_wide = std::ptr::eq(comparison, scoped);
         let report = (|| {
-            if comparison_wide && let Some(report) = &cached.comparison_report {
+            if !standalone
+                && comparison_wide
+                && let Some(report) = &cached.comparison_report
+            {
                 let report = report.clone();
                 process::check(cancelled)?;
                 return Ok(report);
             }
             let RiskCollection { report, complete } =
-                self.collect_risk(scoped, &mut cached.work, false, attempts, cancelled)?;
+                self.collect_risk(scoped, &mut cached.work, standalone, cancelled)?;
             process::check(cancelled)?;
-            if comparison_wide && complete {
+            if !standalone && comparison_wide && complete {
+                // The caller report is reusable even if some searches are unknown.
                 cached.comparison_report = Some(report.clone());
             }
             Ok(report)
@@ -188,8 +192,7 @@ impl GitContextProvider {
         &self,
         input: &ReviewInput,
         work: &mut RiskWork,
-        keep_missing_test_hints: bool,
-        attempts: Option<&RiskSearchAttempts>,
+        standalone: bool,
         cancelled: process::Cancel<'_>,
     ) -> Result<RiskCollection, ProviderError> {
         process::check(cancelled)?;
@@ -201,9 +204,9 @@ impl GitContextProvider {
             });
         }
         let mut notes = Vec::new();
-        if !work.available {
+        if standalone || !work.available {
             let availability = self.check_cancellable(cwd, cancelled)?;
-            work.available = availability.detail == GIT_AND_RG_AVAILABLE;
+            work.available = availability.ok;
             // Known changed files can still be searched even when the probe fails.
             if !availability.ok {
                 notes.push(availability.detail.into());
@@ -243,7 +246,7 @@ impl GitContextProvider {
         if files.len() > MAX_ENTRIES {
             notes.push("changed file limit reached".into());
         }
-        if work.tests.is_none() {
+        if standalone || work.tests.is_none() {
             let tests = discover_tests(cwd, cancelled);
             process::check(cancelled)?;
             work.tests = tests.ok();
@@ -263,34 +266,31 @@ impl GitContextProvider {
                 .and_then(|h| DECL.captures(&h.text))
                 .and_then(|m| m.get(1))
                 .map_or_else(|| stem(&file).to_owned(), |m| m.as_str().to_owned());
-            let key = (file, symbol);
-            let (priority, note) = if let Some(found) = work.searches.get(&key) {
-                found.clone()
-            } else {
-                // No cached result means an earlier attempt in this pass failed.
-                if attempts.is_some_and(|seen| !seen.borrow_mut().insert(key.clone())) {
-                    complete = false;
-                    continue;
+            let outcome = match work.searches.entry((file.clone(), symbol.clone())) {
+                Entry::Occupied(entry) => entry.into_mut(),
+                Entry::Vacant(entry) => {
+                    entry.insert(self.risk_search(cwd, &file, &symbol, cancelled)?)
                 }
-                match self.risk_search(cwd, &key.0, &key.1, cancelled)? {
-                    Ok(found) => {
-                        work.searches.insert(key.clone(), found.clone());
-                        found
+            };
+            let priority = match outcome {
+                Ok((priority, note)) => {
+                    notes.extend(note.iter().cloned());
+                    *priority
+                }
+                Err(failure) => {
+                    notes.push(failure.note.clone());
+                    if !standalone {
+                        // Unknown caller searches are not candidates for a lookup slot.
+                        continue;
                     }
-                    Err(failure) => {
-                        complete = false;
-                        notes.push(failure.note);
-                        // Only the standalone risk stage keeps the legacy test-gap hint
-                        // when rg is absent. It is not a reusable caller search result.
-                        if !keep_missing_test_hints || !failure.executable_missing {
-                            continue;
-                        }
-                        (RiskPriority::Low, None)
+                    // Preserve the standalone risk priority and its independent test hint.
+                    if failure.executable_missing {
+                        RiskPriority::Low
+                    } else {
+                        RiskPriority::Medium
                     }
                 }
             };
-            notes.extend(note);
-            let (file, symbol) = key;
             let has_test = match &work.tests {
                 Some(tests) if has_named_test(&file, tests) => HasTest::Yes,
                 Some(_) => HasTest::No,
@@ -475,7 +475,6 @@ impl ContextProvider for GitContextProvider {
             limits,
             cancelled,
             risk_report,
-            risk_search_attempts,
         } = request;
         process::check(cancelled)?;
         let mut selected = Vec::new();
@@ -537,12 +536,7 @@ impl ContextProvider for GitContextProvider {
             {
                 Some(report)
             } else {
-                let result = if chunk.is_some() {
-                    self.fallback_risk_report(input, risk_input, risk_search_attempts, cancelled)
-                } else {
-                    self.collect_risk(risk_input, &mut RiskWork::default(), false, None, cancelled)
-                        .map(|result| result.report)
-                };
+                let result = self.risk_report_for_input(input, risk_input, false, cancelled);
                 process::check(cancelled)?;
                 discovered = result.ok();
                 discovered.as_ref()
@@ -689,7 +683,7 @@ fn clean_files<'a>(paths: impl Iterator<Item = &'a str>) -> BTreeSet<String> {
 
 fn reusable_risk_report(report: &RiskReport) -> bool {
     // Git risk is always partial (unknown fan-in), even after every search succeeds.
-    // A prior stage report with missing work must not stop a packing pass from retrying.
+    // Failed searches have legacy risk entries; only the caller projection can reuse them as unknown.
     report.status != Status::Unavailable
         && !report.notes.iter().flatten().any(|note| {
             note.starts_with(SEARCH_UNAVAILABLE)

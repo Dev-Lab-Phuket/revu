@@ -145,7 +145,6 @@ fn callers<'a>(input: &'a ReviewInput) -> EvidenceRequest<'a> {
         },
         cancelled: None,
         risk_report: None,
-        risk_search_attempts: None,
     }
 }
 
@@ -217,6 +216,55 @@ fn providers_context_git() {
     assert_eq!(report.report.entries.len(), 1);
     assert_eq!(report.report.entries[0].fan_in, -1);
     assert!(report.findings.is_empty());
+}
+
+#[test]
+fn providers_context_git_risk_keeps_test_gap_when_caller_search_times_out() {
+    let s = Sandbox::new();
+    let cwd = s.checkout();
+    init(&s, &cwd);
+    fs::write(cwd.join("api.ts"), "function changed() {}\n").unwrap();
+    let head = commit(&s, &cwd, "reviewed");
+    let mut input = input(&cwd, &head, &head, &["api.ts"]);
+    input
+        .hunks
+        .push(hunk("api.ts", "+function changed() {}", 1));
+    let rg = s.fake(
+        "rg-timeout",
+        "if [ \"$1\" = --version ]; then exit 0; fi\nprintf 'search\\n' >> searches\nexec /bin/sleep 30",
+    );
+    let provider = GitContextProvider::new(&env(&s)).with_executables("/usr/bin/git", rg);
+
+    let stage = run_risk_stage(&input, &provider, None);
+    assert_eq!(stage.report.status, Status::Partial);
+    assert_eq!(
+        stage.report.summary,
+        "1 changed files; fan-in unknown without index"
+    );
+    assert_eq!(stage.report.entries.len(), 1);
+    let entry = &stage.report.entries[0];
+    assert_eq!(entry.file, "api.ts");
+    assert_eq!(entry.symbol, "changed");
+    assert_eq!(entry.fan_in, -1);
+    assert!(entry.flows.is_empty());
+    assert_eq!(entry.has_test, HasTest::No);
+    // Match origin/main's standalone Git risk fallback, not caller ranking.
+    assert_eq!(entry.priority, RiskPriority::Medium);
+    assert_eq!(
+        stage.report.notes.as_ref().unwrap(),
+        &[
+            "caller search unavailable for changed",
+            "priorities are grep heuristics; escalation not eligible",
+        ]
+    );
+    assert_eq!(stage.findings.len(), 1);
+    assert_eq!(stage.findings[0].rule_id.as_deref(), Some("risk:test-gap"));
+    assert_eq!(stage.findings[0].file, "api.ts");
+    assert_eq!(stage.findings[0].line, 1);
+    assert_eq!(
+        fs::read_to_string(cwd.join("searches")).unwrap(),
+        "search\n"
+    );
 }
 
 #[test]
@@ -774,7 +822,7 @@ fn providers_context_git_fallback_reuses_comparison_searches() {
 }
 
 #[test]
-fn providers_context_git_fallback_retries_failures_only_on_next_packing_pass() {
+fn providers_context_git_fallback_remembers_failed_searches_for_the_run() {
     use revu_core::types::RiskReport;
     use revu_engine::input::{
         chunk::{ChunkLimits, ChunkOptions, Treatment, chunk_review_input},
@@ -821,12 +869,15 @@ while [ "$#" -gt 2 ]; do shift; done
 printf '%s\n' "$1" >> searches
 case "$1" in
     alpha) exit 2;;
-    beta) if [ ! -f failed-beta ]; then : > failed-beta; exit 2; fi;;
+    beta) if [ ! -f recovered ]; then exec /bin/sleep 30; fi;;
 esac"#,
         );
-        let provider = GitContextProvider::new(&env(&s)).with_executables("/usr/bin/git", rg);
+        let new_run = || GitContextProvider::new(&env(&s)).with_executables("/usr/bin/git", &rg);
+        let provider = new_run();
         let git = Git::new(&env(&s));
-        let collect = |risk_report: Option<&RiskReport>| {
+        let collect = |provider: &GitContextProvider,
+                       comparison: &ReviewInput,
+                       risk_report: Option<&RiskReport>| {
             let mut chunks = chunk_review_input(
                 &input,
                 &Default::default(),
@@ -847,7 +898,7 @@ esac"#,
             assert_eq!(chunks.len(), 2);
             enrich_caller_context_for_input(
                 &git,
-                &comparison,
+                comparison,
                 &head,
                 &mut chunks,
                 Default::default(),
@@ -868,36 +919,140 @@ esac"#,
             .collect::<Vec<_>>()
         };
         let searches = || fs::read_to_string(cwd.join("searches")).unwrap();
-        let first = collect(None);
+        let stage = (!scoped).then(|| provider.risk_report(&comparison).unwrap());
+        let first = collect(&provider, &comparison, stage.as_ref());
         assert_eq!(searches(), "alpha\nbeta\ngamma\n", "scoped={scoped}");
+        assert_eq!(first[0].symbols.len(), 1);
         assert_eq!(first[0].symbols[0].symbol, "gamma");
         assert_eq!(first[0].symbols[0].sites[0].file, "calls.ts");
         assert!(first[1].symbols.is_empty());
         assert!(first.iter().all(|row| row.omitted_symbols == 0));
 
-        let second = collect(None);
-        assert_eq!(searches(), "alpha\nbeta\ngamma\nalpha\nbeta\n");
+        fs::write(cwd.join("recovered"), "").unwrap();
+        for _ in 0..2 {
+            assert_eq!(collect(&provider, &comparison, None), first);
+            assert_eq!(searches(), "alpha\nbeta\ngamma\n");
+        }
+        assert_eq!(fs::read_to_string(cwd.join("probes")).unwrap(), "probe\n");
+
+        let second = collect(&new_run(), &comparison, None);
         for (row, omitted) in second.iter().zip([1, 0]) {
             assert_eq!(row.symbols.len(), 1);
             assert_eq!(row.symbols[0].symbol, "beta");
             assert_eq!(row.symbols[0].sites[0].file, "calls.ts");
             assert_eq!(row.omitted_symbols, omitted);
         }
-        assert_eq!(collect(None), second);
-        assert_eq!(searches(), "alpha\nbeta\ngamma\nalpha\nbeta\nalpha\n");
-        assert_eq!(fs::read_to_string(cwd.join("probes")).unwrap(), "probe\n");
+        assert_eq!(searches(), "alpha\nbeta\ngamma\n".repeat(2));
 
-        if !scoped {
-            // Even valid-looking output on exit 2 stays out of the report, and
-            // an earlier incomplete report must not mask the recovered result.
-            fs::remove_file(cwd.join("failed-beta")).unwrap();
-            let stage = provider.risk_report(&input).unwrap();
-            assert_eq!(stage.status, Status::Partial);
-            assert_eq!(stage.entries.len(), 1);
-            assert_eq!(stage.entries[0].symbol, "gamma");
-            assert_eq!(collect(Some(&stage)), second);
-        }
+        let mut changed = comparison.clone();
+        changed.pr = Some(2);
+        assert_eq!(collect(&provider, &changed, None), second);
+        assert_eq!(collect(&provider, &changed, None), second);
+        assert_eq!(searches(), "alpha\nbeta\ngamma\n".repeat(3));
     }
+}
+
+#[test]
+fn providers_context_git_fallback_retries_failed_comparison_search_in_new_run() {
+    let s = Sandbox::new();
+    let cwd = s.checkout();
+    init(&s, &cwd);
+    fs::write(cwd.join("a.ts"), "function alpha() {}\n").unwrap();
+    fs::write(cwd.join("b.ts"), "function beta() {}\n").unwrap();
+    fs::write(cwd.join("calls.ts"), "alpha();\nbeta();\n").unwrap();
+    let head = commit(&s, &cwd, "two changed functions");
+    let mut comparison = input(&cwd, &head, &head, &["a.ts", "b.ts"]);
+    comparison.hunks = vec![
+        hunk("a.ts", "+function alpha() {}", 1),
+        hunk("b.ts", "+function beta() {}", 1),
+    ];
+    let rg = s.fake(
+        "rg-capped",
+        r#"if [ "$1" = --version ]; then exit 0; fi
+while [ "$#" -gt 2 ]; do shift; done
+printf '%s\n' "$1" >> searches
+printf './calls.ts\0001\n'
+if [ "$1" = alpha ] && [ ! -f recovered ]; then
+    i=0
+    while [ "$i" -lt 1024 ]; do
+        printf '%1024s\0001\n' ./overflow.ts
+        i=$((i+1))
+    done
+fi"#,
+    );
+    let new_run = || GitContextProvider::new(&env(&s)).with_executables("/usr/bin/git", &rg);
+    let provider = new_run();
+    let stage = provider.risk_report(&comparison).unwrap();
+    assert_eq!(stage.entries.len(), 2);
+    assert_eq!(stage.entries[0].fan_in, -1);
+    assert!(
+        stage
+            .notes
+            .as_ref()
+            .unwrap()
+            .iter()
+            .any(|note| note == "caller search unavailable for alpha"),
+        "capped output must not be accepted as a complete search: {stage:?}"
+    );
+    let collect = |provider: &GitContextProvider, comparison: &ReviewInput| {
+        [Some(0), None, Some(1)].map(|scope| {
+            let scoped;
+            let scope = if let Some(i) = scope {
+                scoped = comparison.with_changes(
+                    vec![comparison.hunks[i].clone()],
+                    vec![comparison.changed_files[i].clone()],
+                );
+                &scoped
+            } else {
+                comparison
+            };
+            ordinary_evidence(&s, comparison, scope, |mut request| {
+                assert!(!request.symbols_complete);
+                request.limits.max_symbols = 1;
+                provider
+                    .caller_evidence(EvidenceRequest {
+                        risk_report: Some(&stage),
+                        ..request
+                    })
+                    .unwrap()
+            })
+            .1
+        })
+    };
+    let searches = || fs::read_to_string(cwd.join("searches")).unwrap();
+    let rendered =
+        |pack: &[revu_engine::input::pack::PackCallerEvidence]| serde_json::to_value(pack).unwrap();
+    let first = collect(&provider, &comparison);
+    assert_eq!(searches(), "alpha\nbeta\n");
+    assert!(first[0].symbols.is_empty());
+    for row in &first[1..] {
+        assert_eq!(row.status, Status::Partial);
+        assert_eq!(row.symbols.len(), 1);
+        assert_eq!(row.symbols[0].symbol, "beta");
+        assert_eq!(row.symbols[0].sites[0].file, "calls.ts");
+    }
+    assert!(first.iter().all(|row| row.omitted_symbols == 0));
+
+    fs::write(cwd.join("recovered"), "").unwrap();
+    for _ in 0..2 {
+        assert_eq!(rendered(&collect(&provider, &comparison)), rendered(&first));
+        assert_eq!(searches(), "alpha\nbeta\n");
+    }
+    let recovered = collect(&new_run(), &comparison);
+    assert_eq!(recovered[0].symbols[0].symbol, "alpha");
+    assert_eq!(recovered[1].symbols[0].symbol, "alpha");
+    assert_eq!(recovered[1].omitted_symbols, 1);
+    assert_eq!(rendered(&recovered[2..]), rendered(&first[2..]));
+    assert_eq!(searches(), "alpha\nbeta\n".repeat(2));
+
+    comparison.pr = Some(2);
+    for _ in 0..2 {
+        assert_eq!(
+            rendered(&collect(&provider, &comparison)),
+            rendered(&recovered)
+        );
+    }
+    assert_eq!(searches(), "alpha\nbeta\n".repeat(3));
 }
 
 #[test]
@@ -960,7 +1115,8 @@ esac"#,
         assert_eq!(collect().symbols, pack.symbols);
         assert_eq!(
             fs::read_to_string(cwd.join("searches")).unwrap(),
-            "search\nsearch\n"
+            "search\n",
+            "both packing passes reuse the standalone search"
         );
     }
 }
@@ -1111,12 +1267,16 @@ fn providers_context_git_search_no_match_failure_and_ambiguity() {
             .with_executables(&fake, if behavior == "none" { &no } else { &fail });
         let report = provider.risk_report(&input).unwrap();
         assert_eq!(report.status, Status::Partial, "{behavior}: {report:?}");
+        assert_eq!(report.entries.len(), 1, "{report:?}");
+        assert_eq!(report.entries[0].fan_in, -1, "{report:?}");
         if behavior == "none" {
-            assert_eq!(report.entries.len(), 1, "{report:?}");
-            assert_eq!(report.entries[0].fan_in, -1, "{report:?}");
             assert_eq!(report.entries[0].priority, RiskPriority::Low, "{report:?}");
         } else {
-            assert!(report.entries.is_empty(), "{report:?}");
+            assert_eq!(
+                report.entries[0].priority,
+                RiskPriority::Medium,
+                "{report:?}"
+            );
             assert!(
                 report
                     .notes

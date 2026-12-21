@@ -15,7 +15,6 @@ use revu_core::input::{
     declarations::{DeclarationParse, parse_declarations},
 };
 use std::{
-    cell::RefCell,
     collections::{BTreeMap, BTreeSet},
     sync::LazyLock,
     time::Duration,
@@ -193,7 +192,6 @@ impl CallerEvidence {
 }
 
 pub type CallerLookup<'a> = dyn Fn(EvidenceRequest<'_>) -> Result<CallerEvidence, GitError> + 'a;
-pub type RiskSearchAttempts = RefCell<BTreeSet<(String, String)>>;
 
 pub struct EvidenceRequest<'a> {
     pub input: &'a ReviewInput,
@@ -206,8 +204,6 @@ pub struct EvidenceRequest<'a> {
     pub cancelled: Option<&'a dyn Fn() -> bool>,
     /// Risk evidence for exactly `input`, if already collected by this provider.
     pub risk_report: Option<&'a revu_core::types::RiskReport>,
-    /// Shared by all chunk lookups in one packing pass; standalone requests use `None`.
-    pub risk_search_attempts: Option<&'a RiskSearchAttempts>,
 }
 
 /// Inline evidence stays in file-level work; optional provider evidence is returned
@@ -436,7 +432,6 @@ fn provider_evidence(
 ) -> Result<Vec<Option<CallerEvidence>>, GitError> {
     let mut evidence = Vec::with_capacity(chunks.len());
     let mut declarations = BTreeMap::new();
-    let risk_search_attempts = RiskSearchAttempts::default();
     for index in 0..chunks.len() {
         check_cancelled(options.cancelled)?;
         let mut inventory = declaration_symbols(chunks, &chunks[index]);
@@ -465,7 +460,6 @@ fn provider_evidence(
         let result = provider(EvidenceRequest {
             input,
             risk_report: None,
-            risk_search_attempts: Some(&risk_search_attempts),
             files: &chunk.chunk.wire.files,
             symbols: &inventory.symbols,
             symbols_complete: inventory.complete,
