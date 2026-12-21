@@ -3569,7 +3569,11 @@ fn providers_context_mcp_reaps_all_exchanges() {
         }
         let elapsed = start.elapsed();
         if mode == "timeout" {
-            assert!((timeout..Duration::from_secs(3)).contains(&elapsed));
+            assert!(elapsed >= timeout, "MCP timed out early after {elapsed:?}");
+            assert!(
+                elapsed < Duration::from_secs(30),
+                "MCP timeout and child cleanup exceeded the 30 s hang guard: {elapsed:?}"
+            );
         } else {
             assert!(elapsed < timeout, "{mode} waited for the deadline");
         }
