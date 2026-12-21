@@ -14,7 +14,7 @@ use revu_core::{
 use revu_engine::{
     ask::service::AskOptions,
     cli::{
-        local_repo::{legacy_review_directories, local_review_root, safe_repo_key},
+        local_repo::{legacy_review_directories, optional_review_root, safe_repo_key},
         local_review::{Mode, Options, new_run_id},
         local_runtime::CallbackInput,
     },
@@ -289,21 +289,21 @@ fn action_root(
                 revu_core::path::canonical_path(path, settings.home.as_deref(), &settings.cwd)
             }),
     );
-    candidates
-        .filter_map(|path| {
-            local_review_root(git, &path, limits)
-                .ok()
-                .map(|root| (path, root))
-        })
-        .find(|(invoked, root)| {
-            safe_repo_key(git, root, limits).is_ok_and(|key| key == repo)
-                || (repo.starts_with("local/")
-                    && std::iter::once(invoked.clone())
-                        .chain(legacy_review_directories(git, root))
-                        .any(|path| revu_core::input::repo_identity::repo_key(&path, None) == repo))
-        })
-        .map(|(_, root)| root)
-        .ok_or_else(|| format!("no configured repo path for {repo}").into())
+    for invoked in candidates {
+        let Some(root) = optional_review_root(git, &invoked, limits)? else {
+            continue;
+        };
+        let key = safe_repo_key(git, &root, limits)?;
+        if key == repo
+            || (repo.starts_with("local/")
+                && std::iter::once(invoked)
+                    .chain(legacy_review_directories(git, &root))
+                    .any(|path| revu_core::input::repo_identity::repo_key(&path, None) == repo))
+        {
+            return Ok(root);
+        }
+    }
+    Err(format!("no configured repo path for {repo}").into())
 }
 
 fn receipt_text<T>(receipt: Receipt<T>, success: impl FnOnce(T) -> String) -> StyledLine {
@@ -314,4 +314,51 @@ fn receipt_text<T>(receipt: Receipt<T>, success: impl FnOnce(T) -> String) -> St
         Receipt::Pending => ("Action pending".into(), "warning"),
     };
     StyledLine::from(message).fg(token).bold(true)
+}
+
+#[cfg(test)]
+#[test]
+fn tui_action_does_not_match_legacy_alias_after_origin_failure() {
+    use revu_core::{
+        input::repo_identity::repo_key,
+        test_support::{TestContext, origin_git_shim},
+    };
+
+    let ctx = TestContext::new().unwrap();
+    ctx.git(&["init", "-q"]).unwrap();
+    ctx.git(&[
+        "config",
+        "remote.origin.url",
+        "https://github.com/fixture/repo.git",
+    ])
+    .unwrap();
+    let nested = ctx.repo.join("nested");
+    std::fs::create_dir(&nested).unwrap();
+    let settings = Configured {
+        config: revu_core::config::parse_config("", Some(&ctx.home), &nested).unwrap(),
+        home: Some(ctx.home.clone()),
+        cwd: nested.clone(),
+        config_dir: ctx.xdg_config.clone(),
+    };
+    let alias = repo_key(&nested, None);
+    let bin = ctx.root().join("bin");
+    let git = Git::new(&ChildEnv::from([
+        ("HOME".into(), ctx.home.as_os_str().into()),
+        ("XDG_CONFIG_HOME".into(), ctx.xdg_config.as_os_str().into()),
+        (
+            "PATH".into(),
+            format!("{}:/usr/bin:/bin", bin.display()).into(),
+        ),
+    ]));
+    let args = ArgMatches::default();
+    assert_eq!(
+        action_root(&args, &settings, &git, &alias).unwrap(),
+        ctx.repo
+    );
+    origin_git_shim(&bin, "printf 'origin unavailable' >&2; exit 128").unwrap();
+    let error = action_root(&args, &settings, &git, &alias).unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        "cannot resolve repository identity: git config --get remote.origin.url failed (exit 128): origin unavailable"
+    );
 }

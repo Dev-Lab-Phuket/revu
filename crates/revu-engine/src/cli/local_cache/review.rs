@@ -50,7 +50,8 @@ pub fn prepare_cache_for_runner<'p, 'a>(
     )
 }
 
-/// Run the same plan used to bind the cache hits. Only fresh tasks need a session.
+/// Run the same plan and repository identity used to bind the cache hits.
+/// Only fresh tasks need a session.
 pub async fn run_cached_reviews(
     cache: &LocalCachePlan<'_, '_>,
     runner: &AdmittedRunner<'_, DirectRunner>,
@@ -82,7 +83,7 @@ pub async fn run_cached_reviews(
         reused: Some(&cache.reused_tasks),
         ..*options
     };
-    Ok(run_planned_reviews(cache.planned, &mut sessions, &options).await?)
+    Ok(run_planned_reviews(cache.planned, &mut sessions, &options, Some(&cache.repo)).await?)
 }
 
 /// Verify the fresh stage output on the same frozen and admitted routes.
