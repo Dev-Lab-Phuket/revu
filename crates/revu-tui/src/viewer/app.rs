@@ -94,6 +94,7 @@ pub struct Viewer {
     row_scroll: usize,
     rendered_run: Option<String>,
     run_filter: String,
+    run_filter_available: bool,
     run_filter_editing: bool,
     finding: usize,
     finding_scroll: usize,
@@ -134,7 +135,8 @@ impl Viewer {
         self.visible_runs().nth(self.row)
     }
 
-    fn rendered_selection(&self) -> Option<&RunRow> {
+    /// The selected run, only if it was visible in the last dashboard frame.
+    pub fn rendered_selection(&self) -> Option<&RunRow> {
         self.selected_run()
             .filter(|row| self.rendered_run.as_deref() == Some(row.id.as_str()))
     }
@@ -342,13 +344,14 @@ impl Viewer {
             _ => None,
         };
         match (self.page, key.code, movement) {
-            (Page::Dashboard, KeyCode::Char('/'), _) => self.run_filter_editing = true,
+            (Page::Dashboard, KeyCode::Char('/'), _) => {
+                self.run_filter_editing = self.run_filter_available;
+            }
             (Page::Dashboard, KeyCode::Enter, _) => {
                 return self
                     .rendered_selection()
                     .map_or(Command::None, |row| Command::Open(row.id.clone()));
             }
-            (Page::Dashboard, KeyCode::Char('l'), _) if self.rendered_selection().is_none() => (),
             (Page::Dashboard, _, Some(delta)) => {
                 self.row = move_by(self.row, delta, self.visible_runs().count());
             }
@@ -392,6 +395,10 @@ impl Viewer {
     pub fn render(&mut self, frame: &mut Frame<'_>) {
         let full = frame.area();
         self.rendered_run = None;
+        self.run_filter_available = full.width >= 60 && full.height > 1;
+        if full.height <= 1 {
+            self.run_filter_editing = false;
+        }
         if self.closed || full.is_empty() {
             return;
         }
@@ -511,15 +518,16 @@ impl Viewer {
         match self.page {
             Page::Dashboard if self.run_filter_editing => "enter keep filter  esc clear".into(),
             Page::Dashboard => {
-                let filter = if self.run_filter.is_empty() {
-                    "/ filter"
-                } else {
-                    "/ edit  esc clear"
+                let filter = match (self.run_filter_available, self.run_filter.is_empty()) {
+                    (true, true) => "/ filter  ",
+                    (true, false) => "/ edit  esc clear  ",
+                    (false, true) => "",
+                    (false, false) => "esc clear  ",
                 };
                 if self.rendered_run.is_some() {
-                    format!("{filter}  j/k move  enter open  ? help  t theme  q quit  l learnings")
+                    format!("{filter}j/k move  enter open  ? help  t theme  q quit  l learnings")
                 } else {
-                    format!("{filter}  ? help  t theme  q quit")
+                    format!("{filter}l learnings  ? help  t theme  q quit")
                 }
             }
             Page::Progress => format!(
@@ -590,11 +598,13 @@ impl Viewer {
                 .bold(true)
                 .wrap(width)
         });
-        // Under height pressure keep one error row first, then a result (or the
-        // empty state), then the filter. The heading and extra error rows yield.
+        // Editing captures keys, so reserve its input row before the error and
+        // result (or empty state). Otherwise the error and result take priority.
+        let show_input = self.run_filter_editing && height > 0;
+        let remaining = height - usize::from(show_input);
         let error_rows = usize::from(!lines.is_empty());
-        let show_result = !no_runs && height > error_rows;
-        let show_filter = filtering && height >= error_rows + 2;
+        let show_result = !no_runs && remaining > error_rows;
+        let show_filter = show_input || (filtering && remaining >= error_rows + 2);
         let header_budget = height - usize::from(show_result) - usize::from(show_filter);
         lines.extend(styled_rows(
             &[
@@ -619,21 +629,23 @@ impl Viewer {
             let query = if self.run_filter_editing {
                 let query = clip_query_tail(&self.run_filter, query_width);
                 let x = area.x + (prefix.len() + super::text::width(&query)) as u16;
-                let y = area.y + lines.len() as u16;
-                frame.set_cursor_position((x, y));
+                frame.set_cursor_position((x, area.y));
                 query
             } else {
                 clip(&self.run_filter, query_width, true)
             };
-            lines.push(
-                StyledLine::from(format!("{prefix}{query}{counts}"))
-                    .fg(if self.run_filter_editing {
-                        "accent"
-                    } else {
-                        "muted"
-                    })
-                    .bold(true),
-            );
+            let line = StyledLine::from(format!("{prefix}{query}{counts}"))
+                .fg(if self.run_filter_editing {
+                    "accent"
+                } else {
+                    "muted"
+                })
+                .bold(true);
+            if show_input {
+                lines.insert(0, line);
+            } else {
+                lines.push(line);
+            }
         }
         if filtering && count == 0 && lines.len() < height {
             lines.push(StyledLine::from("No runs match").fg("muted"));

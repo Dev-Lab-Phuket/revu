@@ -85,6 +85,69 @@ fn tui_render_binary_dashboard_live_filter() -> Result<()> {
 }
 
 #[test]
+fn tui_render_binary_dashboard_learnings_use_repo_fallback() -> Result<()> {
+    let context = TestContext::new()?;
+    context.git(&["init", "-b", "main"])?;
+    context.git(&[
+        "remote",
+        "add",
+        "origin",
+        "https://github.com/owner/fallback.git",
+    ])?;
+    let size = PtySize {
+        cols: 130,
+        rows: 16,
+        ..PtySize::default()
+    };
+    let shown = |out: &[u8], text| frame_contains(out, size, text);
+    let learnings = |out: &[u8]| Ok(shown(out, "Learnings · owner/fallback"));
+    let mut db = StateDb::open(&context.state)?;
+    let (code, out) = pty_steps(
+        &context,
+        &["tui"],
+        size,
+        &[
+            (b"l", &|out| Ok(shown(out, "No runs yet"))),
+            (b"qq", &learnings),
+        ],
+    )?;
+    assert_eq!(code, 0, "{}", screen_text(&out));
+
+    db.start_run(StartRun {
+        id: "hidden",
+        repo: "owner/hidden",
+        pr: None,
+        mode: "branch",
+        started_at: None,
+        pid: None,
+        metrics: Default::default(),
+    })?;
+    db.finish_run(
+        "hidden",
+        FinishRun {
+            status: RunStatus::Completed,
+            ..Default::default()
+        },
+    )?;
+    drop(db);
+    let (code, out) = pty_steps(
+        &context,
+        &["tui"],
+        size,
+        &[
+            (b"/", &|out| Ok(shown(out, "▸ completed hidden"))),
+            (b"unmatched\r", &|out| Ok(shown(out, "filter: / (1 of 1)"))),
+            (b"\rl", &|out| {
+                Ok(shown(out, "filter: unmatched (0 of 1)") && shown(out, "No runs match"))
+            }),
+            (b"qq", &learnings),
+        ],
+    )?;
+    assert_eq!(code, 0, "{}", screen_text(&out));
+    Ok(())
+}
+
+#[test]
 fn tui_actions_triage_undo_and_learning_promotion_follow_authoritative_receipts() -> Result<()> {
     use revu_core::types::{LearningKind, LearningScope, LearningSource, Outcome};
     use revu_engine::memory::learnings::{AddLearning, LearningStore};

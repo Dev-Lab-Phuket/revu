@@ -48,7 +48,7 @@ impl Shortcuts<'_> {
             .as_ref()
             .filter(|_| viewer.run_id().is_some())
             .map(|run| run.repo.as_str())
-            .or_else(|| viewer.selected_run().map(|row| row.repo.as_str()));
+            .or_else(|| viewer.rendered_selection().map(|row| row.repo.as_str()));
         let root = if let Some(repo) = repo {
             action_root(self.args, &settings, &git, repo)?
         } else {

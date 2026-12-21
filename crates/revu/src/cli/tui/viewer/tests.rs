@@ -408,6 +408,8 @@ fn tui_replay_dashboard_keeps_polling_other_rows_and_skips_ask() {
         (2, 10, Some(0.1), false)
     );
     assert_eq!(other.progress.unwrap().planned, 1);
+    let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(80, 10)).unwrap();
+    terminal.draw(|frame| viewer.render(frame)).unwrap();
     for ch in "/owner/queue".chars() {
         viewer.key(KeyEvent::from(KeyCode::Char(ch)));
     }
