@@ -8,7 +8,7 @@ use super::{
 use crate::{
     diff::parse::safe_source_path,
     input::{
-        chunk::{CallerStatus, ChunkWork},
+        chunk::CallerStatus,
         git::{
             Git, GitError, GitOptions,
             callers::{CallerEvidence, EXPORT, EvidenceRequest},
@@ -23,7 +23,7 @@ use regex::Regex;
 use revu_core::{
     child_env::{ChildEnv, sanitized_child_env},
     control::locale_cmp,
-    types::{DiffHunk, HasTest, ReviewInput, RiskEntry, RiskPriority, RiskReport, Status},
+    types::{HasTest, ReviewInput, RiskEntry, RiskPriority, RiskReport, Status},
 };
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -45,13 +45,22 @@ static TEST_SUFFIX: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"[._-](test|s
 static IDENT: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^[A-Za-z_$][A-Za-z0-9_$]*$").unwrap());
 const MAX_ENTRIES: usize = 100;
+const SEARCH_UNAVAILABLE: &str = "caller search unavailable for ";
+const TESTS_UNAVAILABLE: &str = "test files unavailable";
+const DIFF_UNAVAILABLE: &str = "git diff unavailable";
+const GIT_AND_RG_AVAILABLE: &str = "git and rg available";
 
 type RiskSearch = (RiskPriority, Option<String>);
 
+struct SearchFailure {
+    note: String,
+    executable_missing: bool,
+}
+
 #[derive(Default)]
 struct RiskWork {
-    availability: Option<Availability>,
-    tests: Option<io::Result<Vec<String>>>,
+    available: bool,
+    tests: Option<Vec<String>>,
     searches: BTreeMap<(String, String), RiskSearch>,
 }
 
@@ -59,6 +68,11 @@ struct FallbackRisk {
     input: ReviewInput,
     work: RiskWork,
     comparison_report: Option<RiskReport>,
+}
+
+struct RiskCollection {
+    report: RiskReport,
+    complete: bool,
 }
 
 pub struct GitContextProvider {
@@ -115,7 +129,8 @@ impl GitContextProvider {
         input: &ReviewInput,
         cancelled: process::Cancel<'_>,
     ) -> Result<RiskReport, ProviderError> {
-        self.collect_risk(input, &mut RiskWork::default(), cancelled)
+        self.collect_risk(input, &mut RiskWork::default(), true, cancelled)
+            .map(|result| result.report)
     }
 
     fn fallback_risk_report(
@@ -148,20 +163,20 @@ impl GitContextProvider {
         // The large/unknown-file-list path keeps its existing per-scope cap,
         // but still shares traversal and repeated (path, symbol) searches.
         let comparison_wide = std::ptr::eq(comparison, scoped);
-        let report = match &cached.comparison_report {
-            Some(report) if comparison_wide => Ok(report.clone()),
-            _ => self
-                .collect_risk(scoped, &mut cached.work, cancelled)
-                .inspect(|report| {
-                    if comparison_wide && report.status != Status::Unavailable {
-                        cached.comparison_report = Some(report.clone());
-                    }
-                }),
-        };
-        let report = report.and_then(|report| {
+        let report = (|| {
+            if comparison_wide && let Some(report) = &cached.comparison_report {
+                let report = report.clone();
+                process::check(cancelled)?;
+                return Ok(report);
+            }
+            let RiskCollection { report, complete } =
+                self.collect_risk(scoped, &mut cached.work, false, cancelled)?;
             process::check(cancelled)?;
+            if comparison_wide && complete {
+                cached.comparison_report = Some(report.clone());
+            }
             Ok(report)
-        });
+        })();
         if report.is_err() {
             *cache = None;
         }
@@ -172,32 +187,32 @@ impl GitContextProvider {
         &self,
         input: &ReviewInput,
         work: &mut RiskWork,
+        keep_missing_test_hints: bool,
         cancelled: process::Cancel<'_>,
-    ) -> Result<RiskReport, ProviderError> {
+    ) -> Result<RiskCollection, ProviderError> {
         process::check(cancelled)?;
         let cwd = Path::new(&input.cwd);
         if !cwd.is_absolute() {
-            return Ok(unavailable(
-                "git context unavailable",
-                "git worktree must be absolute",
-            ));
+            return Ok(RiskCollection {
+                report: unavailable("git context unavailable", "git worktree must be absolute"),
+                complete: false,
+            });
         }
-        let availability = match &work.availability {
-            Some(availability) => availability,
-            None => work
-                .availability
-                .insert(self.check_cancellable(cwd, cancelled)?),
-        };
+        let mut notes = Vec::new();
+        if !work.available {
+            let availability = self.check_cancellable(cwd, cancelled)?;
+            work.available = availability.detail == GIT_AND_RG_AVAILABLE;
+            // Known changed files can still be searched even when the probe fails.
+            if !availability.ok {
+                notes.push(availability.detail.into());
+            }
+        }
+        let mut complete = work.available;
         let options = GitOptions {
             cancelled,
             ..git_options(PROVIDER_READ_CAP_BYTES)
         };
         let mut files = clean_files(input.changed_files.iter().map(String::as_str));
-        let mut notes = Vec::new();
-        // Known changed files need only local search and test discovery, not Git.
-        if !availability.ok {
-            notes.push(availability.detail.into());
-        }
         if files.is_empty()
             && input.changed_files.is_empty()
             && is_git_object_id(&input.base_sha)
@@ -217,38 +232,61 @@ impl GitContextProvider {
             ) {
                 Ok(Some(found)) => files = clean_files(found.split('\0')),
                 Err(err) if err.is_cancelled() => return Err(err.into()),
-                _ => notes.push("git diff unavailable".into()),
+                _ => {
+                    complete = false;
+                    notes.push(DIFF_UNAVAILABLE.into());
+                }
             }
         }
         if files.len() > MAX_ENTRIES {
             notes.push("changed file limit reached".into());
         }
-        let tests = work
-            .tests
-            .get_or_insert_with(|| discover_tests(cwd, cancelled));
-        process::check(cancelled)?;
-        if tests.is_err() {
-            notes.push("test files unavailable".into());
+        if work.tests.is_none() {
+            let tests = discover_tests(cwd, cancelled);
+            process::check(cancelled)?;
+            work.tests = tests.ok();
         }
+        if work.tests.is_none() {
+            complete = false;
+            notes.push(TESTS_UNAVAILABLE.into());
+        }
+        let searched_files = files.len().min(MAX_ENTRIES);
         let mut entries = Vec::new();
         for file in files.into_iter().take(MAX_ENTRIES) {
             process::check(cancelled)?;
-            let symbol = risk_symbol(&file, &input.hunks).0.to_owned();
+            let symbol = input
+                .hunks
+                .iter()
+                .find(|h| h.file == file)
+                .and_then(|h| DECL.captures(&h.text))
+                .and_then(|m| m.get(1))
+                .map_or_else(|| stem(&file).to_owned(), |m| m.as_str().to_owned());
             let key = (file, symbol);
             let (priority, note) = match work.searches.get(&key) {
                 Some(found) => found.clone(),
-                None => {
-                    let found = self.risk_search(cwd, &key.0, &key.1, cancelled)?;
-                    work.searches.insert(key.clone(), found.clone());
-                    found
-                }
+                None => match self.risk_search(cwd, &key.0, &key.1, cancelled)? {
+                    Ok(found) => {
+                        work.searches.insert(key.clone(), found.clone());
+                        found
+                    }
+                    Err(failure) => {
+                        complete = false;
+                        notes.push(failure.note);
+                        // Only the standalone risk stage keeps the legacy test-gap hint
+                        // when rg is absent. It is not a reusable caller search result.
+                        if !keep_missing_test_hints || !failure.executable_missing {
+                            continue;
+                        }
+                        (RiskPriority::Low, None)
+                    }
+                },
             };
             notes.extend(note);
             let (file, symbol) = key;
-            let has_test = match tests {
-                Ok(tests) if has_named_test(&file, tests) => HasTest::Yes,
-                Ok(_) => HasTest::No,
-                Err(_) => HasTest::Unknown,
+            let has_test = match &work.tests {
+                Some(tests) if has_named_test(&file, tests) => HasTest::Yes,
+                Some(_) => HasTest::No,
+                None => HasTest::Unknown,
             };
             entries.push(RiskEntry {
                 file,
@@ -263,14 +301,14 @@ impl GitContextProvider {
             locale_cmp(&a.file, &b.file).then_with(|| locale_cmp(&a.symbol, &b.symbol))
         });
         notes.push("priorities are grep heuristics; escalation not eligible".into());
-        Ok(RiskReport {
-            status: Status::Partial,
-            summary: format!(
-                "{} changed files; fan-in unknown without index",
-                entries.len()
-            ),
-            entries,
-            notes: Some(notes),
+        Ok(RiskCollection {
+            report: RiskReport {
+                status: Status::Partial,
+                summary: format!("{searched_files} changed files; fan-in unknown without index"),
+                entries,
+                notes: Some(notes),
+            },
+            complete,
         })
     }
 
@@ -280,7 +318,7 @@ impl GitContextProvider {
         file: &str,
         symbol: &str,
         cancelled: process::Cancel<'_>,
-    ) -> io::Result<RiskSearch> {
+    ) -> io::Result<Result<RiskSearch, SearchFailure>> {
         let search = self.rg(
             cwd,
             &[
@@ -305,38 +343,33 @@ impl GitContextProvider {
                 let rows = String::from_utf8_lossy(&text);
                 let mut rows = rows.lines().filter(|row| !row.is_empty());
                 if rows.clone().take(51).count() > 50 {
-                    (
+                    Ok((
                         RiskPriority::Medium,
                         Some(format!("ambiguous name: {symbol}")),
-                    )
+                    ))
                 } else if rows.any(|row| {
                     !row.strip_prefix("./")
                         .unwrap_or(row)
                         .starts_with(&format!("{file}:"))
                 }) {
-                    (RiskPriority::Medium, None)
+                    Ok((RiskPriority::Medium, None))
                 } else {
-                    (RiskPriority::Low, None)
+                    Ok((RiskPriority::Low, None))
                 }
             }
-            Ok((status, _, false)) if status.code() == Some(1) => (RiskPriority::Low, None),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => (
-                RiskPriority::Low,
-                Some(bound_provider_text(
-                    format!(
-                        "caller search unavailable for {symbol}: Executable not found in $PATH: {:?}",
-                        self.rg
-                    ),
-                    200,
-                )),
-            ),
-            _ => (
-                RiskPriority::Medium,
-                Some(bound_provider_text(
-                    format!("caller search unavailable for {symbol}"),
-                    200,
-                )),
-            ),
+            Ok((status, _, false)) if status.code() == Some(1) => Ok((RiskPriority::Low, None)),
+            failure => {
+                let executable_missing =
+                    failure.is_err_and(|error| error.kind() == io::ErrorKind::NotFound);
+                let mut note = format!("{SEARCH_UNAVAILABLE}{symbol}");
+                if executable_missing {
+                    note.push_str(&format!(": Executable not found in $PATH: {:?}", self.rg));
+                }
+                Err(SearchFailure {
+                    note: bound_provider_text(note, 200),
+                    executable_missing,
+                })
+            }
         })
     }
 
@@ -359,7 +392,7 @@ impl GitContextProvider {
                 Ok(Some(text)) if text.trim() == "true" => {
                     if matches!(self.rg(cwd, &["--version"], cancelled), Ok((status, _, false)) if status.success())
                     {
-                        (true, "git and rg available")
+                        (true, GIT_AND_RG_AVAILABLE)
                     } else {
                         (true, "git available; rg unavailable")
                     }
@@ -463,24 +496,15 @@ impl ContextProvider for GitContextProvider {
             add(&symbol.file, &symbol.symbol, symbol.line, false);
         }
         if !files.is_empty() && (chunk.is_none() || !symbols_complete) {
-            let hunks = chunk.map_or(input.hunks.as_slice(), |chunk| &chunk.input.hunks);
-            let ranges = chunk.and_then(|chunk| match &chunk.work {
-                ChunkWork::Body { ranges, .. } => Some(ranges),
-                _ => None,
-            });
-            let includes_line =
-                |line| ranges.is_none_or(|ranges| ranges.iter().any(|range| range.contains(line)));
-            for hunk in hunks.iter().filter(|hunk| files.contains(&hunk.file)) {
+            for hunk in input.hunks.iter().filter(|hunk| files.contains(&hunk.file)) {
                 process::check(cancelled)?;
                 let mut line = hunk.new_start;
                 for row in hunk.text.lines() {
                     process::check(cancelled)?;
-                    if includes_line(line) {
-                        if let Some(m) = EXPORT.captures(row) {
-                            add(&hunk.file, &m[2], line, false);
-                        } else if EXPORT_ANY.is_match(row) {
-                            add(&hunk.file, "<unsupported export>", line, true);
-                        }
+                    if let Some(m) = EXPORT.captures(row) {
+                        add(&hunk.file, &m[2], line, false);
+                    } else if EXPORT_ANY.is_match(row) {
+                        add(&hunk.file, "<unsupported export>", line, true);
                     }
                     if row.starts_with(['+', ' ']) {
                         line = line.saturating_add(1);
@@ -493,7 +517,8 @@ impl ContextProvider for GitContextProvider {
                     input
                 } else {
                     scoped = input.with_changes(
-                        hunks
+                        input
+                            .hunks
                             .iter()
                             .filter(|h| files.contains(&h.file))
                             .cloned()
@@ -503,15 +528,16 @@ impl ContextProvider for GitContextProvider {
                     &scoped
                 };
             let discovered;
-            let risk = if risk_input == input
-                && risk_report.is_some_and(|report| report.status != Status::Unavailable)
+            let risk = if let Some(report) =
+                risk_report.filter(|report| risk_input == input && reusable_risk_report(report))
             {
-                risk_report
+                Some(report)
             } else {
                 let result = if chunk.is_some() {
                     self.fallback_risk_report(input, risk_input, cancelled)
                 } else {
-                    self.risk_report_cancellable(risk_input, cancelled)
+                    self.collect_risk(risk_input, &mut RiskWork::default(), false, cancelled)
+                        .map(|result| result.report)
                 };
                 process::check(cancelled)?;
                 discovered = result.ok();
@@ -525,31 +551,9 @@ impl ContextProvider for GitContextProvider {
                     RiskPriority::Low => 2,
                 });
                 for entry in entries {
-                    process::check(cancelled)?;
-                    if !files.contains(&entry.file) || !IDENT.is_match(&entry.symbol) {
-                        continue;
+                    if files.contains(&entry.file) && IDENT.is_match(&entry.symbol) {
+                        add(&entry.file, &entry.symbol, 0, false);
                     }
-                    if chunk.is_some() {
-                        // A risk hint has no location. Keep it only if its source
-                        // declaration belongs to this chunk, not a sibling hunk.
-                        let (symbol, location) = risk_symbol(&entry.file, &risk_input.hunks);
-                        let owned = match location {
-                            Some((hunk, line)) => hunks.contains(hunk) && includes_line(line),
-                            // Preserve filename-based hints when the chunk owns the
-                            // whole file diff (including file-only changes).
-                            None => {
-                                ranges.is_none()
-                                    && input
-                                        .hunks
-                                        .iter()
-                                        .all(|hunk| hunk.file != entry.file || hunks.contains(hunk))
-                            }
-                        };
-                        if symbol != entry.symbol || !owned {
-                            continue;
-                        }
-                    }
-                    add(&entry.file, &entry.symbol, 0, false);
                 }
             }
         }
@@ -660,27 +664,15 @@ fn clean_files<'a>(paths: impl Iterator<Item = &'a str>) -> BTreeSet<String> {
         .collect()
 }
 
-fn risk_symbol<'a>(file: &'a str, hunks: &'a [DiffHunk]) -> (&'a str, Option<(&'a DiffHunk, u64)>) {
-    let Some((hunk, name)) = hunks
-        .iter()
-        .find(|hunk| hunk.file == file)
-        .and_then(|hunk| {
-            DECL.captures(&hunk.text)
-                .and_then(|m| m.get(1))
-                .map(|name| (hunk, name))
+fn reusable_risk_report(report: &RiskReport) -> bool {
+    // Git risk is always partial (unknown fan-in), even after every search succeeds.
+    // A prior stage report with missing work must not stop a packing pass from retrying.
+    report.status != Status::Unavailable
+        && !report.notes.iter().flatten().any(|note| {
+            note.starts_with(SEARCH_UNAVAILABLE)
+                || note.starts_with("git probe ")
+                || matches!(note.as_str(), TESTS_UNAVAILABLE | DIFF_UNAVAILABLE)
         })
-    else {
-        return (stem(file), None);
-    };
-    let line = hunk.text[..name.start()]
-        .lines()
-        .filter(|row| row.starts_with(['+', ' ']))
-        .count()
-        .saturating_sub(1) as u64;
-    (
-        name.as_str(),
-        Some((hunk, hunk.new_start.saturating_add(line))),
-    )
 }
 
 fn stem(file: &str) -> &str {

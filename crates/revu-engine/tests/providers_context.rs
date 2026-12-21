@@ -206,8 +206,8 @@ fn providers_context_git() {
     fs::remove_file(cwd.join("api.ts")).unwrap();
     symlink(&outside, cwd.join("api.ts")).unwrap();
     assert!(run_risk_stage(&input, &provider, None).findings.is_empty());
-    let failed =
-        GitContextProvider::new(&env(&sandbox)).with_executables(sandbox.path("missing-git"), "rg");
+    let failed = GitContextProvider::new(&env(&sandbox))
+        .with_executables(sandbox.path("missing-git"), sandbox.path("missing-rg"));
     let report = run_risk_stage(&input, &failed, None);
     assert_eq!(report.report.status, Status::Partial);
     assert_eq!(report.report.entries.len(), 1);
@@ -300,7 +300,7 @@ fn providers_context_git_excludes_declarations_outside_requested_files() {
 }
 
 #[test]
-fn providers_context_git_fallback_only_names_declarations_in_each_chunk() {
+fn providers_context_git_fallback_shares_file_hints_between_chunks() {
     use revu_engine::input::{
         chunk::{ChunkLimits, ChunkOptions, Treatment, chunk_review_input},
         git::callers::enrich_caller_context_for_input,
@@ -312,14 +312,15 @@ fn providers_context_git_fallback_only_names_declarations_in_each_chunk() {
     init(&s, &cwd);
     fs::write(
         cwd.join("api.ts"),
-        "export function first() {}\nfirst();\n\n\nexport function second() {}\nsecond();\n",
+        "function first() {}\n\n\n\nfunction second() {}\n",
     )
     .unwrap();
+    fs::write(cwd.join("calls.ts"), "first();\nsecond();\n").unwrap();
     let head = commit(&s, &cwd, "two declarations in one file");
     let mut input = input(&cwd, &head, &head, &["api.ts"]);
     input.hunks = vec![
-        hunk("api.ts", "+export function first() {}\n+first();", 1),
-        hunk("api.ts", "+export function second() {}\n+second();", 5),
+        hunk("api.ts", "+function first() {}", 1),
+        hunk("api.ts", "+function second() {}", 5),
     ];
     let mut chunks = chunk_review_input(
         &input,
@@ -334,8 +335,12 @@ fn providers_context_git_fallback_only_names_declarations_in_each_chunk() {
         },
     );
     assert_eq!(chunks.len(), 2);
+    let rg = s.fake(
+        "file-hints-rg",
+        "if [ \"$1\" = --version ]; then exit 0; fi\nprintf '%s\\n' 'calls.ts:first();'",
+    );
     let provider = GitNexusContextProvider::new(
-        GitContextProvider::new(&env(&s)),
+        GitContextProvider::new(&env(&s)).with_executables("/usr/bin/git", rg),
         None,
         None,
         5,
@@ -349,25 +354,26 @@ fn providers_context_git_fallback_only_names_declarations_in_each_chunk() {
         Default::default(),
         Some(&|request| {
             assert!(!request.symbols_complete);
+            assert!(request.symbols.is_empty());
             Ok(provider.caller_evidence(request).unwrap())
         }),
     )
     .unwrap();
-    for ((evidence, chunk), (name, line, budget)) in evidence
-        .into_iter()
-        .zip(&chunks)
-        .zip([("first", 1, 40), ("second", 5, 8)])
+    for ((evidence, chunk), (line, budget)) in
+        evidence.into_iter().zip(&chunks).zip([(1, 40), (5, 8)])
     {
         assert_eq!(chunk.input.hunks.len(), 1);
+        assert_eq!(chunk.input.hunks[0].new_start, line);
         let pack = evidence.unwrap().into_pack();
-        assert_eq!(pack.status, Status::Partial);
+        assert_eq!(pack.status, Status::Partial, "chunk at line {line}");
         assert_eq!(pack.omitted_symbols, 0);
+        assert_eq!(pack.symbols.len(), 1);
+        let hint = &pack.symbols[0];
+        assert_eq!((hint.symbol.as_str(), hint.declaration_line), ("first", 0));
+        assert_eq!(hint.sites.len(), 1);
         assert_eq!(
-            pack.symbols
-                .iter()
-                .map(|row| (row.symbol.as_str(), row.declaration_line))
-                .collect::<Vec<_>>(),
-            [(name, line)]
+            (hint.sites[0].file.as_str(), hint.sites[0].line),
+            ("calls.ts", 1)
         );
         assert_eq!(evidence_budget(&chunk.input, Some(chunk), &pack), budget);
     }
@@ -764,6 +770,82 @@ fn providers_context_git_fallback_reuses_comparison_searches() {
 }
 
 #[test]
+fn providers_context_git_fallback_retries_failed_comparison_search() {
+    use revu_core::types::RiskReport;
+
+    let s = Sandbox::new();
+    let cwd = s.checkout();
+    init(&s, &cwd);
+    fs::write(cwd.join("a.ts"), "function alpha() {}\n").unwrap();
+    fs::write(cwd.join("b.ts"), "function beta() {}\n").unwrap();
+    fs::write(cwd.join("calls.ts"), "alpha();\nbeta();\n").unwrap();
+    let head = commit(&s, &cwd, "two changed functions");
+    let mut input = input(&cwd, &head, &head, &["a.ts", "b.ts"]);
+    input.hunks = vec![
+        hunk("a.ts", "+function alpha() {}", 1),
+        hunk("b.ts", "+function beta() {}", 1),
+    ];
+    let rg = s.fake(
+        "retry-rg",
+        r#"if [ "$1" = --version ]; then printf 'probe\n' >> probes; exit 0; fi
+symbol=${11}
+printf '%s\n' "$symbol" >> searches
+printf 'calls.ts:%s();\n' "$symbol"
+if [ "$symbol" = alpha ] && [ ! -f failed-alpha ]; then
+    : > failed-alpha
+    exit 2
+fi"#,
+    );
+    let provider = GitContextProvider::new(&env(&s)).with_executables("/usr/bin/git", rg);
+    let collect = |risk_report: Option<&RiskReport>| {
+        let (_, pack) = ordinary_evidence(&s, &input, &input, |mut request| {
+            assert!(!request.symbols_complete);
+            request.limits.max_symbols = 1;
+            provider
+                .caller_evidence(EvidenceRequest {
+                    risk_report,
+                    ..request
+                })
+                .unwrap()
+        });
+        assert_eq!(pack.status, Status::Partial);
+        assert_eq!(pack.symbols.len(), 1);
+        assert_eq!(pack.symbols[0].sites.len(), 1);
+        assert_eq!(pack.symbols[0].sites[0].file, "calls.ts");
+        pack
+    };
+    let first = collect(None);
+    assert_eq!(
+        first.symbols[0].symbol, "beta",
+        "failed alpha must not rank"
+    );
+    assert_eq!(first.omitted_symbols, 0);
+    assert_eq!(
+        fs::read_to_string(cwd.join("searches")).unwrap(),
+        "alpha\nbeta\n"
+    );
+    let second = collect(None);
+    assert_eq!(second.symbols[0].symbol, "alpha");
+    assert_eq!(second.omitted_symbols, 1);
+    let third = collect(None);
+    assert_eq!(third.symbols, second.symbols);
+    assert_eq!(third.omitted_symbols, second.omitted_symbols);
+    assert_eq!(
+        fs::read_to_string(cwd.join("searches")).unwrap(),
+        "alpha\nbeta\nalpha\n"
+    );
+    assert_eq!(fs::read_to_string(cwd.join("probes")).unwrap(), "probe\n");
+
+    // An earlier incomplete stage report must not mask the recovered comparison.
+    fs::remove_file(cwd.join("failed-alpha")).unwrap();
+    let stage = provider.risk_report(&input).unwrap();
+    assert_eq!(stage.status, Status::Partial);
+    assert_eq!(stage.entries.len(), 1);
+    assert_eq!(stage.entries[0].symbol, "beta");
+    assert_eq!(collect(Some(&stage)).symbols, second.symbols);
+}
+
+#[test]
 fn providers_context_git_source_budget_skips_large_file_and_keeps_later_matches() {
     let s = Sandbox::new();
     let cwd = s.checkout();
@@ -909,17 +991,22 @@ fn providers_context_git_search_no_match_failure_and_ambiguity() {
             .with_executables(&fake, if behavior == "none" { &no } else { &fail });
         let report = provider.risk_report(&input).unwrap();
         assert_eq!(report.status, Status::Partial, "{behavior}: {report:?}");
-        assert_eq!(report.entries.len(), 1, "{behavior}: {report:?}");
-        assert_eq!(report.entries[0].fan_in, -1, "{behavior}: {report:?}");
-        assert_eq!(
-            report.entries[0].priority,
-            if behavior == "none" {
-                RiskPriority::Low
-            } else {
-                RiskPriority::Medium
-            },
-            "{behavior}: {report:?}"
-        );
+        if behavior == "none" {
+            assert_eq!(report.entries.len(), 1, "{report:?}");
+            assert_eq!(report.entries[0].fan_in, -1, "{report:?}");
+            assert_eq!(report.entries[0].priority, RiskPriority::Low, "{report:?}");
+        } else {
+            assert!(report.entries.is_empty(), "{report:?}");
+            assert!(
+                report
+                    .notes
+                    .as_ref()
+                    .unwrap()
+                    .iter()
+                    .any(|note| note == "caller search unavailable for changed"),
+                "{report:?}"
+            );
+        }
         let callers = provider.caller_evidence(callers(&input)).unwrap();
         assert_eq!(
             callers.status,
