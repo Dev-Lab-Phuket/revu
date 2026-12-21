@@ -31,13 +31,14 @@ pub fn local_review_root(
     Ok(path.canonicalize().unwrap_or(path))
 }
 
-/// Only ordinary non-checkouts may use a directory in place of a Git root.
+/// Non-checkouts and confirmed bare repositories have no working-tree root.
 pub fn optional_review_root(
     git: &Git,
     cwd: &Path,
     options: GitOptions<'_>,
 ) -> Result<Option<PathBuf>, GitError> {
-    match local_review_root(&git.with_c_locale(), cwd, options) {
+    let git = git.with_c_locale();
+    match local_review_root(&git, cwd, options) {
         Ok(root) => Ok(Some(root)),
         Err(GitError::Exit {
             code: 128, stderr, ..
@@ -51,7 +52,22 @@ pub fn optional_review_root(
         {
             Ok(None)
         }
-        Err(error) => Err(identity_error(error)),
+        Err(error) => {
+            if matches!(&error, GitError::Exit { code: 128, stderr, .. }
+                if stderr.trim_end() == "fatal: this operation must be run in a work tree")
+            {
+                match git.text(
+                    cwd,
+                    &["rev-parse", "--is-bare-repository"],
+                    with_identity_limits(options),
+                ) {
+                    Ok(Some(output)) if output.trim_end() == "true" => return Ok(None),
+                    Err(GitError::Cancelled) => return Err(GitError::Cancelled),
+                    _ => (), // Keep the original root error unless bare status is confirmed.
+                }
+            }
+            Err(identity_error(error))
+        }
     }
 }
 

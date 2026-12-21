@@ -25,10 +25,7 @@ pub(super) fn run(args: &ArgMatches) -> Outcome {
             Some(safe_repo_key(
                 &Git::default(),
                 &root,
-                GitOptions {
-                    stdout_limit: Some(4096),
-                    ..GitOptions::default()
-                },
+                GitOptions::default(),
             )?)
         } else {
             None

@@ -484,8 +484,28 @@ async fn stages_pack_review_calibrated_sample_decision_controls_dispatch_and_pre
     }
 }
 
+#[test]
+fn stages_pack_review_overlapping_body_and_file_tasks_enforce_reportable_spans() {
+    use revu_core::test_support::{ChildLimits, TestContext};
+    use std::ffi::OsStr;
+
+    let context = TestContext::new().unwrap();
+    let exe = std::env::current_exe().unwrap();
+    let args = ["--ignored", "--exact", "overlapping_tasks_probe"].map(OsStr::new);
+    let output = context
+        .spawn(exe, &args, ChildLimits::default())
+        .unwrap()
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success() && String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+        "{output:?}"
+    );
+}
+
 #[tokio::test]
-async fn stages_pack_review_overlapping_body_and_file_tasks_enforce_reportable_spans() {
+#[ignore = "launched by the isolated finding-grouping fixture"]
+async fn overlapping_tasks_probe() {
     use revu_core::types::{EffectiveProfile, Effort, LineRange, ReviewTestsPolicy, Reviewer};
     use revu_engine::{
         input::chunk::{CallerContext, CallerStatus, SourceSlice},

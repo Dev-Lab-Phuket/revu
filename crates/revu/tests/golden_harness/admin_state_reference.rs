@@ -225,6 +225,8 @@ fn admin_state_scoped_clear_fails_closed_on_origin_timeout() {
     let both = json!([["cache-old"], ["cache-other"]]);
     assert_eq!(persisted(&ctx.state)["cache"], both);
 
+    let padded = format!("https://github.com/O/R.git{}", " ".repeat(4096));
+    ctx.git(&["config", "remote.origin.url", &padded]).unwrap();
     let retry = clear(Path::new("/usr/bin"), &scoped);
     assert_eq!(retry.status.code(), Some(0), "{retry:?}");
     assert_eq!(retry.stdout, b"cleared 1 cached result\n");
