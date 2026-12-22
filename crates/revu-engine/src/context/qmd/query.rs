@@ -14,15 +14,24 @@ pub(super) struct Topic<'a> {
 }
 
 pub(super) fn build(input: &ReviewInput) -> (Vec<Topic<'_>>, bool) {
-    let mut truncated = input.changed_files.len() > MAX_FILES || input.hunks.len() > MAX_HUNKS;
-    let mut paths = path_queries(&input.changed_files);
-    let allowed: BTreeSet<_> = input
+    let hunk_files: BTreeSet<_> = input.hunks.iter().map(|hunk| hunk.file.as_str()).collect();
+    let mut files = input
         .changed_files
         .iter()
+        .filter(|path| hunk_files.is_empty() || hunk_files.contains(path.as_str()));
+    let mut paths = Topics::new();
+    let mut allowed = BTreeSet::new();
+    for path in files
+        .by_ref()
         .take(MAX_FILES)
         .filter(|path| safe_path(path))
-        .map(String::as_str)
-        .collect();
+    {
+        allowed.insert(path.as_str());
+        for (topic, sources) in path_queries(std::slice::from_ref(path)) {
+            paths.entry(topic).or_default().extend(sources);
+        }
+    }
+    let mut truncated = files.next().is_some() || input.hunks.len() > MAX_HUNKS;
     let mut symbols = Topics::new();
     for hunk in input
         .hunks
@@ -243,4 +252,59 @@ fn terms(name: &str) -> Vec<String> {
         }
     }
     words
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use revu_core::types::{DiffHunk, ReviewMode};
+
+    fn ledger_input() -> ReviewInput {
+        ReviewInput {
+            repo: "fixture/ledgers".into(),
+            cwd: "/fixture".into(),
+            mode: ReviewMode::Branch,
+            pr: None,
+            base_sha: "base".into(),
+            head_sha: "head".into(),
+            hunks: vec![],
+            changed_files: [
+                "alpha_ledger.ts",
+                "beta_ledger.ts",
+                "charlie_ledger.ts",
+                "delta_ledger.ts",
+                "zebra_ledger.ts",
+            ]
+            .map(String::from)
+            .into(),
+            author_instructions: None,
+            source_snapshot: None,
+        }
+    }
+
+    #[test]
+    fn qmd_query_uses_only_files_with_hunks() {
+        let mut input = ledger_input();
+        input.hunks.push(DiffHunk {
+            file: "zebra_ledger.ts".into(),
+            text: "@@ -1 +1 @@\n-1\n+2\n".into(),
+            new_start: 1,
+            new_lines: 1,
+            added_lines: vec![1],
+        });
+
+        let (topics, truncated) = build(&input);
+        let texts: Vec<_> = topics.iter().map(|topic| topic.text.as_str()).collect();
+        assert_eq!(texts, ["zebra ledger"]);
+        assert!(!truncated);
+    }
+
+    #[test]
+    fn qmd_query_uses_file_topics_when_there_are_no_hunks() {
+        let input = ledger_input();
+        let (topics, truncated) = build(&input);
+        let texts: Vec<_> = topics.iter().map(|topic| topic.text.as_str()).collect();
+        assert_eq!(texts, ["alpha ledger", "beta ledger", "charlie ledger"]);
+        assert!(truncated);
+    }
 }

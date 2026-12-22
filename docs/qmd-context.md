@@ -45,7 +45,8 @@ contents may be sent to the configured reviewer model.
 
 Revu builds up to three distinct lexical searches from the filtered review
 scope. It uses topical file stems and module names, plus camelCase and snake_case
-names from changed declarations, leading calls, and hunk headers. For example,
+names from changed declarations, leading calls, and hunk headers. Files without
+changed lines supply topics only if the review has no changed lines. For example,
 `crates/revu-engine/src/context/qmd.rs` gives `qmd context`, and
 `crates/revu-engine/src/pipeline/execute.rs` gives `pipeline`. Revu does not
 use full paths, full source lines, or author instructions as search terms, and

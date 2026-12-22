@@ -1365,6 +1365,9 @@ esac"#,
             "+fn rankLexicalEvidence() { let key = \"private-literal\"; }",
             1,
         ),
+        hunk(pipeline, "-1\n+2", 1),
+        hunk("--all", "-1\n+2", 1),
+        hunk("secrets/private.pem", "-1\n+2", 1),
         hunk("filtered/out.rs", "+fn aFilteredDeclaration() {}", 1),
     ];
     let scope = QmdScope::new(vec!["docs".into()]).unwrap();
@@ -1473,6 +1476,7 @@ esac"#,
     assert!(!result.report.truncated);
     // A fourth topic exceeds the query cap. The third search fails but still counts.
     input.changed_files.push("src/zebra_ledger.rs".into());
+    input.hunks.push(hunk("src/zebra_ledger.rs", "-1\n+2", 1));
     fs::write(
         cwd.join("symbol"),
         json!([row("p", 0.90, "discard on failure")]).to_string(),
