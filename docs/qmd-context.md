@@ -63,10 +63,10 @@ small collections may return hits but contribute no evidence.
 
 Each ordinary chunk considers only hits from topics supplied by files it
 reviews, not by files listed as other changes. At most three searches are
-shared across the review, so some chunks in a large review may get no evidence. Per chunk, Revu ranks hits by descending score with
-deterministic ties and keeps the best passage per document URI within three
-passages and 8,000 compact JSON bytes for the `hits` payload. Retrieved content
-remains untrusted.
+shared across the review, so some chunks in a large review may get no evidence.
+Per chunk, Revu ranks hits by descending score with deterministic ties and keeps
+the best passage per document URI within three passages and 8,000 compact JSON
+bytes for the `hits` payload. Retrieved content remains untrusted.
 
 The QMD stage counts returned rows before filtering. Included passages count
 distinct passages across reviewer prompts actually sent. Included bytes sum the
