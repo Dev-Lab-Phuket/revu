@@ -260,7 +260,7 @@ fn recover(copy: &Path, has_wal: bool) -> Result<Connection, SnapshotError> {
             "unsupported state database schema for preview",
         ));
     }
-    schema::verify(&db)?;
+    schema::verify(&db, false)?;
     Ok(db)
 }
 
