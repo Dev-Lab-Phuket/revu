@@ -6,6 +6,7 @@ mod support {
 use providers_support::{Sandbox, assert_pid_reaped, assert_reaped};
 use revu_core::{
     config::parse_config,
+    input::repo_identity::repo_key,
     types::{DiffHunk, HasTest, ReviewInput, ReviewMode, RiskPriority, Status},
 };
 use revu_engine::{
@@ -14,7 +15,7 @@ use revu_engine::{
         gitnexus::GitNexusContextProvider,
         linked::{LinkedOptions, LinkedStatus},
         mcp::{McpError, McpSession},
-        qmd::{QMD_TIMEOUT, QmdOptions, qmd_evidence, qmd_evidence_observing_spawn},
+        qmd::{QMD_TIMEOUT, QmdOptions, QmdScope, qmd_evidence, qmd_evidence_observing_spawn},
         snapshot::{
             SnapshotAnalyzer, SnapshotOptions, SnapshotPreparation, prepare_snapshot,
             resolve_snapshot_analyzer,
@@ -1312,9 +1313,46 @@ fn providers_context_qmd_oracle() {
         "../../revu/tests/golden/providers_context/oracle.json"
     ))
     .unwrap();
-    fs::write(cwd.join("output"), oracle["qmdResult"].to_string()).unwrap();
-    let exe = sandbox.fake("qmd", "printf '%s\\n' \"$@\" > request\n/bin/cat output");
-    let env = sandbox.env();
+    let mut result = oracle["qmdResult"].clone();
+    // Only canonical scoped rows count, and index-wide context is never evidence.
+    result["results"][0]["file"] = json!("qmd://docs/z.md");
+    result["results"][0]["context"] = json!("private context canary");
+    for file in [
+        "qmd://foreign/a.md",
+        "docs/a.md",
+        "qmd:///docs/a.md",
+        "qmd://docs@foreign/a.md",
+        "qmd://docs:80/a.md",
+        "qmd://docs.evil/a.md",
+        "qmd://docs/../a.md",
+        "qmd://docs/%2e%2e/a.md",
+        "qmd://docs//a.md",
+        "qmd://docs/",
+        "qmd://docs/a.md?query",
+        "qmd://docs/a.md#fragment",
+        "qmd://docs/a\\b.md",
+        "qmd://docs/a\n.md",
+        " QMD://docs/a.md",
+    ] {
+        result["results"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"file": file, "snippet": "foreign canary"}));
+    }
+    fs::write(cwd.join("output"), result.to_string()).unwrap();
+    let exe = sandbox.fake(
+        "qmd",
+        r#"[ "$PWD" = / ] || exit 1
+[ "${INDEX_PATH+x}" != x ] || exit 1
+printf '%s\n' "$@" > "$QMD_FIXTURE/request"
+/bin/cat "$QMD_FIXTURE/output""#,
+    );
+    let mut env = sandbox.env();
+    env.insert("QMD_FIXTURE".into(), cwd.clone().into_os_string());
+    env.insert(
+        "INDEX_PATH".into(),
+        cwd.join("alternate.sqlite").into_os_string(),
+    );
     let files = oracle["changedFiles"]
         .as_array()
         .unwrap()
@@ -1322,7 +1360,9 @@ fn providers_context_qmd_oracle() {
         .map(|f| f.as_str().unwrap())
         .collect::<Vec<_>>();
     let mut input = input(&cwd, "", "", &files);
+    let scope = QmdScope::new(vec!["docs".into(), "extra".into()]).unwrap();
     let options = || QmdOptions {
+        scope: &scope,
         executable: exe.as_os_str(),
         env: &env,
         timeout: QMD_TIMEOUT,
@@ -1331,13 +1371,20 @@ fn providers_context_qmd_oracle() {
     let actual = qmd_evidence(&input, options(), |message| panic!("{message}"))
         .unwrap()
         .unwrap();
-    let expected = oracle["qmdRequests"][0]
-        .as_array()
-        .unwrap()
-        .iter()
-        .skip(1)
-        .map(|arg| arg.as_str().unwrap())
-        .collect::<Vec<_>>();
+    let expected = [
+        "--index",
+        "index",
+        "search",
+        "--json",
+        "-n",
+        "5",
+        "-c",
+        "docs",
+        "-c",
+        "extra",
+        "--",
+        "src/a.ts src/z.ts",
+    ];
     assert_eq!(
         fs::read_to_string(cwd.join("request"))
             .unwrap()
@@ -1345,7 +1392,37 @@ fn providers_context_qmd_oracle() {
             .collect::<Vec<_>>(),
         expected
     );
-    assert_eq!(serde_json::to_value(actual).unwrap(), oracle["evidence"]);
+    let mut expected = oracle["evidence"].clone();
+    expected["hits"][1]["context"] = json!("");
+    expected["digest"] = json!("288b2852dc2018da941fac76b86a98697b7db0bae460f4ff8f2ccc704552e93f");
+    assert_eq!(serde_json::to_value(actual).unwrap(), expected);
+    fs::write(
+        cwd.join("output"),
+        r#"[{"file":"qmd://extra/only.md","snippet":"second collection"}]"#,
+    )
+    .unwrap();
+    let actual = qmd_evidence(&input, options(), |message| panic!("{message}"))
+        .unwrap()
+        .unwrap();
+    assert_eq!(actual.hits.len(), 1);
+    assert_eq!(actual.hits[0].uri, "qmd://extra/only.md");
+    assert_eq!(actual.hits[0].snippet, "second collection");
+    fs::write(
+        cwd.join("output"),
+        r#"[{"file":"qmd://foreign/a.md","snippet":"foreign canary"}]"#,
+    )
+    .unwrap();
+    input.changed_files = vec!["--all".into()];
+    assert!(
+        qmd_evidence(&input, options(), |message| panic!("{message}"))
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        fs::read_to_string(cwd.join("request"))
+            .unwrap()
+            .ends_with("\n--\n--all\n")
+    );
     fs::write(cwd.join("output"), "[]").unwrap();
     assert!(
         qmd_evidence(&input, options(), |message| panic!("{message}"))
@@ -1375,17 +1452,110 @@ fn providers_context_qmd_oracle() {
 }
 
 #[test]
+fn providers_context_qmd_resolves_only_checkout_local_identity() {
+    let sandbox = Sandbox::new();
+    let root = sandbox.checkout();
+    init(&sandbox, &root);
+    fs::write(root.join("README.md"), "fixture").unwrap();
+    commit(&sandbox, &root, "base");
+    let fallback = repo_key(&root.canonicalize().unwrap(), None);
+    let context = &json!({"qmd": true, "qmd_collections": {
+        "owner/repo": ["docs"], "fork/repo": ["fork"], (fallback): ["fallback"]
+    }});
+    let runner = Git::new(&env(&sandbox));
+    let resolve = |cwd: &Path, expected: Option<&str>| {
+        QmdScope::resolve(context, &runner, cwd, expected, Default::default())
+    };
+    assert!(resolve(&root, None).is_none());
+    git(
+        &sandbox,
+        &root,
+        &[
+            "remote",
+            "add",
+            "origin",
+            "https://github.com/Owner/Repo.git",
+        ],
+    );
+    let linked = sandbox.path("linked");
+    git(
+        &sandbox,
+        &root,
+        &[
+            "worktree",
+            "add",
+            "--detach",
+            linked.to_str().unwrap(),
+            "HEAD",
+        ],
+    );
+    assert_eq!(
+        resolve(&linked, Some("owner/repo")).unwrap().collections(),
+        ["docs"]
+    );
+    assert!(resolve(&linked, Some("fork/repo")).is_none());
+    let forgeries = linked.join(".qmd");
+    fs::create_dir(&forgeries).unwrap();
+    fs::write(
+        forgeries.join("index.yaml"),
+        "collections: {fork: {path: somewhere}}",
+    )
+    .unwrap();
+    git(
+        &sandbox,
+        &root,
+        &["config", "extensions.worktreeConfig", "true"],
+    );
+    git(
+        &sandbox,
+        &linked,
+        &[
+            "config",
+            "--worktree",
+            "remote.origin.url",
+            "https://github.com/fork/repo.git",
+        ],
+    );
+    assert_eq!(resolve(&linked, None).unwrap().collections(), ["docs"]);
+    assert!(resolve(&linked, Some("fork/repo")).is_none());
+    git(
+        &sandbox,
+        &root,
+        &[
+            "config",
+            "--add",
+            "remote.origin.url",
+            "https://github.com/fork/repo.git",
+        ],
+    );
+    assert!(resolve(&linked, None).is_none());
+    assert!(resolve(&root, Some("owner/repo")).is_none());
+    git(
+        &sandbox,
+        &root,
+        &[
+            "config",
+            "--replace-all",
+            "remote.origin.url",
+            "https://github.com/unmapped/repo.git",
+        ],
+    );
+    assert!(resolve(&root, None).is_none());
+}
+
+#[test]
 fn providers_context_qmd_reaps_timeout_cancellation_and_overflow() {
     for mode in ["timeout", "cancel", "overflow"] {
         let sandbox = Sandbox::new();
         let cwd = sandbox.checkout();
         let body = match mode {
             "overflow" => "printf '%17000s' x",
-            "cancel" => ": > ready",
+            "cancel" => ": > \"$QMD_FIXTURE/ready\"",
             _ => "",
         };
         let exe = sandbox.fake("qmd", &format!("{body}\nexec /bin/sleep 60"));
-        let env = sandbox.env();
+        let mut env = sandbox.env();
+        env.insert("QMD_FIXTURE".into(), cwd.clone().into_os_string());
         let mut pid = None;
         let ready = cwd.join("ready");
         let cancel = || mode == "cancel" && ready.is_file();
@@ -1396,9 +1566,11 @@ fn providers_context_qmd_reaps_timeout_cancellation_and_overflow() {
         };
         let start = Instant::now();
         let mut warnings = Vec::new();
+        let scope = QmdScope::new(vec!["docs".into()]).unwrap();
         let result = qmd_evidence_observing_spawn(
             &input(&cwd, "", "", &["api.ts"]),
             QmdOptions {
+                scope: &scope,
                 executable: exe.as_os_str(),
                 env: &env,
                 timeout,

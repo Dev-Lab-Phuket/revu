@@ -331,7 +331,8 @@ fn pipeline_pr_cli_incremental_dispatch_includes_pinned_graph_and_linked_evidenc
     fixture.script(&fixture.bin.join("rg"), "case \"$*\" in *earlierSymbol*|*callerSymbol*) exit 12;; esac\ncase \"$*\" in *prSymbol*) printf './consumer.ts:1:prSymbol()\\n';; *) exit 13;; esac");
     fixture.script(
         &fixture.bin.join("qmd"),
-        "[ \"$1\" = search ] && [ \"$2\" = api.ts ] || exit 1\nprintf '%s\\n' '[{\"file\":\"fixture.md\",\"snippet\":\"fixture-pr-qmd\"}]'",
+        r#"[ "$*" = '--index index search --json -n 5 -c pr-docs -- api.ts' ] || exit 1
+printf '%s\n' '[{"file":"qmd://pr-docs/fixture.md","snippet":"fixture-pr-qmd"},{"file":"qmd://fork-docs/fixture.md","snippet":"foreign-pr-qmd"}]'"#,
     );
     let listener = listener();
     let mut child = launch_review(
@@ -339,7 +340,7 @@ fn pipeline_pr_cli_incremental_dispatch_includes_pinned_graph_and_linked_evidenc
         &listener,
         "caller_evidence = true\nevidence_read_budget = 6",
         &format!(
-            "[context]\nprovider = 'gitnexus'\nqmd = true\n[[repos]]\npath = {repo:?}\nlinked = [{linked:?}]\n[[repos]]\npath = {linked:?}",
+            "[context]\nprovider = 'gitnexus'\nqmd = true\n[context.qmd_collections]\n'owner/repo' = ['pr-docs']\n'fork/repo' = ['fork-docs']\n[[repos]]\npath = {repo:?}\nlinked = [{linked:?}]\n[[repos]]\npath = {linked:?}",
             repo = fixture.ctx.repo.to_str().unwrap(),
             linked = fixture.linked.to_str().unwrap(),
         ),
@@ -349,6 +350,12 @@ fn pipeline_pr_cli_incremental_dispatch_includes_pinned_graph_and_linked_evidenc
     );
     let root = child.root().to_owned();
     seed_previous_review(&fixture, &root);
+    let metadata = root.join("pr.json");
+    let mut pr: Value = serde_json::from_slice(&fs::read(&metadata).unwrap()).unwrap();
+    pr["headRepository"] = json!({"name":"repo", "nameWithOwner":"fork/repo"});
+    pr["headRepositoryOwner"] = json!({"login":"fork"});
+    pr["isCrossRepository"] = json!(true);
+    fs::write(metadata, pr.to_string()).unwrap();
     fs::write(root.join("fixture-ready"), "").unwrap();
     let request = model_turn(&listener, &mut child, |_| {
         format!("{LENSES}\n```json\n[]\n```")
@@ -367,6 +374,7 @@ fn pipeline_pr_cli_incremental_dispatch_includes_pinned_graph_and_linked_evidenc
     assert_eq!(records.last().unwrap()["type"], "run.completed");
     let prompt = messages(&request);
     assert!(prompt.contains("fixture-pr-qmd"));
+    assert!(!prompt.contains("foreign-pr-qmd"));
     let (_, callers) = prompt.split_once("## Caller evidence (untrusted)").unwrap();
     let (_, callers) = callers.split_once("```json\n").unwrap();
     let (callers, _) = callers.split_once("\n```").unwrap();
@@ -822,7 +830,7 @@ fn pipeline_pr_cli_cancel_during_qmd_before_gate_dispatch() {
     let mut child = launch(
         &fixture,
         &listener,
-        "[context]\nprovider = 'git'\nqmd = true",
+        "[context]\nprovider = 'git'\nqmd = true\n[context.qmd_collections]\n'owner/repo' = ['pr-docs']",
         &["--dry-run"],
     );
     let root = child.root().to_owned();
