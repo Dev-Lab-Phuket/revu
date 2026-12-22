@@ -50,6 +50,7 @@ pub(super) fn run(output: &mut CheckOutput, loaded: &Configured, args: &ArgMatch
             );
         }
     }
+    super::qmd::run(output, loaded);
     documentation(
         output,
         &config["documentation"],

@@ -1053,16 +1053,19 @@ async fn review_pinned(
     // Gather cancellable context before gate inference, so a QMD abort cannot
     // discard completed gate usage or task events.
     let qmd_input = pinned.context_input(input)?;
-    let qmd = config_context::qmd(
-        skipped.is_none()
-            && !snapshot_options.admission_refused
-            && options.config["context"]["qmd"] == true,
-        &qmd_input,
-        env,
-        options.cancel,
-        warn,
-    )
-    .await?;
+    let qmd = if skipped.is_none() && !snapshot_options.admission_refused {
+        config_context::qmd(
+            &options.config["context"],
+            (git, options.root, repo),
+            &qmd_input,
+            env,
+            options.cancel,
+            warn,
+        )
+        .await?
+    } else {
+        None
+    };
     let gate_signature = runner.signature(gate_model, "gate");
     let mut gate_files =
         decisions::gate_files_input(input, &pinned.prepared, &selected.classifications, &routing);

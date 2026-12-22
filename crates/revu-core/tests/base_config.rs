@@ -1,5 +1,5 @@
 use revu_core::config::{
-    ConfigError, default_config_path, load_config, repo_runtime_overrides,
+    ConfigError, default_config_path, load_config, parse_config, repo_runtime_overrides,
     resolve_repo_runtime_config,
 };
 use revu_core::test_support::TestContext;
@@ -38,6 +38,72 @@ struct Case {
     runtime: Option<Value>,
     effective: Option<Value>,
     effective_error: Option<String>,
+}
+
+#[test]
+fn base_config_qmd_requires_canonical_bounded_distinct_bindings() {
+    let fixture = TestContext::new().unwrap();
+    let parse = |key, value| {
+        parse_config(
+            &format!("[context]\nqmd = true\n[context.qmd_collections]\n{key} = {value}"),
+            Some(&fixture.home),
+            &fixture.repo,
+        )
+    };
+    let valid = parse("'owner/repo.v2'", "['team-docs', 'API_notes']").unwrap();
+    assert_eq!(
+        valid["context"]["qmd_collections"]["owner/repo.v2"],
+        json!(["team-docs", "API_notes"])
+    );
+    for (key, value) in [
+        ("'Owner/Repo'", "['docs']"),
+        ("'repo'", "['docs']"),
+        ("'owner/repo.git'", "['docs']"),
+        ("'owner/repo/extra'", "['docs']"),
+        ("'owner/repo'", "[]"),
+        ("'owner/repo'", "'docs'"),
+        ("'owner/repo'", "[1]"),
+        ("'owner/repo'", "['docs', 'docs']"),
+        ("'owner/repo'", "['']"),
+        ("'owner/repo'", "['--index']"),
+        ("'owner/repo'", "['docs,all']"),
+        ("'owner/repo'", "['docs/other']"),
+        ("'owner/repo'", "['docs *']"),
+        ("'owner/repo'", "['á']"),
+        ("'owner/repo'", "['a','b','c','d','e','f','g','h','i']"),
+    ] {
+        let error = parse(key, value).unwrap_err().to_string();
+        assert!(
+            error.contains("context.qmd_collections"),
+            "{key} {value}: {error}"
+        );
+    }
+    assert!(parse("'owner/repo'", &format!("['{}']", "a".repeat(65))).is_err());
+}
+
+#[test]
+fn base_config_qmd_ignores_implicit_checkout_relative_bindings() {
+    let fixture = TestContext::new().unwrap();
+    let root = &fixture.repo;
+    let default = Path::new(".config/revu/config.toml");
+    fs::create_dir_all(root.join(default.parent().unwrap())).unwrap();
+    fs::write(
+        root.join(default),
+        "[review]\nmax_inline = 7\n[context]\nqmd = true\n[context.qmd_collections]\n'owner/repo' = ['docs']\n",
+    )
+    .unwrap();
+    for xdg in [None, Some(Path::new(".config"))] {
+        let config = load_config(None, None, xdg, root).unwrap();
+        assert_eq!(config["review"]["max_inline"], 7);
+        assert_eq!(config["context"]["qmd"], false);
+        assert!(config["context"].get("qmd_collections").is_none());
+    }
+    let explicit = load_config(Some(default), None, None, root).unwrap();
+    assert_eq!(explicit["context"]["qmd"], true);
+    assert_eq!(
+        explicit["context"]["qmd_collections"]["owner/repo"],
+        json!(["docs"])
+    );
 }
 
 fn vectors() -> Vectors {
