@@ -84,10 +84,17 @@ pub async fn run(
         if let Some(file) = input["file"].as_str() {
             arguments["file_path"] = json!(ctx.resolve(file).map_err(|_| ProcessError::Io)?.path);
         }
-        let value = tokio::select! {
+        let call = tokio::select! {
             biased;
-            () = cancel.cancelled() => return Err(ProcessError::Aborted),
-            result = tokio::time::timeout(TIMEOUT, provider.call(binding, method, arguments, cancel, TIMEOUT)) => result.map_err(|_| ProcessError::Timeout)??,
+            () = cancel.cancelled() => Err(ProcessError::Aborted),
+            result = tokio::time::timeout(TIMEOUT, provider.call(binding, method, arguments, cancel, TIMEOUT)) => result.map_err(|_| ProcessError::Timeout).and_then(|result| result),
+        };
+        let value = match call {
+            Ok(value) if value["isError"] != true => value,
+            failed => {
+                binding.mark_dispatch_failed();
+                return Err(failed.err().unwrap_or(ProcessError::Io));
+            }
         };
         // Bound what the reviewer receives, not the evidence removed before it.
         let mut result = normalize(&value, if restrict { SESSION_BYTES } else { RESULT_BYTES })?;

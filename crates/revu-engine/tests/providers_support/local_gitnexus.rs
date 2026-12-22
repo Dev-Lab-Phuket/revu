@@ -143,6 +143,14 @@ fn providers_context_gitnexus_local_exact_modes_and_cache() {
     let tmp = s.path("tmp").canonicalize().unwrap();
     let ctx = || prepare_context(&git_runner, &tmp);
     api(&repo, "rootSymbol", "empty");
+    fs::create_dir(repo.join(".gitnexus")).unwrap();
+    // The fixture's node is Python, so this marker would record a launch.
+    let launched = s.path("source-launcher-ran");
+    fs::write(
+        repo.join(".gitnexus/run.cjs"),
+        format!("open({:?}, 'w').write('unexpected')", launched),
+    )
+    .unwrap();
     let root = commit(&s, &repo, "root");
     git(&s, &repo, &["branch", "feature"]);
     git(&s, &repo, &["switch", "-qc", "history-side"]);
@@ -185,14 +193,6 @@ fn providers_context_gitnexus_local_exact_modes_and_cache() {
     fs::write(
         linked.join("untracked.ts"),
         "export function untrackedSentinel() {}\n",
-    )
-    .unwrap();
-    fs::create_dir(linked.join(".gitnexus")).unwrap();
-    // The fixture's node is Python, so this marker would record a launch.
-    let launched = s.path("source-launcher-ran");
-    fs::write(
-        linked.join(".gitnexus/run.cjs"),
-        format!("open({:?}, 'w').write('unexpected')", launched),
     )
     .unwrap();
     let index = git(&s, &linked, &["ls-files", "--stage"]);
@@ -252,6 +252,8 @@ fn providers_context_gitnexus_local_exact_modes_and_cache() {
             graph.join("addition.ts").exists(),
             matches!(symbol, "stagedSymbol" | "finalSymbol")
         );
+        assert!(graph.join(".gitnexus/run.cjs").is_file(), "{symbol}");
+        assert!(!launched.exists(), "reviewed launcher ran for {symbol}");
         assert_eq!(
             provider
                 .gitnexus_tools

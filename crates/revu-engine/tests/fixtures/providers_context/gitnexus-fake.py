@@ -65,6 +65,12 @@ with (home / 'calls').open('a') as log:
             assert args['repo'] == str(root)
         label = local_label or ('prSymbol' if 'prSymbol' in source else 'baseSymbol')
         if name == 'list_repos':
+            close_stdin = controls / 'close-stdin-after-inventory'
+            if close_stdin.exists():
+                close_stdin.unlink()
+                os.close(0)
+                print(json.dumps(dict(jsonrpc='2.0', id=request['id'], result=[row])), flush=True)
+                time.sleep(60)
             result = [row]
         elif name == 'detect_changes':
             assert args['scope'] == 'compare'
@@ -214,12 +220,21 @@ with (home / 'calls').open('a') as log:
         elif name in ['impact', 'context']:
             assert args.get('target', args.get('name')) == label
             assert not args.get('include_content')
+            fail_context = controls / 'fail-reviewer-context'
+            if name == 'context' and fail_context.exists():
+                fail_context.unlink()
+                print(json.dumps(dict(jsonrpc='2.0', id=request['id'], error=dict(code=-32603, message='fixture failure'))), flush=True)
+                continue
             if name == 'context' and (controls / 'invalidate-on-context').exists():
                 (storage / 'gitnexus.json').write_text('{}')
                 (controls / 'invalidate-on-context').unlink()
             node = dict(name=label, filePath='api.ts')
             text = json.dumps({'name': label, 'head': head, 'graph': str(root), 'target': node, 'symbol': node})
-            if args.get('file_path') == 'bad-footer.ts':
+            not_found = controls / 'reviewer-symbol-not-found'
+            if name == 'context' and not_found.exists():
+                not_found.unlink()
+                text = json.dumps({'error': 'Symbol not found'})
+            elif args.get('file_path') == 'bad-footer.ts':
                 text += '\n\n---\n**Next:** unrecognized guidance'
             elif args.get('file_path') == 'oversized.ts':
                 text += ' ' * (16 * 1024)

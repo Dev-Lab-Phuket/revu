@@ -4,7 +4,7 @@ use serde_json::{Value, json};
 use std::{
     io,
     process::Command,
-    sync::{LazyLock, mpsc::TrySendError},
+    sync::{LazyLock, atomic::Ordering, mpsc::TrySendError},
     time::{Duration, Instant},
 };
 
@@ -29,8 +29,8 @@ pub struct McpSession<'a> {
     total: usize,
     pending: Vec<u8>,
     next: u64,
-    /// ID of the last request handed to the server.
-    sent: u64,
+    /// A matching response proves dispatch even if the writer has not recorded it yet.
+    answered: u64,
 }
 
 impl<'a> McpSession<'a> {
@@ -73,7 +73,7 @@ impl<'a> McpSession<'a> {
             total: 0,
             pending: Vec::new(),
             next: 1,
-            sent: 0,
+            answered: 0,
         };
         let result = session.request("initialize", json!({"protocolVersion":"2024-11-05", "capabilities":{}, "clientInfo":{"name":"revu","version":"0"}}))?;
         if !result.is_object() {
@@ -90,7 +90,8 @@ impl<'a> McpSession<'a> {
     }
 
     pub(super) fn sent(&self) -> u64 {
-        self.sent
+        self.answered
+            .max(self.process.written.load(Ordering::Relaxed))
     }
 
     pub fn call(&mut self, name: &str, args: Value) -> Result<Value, McpError> {
@@ -101,7 +102,6 @@ impl<'a> McpSession<'a> {
         let id = self.next;
         self.next += 1;
         self.send(json!({"jsonrpc":"2.0","id":id,"method":method,"params":params}))?;
-        self.sent = id;
         loop {
             check(self.cancel)?;
             if self.remaining().is_zero() {
@@ -139,6 +139,7 @@ impl<'a> McpSession<'a> {
             if message["id"].as_u64() != Some(id) {
                 return Err(McpError::Malformed);
             }
+            self.answered = id;
             let result = message.get("result");
             let error = message.get("error");
             return match (result, error) {
@@ -196,6 +197,7 @@ impl<'a> McpSession<'a> {
         }
         let mut frame = format!("Content-Length: {}\r\n\r\n", body.len()).into_bytes();
         frame.extend(body);
+        let mut frame = (frame, message["id"].as_u64());
         let input = self.process.input.as_ref().ok_or(McpError::Malformed)?;
         loop {
             check(self.cancel)?;

@@ -504,6 +504,74 @@ exec git "$@"
 }
 
 #[test]
+fn gitnexus_unavailable_git_callers_are_not_counted() {
+    use crate::{
+        context::{
+            ContextProvider, GitContextProvider,
+            gitnexus::{GitNexusContextProvider, diagnostics::GraphMeasurements},
+        },
+        input::{
+            chunk::CallerStatus,
+            git::callers::{CallerSymbol, EvidenceLimits, EvidenceRequest},
+        },
+    };
+
+    let f = Fixture::new();
+    let head = f.commit("export function baseSymbol() {}\n");
+    let prepared = prepare_commit_input(f.context(), &f.repo, &head).unwrap();
+    let measurements = std::sync::Arc::new(GraphMeasurements::default());
+    measurements.snapshot(&SnapshotPreparation::Unavailable(
+        "snapshot analyzer unavailable",
+    ));
+    let provider = GitNexusContextProvider::new(
+        GitContextProvider::new(&f.env),
+        None,
+        None,
+        5,
+        Default::default(),
+    )
+    .with_measurements(measurements.clone());
+    let request = EvidenceRequest {
+        input: &prepared.input,
+        files: &prepared.input.changed_files,
+        symbols: &[],
+        symbols_complete: false,
+        chunk: None,
+        limits: EvidenceLimits {
+            max_symbols: 4,
+            max_sites_per_symbol: 4,
+            max_bytes: 4096,
+        },
+        cancelled: None,
+        risk_report: None,
+    };
+    let missing = provider
+        .caller_evidence(EvidenceRequest {
+            files: &[],
+            ..request
+        })
+        .unwrap();
+    assert_eq!(missing.status, CallerStatus::Unavailable);
+    let stats = || serde_json::to_value(measurements.read().unwrap()).unwrap();
+    assert!(stats().get("callers").is_none());
+
+    let symbols = [CallerSymbol {
+        file: "api.js".into(),
+        symbol: "baseSymbol".into(),
+        line: 1,
+    }];
+    let fallback = provider
+        .caller_evidence(EvidenceRequest {
+            symbols: &symbols,
+            ..request
+        })
+        .unwrap();
+    assert_eq!(fallback.status, CallerStatus::Partial);
+    assert_eq!(stats()["callers"]["git_fallback"], 1);
+    prepared.cleanup(&f.git).unwrap();
+}
+
+#[test]
 #[ignore = "requires a host-installed GitNexus 1.6.12; runs entirely in disposable repositories"]
 fn gitnexus_local_installed_snapshot_binding() {
     let f = Fixture::new();
@@ -567,7 +635,12 @@ fn gitnexus_local_installed_snapshot_binding() {
                 )?;
                 let impact = unwrap_result(impact, None)?;
                 assert_eq!(impact["target"]["name"], symbol);
-                assert!(impact.to_string().contains("caller"));
+                assert!(
+                    impact["byDepth"]["1"].as_array().is_some_and(|rows| rows
+                        .iter()
+                        .any(|row| row["name"] == "caller" && row["filePath"] == "api.js")),
+                    "{impact}"
+                );
                 Ok(())
             },
         );
@@ -583,7 +656,14 @@ fn gitnexus_local_installed_snapshot_binding() {
             .unwrap();
         let context = unwrap_result(context, None).unwrap();
         assert_eq!(context["symbol"]["name"], symbol);
-        assert!(context.to_string().contains("caller"));
+        assert!(
+            context["incoming"]["calls"]
+                .as_array()
+                .is_some_and(|rows| rows
+                    .iter()
+                    .any(|row| row["name"] == "caller" && row["filePath"] == "api.js")),
+            "{context}"
+        );
         assert!(
             binding
                 .route_arguments("detect_changes", json!({"repo":"primary"}))

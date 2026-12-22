@@ -34,7 +34,7 @@ pub struct GitNexusBinding {
     launcher: PathBuf,
     repository: PathBuf,
     restrict_results: bool,
-    authorization_failed: Arc<AtomicBool>,
+    dispatch_failed: Arc<AtomicBool>,
 }
 
 impl GitNexusBinding {
@@ -46,7 +46,7 @@ impl GitNexusBinding {
             launcher,
             repository,
             restrict_results: false,
-            authorization_failed: Arc::default(),
+            dispatch_failed: Arc::default(),
         })
     }
 
@@ -81,13 +81,17 @@ impl GitNexusBinding {
             && !self.launcher.starts_with(worktree)
             && !self.repository.starts_with(worktree);
         if !authorized {
-            self.authorization_failed.store(true, Ordering::Release);
+            self.mark_dispatch_failed();
         }
         authorized
     }
 
+    pub(super) fn mark_dispatch_failed(&self) {
+        self.dispatch_failed.store(true, Ordering::Release);
+    }
+
     pub(crate) fn cache_authorized(&self) -> bool {
-        !self.authorization_failed.load(Ordering::Acquire) && self.is_current()
+        !self.dispatch_failed.load(Ordering::Acquire) && self.is_current()
     }
 
     pub fn launcher(&self) -> &Path {

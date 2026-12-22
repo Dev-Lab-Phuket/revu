@@ -417,12 +417,14 @@ impl ContextProvider for GitNexusContextProvider {
         };
         let fallback = || {
             check(request.cancelled)?;
-            // Omissions belong to the selected source, just like caller sites.
-            self.measurements.callers(None);
-            self.local.caller_evidence(EvidenceRequest {
+            let evidence = self.local.caller_evidence(EvidenceRequest {
                 risk_report: None,
                 ..request
-            })
+            })?;
+            if evidence.status != CallerStatus::Unavailable {
+                self.measurements.callers(None);
+            }
+            Ok(evidence)
         };
         if !request.symbols_complete || (request.chunk.is_some() && request.symbols.is_empty()) {
             return fallback();
@@ -993,7 +995,13 @@ fn locate_callers(
             impact.unlocated.remove(0);
             let Some(site) = range.and_then(|range| {
                 let source = session.source(&node.file)?;
-                let line = call_line(&source, &candidate.name, range, node.whole_file)?;
+                let line = call_line(
+                    &source,
+                    &candidate.name,
+                    range,
+                    node.whole_file,
+                    candidate.kind == "Method",
+                )?;
                 // A long neighbouring line must not crowd out the call.
                 let text = [8, 2, 0]
                     .into_iter()
@@ -1018,13 +1026,48 @@ fn locate_callers(
 
 /// Find where a caller uses `name`, preferring a call to another mention. An
 /// aliased call has no such line, so the caller's evidence comes from Git.
-fn call_line(source: &str, name: &str, (start, end): (u64, u64), calls_only: bool) -> Option<u64> {
+fn call_line(
+    source: &str,
+    name: &str,
+    (start, end): (u64, u64),
+    calls_only: bool,
+    method: bool,
+) -> Option<u64> {
     let word = |c: char| c.is_alphanumeric() || matches!(c, '_' | '$');
+    let start_offset = source
+        .split_inclusive('\n')
+        .take((start - 1) as usize)
+        .map(str::len)
+        .sum::<usize>();
+    let comment_open = |text: &str, previous| {
+        let open = text.rfind("/*");
+        let close = text.rfind("*/");
+        if open.is_none() && close.is_none() {
+            previous
+        } else {
+            open > close
+        }
+    };
+    let trailing_dot = |text: &str, previous| {
+        let text = text.trim_end();
+        if text.is_empty() {
+            previous
+        } else {
+            text.ends_with('.')
+        }
+    };
+    let mut open_comment = false;
+    let mut after_dot = false;
     let mut mention = None;
-    for (number, text) in (1..=end).zip(source.lines()).skip((start - 1) as usize) {
-        for (at, _) in text.match_indices(name) {
-            let (before, rest) = (&text[..at], &text[at + name.len()..]);
-            if before.ends_with(word) || rest.starts_with(word) || !in_code(before) {
+    for (number, line) in (start..=end).zip(source[start_offset..].lines()) {
+        for (at, _) in line.match_indices(name) {
+            let (before, rest) = (&line[..at], &line[at + name.len()..]);
+            if before.ends_with(word)
+                || rest.starts_with(word)
+                || !in_code(before)
+                || (!method && trailing_dot(before, after_dot))
+                || comment_open(before, open_comment)
+            {
                 continue;
             }
             if rest.trim_start().starts_with('(') {
@@ -1032,6 +1075,8 @@ fn call_line(source: &str, name: &str, (start, end): (u64, u64), calls_only: boo
             }
             mention.get_or_insert(number);
         }
+        open_comment = comment_open(line, open_comment);
+        after_dot = trailing_dot(line, after_dot);
     }
     mention.filter(|_| !calls_only)
 }
@@ -1256,7 +1301,8 @@ mod tests {
     #[test]
     fn gitnexus_call_line_prefers_calls_inside_the_caller() {
         let source = "import { target } from './api';\ntargeted();\nfunction a() {\n  return target;\n}\nfunction b() {\n  target ();\n}\n";
-        let find = |source, range, calls_only| call_line(source, "target", range, calls_only);
+        let find =
+            |source, range, calls_only| call_line(source, "target", range, calls_only, false);
         assert_eq!(find(source, (1, u64::MAX), true), Some(7));
         assert_eq!(find(source, (3, 5), false), Some(4));
         assert_eq!(find(source, (3, 5), true), None);
@@ -1266,6 +1312,20 @@ mod tests {
         let quoted = "// target()\n * target()\n# target()\nx = 1 # target()\nlog(\"target()\");\nlog(\"a\", target());\n";
         assert_eq!(find(quoted, (1, 5), false), None);
         assert_eq!(find(quoted, (1, 6), false), Some(6));
+
+        let aliased = "import { target as invoke } from './api';\nfunction caller() { logger.target(); return invoke(); }\n";
+        assert_eq!(find(aliased, (2, 2), false), None);
+        assert_eq!(find(aliased, (2, 2), true), None);
+        assert_eq!(call_line(aliased, "target", (2, 2), true, true), Some(2));
+        assert_eq!(find("let fn = logger. target;", (1, 1), false), None);
+        assert_eq!(find("logger.\n  target();", (1, 2), true), None);
+        assert_eq!(find("api::target();", (1, 1), true), Some(1));
+
+        let commented = "function caller() {\n /*\n target();\n */\n return target();\n}\n";
+        assert_eq!(find(commented, (1, 4), false), None);
+        assert_eq!(find(commented, (1, 6), true), Some(5));
+        assert_eq!(find("/*\n target\n */", (1, 3), false), None);
+        assert_eq!(find("target();\ntarget();", (1, 2), true), Some(1));
     }
 
     #[test]

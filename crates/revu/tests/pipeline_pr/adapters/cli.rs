@@ -342,7 +342,12 @@ fn events(output: &[u8]) -> Vec<Value> {
 }
 
 fn inspect(fixture: &Fixture, root: &Path, id: &str) -> Value {
-    let state = root.join("state.db");
+    let shared = fixture.ctx.root().join("shared-state");
+    let state = if shared.is_file() {
+        shared
+    } else {
+        root.join("state.db")
+    };
     let output = fixture
         .ctx
         .spawn_in(
@@ -919,9 +924,14 @@ fn pipeline_local_cli_gitnexus_reports_actual_tool_dispatch_and_unavailable_snap
         .unwrap();
         fs::write(repo.join("api.ts"), "export function prSymbol() {}\n").unwrap();
         fs::write(repo.join("caller.ts"), "prSymbol()\n").unwrap();
+        fs::write(repo.join("ignored.ts"), "export const ignored = true;\n").unwrap();
         fixture
             .git
-            .text(repo, &["add", "api.ts", "caller.ts"], GitOptions::default())
+            .text(
+                repo,
+                &["add", "api.ts", "caller.ts", "ignored.ts"],
+                GitOptions::default(),
+            )
             .unwrap()
             .unwrap();
         fs::write(
@@ -1083,14 +1093,22 @@ fn pipeline_local_cli_gitnexus_cache_separates_availability_and_tool_grant() {
         .to_owned();
     let invalidate_context = controls.join("invalidate-on-context");
     let invalidate_discovery = controls.join("invalidate-on-discovery");
-    for (step, requests, reused, tools) in [
-        (0, 1, 0, false),
-        (1, 0, 1, false),
-        (2, 2, 0, true),  // Cold ready key; invalidate during reviewer tool use.
-        (3, 1, 0, true),  // Healthy review must not reuse step 2.
-        (4, 0, 1, true),  // The healthy key is now warm.
-        (5, 1, 0, false), // Invalidate a ready graph during risk, before cache lookup.
-        (6, 1, 0, false), // Analyzer unavailable from the beginning.
+    let close_stdin = controls.join("close-stdin-after-inventory");
+    let fail_context = controls.join("fail-reviewer-context");
+    let not_found = controls.join("reviewer-symbol-not-found");
+    for (step, requests, reused, tools, marker) in [
+        (0, 1, 0, false, None),
+        (1, 0, 1, false, None),
+        (2, 2, 0, true, Some(&invalidate_context)),
+        (3, 2, 0, true, Some(&close_stdin)),
+        (4, 2, 0, true, Some(&fail_context)),
+        (5, 2, 0, true, Some(&not_found)), // Failures in steps 2–4 must not be reused.
+        (6, 0, 1, true, None),             // A valid not-found reply can be cached.
+        (7, 2, 0, true, Some(&fail_context)), // A transport failure with ignores still cannot be reused.
+        (8, 2, 0, true, Some(&not_found)),    // Filtering a valid reply does not prevent caching.
+        (9, 0, 1, true, None),
+        (10, 1, 0, false, None), // Invalidate a ready graph during risk, before cache lookup.
+        (11, 1, 0, false, None), // Analyzer unavailable from the beginning.
     ] {
         if step == 2 {
             fs::create_dir(launcher.parent().unwrap()).unwrap();
@@ -1099,23 +1117,28 @@ fn pipeline_local_cli_gitnexus_cache_separates_availability_and_tool_grant() {
                 "throw new Error('source launcher must not run');",
             )
             .unwrap();
-            fs::write(&invalidate_context, "").unwrap();
-        } else if step == 5 {
+        } else if step == 10 {
             fs::write(&invalidate_discovery, "").unwrap();
-        } else if step == 6 {
+        } else if step == 11 {
             fs::remove_file(&analyzer).unwrap();
             fs::remove_file(&launcher).unwrap();
         }
+        let restricted = (7..=9).contains(&step);
         let mut child = launch_review(
             &fixture,
             &listener,
-            "caller_evidence = false",
+            if restricted {
+                "caller_evidence = false\nignore = ['internal/']"
+            } else {
+                "caller_evidence = false\nignore = []"
+            },
             &context,
             &["staged"],
             "stream-json",
             &[],
         );
-        fs::write(child.root().join("fixture-ready"), "").unwrap();
+        let root = child.root().to_owned();
+        fs::write(root.join("fixture-ready"), "").unwrap();
         let until = Instant::now() + TEST_WATCHDOG;
         let mut dispatched = 0;
         while child.try_wait().unwrap().is_none() {
@@ -1131,26 +1154,45 @@ fn pipeline_local_cli_gitnexus_cache_separates_availability_and_tool_grant() {
                             request["tools"].to_string().contains("gitnexus_context"),
                             tools
                         );
-                        if step == 2 && dispatched == 0 {
+                        if let Some(marker) = marker
+                            && dispatched == 0
+                        {
+                            fs::write(marker, "").unwrap();
                             return json!({"message":{"tool_calls":[{
-                                "id":"invalidate", "type":"function", "function":{
+                                "id":"reviewer-context", "type":"function", "function":{
                                     "name":"gitnexus_context",
                                     "arguments":json!({"name":"prSymbol","file":"api.ts"}).to_string()
                                 }
                             }]},"finish_reason":"tool_calls"});
                         }
-                        if step == 2 {
+                        if let Some(marker) = marker {
                             let result = request["messages"]
                                 .as_array()
                                 .unwrap()
                                 .iter()
                                 .find(|row| {
-                                    row["role"] == "tool" && row["tool_call_id"] == "invalidate"
+                                    row["role"] == "tool"
+                                        && row["tool_call_id"] == "reviewer-context"
                                 })
-                                .expect("missing invalidated graph tool response");
+                                .expect("missing graph tool response");
                             let result: Value =
                                 serde_json::from_str(result["content"].as_str().unwrap()).unwrap();
-                            assert_eq!(result["ok"], false, "{result}");
+                            if marker == &not_found && !restricted {
+                                assert_eq!(
+                                    result,
+                                    json!({
+                                        "ok": true,
+                                        "result": r#"{"error":"Symbol not found"}"#,
+                                    })
+                                );
+                            } else if marker == &not_found {
+                                assert_eq!(
+                                    result,
+                                    json!({"ok": false, "error": "gitnexus context failed"})
+                                );
+                            } else {
+                                assert_eq!(result["ok"], false, "{result}");
+                            }
                         }
                         json!({"message":{"content":format!("{LENSES}\n```json\n[]\n```")},"finish_reason":"stop"})
                     });
@@ -1182,14 +1224,30 @@ fn pipeline_local_cli_gitnexus_cache_separates_availability_and_tool_grant() {
             "step {step}: {events:?}"
         );
         let cache = &terminal["stats"]["cache"];
-        if step == 2 {
+        if let Some(marker) = marker {
             assert!(
-                !invalidate_context.exists(),
-                "context did not reach the graph"
+                !marker.exists(),
+                "context session did not consume {marker:?}"
             );
             assert_eq!(terminal["stats"]["task_counts"]["successful"], 1);
+            let id = terminal["run_id"].as_str().unwrap();
+            let graph = &inspect(&fixture, &root, id)["gitnexus"];
+            assert_eq!(
+                graph["snapshot_state"],
+                if step == 2 { "invalid" } else { "ready" },
+                "{graph}"
+            );
+            assert_eq!(
+                graph["reviewer_tools"],
+                json!({
+                    "available": step != 2,
+                    "impact_dispatched": 0,
+                    "context_dispatched": u8::from(step != 3),
+                }),
+                "{graph}"
+            );
         }
-        if step == 5 {
+        if step == 10 {
             assert!(
                 !invalidate_discovery.exists(),
                 "risk did not reach the graph"

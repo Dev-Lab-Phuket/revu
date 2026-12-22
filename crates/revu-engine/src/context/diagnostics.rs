@@ -162,6 +162,9 @@ impl GraphMeasurements {
             self.update(|stats| {
                 stats.snapshot_state = Some(SnapshotState::Invalid);
                 stats.snapshot_reason = Some(SnapshotReason::ProvenanceInvalid);
+                if let Some(tools) = &mut stats.reviewer_tools {
+                    tools.available = false;
+                }
             });
         }
     }
