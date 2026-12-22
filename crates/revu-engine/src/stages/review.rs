@@ -578,11 +578,15 @@ impl crate::state::memory_diagnostics::ReviewerMemoryCounts {
             || meta.usage_complete_before_abort.is_some()
             || matches!(
                 failure,
-                // This specific protocol error is produced while decoding a received response.
+                // These protocol errors are produced while decoding a received response.
                 Some(RunError::Transport(
                     TransportError::Http { .. }
                         | TransportError::Redirect
-                        | TransportError::Protocol("malformed chat completion response")
+                        | TransportError::Protocol(
+                            "malformed chat completion response"
+                                | "malformed Anthropic message response"
+                                | "incomplete Anthropic message response"
+                        )
                 ))
             )
         {
@@ -645,6 +649,7 @@ mod memory_submission_tests {
         rendered.add(&RecallSource::Dev, 1);
         for (message, submitted) in [
             ("malformed chat completion response", true),
+            ("incomplete Anthropic message response", true),
             ("other protocol error", false),
         ] {
             let mut memory = ReviewerMemoryCounts::default();

@@ -12,7 +12,7 @@ const MARKED_QUERY: &str = r#"query RevuReviewThreads($owner: String!, $name: St
     reviewThreads(first: 100, after: $after) { pageInfo { hasNextPage endCursor }
       nodes { id isResolved viewerCanResolve path line startLine comments(first: 100) {
         pageInfo { hasNextPage endCursor }
-        nodes { id body createdAt path originalLine originalStartLine originalCommit { oid } author { __typename login } }
+        nodes { id fullDatabaseId body createdAt path originalLine originalStartLine originalCommit { oid } author { __typename login } }
       } }
     }
   } }
@@ -31,6 +31,8 @@ const ALL_QUERY: &str = r#"query RevuAllReviewThreads($owner: String!, $name: St
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ThreadComment {
     pub id: String,
+    /// The REST comment ID, when the listing requests it.
+    pub database_id: Option<String>,
     pub body: String,
     pub author: String,
     pub author_type: String,
@@ -371,6 +373,7 @@ fn parse_comment(item: &Value, marked: bool) -> Option<ThreadComment> {
     };
     Some(ThreadComment {
         id,
+        database_id: string(&item["fullDatabaseId"]),
         body,
         author: string(&item["author"]["login"]).unwrap_or_default(),
         author_type: string(&item["author"]["__typename"]).unwrap_or_default(),

@@ -175,6 +175,7 @@ fn bench_offline_capture_sanitizes_authored_inline_evidence() {
     let marker = format!("<!-- revu:{} -->", "a".repeat(40));
     let comment = ThreadComment {
         id: "root".into(),
+        database_id: None,
         author: "robot".into(),
         author_type: "Bot".into(),
         created_at: None,

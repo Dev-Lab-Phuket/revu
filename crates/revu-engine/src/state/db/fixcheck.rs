@@ -5,7 +5,7 @@ use super::{
     transactions::{TransactionError, oid, pr_number, provider_id, repo, sha, stamp},
 };
 use revu_core::state::normalize_identity_path;
-use rusqlite::{OptionalExtension, params};
+use rusqlite::params;
 
 #[derive(Clone, Copy, Debug)]
 pub struct PullLease<'a> {
@@ -242,23 +242,21 @@ impl StateDb {
         );
         let effect = effect.encode()?;
         let fingerprint = oid(fingerprint, "fingerprint")?;
-        let revision = if effect.starts_with("fixed:") {
-            sql.push_str(" RETURNING outcome_revision");
-            self.conn
-                .query_row(
-                    &sql,
-                    params![repo, pr, owner, fingerprint, effect, stamp(None)?],
-                    |row| row.get(0),
-                )
-                .optional()?
+        let fixed = effect.starts_with("fixed:");
+        if !fixed {
+            sql.push_str(" AND fix_notified = 0");
+        }
+        sql.push_str(" RETURNING outcome_revision");
+        let mut statement = self.conn.prepare(&sql)?;
+        let mut rows = if fixed {
+            statement.query(params![repo, pr, owner, fingerprint, effect, stamp(None)?])?
         } else {
-            sql.push_str(" AND fix_notified = 0 RETURNING outcome_revision");
-            self.conn
-                .query_row(&sql, params![repo, pr, owner, fingerprint, effect], |row| {
-                    row.get(0)
-                })
-                .optional()?
+            statement.query(params![repo, pr, owner, fingerprint, effect])?
         };
+        let revision = rows.next()?.map(|row| row.get(0)).transpose()?;
+        // The update commits when the statement finishes, so step past the row
+        // instead of dropping the cursor and losing a commit error.
+        while rows.next()?.is_some() {}
         Ok(revision)
     }
 }

@@ -14,6 +14,7 @@ use crate::{
 use revu_core::{config::parse_config, test_support::shell_fixture};
 use std::fs;
 
+#[allow(dead_code)] // Shared fixture; this suite needs only part of it.
 mod http {
     include!(concat!(
         env!("CARGO_MANIFEST_DIR"),
@@ -87,7 +88,8 @@ async fn verified_retention_requires_effect_and_durable_publication() {
     };
     // Reuse preclassified evidence to isolate the verifier, effects, and late
     // drain; the second Fixed candidate represents a mapping deletion alone.
-    let decision = classified(FP, "candidate");
+    let mut decision = classified(FP, "candidate");
+    decision.file = Some("src/renamed.rs".into());
     let prepared = PreparedFixCheck {
         decisions: vec![classified(DELETED, "flagged code removed")],
         candidates: vec![Candidate {
@@ -158,6 +160,22 @@ async fn verified_retention_requires_effect_and_durable_publication() {
         temp.path(),
     )
     .unwrap();
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let stopped = stop.clone();
+    let worker = std::thread::spawn(move || {
+        let mut seen = Vec::new();
+        loop {
+            match server.reply_with_timeout(Duration::from_millis(20), |_| (200, "{}")) {
+                Ok(request) => seen.push(request),
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                    if stopped.load(std::sync::atomic::Ordering::SeqCst) {
+                        return seen;
+                    }
+                }
+                Err(error) => panic!("HTTP fixture: {error}"),
+            }
+        }
+    });
     db.start_run(StartRun {
         id: RUN,
         repo: REPO,
@@ -171,7 +189,16 @@ async fn verified_retention_requires_effect_and_durable_publication() {
     let drain =
         async |db: &mut StateDb, result: &FixCheckResult, cancel: &CancellationToken, guards| {
             Box::pin(drain_pr_retention(
-                &config, db, &provider, &reference, HEAD, RUN, result, guards, cancel,
+                &config,
+                db,
+                &provider,
+                &reference,
+                HEAD,
+                RUN,
+                result,
+                Some("synthetic-token"),
+                guards,
+                cancel,
             ))
             .await
         };
@@ -252,26 +279,9 @@ async fn verified_retention_requires_effect_and_durable_publication() {
         u32::from(drain(&mut db, &result, &cancel, lost).await.attempted),
         0
     );
-    let worker = std::thread::spawn(move || {
-        (
-            server.reply(200, "{}").unwrap(),
-            server.reply(200, "{}").unwrap(),
-            server,
-        )
-    });
     let sent = drain(&mut db, &result, &cancel, CommandGuards::default()).await;
     assert_eq!(u32::from(sent.retained), 1);
     assert_eq!(u32::from(sent.attempted), 1);
-    let (put, post, server) = worker.join().unwrap();
-    let bank = "/v1/default/banks/review%3A%3Aowner__repo";
-    assert_eq!((put.method.as_str(), put.target.as_str()), ("PUT", bank));
-    assert_eq!(post.method, "POST");
-    assert_eq!(post.target, format!("{bank}/memories"));
-    let payload: Value = serde_json::from_slice(&post.body).unwrap();
-    let content = payload["items"][0]["content"].as_str().unwrap();
-    assert!(content.contains("Outcome: fixed"));
-    assert!(content.contains("Verified historical fix"));
-    assert!(!content.contains("private"));
     assert_eq!(
         u32::from(
             drain(&mut db, &result, &cancel, CommandGuards::default())
@@ -280,11 +290,29 @@ async fn verified_retention_requires_effect_and_durable_publication() {
         ),
         0
     );
+    stop.store(true, std::sync::atomic::Ordering::SeqCst);
+    let seen = worker.join().unwrap();
+    // A moved head, cancellation or lost ownership never reaches Hindsight. An
+    // unpublished run or a replay sets up the bank but sends no outcome.
     assert_eq!(
-        server
-            .reply_with_timeout(Duration::ZERO, |_| (200, "{}"))
-            .unwrap_err()
-            .kind(),
-        std::io::ErrorKind::WouldBlock
+        seen.iter()
+            .map(|request| request.method.as_str())
+            .collect::<Vec<_>>(),
+        ["PUT", "PUT", "POST", "PUT"]
     );
+    assert!(
+        seen.iter()
+            .all(|request| request.header("authorization") == Some("Bearer synthetic-token"))
+    );
+    let (put, post) = (&seen[1], &seen[2]);
+    let bank = "/v1/default/banks/review%3A%3Aowner__repo";
+    assert_eq!((put.method.as_str(), put.target.as_str()), ("PUT", bank));
+    assert_eq!(post.method, "POST");
+    assert_eq!(post.target, format!("{bank}/memories"));
+    let payload: Value = serde_json::from_slice(&post.body).unwrap();
+    let content = payload["items"][0]["content"].as_str().unwrap();
+    assert!(content.contains("Outcome: fixed"));
+    assert!(content.contains("Verified historical fix"));
+    assert!(content.contains("File: src/renamed.rs:3"));
+    assert!(!content.contains("private"));
 }

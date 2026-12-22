@@ -188,8 +188,12 @@ impl StateDb {
         let mut query = self
             .connection()
             .prepare(
-                "SELECT event_json FROM run_events WHERE run_id=?1 AND sequence<=0 AND
-             CASE WHEN length(CAST(event_json AS BLOB)) <= ?3 AND json_valid(event_json)
+                // An oversized row still counts as a duplicate, but is never loaded.
+                "SELECT CASE WHEN length(CAST(event_json AS BLOB)) <= ?3
+                         AND json_extract(event_json,'$.type')='memory.checkpoint'
+                    THEN event_json END
+             FROM run_events WHERE run_id=?1 AND sequence<=0 AND
+             CASE WHEN json_valid(event_json)
                   THEN json_extract(event_json,'$.stage')=?2 END LIMIT 2",
             )
             .ok()?;
@@ -352,5 +356,23 @@ mod tests {
         let corrupted = db.memory_diagnostics("first");
         assert_eq!(corrupted.recall, None);
         assert_eq!(corrupted.reviewer, Some(ReviewerMemoryCounts::default()));
+        let insert = |id: &str, kind: &str, padding: usize| {
+            db.connection()
+                .execute(
+                    "INSERT INTO run_events(run_id, sequence, event_json)
+                     VALUES (?1, (SELECT COALESCE(MIN(sequence),1)-1 FROM run_events WHERE run_id=?1), ?2)",
+                    (
+                        id,
+                        json!({"type":kind,"stage":REVIEWER,"counts":ReviewerMemoryCounts::default(),
+                            "padding":"x".repeat(padding)})
+                        .to_string(),
+                    ),
+                )
+                .unwrap();
+        };
+        insert("second", "run.started", 0);
+        assert_eq!(db.memory_diagnostics("second").reviewer, None);
+        insert("first", "memory.checkpoint", MAX_CHECKPOINT_BYTES);
+        assert_eq!(db.memory_diagnostics("first").reviewer, None);
     }
 }

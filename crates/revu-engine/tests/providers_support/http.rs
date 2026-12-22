@@ -71,7 +71,8 @@ impl Server {
         };
         stream.set_nonblocking(false)?;
         stream.set_write_timeout(Some(DEADLINE))?;
-        let request = read_request(&mut stream, deadline)?;
+        // `timeout` only bounds the wait for a connection, so short polls stay safe.
+        let request = read_request(&mut stream, Instant::now() + DEADLINE)?;
         let (status, body) = response(&request);
         write!(
             stream,

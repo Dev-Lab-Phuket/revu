@@ -299,8 +299,14 @@ async fn fixed(
             pr: lease.pr,
             fingerprint: fingerprint.clone(),
             revision,
-            file: decision.snapshot.file.clone(),
-            line: u64::try_from(decision.snapshot.line).unwrap_or_default(),
+            // Where the verifier confirmed the fix, which may follow a rename.
+            file: decision
+                .file
+                .clone()
+                .unwrap_or_else(|| decision.snapshot.file.clone()),
+            line: decision
+                .line
+                .unwrap_or_else(|| u64::try_from(decision.snapshot.line).unwrap_or_default()),
             rule_id: decision.snapshot.rule_id.clone(),
         });
     }

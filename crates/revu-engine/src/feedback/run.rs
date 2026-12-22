@@ -30,10 +30,7 @@ use crate::{
     memory::{
         file::FileMemory,
         learnings::{AddLearning, LearningStore},
-        retention::{
-            Delivery, MAX_BATCH, OutcomeMemory, OutcomeProjection, head_is_live, push_bounded,
-            retention_enabled,
-        },
+        retention::{Batch, Delivery, OutcomeMemory, OutcomeProjection, retention_enabled},
     },
     providers::build_memory_provider,
     runner::{
@@ -175,7 +172,7 @@ pub async fn run_feedback(opts: FeedbackOptions<'_>) -> Result<FeedbackResult, P
         opts,
         worktree: std::cell::OnceCell::new(),
     };
-    let mut receipts = Vec::new();
+    let mut receipts = Batch::default();
     let sync = context.sync(&mut result, &mut receipts).await;
     if let Some(worktree) = context.worktree.take() {
         worktree.cleanup_after_failure(&context.git, |message| result.partial(message));
@@ -208,16 +205,80 @@ struct FeedbackReceipt {
     outcome: Outcome,
     learning: Option<String>,
     memory: OutcomeMemory,
+    evidence: Evidence,
+}
+
+/// The replies that established a disposition, for re-checking before delivery.
+struct Evidence {
+    thread: String,
+    replies: Vec<ThreadComment>,
+    actor: Option<String>,
+}
+
+impl Evidence {
+    /// Every reply used to establish agreement must survive unchanged, with
+    /// nothing newer than the last one except Revu's own acknowledgement.
+    fn holds(&self, threads: &[ReviewThread], fingerprint: &str) -> bool {
+        let mut correlated = threads
+            .iter()
+            .filter(|row| row.fingerprint.as_deref() == Some(fingerprint));
+        let (Some(thread), None, Some(cursor)) =
+            (correlated.next(), correlated.next(), self.replies.last())
+        else {
+            return false;
+        };
+        let actor = self.actor.as_deref();
+        thread.id == self.thread
+            && self.replies.iter().all(|reply| {
+                let mut matching = thread
+                    .comments
+                    .iter()
+                    .filter(|comment| comment.id == reply.id);
+                matching.next() == Some(reply) && matching.next().is_none()
+            })
+            // The root is authenticated separately; marker text alone cannot exempt a reply.
+            && !thread.comments.iter().skip(1).any(|comment| {
+                !is_trusted_feedback_ack(comment, actor)
+                    && (time(comment).is_none()
+                        || (time(comment), &comment.id) > (time(cursor), &cursor.id))
+            })
+    }
 }
 
 impl Context<'_> {
-    async fn retain(&self, head: &str, receipts: &[FeedbackReceipt]) -> RetentionCounts {
-        let mut delivery = Delivery::new(self.opts.config, self.lease.repo, self.opts.cancel);
+    async fn retain(&self, head: &str, receipts: &Batch<FeedbackReceipt>) -> RetentionCounts {
+        let token = self
+            .opts
+            .env
+            .get(std::ffi::OsStr::new("HINDSIGHT_API_KEY"))
+            .and_then(|token| token.to_str());
+        let mut delivery =
+            Delivery::new(self.opts.config, self.lease.repo, token, self.opts.cancel);
+        delivery.counts.skipped.add(receipts.omitted);
+        let receipts = &receipts.kept;
+        if receipts.is_empty() {
+            return delivery.counts;
+        }
+        if !delivery.prepare().await {
+            delivery.counts.failed.add(receipts.len());
+            return delivery.counts;
+        }
+        // Replies can be edited or contradicted while the rest of the sync runs.
+        let threads = delivery
+            .within(self.opts.provider.list_threads(self.opts.reference))
+            .await
+            .and_then(Result::ok)
+            .filter(|listing| listing.status == "ok")
+            .map(|listing| listing.threads)
+            .unwrap_or_default();
         for (index, receipt) in receipts.iter().enumerate() {
-            if index >= MAX_BATCH
-                || !delivery
-                    .pin_is_live(self.opts.provider, self.opts.reference, head)
-                    .await
+            if !receipt.evidence.holds(&threads, &receipt.fingerprint) {
+                delivery.counts.skipped.add(1);
+                continue;
+            }
+            if !delivery
+                .pin_is_live(self.opts.provider, self.opts.reference, head)
+                .await
             {
                 delivery.counts.skipped.add(receipts.len() - index);
                 break;
@@ -238,14 +299,6 @@ impl Context<'_> {
                             })
                     },
                     &receipt.memory,
-                    async {
-                        head_is_live(self.opts.provider, self.opts.reference, head).await
-                            && self
-                                .opts
-                                .state
-                                .renew_pull_lease(self.lease, None)
-                                .unwrap_or(false)
-                    },
                 )
                 .await;
         }
@@ -291,7 +344,7 @@ impl Context<'_> {
     async fn sync(
         &self,
         result: &mut FeedbackResult,
-        receipts: &mut Vec<FeedbackReceipt>,
+        receipts: &mut Batch<FeedbackReceipt>,
     ) -> Result<Option<String>, ProviderError> {
         let mut listing = tokio::select! {
             biased;
@@ -369,6 +422,8 @@ impl Context<'_> {
                     .comments
                     .first()
                     .is_some_and(|root| !feedback_retention_author(root, None))
+                    // An earlier acknowledgement may come from the CLI's own account.
+                    || has_ack(thread)
             }) {
             tokio::select! {
                 biased;
@@ -425,7 +480,7 @@ impl Context<'_> {
         model: Option<&str>,
         decision: &DecisionCoordinator<'_>,
         result: &mut FeedbackResult,
-        retention: Option<(&mut Vec<FeedbackReceipt>, Option<&str>)>,
+        retention: Option<(&mut Batch<FeedbackReceipt>, Option<&str>)>,
     ) -> Result<(), ProviderError> {
         let Some(fingerprint) = thread.fingerprint.as_deref() else {
             return Ok(());
@@ -748,27 +803,13 @@ impl Context<'_> {
             && let Some((outcome, directive)) =
                 explicit_retention(&trusted, cursor, classification.outcome)
             && feedback_retention_target(thread, &record, retention_actor)
-            && fresh
-                .threads
-                .iter()
-                .filter(|row| row.fingerprint.as_deref() == Some(fingerprint))
-                .count()
-                == 1
             && feedback_retention_target(target, &record, retention_actor)
-            // Every reply used to establish agreement must survive the re-read unchanged.
-            && trusted.iter().all(|reply| {
-                let mut matching = target
-                    .comments
-                    .iter()
-                    .filter(|comment| comment.id == reply.id);
-                matching.next() == Some(reply) && matching.next().is_none()
+            && let evidence = (Evidence {
+                thread: thread.id.clone(),
+                replies: trusted.clone(),
+                actor: retention_actor.map(str::to_owned),
             })
-            // The root was authenticated above; marker text alone cannot exempt a reply.
-            && !target.comments.iter().skip(1).any(|comment| {
-                !is_trusted_feedback_ack(comment, retention_actor)
-                    && (time(comment).is_none()
-                        || (time(comment), &comment.id) > (time(cursor), &cursor.id))
-            })
+            && evidence.holds(&fresh.threads, fingerprint)
             && let Ok(repo) = revu_core::state::normalize_repo(self.lease.repo)
         {
             let learning = if let Some(statement) = &directive {
@@ -788,27 +829,25 @@ impl Context<'_> {
             } else {
                 None
             };
-            push_bounded(
-                receipts,
-                FeedbackReceipt {
-                    fingerprint: fingerprint.into(),
-                    revision: retention_revision,
-                    cursor: cursor.id.clone(),
+            receipts.push(FeedbackReceipt {
+                fingerprint: fingerprint.into(),
+                revision: retention_revision,
+                cursor: cursor.id.clone(),
+                outcome,
+                learning,
+                memory: OutcomeMemory::new(OutcomeProjection {
+                    repo: &repo,
+                    pr: self.lease.pr,
+                    fingerprint,
+                    cursor: Some(&cursor.id),
+                    file: &record.file,
+                    line: finding.line,
+                    rule_id: record.rule_id.as_deref(),
                     outcome,
-                    learning,
-                    memory: OutcomeMemory::new(OutcomeProjection {
-                        repo: &repo,
-                        pr: self.lease.pr,
-                        fingerprint,
-                        cursor: Some(&cursor.id),
-                        file: &record.file,
-                        line: finding.line,
-                        rule_id: record.rule_id.as_deref(),
-                        outcome,
-                        directive: directive.as_deref(),
-                    }),
-                },
-            );
+                    directive: directive.as_deref(),
+                }),
+                evidence,
+            });
         }
         Ok(())
     }
@@ -1039,28 +1078,31 @@ fn feedback_retention_target(
     row: &FindingRecord,
     expected: Option<&str>,
 ) -> bool {
-    use base64::{Engine as _, engine::general_purpose::STANDARD};
     let Some(root) = thread.comments.first() else {
         return false;
     };
-    let legacy_root = row
-        .comment_id
-        .parse::<u64>()
-        .ok()
-        .map(|id| STANDARD.encode(format!("024:PullRequestReviewComment{id}")));
     thread.fingerprint.as_deref() == Some(&row.fingerprint)
         && root
             .body
             .contains(&format!("<!-- revu:{} -->", row.fingerprint))
-        && (root.id == row.comment_id || legacy_root.as_ref() == Some(&root.id))
+        // Publication stores the REST ID; thread listings key comments by node ID.
+        && (root.id == row.comment_id || root.database_id.as_ref() == Some(&row.comment_id))
         && row.thread_id.as_ref().is_none_or(|id| id == &thread.id)
         && feedback_retention_author(root, expected)
 }
 
 fn feedback_retention_author(comment: &ThreadComment, expected: Option<&str>) -> bool {
-    expected.is_some_and(|login| !login.is_empty() && comment.author.eq_ignore_ascii_case(login))
-        || (comment.author_type.eq_ignore_ascii_case("bot")
-            && comment.author.eq_ignore_ascii_case("revu[bot]"))
+    let same = |login: &str| match login.strip_suffix("[bot]") {
+        // GraphQL reports an app by its bare slug, so also require a bot author.
+        Some(slug) => {
+            comment.author_type.eq_ignore_ascii_case("bot")
+                && [slug, login]
+                    .iter()
+                    .any(|name| comment.author.eq_ignore_ascii_case(name))
+        }
+        None => !login.is_empty() && comment.author.eq_ignore_ascii_case(login),
+    };
+    expected.is_some_and(same) || same("revu[bot]")
 }
 
 fn trusted_feedback_ack(thread: &ReviewThread, expected: Option<&str>) -> bool {

@@ -185,6 +185,14 @@ fn scoped_labels(
         .collect();
     let declarations =
         changed_declarations(delta_hunks.unwrap_or(&input.hunks), file, &selected_lines);
+    // A bare name shared by two declarations cannot say which one the delta touched.
+    let unique = |symbol: &str| {
+        risk.into_iter()
+            .flat_map(|report| &report.entries)
+            .filter(|entry| entry.file == file && entry.symbol == symbol)
+            .count()
+            == 1
+    };
     // A scoped report may still contain unknown rows. Only rows with measured
     // fan-in are independently corroborated; Git's lexical fallback uses -1.
     let entries = || {
@@ -197,7 +205,10 @@ fn scoped_labels(
                     && valid_label(&entry.symbol)
                     && !entry.symbol.contains(' ')
             })
-            .filter(|entry| delta_hunks.is_none() || declarations.contains(entry.symbol.as_str()))
+            .filter(|entry| {
+                delta_hunks.is_none()
+                    || declarations.contains(entry.symbol.as_str()) && unique(&entry.symbol)
+            })
     };
     let symbols = entries().map(|entry| entry.symbol.as_str()).collect();
     let flows: BTreeSet<_> = entries()

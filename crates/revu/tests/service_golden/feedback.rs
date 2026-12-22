@@ -351,10 +351,14 @@ fn service_feedback_verified_retention_runs_after_committed_cursor() {
     let db = revu_engine::state::StateDb::open(&fixture.state).unwrap();
     db.connection().execute_batch("INSERT INTO prs(repo,number,updated_at) VALUES ('owner/repo',7,'2026-01-01T00:00:00.000Z');").unwrap();
     let fp = "a".repeat(40);
-    db.connection().execute("INSERT INTO findings(repo,pr,fingerprint,file,line,severity,comment_id,posted_at) VALUES ('owner/repo',7,?1,'sample.rs',1,'medium','original','2026-01-01T00:00:00.000Z')", [&fp]).unwrap();
+    db.connection().execute("INSERT INTO findings(repo,pr,fingerprint,file,line,severity,comment_id,posted_at) VALUES ('owner/repo',7,?1,'sample.rs',1,'medium','5013553803','2026-01-01T00:00:00.000Z')", [&fp]).unwrap();
     let gh = root.join("bin/gh");
     let script = fs::read_to_string(&gh).unwrap();
     let listing = r#"*)
+        if [ -f "$root/thread-late.json" ]; then
+            printf x >> "$root/listings"
+            if [ "$(/usr/bin/wc -c < "$root/listings")" -ge 3 ]; then exec cat "$root/thread-late.json"; fi
+        fi
         if [ -f "$root/thread-fresh.json" ]; then
             if [ -f "$root/thread-listed" ]; then exec cat "$root/thread-fresh.json"; fi
             touch "$root/thread-listed"
@@ -369,20 +373,22 @@ fn service_feedback_verified_retention_runs_after_committed_cursor() {
     let reply = |id: &str, body: &str, second: u8, bot: bool| {
         serde_json::json!({
             "id":id,"body":body,"path":"sample.rs","createdAt":format!("2026-01-01T00:00:{second:02}Z"),
-            "author":if bot { serde_json::json!({"login":"revu[bot]","__typename":"Bot"}) } else { serde_json::json!({"login":"author","__typename":"User"}) }
+            "author":if bot { serde_json::json!({"login":"revu","__typename":"Bot"}) } else { serde_json::json!({"login":"author","__typename":"User"}) }
         })
     };
     let head = fs::read_to_string(root.join("head")).unwrap();
     let head = head.trim();
     let graph = |file: &str, replies: &[Value], resolved, can_resolve| {
         let mut comments = vec![reply(
-            "original",
+            "PRRC_kwDOVu_Dd88AAAABKtTCiw",
             &format!("Do not export the original private review body.\n<!-- revu:{fp} -->"),
             0,
             true,
         )];
         comments[0]["originalCommit"] = serde_json::json!({"oid":head});
         comments[0]["originalLine"] = 1.into();
+        // GitHub returns the REST ID separately from the opaque node ID.
+        comments[0]["fullDatabaseId"] = "5013553803".into();
         comments.extend_from_slice(replies);
         fs::write(root.join(file),serde_json::to_vec(&serde_json::json!({"data":{"repository":{"pullRequest":{"reviewThreads":{
             "pageInfo":{"hasNextPage":false},"nodes":[{"id":"thread","path":"sample.rs","line":1,"isResolved":resolved,"viewerCanResolve":can_resolve,
@@ -565,9 +571,35 @@ fn service_feedback_verified_retention_runs_after_committed_cursor() {
         .unwrap()
         .unwrap();
     assert_eq!(row.last_seen_comment_id.as_deref(), Some("spoof-cursor"));
+    // The sync and its re-read agree, then the reply changes before delivery.
     graph(
         "thread.json",
-        &[reply("partial", "Accepted", 8, false)],
+        &[reply("late", "Accepted", 8, false)],
+        true,
+        true,
+    );
+    graph(
+        "thread-late.json",
+        &[reply("late", "Not a bug", 8, false)],
+        true,
+        true,
+    );
+    let worker = std::thread::spawn(move || {
+        assert_eq!(server.reply(200, "{}").unwrap().method, "PUT");
+        server
+    });
+    let late = run();
+    assert!(late.status.success(), "{late:?}");
+    assert!(
+        String::from_utf8_lossy(&late.stdout)
+            .contains("attempted 0, retained 0, failed 0, uncertain 0, skipped 1")
+    );
+    let server = worker.join().unwrap();
+    fs::remove_file(root.join("thread-late.json")).unwrap();
+
+    graph(
+        "thread.json",
+        &[reply("partial", "Accepted", 9, false)],
         false,
         false,
     );

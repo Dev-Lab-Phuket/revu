@@ -252,12 +252,13 @@ pub(super) fn retention_disposition(body: &str) -> Option<(Outcome, Option<Strin
     let first = lines.next()?;
     if let Some(captures) = LEARN.captures(first)
         && captures.get(0)?.start() == 0
-        && lines.all(|line| {
-            line.trim().is_empty()
-                || SCOPE
-                    .find(line)
-                    .is_some_and(|scope| scope.as_str() == line.trim())
-        })
+        && {
+            // One optional scope line; two would make the directive ambiguous.
+            let mut rest = lines.map(str::trim).filter(|line| !line.is_empty());
+            rest.next()
+                .is_none_or(|line| SCOPE.find(line).is_some_and(|scope| scope.as_str() == line))
+                && rest.next().is_none()
+        }
     {
         let statement = captures[1].trim_matches(js_whitespace);
         return (!statement.is_empty()).then_some((Instruction, Some(statement.to_owned())));
@@ -300,6 +301,7 @@ fn verified_retention_disposition_rejects_ambiguous_legacy_matches() {
         "> @revu learn: quoted",
         "@revu learn:",
         "@revu learn: one\n@revu learn: two",
+        "@revu learn: one\n@revu scope: repo\n@revu scope: file",
     ] {
         assert_eq!(retention_disposition(body), None, "{body}");
     }

@@ -627,7 +627,7 @@ fn providers_memory_docs_incremental_hints_require_selected_delta_evidence() {
         new_lines: 2,
         added_lines: vec![2],
     }];
-    let risk = serde_json::from_value(json!({
+    let mut risk: revu_core::types::RiskReport = serde_json::from_value(json!({
         "status":"ok","summary":"fixture",
         "entries":[
             {"file":"api.ts","symbol":"Earlier","fan_in":0,"flows":["Earlier flow"],"has_test":"unknown","priority":"low"},
@@ -646,6 +646,13 @@ fn providers_memory_docs_incremental_hints_require_selected_delta_evidence() {
         build_incremental_recall_queries(&input, [], Some(&risk), &[]),
         baseline
     );
+    // Two methods with one bare name cannot lend each other their flows.
+    risk.entries.push(risk.entries[1].clone());
+    assert_eq!(
+        build_incremental_recall_queries(&input, [], Some(&risk), &delta)[0],
+        "file api.ts rejected accepted fixed declaration Selected"
+    );
+    risk.entries.pop();
     input.hunks[0].added_lines = vec![1];
     assert_eq!(
         build_incremental_recall_queries(&input, [], Some(&risk), &delta),

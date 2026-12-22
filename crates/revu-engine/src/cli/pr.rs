@@ -453,8 +453,9 @@ async fn run_pr_with_identity(
             if !started && !aborted {
                 started = events.emit(&json!({"type":"run.started","mode":"pr","repo":reference.repo,"profile":"unknown","reason":"unavailable","plan":empty_plan()})).is_ok();
             }
+            // Recall can be interrupted before the run has any public event.
+            measured.checkpoint_recall(&state, &id, &warn);
             if started {
-                measured.checkpoint_recall(&state, &id, &warn);
                 let mut stats = measured.stats(0);
                 record_approval(
                     &mut stats,
@@ -794,7 +795,7 @@ async fn review_pinned(
         let result = tokio::select! {
             biased;
             _ = options.cancel.cancelled() => None,
-            result = recall_review(options.config, Some(state), recall_identity, &queries, None, &mut counts) => result,
+            result = recall_review(options.config, Some(state), recall_identity, &queries, hindsight_token(env), &mut counts) => result,
         };
         measured.recall = Some(counts);
         if options.cancel.is_cancelled() {
@@ -2510,6 +2511,7 @@ async fn review_pinned(
             &input.head_sha,
             id,
             &fix,
+            hindsight_token(env),
             guards,
             options.cancel,
         ))
@@ -2851,6 +2853,10 @@ fn dry_run_text(findings: &[Finding], inline: usize, overflow: usize, verify: bo
         )
     }));
     lines.join("\n")
+}
+
+fn hindsight_token(env: &ChildEnv) -> Option<&str> {
+    env.get(std::ffi::OsStr::new("HINDSIGHT_API_KEY"))?.to_str()
 }
 
 #[derive(Default)]

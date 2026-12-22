@@ -6,6 +6,7 @@ use std::{
     io::{BufRead, BufReader, Read, Write},
     net::{Ipv4Addr, TcpListener, TcpStream},
     process::Command,
+    sync::atomic::{AtomicBool, Ordering},
     thread,
     time::Instant,
 };
@@ -952,19 +953,31 @@ fn assert_developer_recall(command: &[&str], name: &str, binding: &str) {
     if expect_dev && command[0] == "changes" {
         // The cached reviewer result is reused, so nothing is sent again.
         let mut cached = start(Some(&state));
-        while cached.try_wait().unwrap().is_none() {
-            match listener.accept() {
-                Ok((stream, _)) => {
-                    stream.set_nonblocking(false).unwrap();
-                    let mut response =
-                        Some(|_: &Value| -> String { panic!("cached review was submitted") });
-                    handle_request_with_recall(stream, &mut response, &mut recall);
+        let done = AtomicBool::new(false);
+        let replayed = thread::scope(|scope| {
+            scope.spawn(|| {
+                while !done.load(Ordering::SeqCst) {
+                    match listener.accept() {
+                        Ok((stream, _)) => {
+                            stream.set_nonblocking(false).unwrap();
+                            stream
+                                .set_read_timeout(Some(Duration::from_secs(3)))
+                                .unwrap();
+                            let mut response = Some(|_: &Value| -> String {
+                                panic!("cached review was submitted")
+                            });
+                            handle_request_with_recall(stream, &mut response, &mut recall);
+                        }
+                        Err(_) => thread::sleep(Duration::from_millis(5)),
+                    }
                 }
-                Err(_) => thread::sleep(Duration::from_millis(5)),
-            }
-        }
+            });
+            let output = cached.wait_output();
+            done.store(true, Ordering::SeqCst);
+            output
+        });
+        assert!(replayed.unwrap().status.success());
         fs::copy(cached.root().join("state.db"), &state).unwrap();
-        assert!(cached.wait_output().unwrap().status.success());
         assert_eq!(
             latest()["reviewer"],
             json!({"fresh_submissions":0,"uncertain_submissions":0,
