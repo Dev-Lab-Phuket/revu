@@ -628,6 +628,9 @@ fn collect_consumers(
             if http {
                 if discovery::is_script(path) {
                     http_hits.entry(file).or_default().insert(line, text);
+                } else {
+                    // This pass only searches scripts, so the path was not parsed correctly.
+                    reduced = true;
                 }
                 continue;
             }

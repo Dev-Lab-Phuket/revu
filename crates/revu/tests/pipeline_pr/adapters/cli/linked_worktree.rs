@@ -134,7 +134,10 @@ fn assert_inherited_consumer_and_cache_status(fixture: &Fixture) {
     git(fixture, &fixture.linked, &["commit", "-qm", "consumer"]);
     // The CLI launcher gives git and remote IO a fixture-only PATH. Keep the
     // tiny search adapter on that PATH and produce matches from real content.
-    fixture.script(&fixture.bin.join("rg"), "case \"$*\" in *prSymbol*) exec /usr/bin/grep -nH -w prSymbol ./consumer.ts;; esac\nexit 1");
+    fixture.script(
+        &fixture.bin.join("rg"),
+        "case \"$*\" in *prSymbol*) exec grep -nH -w prSymbol ./consumer.ts;; esac\nexit 1",
+    );
     // These primary settings must not suppress the review or change its profile.
     let gateway = fixture.ctx.root().join("graphql-gateway");
     let axis = fixture.ctx.root().join("axis");
@@ -307,7 +310,7 @@ fn pipeline_cli_linked_worktree_precedence_and_unrelated_or_forged_checkouts() {
         r#"case "$*" in
     *prSymbol*)
         if [ -f ./primary.ts ]; then touch "$HOME/unexpected-linked-search"; fi
-        exec /usr/bin/grep -nH -w prSymbol ./*.ts ;;
+        exec grep -nH -w prSymbol ./*.ts ;;
 esac
 exit 1"#,
     );

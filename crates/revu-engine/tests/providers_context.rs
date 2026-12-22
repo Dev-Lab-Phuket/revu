@@ -1563,7 +1563,7 @@ while [ "$1" = -e ]; do
     shift 2
 done
 [ "$1 $2" = '-- .' ] && [ -n "$patterns" ] || exit 2
-exec /usr/bin/grep -HnE -- "$patterns" $files"#,
+exec grep -HnE -- "$patterns" $files"#,
     );
     let env = env(&s);
     let git = Git::new(&env).with_executable("/usr/bin/git");
@@ -1825,6 +1825,46 @@ fn providers_context_linked_discovery_hunks() {
 }
 
 #[test]
+fn providers_context_linked_http_ambiguous_search_path_is_partial() {
+    let s = Sandbox::new();
+    let cwd = s.checkout();
+    init(&s, &cwd);
+    fs::write(
+        cwd.join("consumer:123:client.ts"),
+        "fetch('/api/widget');\n",
+    )
+    .unwrap();
+    let head = commit(&s, &cwd, "consumer");
+    let mut review = input(&cwd, &head, &head, &["api.ts"]);
+    review.hunks = vec![hunk("api.ts", "+fetch('/api/widget');", 1)];
+    let rg = s.fake(
+        "linked-ambiguous-search-path",
+        "exec grep -HnF /api/widget ./consumer:123:client.ts",
+    );
+    let env = env(&s);
+    let git = Git::new(&env).with_executable("/usr/bin/git");
+    let evidence = run_linked_stage(
+        &review,
+        &[cwd.display().to_string()],
+        LinkedOptions {
+            git: &git,
+            rg: rg.as_os_str(),
+            env: &env,
+            cancelled: None,
+        },
+    )
+    .unwrap();
+    assert_eq!(evidence.status, LinkedStatus::Partial);
+    assert!(evidence.consumers.is_empty());
+    assert!(!evidence.truncated);
+    assert!(
+        evidence.diagnostics.is_empty(),
+        "{:?}",
+        evidence.diagnostics
+    );
+}
+
+#[test]
 fn providers_context_linked_mixed_search_retains_partial_results() {
     let s = Sandbox::new();
     let cwd = s.checkout();
@@ -1847,7 +1887,7 @@ fn providers_context_linked_mixed_search_retains_partial_results() {
     for (name, route_pass, identifier_pass, expected, truncated, diagnostic) in [
         (
             "identifier-fails",
-            "/usr/bin/grep -HnF /api/widget consumer.ts",
+            "grep -HnF /api/widget consumer.ts",
             "exit 2",
             &["/api/widget"][..],
             false,
@@ -1856,23 +1896,23 @@ fn providers_context_linked_mixed_search_retains_partial_results() {
         (
             "route-fails",
             "exit 2",
-            "/usr/bin/grep -HnF findWidget consumer.ts",
+            "grep -HnF findWidget consumer.ts",
             &["findWidget"],
             false,
             "search pass failed",
         ),
         (
             "route-caps",
-            "/usr/bin/grep -HnF /api/widget consumer.ts; printf '%300000s' x",
-            "/usr/bin/grep -HnF findWidget consumer.ts",
+            "grep -HnF /api/widget consumer.ts; printf '%300000s' x",
+            "grep -HnF findWidget consumer.ts",
             &["/api/widget", "findWidget"],
             true,
             "search output truncated",
         ),
         (
             "route-source-limit",
-            "/usr/bin/grep -HnF /api/widget consumer.ts; i=0; while [ $i -lt 256 ]; do i=$((i+1)); echo \"missing$i.ts:1:fetch('/api/widget')\"; done",
-            "/usr/bin/grep -HnF findWidget consumer.ts",
+            "grep -HnF /api/widget consumer.ts; i=0; while [ $i -lt 256 ]; do i=$((i+1)); echo \"missing$i.ts:1:fetch('/api/widget')\"; done",
+            "grep -HnF findWidget consumer.ts",
             &["/api/widget", "findWidget"],
             true,
             "HTTP source limit reached",
@@ -1880,7 +1920,7 @@ fn providers_context_linked_mixed_search_retains_partial_results() {
         (
             "route-times-out",
             "exec /bin/sleep 60",
-            "/usr/bin/grep -HnF findWidget consumer.ts",
+            "grep -HnF findWidget consumer.ts",
             &["findWidget"],
             false,
             "search pass timed out",
@@ -4088,7 +4128,7 @@ fn providers_context_linked_global_consumer_limit() {
     ));
     let rg = s.fake(
         "linked-global-cap",
-        "exec /usr/bin/grep -HnE 'Widget(One|Two|Three|Four)' caller.ts",
+        "exec grep -HnE 'Widget(One|Two|Three|Four)' caller.ts",
     );
     let env = env(&s);
     let git = Git::new(&env).with_executable("/usr/bin/git");
