@@ -184,14 +184,14 @@ impl QmdRetrieval {
 /// Inclusion across dispatched prompts, independent of retrieval counts.
 #[derive(Default)]
 pub(crate) struct QmdInclusion {
-    chunks: BTreeSet<String>,
+    chunks: BTreeSet<usize>,
     passages: HashSet<QmdHit>,
     bytes: usize,
 }
 
 impl QmdInclusion {
-    pub(crate) fn record(&mut self, chunk: &str, evidence: &QmdEvidence, bytes: usize) {
-        if self.chunks.insert(chunk.to_owned()) {
+    pub(crate) fn record(&mut self, chunk_index: usize, evidence: &QmdEvidence, bytes: usize) {
+        if self.chunks.insert(chunk_index) {
             self.passages.extend(evidence.hits.iter().cloned());
             self.bytes += bytes;
         }

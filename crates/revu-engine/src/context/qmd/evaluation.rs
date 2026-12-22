@@ -8,6 +8,27 @@ use crate::input::{
 use revu_core::types::ReviewMode;
 use serde_json::json;
 
+#[test]
+fn qmd_inclusion_counts_bytes_per_planned_chunk() {
+    let evidence = QmdEvidence {
+        hits: vec![QmdHit {
+            uri: "qmd://docs/shared.md".into(),
+            title: "Shared ledger".into(),
+            snippet: "Ledger documentation".into(),
+            context: String::new(),
+        }],
+        digest: String::new(),
+    };
+    let mut included = QmdInclusion::default();
+
+    included.record(0, &evidence, 100);
+    assert_eq!(included.counts(), (1, 100));
+    included.record(1, &evidence, 100);
+    assert_eq!(included.counts(), (1, 200));
+    included.record(0, &evidence, 100);
+    assert_eq!(included.counts(), (1, 200));
+}
+
 const FILES: [&str; 4] = [
     "alpha_ledger.rs",
     "beta_ledger.rs",

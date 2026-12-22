@@ -1709,7 +1709,7 @@ async fn execute_planned(
     {
         included
             .borrow_mut()
-            .record(&task.chunk.chunk.wire.id, evidence, bytes);
+            .record(task.chunk_index, evidence, bytes);
     }
     result.findings.retain_mut(|finding| {
         finding.custom_agent_name = task.custom_agent.map(|a| a.name.clone());
