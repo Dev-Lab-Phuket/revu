@@ -776,8 +776,8 @@ pub(super) async fn review(
         )
         .await
         .map_err(|_| CallbackError::Cancelled)?;
-        events.qmd_sink().qmd_retrieved(retrieval.report);
-        retrieval.evidence
+        events.qmd_sink().qmd_retrieved(retrieval.report.clone());
+        Some(retrieval)
     } else {
         None
     };
@@ -1025,9 +1025,14 @@ pub(super) async fn review(
         None
     };
     let memory_submissions = std::sync::Mutex::new(Default::default());
+    let qmd = qmd.map(|mut retrieval| {
+        let evidence = retrieval.for_chunks(planned.tasks.iter().map(|task| task.chunk.as_ref()));
+        events.qmd_sink().qmd_retrieved(retrieval.report);
+        evidence
+    });
     let pack = InputPackContext {
         memory_submissions: Some(&memory_submissions),
-        qmd: qmd.as_ref(),
+        qmd_by_chunk: qmd.as_ref(),
         caller_evidence_by_chunk: caller_provider
             .map(|_| treated_evidence.as_ref().unwrap_or(&caller_evidence)),
         evidence_read_budget: caller_provider
@@ -1364,7 +1369,7 @@ pub(super) async fn review(
         progress("review", "start");
         events.stage("review", "started", None)?;
         run.check_cancelled()?;
-        let included = std::cell::Cell::default();
+        let included = std::cell::RefCell::default();
         let result = run_cached_reviews_with_qmd(
             &cache,
             &runner,
@@ -1372,7 +1377,9 @@ pub(super) async fn review(
             qmd.as_ref().map(|_| &included),
         )
         .await;
-        events.qmd_sink().qmd_included(included.get());
+        events
+            .qmd_sink()
+            .qmd_included(included.into_inner().counts());
         let observed = match &result {
             Ok(review) => Some(review),
             Err(CachedReviewError::Stopped(stopped)) => Some(stopped.partial.as_ref()),

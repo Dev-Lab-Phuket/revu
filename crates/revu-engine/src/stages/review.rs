@@ -5,6 +5,7 @@ use super::{
 };
 use crate::{
     cli::local_repo::safe_repo_key,
+    context::qmd::QmdInclusion,
     input::{
         chunk::Treatment,
         docs_contract::{DOCS_CONTRACT_CHUNK_PREFIX, DocsContract, docs_contract_owns},
@@ -1476,7 +1477,7 @@ pub(crate) async fn run_planned_reviews(
     runners: &mut [&mut dyn Runner],
     options: &ReviewRunOptions<'_>,
     resolved_repo: Option<&str>,
-    qmd_included: Option<&std::cell::Cell<(usize, usize)>>,
+    qmd_included: Option<&std::cell::RefCell<QmdInclusion>>,
 ) -> Result<ReviewStageResult, ReviewStopped> {
     let tasks = plan.tasks.as_slice();
     let mut stage = ReviewStageResult {
@@ -1780,6 +1781,9 @@ pub(crate) fn review_pack_context<'a>(
         reviewer: Some(source(task.config.reviewer)),
         classifications: shared.classifications.filter(|_| ordinary),
         full_hunks: shared.full_hunks.filter(|_| ordinary),
+        qmd: shared.qmd_by_chunk.map_or(shared.qmd, |by_chunk| {
+            by_chunk.get(&task.chunk.chunk.wire.id)
+        }),
         documentation: task
             .documentation
             .map(|d| &d.projection)
@@ -1803,7 +1807,7 @@ async fn execute_planned(
     options: &ReviewRunOptions<'_>,
     prepared: &pack::PreparedInputPack<'_>,
     cancel: &CancellationToken,
-    qmd_included: Option<&std::cell::Cell<(usize, usize)>>,
+    qmd_included: Option<&std::cell::RefCell<QmdInclusion>>,
 ) -> ReviewExecutionResult {
     if cancel.is_cancelled() {
         return ReviewExecutionResult {
@@ -1897,11 +1901,13 @@ async fn execute_planned(
     if included {
         result.rendered_memory = rendered_memory;
     }
-    // A single run-wide bundle may appear in several prompts; count it once.
     if result.attempts.iter().any(ReviewAttempt::dispatched)
-        && let Some(included) = qmd_included.filter(|cell| cell.get() == (0, 0))
+        && let Some(included) = qmd_included
+        && let Some((evidence, bytes)) = pack::qmd_inclusion(&context, &pack)
     {
-        included.set(pack::qmd_inclusion(&context, &pack));
+        included
+            .borrow_mut()
+            .record(task.chunk_index, evidence, bytes);
     }
     result.findings.retain_mut(|finding| {
         finding.custom_agent_name = task.custom_agent.map(|a| a.name.clone());

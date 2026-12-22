@@ -517,6 +517,124 @@ async fn local_qmd_failure_and_skip_are_distinct_and_fail_open() {
 }
 
 #[tokio::test]
+async fn local_qmd_cache_tracks_only_the_passages_shown() {
+    let mut fixture = Fixture::new();
+    let home = &fixture.context.home;
+    let root = fixture.context.root();
+    let index = home.join(".cache/qmd/index.sqlite");
+    fs::create_dir_all(index.parent().unwrap()).unwrap();
+    fs::write(index, "").unwrap();
+    for file in ["alpha_ledger.ts", "beta_ledger.ts"] {
+        fs::write(fixture.context.repo.join(file), "// fixture\n").unwrap();
+        fixture.git_write(&["add", file]);
+    }
+    shell_fixture(&root.join("qmd"), r#"for topic do :; done
+case "$topic" in
+  'alpha ledger') /bin/cat "$HOME/alpha.json" ;;
+  'beta ledger') printf '%s\n' '[{"file":"qmd://local-docs/beta.md","score":0.9,"snippet":"beta passage"},{"file":"qmd://local-docs/shared.md","score":0.8,"snippet":"shared passage"}]' ;;
+  'value') printf '[]\n' ;;
+  *) exit 1 ;;
+esac"#).unwrap();
+    fixture.env.insert(
+        "PATH".into(),
+        format!("{}:/usr/bin:/bin", root.display()).into(),
+    );
+    let mut endpoint = Endpoint::start(false);
+    let config = parse_config(
+        &(CONFIG
+            .replace(
+                "@ENDPOINT@",
+                &format!("http://127.0.0.1:{}/v1", endpoint.port),
+            )
+            .replace(
+                "qmd = false",
+                "qmd = true\n[context.qmd_collections]\n'fixture/local-review' = ['local-docs']",
+            )
+            + "\n[review]\nchunk_max_files = 1\nmax_parallel = 1\n"),
+        Some(home),
+        &fixture.context.repo,
+    )
+    .unwrap();
+    let overrides = ModelStats::new();
+    let opts = fixture.options(&config, &overrides, Mode::Staged);
+    let mut state = StateDb::open(&fixture.context.state).unwrap();
+    let run = async |state: &mut StateDb, id: &str| {
+        let mut out = Vec::new();
+        let result = run_local(
+            &opts,
+            CallbackInput {
+                run_id: id,
+                cancel: &CancellationToken::new(),
+                state: Some(state),
+            },
+            &mut out,
+            &|m| panic!("{m}"),
+        )
+        .await
+        .unwrap();
+        assert_eq!(result.exit_code, 0);
+        let events = stream(&out);
+        (
+            events[events.len() - 2].clone(),
+            events.last().unwrap()["stats"]["tasks_reused"].clone(),
+        )
+    };
+    let write_alpha = |snippet| {
+        fs::write(
+            home.join("alpha.json"),
+            json!([
+                {"file":"qmd://local-docs/alpha.md","score":0.9,"snippet":snippet},
+                {"file":"qmd://local-docs/shared.md","score":0.8,"snippet":"shared passage"},
+            ])
+            .to_string(),
+        )
+        .unwrap()
+    };
+    let (failed, _) = run(&mut state, "without-evidence").await;
+    assert_eq!(failed["stage"], "qmd.unavailable");
+    let requests: Vec<_> = std::iter::from_fn(|| endpoint.requests.try_recv().ok()).collect();
+    assert_eq!(requests.len(), 3);
+    assert!(
+        requests
+            .iter()
+            .all(|request| !request.contains("OpenWiki/qmd evidence"))
+    );
+
+    write_alpha("alpha passage before");
+    let (success, reused) = run(&mut state, "with-evidence").await;
+    assert_eq!(success["stage"], "qmd.success");
+    let recovered: Vec<_> = std::iter::from_fn(|| endpoint.requests.try_recv().ok()).collect();
+    assert!(
+        recovered
+            .iter()
+            .any(|request| request.contains("alpha passage before"))
+    );
+    let (warm, warm_reused) = run(&mut state, "unchanged-evidence").await;
+    assert_eq!(warm_reused, 3);
+    assert_eq!(warm["counts"]["included_passages"], 0);
+    assert_eq!(warm["counts"]["included_bytes"], 0);
+    assert!(endpoint.requests.try_recv().is_err());
+
+    write_alpha("alpha passage after");
+    let (changed, changed_reused) = run(&mut state, "changed-evidence").await;
+    assert_eq!(
+        changed_reused, 2,
+        "changing A's passage must not invalidate B or the empty chunk"
+    );
+    assert_eq!(changed["counts"]["included_passages"], 2);
+    let requests = endpoint.finish();
+    assert_eq!(requests.len(), 1);
+    assert!(requests[0].contains("alpha passage after"));
+    assert!(!requests[0].contains("beta passage"));
+    assert_eq!(
+        reused, 1,
+        "the failed search cached only the no-passage keys"
+    );
+    assert_eq!(recovered.len(), 2);
+    fixture.assert_clean();
+}
+
+#[tokio::test]
 async fn local_config_lexical_caller_evidence_keeps_full_budget() {
     local_evidence_budget_case(false, "export function inspect() {}").await;
 }

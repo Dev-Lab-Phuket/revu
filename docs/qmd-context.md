@@ -45,7 +45,8 @@ contents may be sent to the configured reviewer model.
 
 Revu builds up to three distinct lexical searches from the filtered review
 scope. It uses topical file stems and module names, plus camelCase and snake_case
-names from changed declarations, leading calls, and hunk headers. For example,
+names from changed declarations, leading calls, and hunk headers. Files without
+changed lines supply topics only if the review has no changed lines. For example,
 `crates/revu-engine/src/context/qmd.rs` gives `qmd context`, and
 `crates/revu-engine/src/pipeline/execute.rs` gives `pipeline`. Revu does not
 use full paths, full source lines, or author instructions as search terms, and
@@ -55,11 +56,20 @@ if it looks like a declaration or leading call. Search terms go only to the
 local `qmd` process.
 
 Searches share one two-second budget and 16,000 captured stdout bytes. Missing
-indexes, command errors, timeouts, or incomplete responses yield no evidence;
-Revu does not create the index. Only passages in authorized collections with a
-numeric score of at least 0.20 (and at most 1.0) are eligible. QMD scores a term
-found in most documents near zero, so very small collections may return hits
-but contribute no evidence. Revu sorts passages by descending score with
-deterministic ties and keeps the best passage per document URI that fits within
-three passages and 8,000 compact JSON bytes for the `hits` payload. Retrieved
-content remains untrusted.
+indexes, command errors, timeouts, or incomplete responses discard evidence
+for the whole review. Revu does not create the index. Only passages in
+authorized collections with a numeric score of at least 0.20 (and at most 1.0)
+are eligible. QMD scores a term found in most documents near zero, so very
+small collections may return hits but contribute no evidence.
+
+Each ordinary chunk considers only hits from topics supplied by files it
+reviews, not by files listed as other changes. At most three searches are
+shared across the review, so some chunks in a large review may get no evidence.
+Per chunk, Revu ranks hits by descending score with deterministic ties and keeps
+the best passage per document URI within three passages and 8,000 compact JSON
+bytes for the `hits` payload. Retrieved content remains untrusted.
+
+The QMD stage counts returned rows before filtering. Included passages count
+distinct passages across reviewer prompts actually sent. Included bytes sum the
+rendered evidence blocks once per chunk, regardless of reviewers, samples, or
+retries. Cached and skipped chunks do not contribute to either included count.

@@ -1145,8 +1145,8 @@ async fn review_pinned(
             options.cancel,
         )
         .await?;
-        events.qmd_retrieved(retrieval.report);
-        retrieval.evidence
+        events.qmd_retrieved(retrieval.report.clone());
+        Some(retrieval)
     } else {
         None
     };
@@ -1306,9 +1306,14 @@ async fn review_pinned(
         GitContextProvider::new(env).tool_hints()
     };
     let memory_submissions = std::sync::Mutex::new(Default::default());
+    let qmd = qmd.map(|mut retrieval| {
+        let evidence = retrieval.for_chunks(planned.tasks.iter().map(|task| task.chunk.as_ref()));
+        events.qmd_retrieved(retrieval.report);
+        evidence
+    });
     let pack = InputPackContext {
         memory_submissions: Some(&memory_submissions),
-        qmd: qmd.as_ref(),
+        qmd_by_chunk: qmd.as_ref(),
         caller_evidence_by_chunk: caller_context
             .as_ref()
             .map(|_| treated_evidence.as_ref().unwrap_or(&caller_evidence)),
@@ -1799,7 +1804,7 @@ async fn review_pinned(
         build_pack: options.debug_artifacts.then_some(&render),
         on_reviewer_output: Some(&observe),
     };
-    let included = std::cell::Cell::default();
+    let included = std::cell::RefCell::default();
     let review = run_cached_reviews_with_qmd(
         &cache,
         &runner,
@@ -1807,7 +1812,7 @@ async fn review_pinned(
         qmd.as_ref().map(|_| &included),
     )
     .await;
-    events.qmd_included(included.get());
+    events.qmd_included(included.into_inner().counts());
     let observed = match &review {
         Ok(review) => Some(review),
         Err(CachedReviewError::Stopped(error)) => Some(error.partial.as_ref()),
