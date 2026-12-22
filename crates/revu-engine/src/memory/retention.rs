@@ -257,6 +257,11 @@ impl<'a> Delivery<'a> {
                 return;
             }
         }
+        // Cancelled while claiming: the claim stays spent, but nothing was sent.
+        if self.expired() {
+            self.counts.skipped.add(1);
+            return;
+        }
         self.counts.attempted.add(1);
         let result = self
             .within(client.send_outcome(
@@ -317,16 +322,28 @@ pub(crate) async fn drain_pr_retention(
             delivery.counts.skipped.add(1);
             continue;
         }
-        let mut live = delivery.pin_is_live(provider, reference, head).await;
-        if live && delivery.bank_ready.is_none() {
+        if delivery.bank_ready.is_none() {
+            // Never create a bank for a head that has already moved.
+            if !delivery.pin_is_live(provider, reference, head).await {
+                delivery.counts.skipped.add(1);
+                continue;
+            }
             if !delivery.prepare().await {
                 delivery.counts.failed.add(1);
                 continue;
             }
-            // The first setup takes time, so the earlier check no longer counts.
-            live = delivery.pin_is_live(provider, reference, head).await;
         }
-        if !live || guards.check().is_err() {
+        // Someone can dispute or reopen a fix after Revu resolved its thread.
+        let undisputed = delivery
+            .within(provider.list_threads(reference))
+            .await
+            .and_then(Result::ok)
+            .is_some_and(|listing| listing.status == "ok" && receipt.undisputed(&listing.threads));
+        if !undisputed
+            || !delivery.pin_is_live(provider, reference, head).await
+            || !delivery.available()
+            || guards.check().is_err()
+        {
             delivery.counts.skipped.add(1);
             continue;
         }
@@ -687,6 +704,9 @@ mod tests {
             file: "src/fixed.rs".into(),
             line: 3,
             rule_id: None,
+            thread_id: "thread-1".into(),
+            seen: Vec::new(),
+            expected_bot: None,
         };
         db.connection()
             .execute(

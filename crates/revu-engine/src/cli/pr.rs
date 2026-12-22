@@ -785,10 +785,11 @@ async fn review_pinned(
             .values()
             .flatten()
             .map(|rule| rule.rule_id.as_str());
-        let recall_risk = risk.as_ref().map(|risk| &risk.report);
         let queries = match pinned.delta_hunks.as_deref() {
-            Some(delta) => build_incremental_recall_queries(input, rule_ids, recall_risk, delta),
-            None => build_scoped_recall_queries(input, rule_ids, recall_risk),
+            Some(delta) => build_incremental_recall_queries(input, rule_ids, delta),
+            None => {
+                build_scoped_recall_queries(input, rule_ids, risk.as_ref().map(|risk| &risk.report))
+            }
         };
         let mut counts = RecallCounts::default();
         counts.selected_queries.add(queries.len());

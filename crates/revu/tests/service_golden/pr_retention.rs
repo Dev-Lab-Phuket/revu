@@ -80,7 +80,23 @@ fn service_pr_verified_retention_requires_nonpartial_publication() -> Result<()>
         );
         assert!(text.contains("provider = \"hindsight\""));
         fs::write(config, text)?;
-        fs::copy(parity.join("pull/pr_fixcheck/gh"), root.join("fixcheck-gh"))?;
+        let fake = root.join("fixcheck-gh");
+        fs::copy(parity.join("pull/pr_fixcheck/gh"), &fake)?;
+        // As on GitHub, a resolved thread is listed as resolved from then on.
+        let resolve = r#"printf 'resolve\n' >> "$PULL_FIXTURE/writes""#;
+        let text = fs::read_to_string(&fake)?;
+        assert!(text.contains(resolve));
+        fs::write(
+            &fake,
+            text.replace(
+                resolve,
+                &format!(
+                    r#"{resolve}
+    /usr/bin/sed 's/"isResolved":false/"isResolved":true/' "$PULL_FIXTURE/threads.json" > "$PULL_FIXTURE/threads.next"
+    /bin/mv "$PULL_FIXTURE/threads.next" "$PULL_FIXTURE/threads.json""#
+                ),
+            ),
+        )?;
         if rejected {
             fs::write(root.join("fail-sticky"), "")?;
         }

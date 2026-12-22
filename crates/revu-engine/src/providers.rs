@@ -111,12 +111,9 @@ pub fn build_memory_provider(
     if config["memory"]["provider"] == "hindsight" {
         let enabled = config["hindsight"]["enabled"].as_bool().unwrap_or(false);
         match hindsight_client(config, repo, authoritative_dev_bank, bearer_token) {
-            Ok((client, dev_unavailable)) => {
-                if enabled && dev_unavailable {
-                    warn("dev recall unavailable: no authoritative bank id");
-                }
-                return Box::new(HindsightMemory::new(local, client, enabled));
-            }
+            // Only `recall_review` resolves a developer binding, so it reports
+            // whether that bank is available.
+            Ok((client, _)) => return Box::new(HindsightMemory::new(local, client, enabled)),
             // A constructor error can contain credentials or sensitive URLs.
             Err(_) => warn("memory fallback to file: Hindsight initialization failed"),
         }
@@ -243,6 +240,8 @@ pub struct RecallIdentity<'a> {
     pub require_admitted: bool,
 }
 
+pub(crate) const DEV_RECALL_UNAVAILABLE: &str = "dev recall unavailable: no authoritative bank id";
+
 /// CLI recall is independently enabled from the learning/retention provider.
 pub(crate) async fn recall_review(
     config: &Config,
@@ -264,9 +263,7 @@ pub(crate) async fn recall_review(
             )
             .await;
             if dev_unavailable {
-                result
-                    .notes
-                    .push("dev recall unavailable: no authoritative bank id".into());
+                result.notes.push(DEV_RECALL_UNAVAILABLE.into());
                 if result.status == HindsightStatus::Ok {
                     result.status = if result.hits.is_empty() {
                         HindsightStatus::Unavailable

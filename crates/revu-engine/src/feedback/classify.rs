@@ -243,29 +243,37 @@ pub fn regex_classify(body: &str) -> Option<Classification> {
         })
 }
 
+/// An outcome, plus the statement and scope of a durable directive.
+pub(super) type Disposition = (Outcome, Option<(String, LearningScope)>);
+
 /// External memory is stricter than the legacy thread classifier. Only an
 /// unambiguous explicit disposition, or an exact durable directive, qualifies.
-pub(super) fn retention_disposition(body: &str) -> Option<(Outcome, Option<String>)> {
+pub(super) fn retention_disposition(body: &str) -> Option<Disposition> {
     use Outcome::{Accepted, Instruction, Rejected};
     let exact = body.trim_matches(js_whitespace);
     let mut lines = exact.lines();
     let first = lines.next()?;
     if let Some(captures) = LEARN.captures(first)
         && captures.get(0)?.start() == 0
-        && {
-            // One optional scope line; two would make the directive ambiguous.
-            let mut rest = lines.map(str::trim).filter(|line| !line.is_empty());
-            rest.next()
-                .is_none_or(|line| SCOPE.find(line).is_some_and(|scope| scope.as_str() == line))
-                && rest.next().is_none()
-        }
     {
+        // One optional scope line; two would make the directive ambiguous.
+        let mut rest = lines.map(str::trim).filter(|line| !line.is_empty());
+        let scope = match rest.next() {
+            Some(line) if SCOPE.find(line)?.as_str() == line => directive_scope(line)?,
+            Some(_) => return None,
+            None => LearningScope::File,
+        };
         let statement = captures[1].trim_matches(js_whitespace);
         // A second directive on the same line would be stored as part of this one.
-        let exact = !statement.is_empty() && !statement.to_ascii_lowercase().contains("@revu");
-        return exact.then(|| (Instruction, Some(statement.to_owned())));
+        let exact = rest.next().is_none()
+            && !statement.is_empty()
+            && !statement.to_ascii_lowercase().contains("@revu");
+        return exact.then(|| (Instruction, Some((statement.to_owned(), scope))));
     }
-    if exact.to_ascii_lowercase().starts_with("@revu ignore:") && exact.lines().count() == 1 {
+    if let Some(reason) = exact.to_ascii_lowercase().strip_prefix("@revu ignore:")
+        && exact.lines().count() == 1
+        && !reason.contains("@revu")
+    {
         return Some((Rejected, None));
     }
     match exact.trim_end_matches(['.', '!']).to_lowercase().as_str() {
@@ -291,7 +299,14 @@ fn verified_retention_disposition_rejects_ambiguous_legacy_matches() {
     );
     assert_eq!(
         retention_disposition("@revu learn: Avoid partial writes\n@revu scope: file"),
-        Some((Outcome::Instruction, Some("Avoid partial writes".into())))
+        Some((
+            Outcome::Instruction,
+            Some(("Avoid partial writes".into(), LearningScope::File))
+        ))
+    );
+    assert_ne!(
+        retention_disposition("@revu learn: Avoid partial writes\n@revu scope: repo"),
+        retention_disposition("@revu learn: Avoid partial writes")
     );
     for body in [
         "I disagree",
@@ -305,6 +320,7 @@ fn verified_retention_disposition_rejects_ambiguous_legacy_matches() {
         "@revu learn: one\n@revu learn: two",
         "@revu learn: one\n@revu scope: repo\n@revu scope: file",
         "@revu learn: Prefer X @revu learn: Avoid X",
+        "@revu ignore: @revu learn: Avoid X",
     ] {
         assert_eq!(retention_disposition(body), None, "{body}");
     }

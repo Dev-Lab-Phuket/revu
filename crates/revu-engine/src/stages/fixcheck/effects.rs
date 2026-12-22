@@ -113,9 +113,12 @@ pub(crate) async fn apply_guarded_effects(
                 continue;
             }
             let mut matches = threads.iter().filter(|thread| correlated(thread, &decision.snapshot, input.expected_bot));
-            let Some(thread) = matches.next().filter(|thread| {
-                Some(thread.id.as_str()) == decision.thread_id.as_deref() && matches.next().is_none()
+            let (first, second) = (matches.next(), matches.next());
+            let Some(thread) = first.filter(|thread| {
+                Some(thread.id.as_str()) == decision.thread_id.as_deref() && second.is_none()
             }) else {
+                // An ambiguous listing leaves this fix unhandled, so the review is not complete.
+                result.incomplete_threads |= second.is_some();
                 decision.set(Status::Skipped, "thread status unavailable");
                 continue;
             };
@@ -308,6 +311,9 @@ async fn fixed(
                 .line
                 .unwrap_or_else(|| u64::try_from(decision.snapshot.line).unwrap_or_default()),
             rule_id: decision.snapshot.rule_id.clone(),
+            thread_id: thread.id.clone(),
+            seen: thread.comments.clone(),
+            expected_bot: input.expected_bot.map(str::to_owned),
         });
     }
     Ok(true)

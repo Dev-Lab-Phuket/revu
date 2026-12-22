@@ -120,6 +120,27 @@ pub(crate) struct FixedReceipt {
     pub file: String,
     pub line: u64,
     pub rule_id: Option<String>,
+    pub thread_id: String,
+    /// The thread's comments when the fix was acknowledged.
+    pub seen: Vec<ThreadComment>,
+    pub expected_bot: Option<String>,
+}
+
+impl FixedReceipt {
+    /// The thread is still resolved, and nobody but Revu has added or edited a
+    /// comment since the fix was acknowledged.
+    pub(crate) fn undisputed(&self, threads: &[ReviewThread]) -> bool {
+        let mut matching = threads.iter().filter(|thread| {
+            thread.id == self.thread_id && thread.fingerprint.as_deref() == Some(&self.fingerprint)
+        });
+        let (Some(thread), None) = (matching.next(), matching.next()) else {
+            return false;
+        };
+        thread.resolved
+            && thread.comments.iter().all(|comment| {
+                self.seen.contains(comment) || trusted(comment, self.expected_bot.as_deref())
+            })
+    }
 }
 
 pub struct FixCheckInput<'a> {

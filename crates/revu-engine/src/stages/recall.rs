@@ -68,15 +68,14 @@ pub fn build_scoped_recall_queries<'a>(
 
 /// Incremental PR hunks can contain additions already reviewed on the previous
 /// head. Keep the legacy query vector, but source new hints from the actual
-/// delta. Risk rows have no line coordinates: on these runs require a matching
-/// declaration in the selected delta before using the row or its flows.
+/// delta. Risk rows have no line coordinates, so a row cannot be tied to a
+/// declaration in the delta and these runs use lexical hints only.
 pub fn build_incremental_recall_queries<'a>(
     input: &ReviewInput,
     rule_ids: impl IntoIterator<Item = &'a str>,
-    risk: Option<&RiskReport>,
     delta_hunks: &[DiffHunk],
 ) -> Vec<String> {
-    enrich_queries(input, rule_ids, risk, Some(delta_hunks))
+    enrich_queries(input, rule_ids, None, Some(delta_hunks))
 }
 
 fn enrich_queries<'a>(
@@ -185,14 +184,6 @@ fn scoped_labels(
         .collect();
     let declarations =
         changed_declarations(delta_hunks.unwrap_or(&input.hunks), file, &selected_lines);
-    // A bare name shared by two declarations cannot say which one the delta touched.
-    let unique = |symbol: &str| {
-        risk.into_iter()
-            .flat_map(|report| &report.entries)
-            .filter(|entry| entry.file == file && entry.symbol == symbol)
-            .count()
-            == 1
-    };
     // A scoped report may still contain unknown rows. Only rows with measured
     // fan-in are independently corroborated; Git's lexical fallback uses -1.
     let entries = || {
@@ -204,10 +195,6 @@ fn scoped_labels(
                     && entry.fan_in >= 0
                     && valid_label(&entry.symbol)
                     && !entry.symbol.contains(' ')
-            })
-            .filter(|entry| {
-                delta_hunks.is_none()
-                    || declarations.contains(entry.symbol.as_str()) && unique(&entry.symbol)
             })
     };
     let symbols = entries().map(|entry| entry.symbol.as_str()).collect();
@@ -245,9 +232,9 @@ fn changed_declarations<'a>(
     static DECLARATION: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(concat!(
             r"^[\t ]*(?:(?:pub(?:\([A-Za-z_:]+\))?|export|default|declare|",
-            r"async|abstract|public|private|protected|static|unsafe|final)[\t ]+)*",
+            r"async|abstract|public|private|protected|static|unsafe|final|const)[\t ]+)*",
             r"(?:function|class|interface|type|enum|const|let|var|fn|struct|trait|def|func)",
-            r"[\t ]+([A-Za-z_$][A-Za-z0-9_$]*)(?:[^\w$]|$)"
+            r"[\t ]+(?:mut[\t ]+)?([A-Za-z_$][A-Za-z0-9_$]*)(?:[^\w$]|$)"
         ))
         .expect("valid declaration pattern")
     });

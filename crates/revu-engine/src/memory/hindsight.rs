@@ -202,15 +202,17 @@ impl HindsightClient {
     }
 
     pub async fn recall(&self, queries: &[String], limit: usize) -> RecallResult {
-        self.recall_observed(queries, limit, &mut RecallCounts::default())
+        self.recall_observed(queries, limit, |hits| hits, &mut RecallCounts::default())
             .await
     }
 
     /// Write observations in place so a cancelled caller keeps what was measured.
+    /// `usable` runs before the shared cap, so stale hits cannot crowd out others.
     pub(crate) async fn recall_observed(
         &self,
         queries: &[String],
         limit: usize,
+        usable: impl Fn(Vec<RecallHit>) -> Vec<RecallHit>,
         counts: &mut RecallCounts,
     ) -> RecallResult {
         let queries: Vec<_> = queries
@@ -291,7 +293,7 @@ impl HindsightClient {
                 }
             }
         }
-        let mut hits: Vec<_> = hits.into_values().collect();
+        let mut hits = usable(hits.into_values().collect());
         hits.sort_by(|a, b| {
             b.score
                 .partial_cmp(&a.score)

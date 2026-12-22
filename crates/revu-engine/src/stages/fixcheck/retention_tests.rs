@@ -123,11 +123,21 @@ async fn verified_retention_requires_effect_and_durable_publication() {
         .unwrap();
     };
     write_head(HEAD);
-    let nodes: Vec<_> = [(FP, "original"), (DELETED, "deleted")].map(|(fingerprint, id)| {
-        json!({"id":"thread-1","isResolved":false,"viewerCanResolve":true,"path":"src/fix.rs","line":3,
-            "comments":{"pageInfo":{"hasNextPage":false},"nodes":[{"id":id,"body":format!("Original private body\n<!-- revu:{fingerprint} -->"),"path":"src/fix.rs","createdAt":"2026-01-01T00:00:00Z","author":{"__typename":"Bot","login":"revu[bot]"}}]}})
-    }).into();
-    fs::write(temp.path().join("threads.json"), json!({"data":{"repository":{"pullRequest":{"reviewThreads":{"pageInfo":{"hasNextPage":false},"nodes":nodes}}}}}).to_string()).unwrap();
+    let comment = |id: &str, body: String, kind: &str, login: &str| {
+        json!({"id":id,"body":body,"path":"src/fix.rs","createdAt":"2026-01-01T00:00:00Z",
+            "author":{"__typename":kind,"login":login}})
+    };
+    let write_threads = |resolved: bool, later: &[Value]| {
+        let nodes: Vec<_> = [(FP, "original"), (DELETED, "deleted")].map(|(fingerprint, id)| {
+            let body = format!("Original private body\n<!-- revu:{fingerprint} -->");
+            let mut comments = vec![comment(id, body, "Bot", "revu")];
+            comments.extend_from_slice(later);
+            json!({"id":"thread-1","isResolved":resolved,"viewerCanResolve":true,"path":"src/fix.rs","line":3,
+                "comments":{"pageInfo":{"hasNextPage":false},"nodes":comments}})
+        }).into();
+        fs::write(temp.path().join("threads.json"), json!({"data":{"repository":{"pullRequest":{"reviewThreads":{"pageInfo":{"hasNextPage":false},"nodes":nodes}}}}}).to_string()).unwrap();
+    };
+    write_threads(false, &[]);
     fs::write(temp.path().join("allow-effects"), "").unwrap();
     let provider = Gh::new(fake, &env);
     let git = Git::new(&env);
@@ -218,6 +228,13 @@ async fn verified_retention_requires_effect_and_durable_publication() {
         fs::read_to_string(temp.path().join("writes")).unwrap(),
         "reply\nresolve\nreply\nresolve\n"
     );
+    let ack = comment(
+        "ack",
+        format!("<!-- revu:ack -->\nFixed in {HEAD}: x"),
+        "Bot",
+        "revu",
+    );
+    write_threads(true, std::slice::from_ref(&ack));
     assert_eq!(result.fixed_retention_receipts().count(), 1);
     assert_eq!(
         result
@@ -279,6 +296,18 @@ async fn verified_retention_requires_effect_and_durable_publication() {
         u32::from(drain(&mut db, &result, &cancel, lost).await.attempted),
         0
     );
+    // A human disagreed, or reopened the thread, after Revu acknowledged the fix.
+    let dispute = comment("dispute", "Still broken".into(), "User", "author");
+    for (resolved, later) in [
+        (true, vec![ack.clone(), dispute]),
+        (false, vec![ack.clone()]),
+    ] {
+        write_threads(resolved, &later);
+        let disputed = drain(&mut db, &result, &cancel, CommandGuards::default()).await;
+        assert_eq!(u32::from(disputed.attempted), 0);
+        assert_eq!(u32::from(disputed.skipped), 1);
+    }
+    write_threads(true, &[ack]);
     let sent = drain(&mut db, &result, &cancel, CommandGuards::default()).await;
     assert_eq!(u32::from(sent.retained), 1);
     assert_eq!(u32::from(sent.attempted), 1);
@@ -293,18 +322,18 @@ async fn verified_retention_requires_effect_and_durable_publication() {
     stop.store(true, std::sync::atomic::Ordering::SeqCst);
     let seen = worker.join().unwrap();
     // A moved head, cancellation or lost ownership never reaches Hindsight. An
-    // unpublished run or a replay sets up the bank but sends no outcome.
+    // unpublished run, a dispute or a replay sets up the bank but sends no outcome.
     assert_eq!(
         seen.iter()
             .map(|request| request.method.as_str())
             .collect::<Vec<_>>(),
-        ["PUT", "PUT", "POST", "PUT"]
+        ["PUT", "PUT", "PUT", "PUT", "POST", "PUT"]
     );
     assert!(
         seen.iter()
             .all(|request| request.header("authorization") == Some("Bearer synthetic-token"))
     );
-    let (put, post) = (&seen[1], &seen[2]);
+    let (put, post) = (&seen[3], &seen[4]);
     let bank = "/v1/default/banks/review%3A%3Aowner__repo";
     assert_eq!((put.method.as_str(), put.target.as_str()), ("PUT", bank));
     assert_eq!(post.method, "POST");

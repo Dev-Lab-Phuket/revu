@@ -627,25 +627,25 @@ fn providers_memory_docs_incremental_hints_require_selected_delta_evidence() {
         new_lines: 2,
         added_lines: vec![2],
     }];
-    let mut risk: revu_core::types::RiskReport = serde_json::from_value(json!({
-        "status":"ok","summary":"fixture",
-        "entries":[
-            {"file":"api.ts","symbol":"Earlier","fan_in":0,"flows":["Earlier flow"],"has_test":"unknown","priority":"low"},
-            {"file":"api.ts","symbol":"Selected","fan_in":0,"flows":["Selected flow"],"has_test":"unknown","priority":"low"},
-            {"file":"earlier.ts","symbol":"Elsewhere","fan_in":0,"flows":["Earlier flow"],"has_test":"unknown","priority":"low"}
-        ]
-    })).unwrap();
     let baseline = build_recall_queries(&input, []);
-    let queries = build_incremental_recall_queries(&input, [], Some(&risk), &delta);
+    let queries = build_incremental_recall_queries(&input, [], &delta);
     assert_eq!(
         queries[0],
-        "file api.ts rejected accepted fixed declaration Selected symbol Selected flow Selected flow"
+        "file api.ts rejected accepted fixed declaration Selected"
     );
     assert_eq!(queries[1..], baseline[1..]);
-    assert_eq!(
-        build_incremental_recall_queries(&input, [], Some(&risk), &[]),
-        baseline
-    );
+    assert_eq!(build_incremental_recall_queries(&input, [], &[]), baseline);
+    // Modifiers are never mistaken for the declared name.
+    for head in ["pub const fn Selected() {}", "let mut Selected = 1;"] {
+        let compound = [DiffHunk {
+            text: format!("@@ -1 +1,2 @@\n export function Earlier() {{}}\n+{head}"),
+            ..delta[0].clone()
+        }];
+        assert_eq!(
+            build_incremental_recall_queries(&input, [], &compound),
+            queries
+        );
+    }
     // An unsupported name is skipped, never truncated into a different one.
     let unicode = [DiffHunk {
         text: "@@ -1 +1,2 @@\n export function Earlier() {}\n+export function Selectedé() {}"
@@ -653,19 +653,12 @@ fn providers_memory_docs_incremental_hints_require_selected_delta_evidence() {
         ..delta[0].clone()
     }];
     assert_eq!(
-        build_incremental_recall_queries(&input, [], Some(&risk), &unicode),
+        build_incremental_recall_queries(&input, [], &unicode),
         baseline
     );
-    // Two methods with one bare name cannot lend each other their flows.
-    risk.entries.push(risk.entries[1].clone());
-    assert_eq!(
-        build_incremental_recall_queries(&input, [], Some(&risk), &delta)[0],
-        "file api.ts rejected accepted fixed declaration Selected"
-    );
-    risk.entries.pop();
     input.hunks[0].added_lines = vec![1];
     assert_eq!(
-        build_incremental_recall_queries(&input, [], Some(&risk), &delta),
+        build_incremental_recall_queries(&input, [], &delta),
         build_recall_queries(&input, [])
     );
 }
@@ -1161,10 +1154,8 @@ fn providers_memory_docs_recall_deadline_and_degradation() {
         build_memory_provider(&configured(true), local.clone(), REPO, None, None, |warn| {
             warnings.push(warn.to_owned())
         });
-    assert_eq!(
-        warnings,
-        ["dev recall unavailable: no authoritative bank id"]
-    );
+    // This provider never resolves a developer binding, so it cannot judge one.
+    assert!(warnings.is_empty());
     assert_eq!(provider.name(), "hindsight");
     std::thread::scope(|scope| {
         let captured = scope.spawn(|| {
@@ -1215,6 +1206,40 @@ fn providers_memory_docs_recall_deadline_and_degradation() {
                 .iter()
                 .all(|r| r.target
                     == "/v1/default/banks/review%3A%3Aexample__project/memories/recall")
+        );
+    });
+    // Outcomes that are no longer current must not use up the shared hit cap.
+    let both = build_memory_provider(
+        &configured(true),
+        local.clone(),
+        REPO,
+        Some("opencode::synthetic"),
+        None,
+        |warn| panic!("{warn}"),
+    );
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            let stale: Vec<_> = (0..20)
+                .map(|id| json!({"id":format!("stale-{id}"),"text":"undone","score":9,"tags":["source:tui"]}))
+                .collect();
+            let current = json!([{"id":"current","text":"kept","score":1,"tags":[]}]);
+            for results in [json!(stale), current] {
+                server
+                    .reply(200, &json!({"results":results}).to_string())
+                    .unwrap();
+            }
+        });
+        let result = runtime()
+            .block_on(both.recall(None, REPO, &["test".into()], 5))
+            .unwrap();
+        assert_eq!(result.status, HindsightStatus::Ok);
+        assert_eq!(
+            result
+                .hits
+                .iter()
+                .map(|hit| hit.id.as_str())
+                .collect::<Vec<_>>(),
+            ["current"]
         );
     });
     let fallback = build_memory_provider(

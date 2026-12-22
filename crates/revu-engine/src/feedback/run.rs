@@ -267,11 +267,14 @@ impl Context<'_> {
         for (index, receipt) in receipts.iter().enumerate() {
             // Replies can be edited or contradicted at any point before this
             // send, including while an earlier outcome was being delivered.
-            let (live, listing) = tokio::join!(
-                delivery.pin_is_live(self.opts.provider, self.opts.reference, head),
-                delivery.within(self.opts.provider.list_threads(self.opts.reference)),
-            );
-            if !live {
+            // The head check comes last, so a push during the listing is caught.
+            let listing = delivery
+                .within(self.opts.provider.list_threads(self.opts.reference))
+                .await;
+            if !delivery
+                .pin_is_live(self.opts.provider, self.opts.reference, head)
+                .await
+            {
                 delivery.counts.skipped.add(receipts.len() - index);
                 break;
             }
@@ -809,12 +812,15 @@ impl Context<'_> {
             && evidence.holds(&fresh.threads, fingerprint)
             && let Ok(repo) = revu_core::state::normalize_repo(self.lease.repo)
         {
-            let learning = if let Some(statement) = &directive {
+            let learning = if let Some((statement, scope)) = &directive {
                 let normalized =
                     |value: &str| value.split_whitespace().collect::<Vec<_>>().join(" ");
                 let Some(row) = learning.as_ref().filter(|row| {
                     normalized(&row.statement)
                         == normalized(&super::classify::durable_directive_statement(statement))
+                        // An earlier learning on this thread is reused as saved.
+                        && row.scope == *scope
+                        && scope_pattern(*scope, &finding) == Some(&row.pattern)
                         && row.source.thread == thread.id
                         && row.source.pr == self.opts.reference.number
                         && row.source.author.eq_ignore_ascii_case(&cursor.author)
@@ -841,7 +847,7 @@ impl Context<'_> {
                     line: finding.line,
                     rule_id: record.rule_id.as_deref(),
                     outcome,
-                    directive: directive.as_deref(),
+                    directive: directive.as_ref().map(|(statement, _)| statement.as_str()),
                 }),
                 evidence,
             });
@@ -967,35 +973,28 @@ impl Context<'_> {
                 } else {
                     LearningScope::File
                 });
-        let pattern = match scope {
-            LearningScope::Repo => {
-                let mut warn = |text: String| result.partial(&text);
-                if directive != Some(LearningScope::Repo)
-                    || !is_privileged_actor(
-                        PermissionInput {
-                            author: &latest.author,
-                            permissions,
-                            provider: self.opts.provider,
-                            reference: self.opts.reference,
-                            on_failure: Some(&mut warn),
-                        },
-                        self.opts.teachers,
-                    )
-                    .await
-                {
-                    result.partial("repo-scope learning refused: author not privileged");
-                    return Ok(None);
-                }
-                "**".into()
+        if scope == LearningScope::Repo {
+            let mut warn = |text: String| result.partial(&text);
+            if directive != Some(LearningScope::Repo)
+                || !is_privileged_actor(
+                    PermissionInput {
+                        author: &latest.author,
+                        permissions,
+                        provider: self.opts.provider,
+                        reference: self.opts.reference,
+                        on_failure: Some(&mut warn),
+                    },
+                    self.opts.teachers,
+                )
+                .await
+            {
+                result.partial("repo-scope learning refused: author not privileged");
+                return Ok(None);
             }
-            LearningScope::File => finding.file.clone(),
-            LearningScope::Path | LearningScope::Rule => {
-                let Some(pattern) = finding.rule_id.as_deref().and_then(rule_pattern) else {
-                    result.partial("path/rule-scope learning refused: untrusted rule pattern");
-                    return Ok(None);
-                };
-                pattern.into()
-            }
+        }
+        let Some(pattern) = scope_pattern(scope, finding).map(str::to_owned) else {
+            result.partial("path/rule-scope learning refused: untrusted rule pattern");
+            return Ok(None);
         };
         Ok(Some(AddLearning {
             aliases: None,
@@ -1107,12 +1106,14 @@ fn explicit_retention(
     trusted: &[ThreadComment],
     cursor: &ThreadComment,
     expected: Outcome,
-) -> Option<(Outcome, Option<String>)> {
+) -> Option<super::classify::Disposition> {
     let disposition = retention_disposition(&cursor.body)?;
     (disposition.0 == expected
-        && trusted
-            .iter()
-            .all(|comment| retention_disposition(&comment.body).as_ref() == Some(&disposition)))
+        && trusted.iter().all(|comment| {
+            // A clipped body could contradict itself past the cut.
+            !comment.may_be_clipped()
+                && retention_disposition(&comment.body).as_ref() == Some(&disposition)
+        }))
     .then_some(disposition)
 }
 
@@ -1136,6 +1137,16 @@ fn original(thread: &ReviewThread) -> Option<(&str, &str, u64, u64)> {
         line,
         comment.original_line.unwrap_or(line),
     ))
+}
+
+fn scope_pattern(scope: LearningScope, finding: &Finding) -> Option<&str> {
+    match scope {
+        LearningScope::Repo => Some("**"),
+        LearningScope::File => Some(&finding.file),
+        LearningScope::Path | LearningScope::Rule => {
+            finding.rule_id.as_deref().and_then(rule_pattern)
+        }
+    }
 }
 
 fn rule_pattern(rule_id: &str) -> Option<&str> {

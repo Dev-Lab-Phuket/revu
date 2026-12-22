@@ -28,6 +28,8 @@ const ALL_QUERY: &str = r#"query RevuAllReviewThreads($owner: String!, $name: St
   } }
 }"#;
 
+const MARKED_BODY_UNITS: usize = 60_000;
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ThreadComment {
     pub id: String,
@@ -54,6 +56,12 @@ impl ThreadComment {
                 // Node ID format used by older listings.
                 self.id == STANDARD.encode(format!("024:PullRequestReviewComment{id}"))
             })
+    }
+
+    /// Whether the listing may have cut this body short. Clipping never splits a
+    /// surrogate pair, so a clipped body can be one unit under the limit.
+    pub(crate) fn may_be_clipped(&self) -> bool {
+        self.body.encode_utf16().count() >= MARKED_BODY_UNITS - 1
     }
 
     /// Whether `login` wrote this. GraphQL names an app by its bare slug where
@@ -169,7 +177,10 @@ impl Gh {
                             .and_then(|c| c.original_start_line.or(c.original_line))
                     })
                     .or(Some(0));
-                threads.push(thread);
+                // Pages can overlap when threads change while they are listed.
+                if !threads.contains(&thread) {
+                    threads.push(thread);
+                }
             }
             if conn["pageInfo"]["hasNextPage"].as_bool() != Some(true) {
                 break;
@@ -394,7 +405,7 @@ fn parse_comment(item: &Value, marked: bool) -> Option<ThreadComment> {
         return None;
     }
     let body = if marked {
-        utf16_prefix(raw, 60_000)
+        utf16_prefix(raw, MARKED_BODY_UNITS)
     } else {
         utf16_prefix(&strip_agent_prompt(raw), 16_384)
     };

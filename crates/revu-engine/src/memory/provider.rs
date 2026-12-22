@@ -94,14 +94,12 @@ pub(crate) async fn recall_hindsight_observed(
     limit: usize,
     counts: &mut RecallCounts,
 ) -> RecallResult {
-    let mut result = client.recall_observed(queries, limit, counts).await;
+    let current = build_tui_hit_filter(state);
+    let mut result = client
+        .recall_observed(queries, limit, |hits| current(repo, hits), counts)
+        .await;
     if queries.is_empty() {
         result = unavailable_recall();
-    } else if result.status != HindsightStatus::Unavailable {
-        result.hits = build_tui_hit_filter(state)(repo, result.hits);
-        if result.status == HindsightStatus::Partial && result.hits.is_empty() {
-            result.status = HindsightStatus::Unavailable;
-        }
     }
     for source in [RecallSource::Review, RecallSource::Dev] {
         if let Some(observed) = counts.source_mut(&source)

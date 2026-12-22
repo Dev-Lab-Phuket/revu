@@ -586,6 +586,13 @@ impl crate::state::memory_diagnostics::ReviewerMemoryCounts {
                                 | "malformed Anthropic message response"
                                 | "incomplete Anthropic message response"
                                 | "response body exceeds 8 MiB"
+                                // `run_error` maps only Codex response failures to these.
+                                | "Codex response incomplete"
+                                | "Codex request protocol"
+                                | "Codex request policy"
+                                | "Codex request size"
+                                | "Codex request rate_limit"
+                                | "Codex request provider_transient"
                         )
                 ))
             )
@@ -650,6 +657,8 @@ mod memory_submission_tests {
         for (message, submitted) in [
             ("malformed chat completion response", true),
             ("incomplete Anthropic message response", true),
+            ("Codex response incomplete", true),
+            ("Codex session unavailable", false),
             ("other protocol error", false),
         ] {
             let mut memory = ReviewerMemoryCounts::default();

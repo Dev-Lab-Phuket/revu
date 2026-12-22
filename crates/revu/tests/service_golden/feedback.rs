@@ -554,6 +554,23 @@ fn service_feedback_verified_retention_runs_after_committed_cursor() {
     assert!(String::from_utf8_lossy(&directive.stdout).contains("attempted 1, retained 1"));
     let server = worker.join().unwrap();
 
+    // The learning saved above is file-scoped, so this broader one was never saved.
+    let rescoped = format!("@revu learn: {statement}\n@revu scope: repo");
+    graph(
+        "thread.json",
+        &[reply("rescoped", &rescoped, 2, false)],
+        true,
+        true,
+    );
+    let rescoped = run();
+    assert!(rescoped.status.success(), "{rescoped:?}");
+    assert!(String::from_utf8_lossy(&rescoped.stdout).contains("attempted 0, retained 0"));
+    let row = db
+        .lookup_feedback_state("owner/repo", 7, &fp)
+        .unwrap()
+        .unwrap();
+    assert_eq!(row.last_seen_comment_id.as_deref(), Some("rescoped"));
+
     let newest = reply("edited-cursor", "Accepted", 4, false);
     graph(
         "thread.json",
