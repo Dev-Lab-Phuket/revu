@@ -3,7 +3,7 @@ use std::{collections::BTreeMap, ffi::OsStr, io, path::Path, sync::Arc};
 
 use revu_core::{
     child_env::ChildEnv,
-    types::{ReviewInput, RiskReport},
+    types::{QmdReport, QmdStatus, ReviewInput, RiskReport},
 };
 use serde_json::Value;
 use tokio_util::sync::CancellationToken;
@@ -11,7 +11,7 @@ use tokio_util::sync::CancellationToken;
 use crate::{
     context::{
         ContextProvider,
-        qmd::{QMD_TIMEOUT, QmdEvidence, QmdOptions, QmdScope, qmd_evidence},
+        qmd::{QMD_TIMEOUT, QmdOptions, QmdRetrieval, QmdScope, qmd_retrieve},
     },
     input::{
         chunk::ReviewChunk,
@@ -33,16 +33,12 @@ pub(crate) async fn qmd(
     input: &ReviewInput,
     env: &ChildEnv,
     cancel: &CancellationToken,
-    warn: &dyn Fn(&str),
-) -> io::Result<Option<QmdEvidence>> {
-    if host_context["qmd"] != true {
-        return Ok(None);
-    }
+) -> io::Result<QmdRetrieval> {
     let input = input.clone();
     let env = env.clone();
     let host_context = host_context.clone();
     let (git, root, repo) = (origin.0.clone(), origin.1.to_owned(), origin.2.to_owned());
-    let (evidence, diagnostics) = super::cancellation::context_worker(cancel, move |token| {
+    let result = super::cancellation::context_worker(cancel, move |token| {
         let cancelled = || token.is_cancelled();
         let Some(scope) = QmdScope::resolve(
             &host_context,
@@ -55,13 +51,9 @@ pub(crate) async fn qmd(
                 ..Default::default()
             },
         ) else {
-            return Ok((
-                None,
-                vec!["qmd context skipped: no trusted repository collection binding".into()],
-            ));
+            return Ok(qmd_without_evidence(QmdStatus::Unmapped));
         };
-        let mut diagnostics = Vec::new();
-        let evidence = qmd_evidence(
+        qmd_retrieve(
             &input,
             QmdOptions {
                 scope: &scope,
@@ -70,15 +62,25 @@ pub(crate) async fn qmd(
                 timeout: QMD_TIMEOUT,
                 cancelled: Some(&|| token.is_cancelled()),
             },
-            |message| diagnostics.push(message.to_owned()),
-        )?;
-        Ok((evidence, diagnostics))
+        )
     })
-    .await?;
-    for message in diagnostics {
-        warn(&message);
+    .await;
+    match result {
+        Err(error) if !cancel.is_cancelled() && error.kind() != io::ErrorKind::Interrupted => {
+            Ok(qmd_without_evidence(QmdStatus::Unavailable))
+        }
+        other => other,
     }
-    Ok(evidence)
+}
+
+fn qmd_without_evidence(status: QmdStatus) -> QmdRetrieval {
+    QmdRetrieval {
+        evidence: None,
+        report: QmdReport {
+            status,
+            ..Default::default()
+        },
+    }
 }
 
 pub(crate) async fn risk(

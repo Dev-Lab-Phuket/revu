@@ -11,18 +11,30 @@ use revu_core::{
     child_env::ChildEnv,
     config::{MAX_QMD_COLLECTIONS, valid_qmd_collection},
     control::js_whitespace,
-    types::ReviewInput,
+    types::{QmdReport, QmdStatus, ReviewInput},
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use std::{ffi::OsStr, io, path::Path, process::Command, time::Duration};
+use std::{
+    collections::BTreeSet,
+    ffi::OsStr,
+    io,
+    path::Path,
+    process::Command,
+    time::{Duration, Instant},
+};
+
+mod query;
 
 pub const QMD_RESULT_LIMIT: usize = 5;
 pub const QMD_QUERY_MAX_BYTES: usize = 1_000;
 pub const QMD_EVIDENCE_MAX_BYTES: usize = 8_000;
 pub const QMD_RAW_STDOUT_MAX_BYTES: usize = 16_000;
 pub const QMD_TIMEOUT: Duration = Duration::from_secs(2);
+const MAX_QUERIES: usize = 3;
+const MAX_PASSAGES: usize = 3;
+const MIN_SCORE: f64 = 0.20;
 
 #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct QmdHit {
@@ -90,7 +102,7 @@ pub fn qmd_evidence(
     options: QmdOptions<'_>,
     warn: impl FnMut(&str),
 ) -> io::Result<Option<QmdEvidence>> {
-    evidence_observing_spawn(input, options, warn, |_| {})
+    Ok(evidence_only(qmd_retrieve(input, options)?, warn))
 }
 
 #[cfg(feature = "test-support")]
@@ -100,59 +112,116 @@ pub fn qmd_evidence_observing_spawn(
     warn: impl FnMut(&str),
     spawned: impl FnOnce(u32),
 ) -> io::Result<Option<QmdEvidence>> {
-    evidence_observing_spawn(input, options, warn, spawned)
+    let mut spawned = Some(spawned);
+    Ok(evidence_only(
+        retrieve(input, options, |pid| {
+            if let Some(observer) = spawned.take() {
+                observer(pid);
+            }
+        })?,
+        warn,
+    ))
 }
 
-fn evidence_observing_spawn(
+fn evidence_only(result: QmdRetrieval, mut warn: impl FnMut(&str)) -> Option<QmdEvidence> {
+    if matches!(
+        result.report.status,
+        QmdStatus::Unavailable | QmdStatus::Timeout
+    ) {
+        warn("qmd context unavailable: unavailable or malformed");
+    }
+    result.evidence
+}
+
+pub struct QmdRetrieval {
+    pub evidence: Option<QmdEvidence>,
+    pub report: QmdReport,
+}
+
+/// Retrieve evidence for already-filtered paths and hunks.
+pub fn qmd_retrieve(input: &ReviewInput, options: QmdOptions<'_>) -> io::Result<QmdRetrieval> {
+    retrieve(input, options, |_| {})
+}
+
+fn retrieve(
     input: &ReviewInput,
     options: QmdOptions<'_>,
-    mut warn: impl FnMut(&str),
-    spawned: impl FnOnce(u32),
-) -> io::Result<Option<QmdEvidence>> {
+    mut spawned: impl FnMut(u32),
+) -> io::Result<QmdRetrieval> {
+    let start = Instant::now();
     check(options.cancelled)?;
-    let query = qmd_query(&input.changed_files);
-    if query.is_empty() {
-        return Ok(None);
+    let (queries, truncated) = query::build(input);
+    let mut report = QmdReport {
+        truncated,
+        status: QmdStatus::NoHits,
+        ..QmdReport::default()
+    };
+    let mut hits = Vec::new();
+    if !queries.is_empty() && !host_index_exists(options.env) {
+        report.status = QmdStatus::Unavailable;
+    } else {
+        let mut raw_left = QMD_RAW_STDOUT_MAX_BYTES;
+        for query in queries {
+            check(options.cancelled)?;
+            let remaining = options.timeout.saturating_sub(start.elapsed());
+            if remaining.is_zero() {
+                report.status = QmdStatus::Timeout;
+                break;
+            }
+            if raw_left == 0 {
+                report.truncated = true;
+                report.status = QmdStatus::Unavailable;
+                break;
+            }
+            let mut command = host_command(options.executable, options.env);
+            command
+                .args(["search", "--json", "-n"])
+                .arg(QMD_RESULT_LIMIT.to_string());
+            for collection in options.scope.collections() {
+                command.args(["-c", collection]);
+            }
+            command.args(["--", &query]);
+            report.queries += 1;
+            match capture_streams_observing_spawn(
+                &mut command,
+                remaining,
+                raw_left,
+                options.cancelled,
+                false,
+                &mut spawned,
+            ) {
+                Ok((status, raw, _, false)) if status.success() => {
+                    raw_left -= raw.len();
+                    if let Some(rows) = parse_rows(&raw) {
+                        report.returned_hits += rows.len();
+                        hits.extend(rows.iter().filter_map(|row| ranked_hit(row, options.scope)));
+                        continue;
+                    }
+                    report.status = QmdStatus::Unavailable;
+                }
+                Ok((_, _, _, overflow)) => {
+                    report.truncated |= overflow;
+                    report.status = QmdStatus::Unavailable;
+                }
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => return Err(e),
+                Err(e) if e.kind() == io::ErrorKind::TimedOut => report.status = QmdStatus::Timeout,
+                Err(_) => report.status = QmdStatus::Unavailable,
+            }
+            break;
+        }
     }
-    if !host_index_exists(options.env) {
-        warn("qmd context unavailable: host index missing");
-        return Ok(None);
-    }
-    let mut command = host_command(options.executable, options.env);
-    command
-        .args(["search", "--json", "-n"])
-        .arg(QMD_RESULT_LIMIT.to_string());
-    for collection in options.scope.collections() {
-        command.args(["-c", collection]);
-    }
-    // Changed paths are positional data, never CLI flags.
-    command.args(["--", &query]);
-    let result = capture_streams_observing_spawn(
-        &mut command,
-        options.timeout,
-        QMD_RAW_STDOUT_MAX_BYTES,
-        options.cancelled,
-        false,
-        spawned,
-    );
+    let evidence = if report.status == QmdStatus::NoHits {
+        let evidence = select_hits(hits, &mut report.truncated);
+        if evidence.is_some() {
+            report.status = QmdStatus::Success;
+        }
+        evidence
+    } else {
+        None
+    };
     check(options.cancelled)?;
-    let raw = match result {
-        Ok((status, bytes, _, false)) if status.success() => bytes,
-        Ok((_, _, _, false)) => {
-            warn("qmd context unavailable: search failed");
-            return Ok(None);
-        }
-        Err(e) if e.kind() == io::ErrorKind::Interrupted => return Err(e),
-        _ => {
-            warn("qmd context unavailable: unavailable or malformed");
-            return Ok(None);
-        }
-    };
-    let Ok(data) = serde_json::from_slice(&raw) else {
-        warn("qmd context unavailable: unavailable or malformed");
-        return Ok(None);
-    };
-    Ok(normalize(data, options.scope))
+    report.elapsed_ms = start.elapsed().as_millis().try_into().unwrap_or(u64::MAX);
+    Ok(QmdRetrieval { evidence, report })
 }
 
 fn host_command(executable: &OsStr, env: &ChildEnv) -> Command {
@@ -239,61 +308,90 @@ pub fn collection_health(options: &QmdOptions<'_>, collection: &str) -> QmdColle
     Available(count)
 }
 
-pub fn qmd_query(files: &[String]) -> String {
-    let mut files: Vec<_> = files
-        .iter()
-        .map(|file| clean(file, 500))
-        .filter(|file| !file.is_empty())
-        .collect();
-    files.sort_by(|a, b| js_cmp(a, b));
-    files.dedup();
-    let mut query = String::new();
-    for file in files {
-        let delimiter = !query.is_empty();
-        if query.len() + usize::from(delimiter) + file.len() > QMD_QUERY_MAX_BYTES {
-            break;
-        }
-        if delimiter {
-            query.push(' ');
-        }
-        query.push_str(&file);
-    }
-    query
+fn parse_rows(raw: &[u8]) -> Option<Vec<Value>> {
+    let rows = match serde_json::from_slice(raw).ok()? {
+        Value::Array(rows) => rows,
+        Value::Object(mut obj) => match obj.remove("results")? {
+            Value::Array(rows) => rows,
+            _ => return None,
+        },
+        _ => return None,
+    };
+    // A malformed row makes the response unusable, unlike a row rejected on merit.
+    // QMD may omit the snippet; such a row is only skipped.
+    rows.iter()
+        .all(|row| {
+            row["file"].is_string()
+                && row["score"].is_number()
+                && row.get("snippet").is_none_or(Value::is_string)
+        })
+        .then_some(rows)
 }
 
-fn normalize(data: Value, scope: &QmdScope) -> Option<QmdEvidence> {
-    let rows = data
-        .as_array()
-        .or_else(|| data.get("results")?.as_array())?;
-    let mut normalized: Vec<_> = rows
-        .iter()
-        .filter_map(|row| {
-            let field = |name| row.get(name).and_then(Value::as_str).unwrap_or_default();
-            let file = field("file");
-            let snippet = field("snippet");
-            if snippet.is_empty() || !authorized_uri(file, scope) {
-                return None;
-            }
-            let hit = QmdHit {
-                uri: file.to_owned(),
-                title: clean(field("title"), 300),
-                snippet: clean(snippet, 2000),
-                // QMD mixes index-wide and collection context without provenance.
-                context: String::new(),
-            };
-            Some((serde_json::to_string(&hit).ok()?, hit))
-        })
-        .collect();
-    normalized.sort_by(|a, b| js_cmp(&a.0, &b.0));
-    normalized.dedup_by(|a, b| a.0 == b.0);
+struct RankedHit {
+    score: f64,
+    key: String,
+    hit: QmdHit,
+    clipped: bool,
+}
+
+fn ranked_hit(row: &Value, scope: &QmdScope) -> Option<RankedHit> {
+    let score = row.get("score")?.as_f64()?;
+    let field = |name| row.get(name).and_then(Value::as_str).unwrap_or_default();
+    let file = field("file");
+    if !(MIN_SCORE..=1.0).contains(&score) || !authorized_uri(file, scope) {
+        return None;
+    }
+    let (title, title_clipped) = clean(field("title"), 300);
+    let (snippet, snippet_clipped) = clean(field("snippet"), 2000);
+    if snippet.is_empty() {
+        return None;
+    }
+    let hit = QmdHit {
+        uri: file.into(),
+        title,
+        snippet,
+        context: String::new(),
+    };
+    Some(RankedHit {
+        score,
+        key: serde_json::to_string(&hit).ok()?,
+        hit,
+        clipped: title_clipped || snippet_clipped,
+    })
+}
+
+fn select_hits(mut ranked: Vec<RankedHit>, truncated: &mut bool) -> Option<QmdEvidence> {
+    ranked.sort_by(|a, b| {
+        b.score
+            .total_cmp(&a.score)
+            .then_with(|| js_cmp(&a.key, &b.key))
+            .then_with(|| a.clipped.cmp(&b.clipped))
+    });
     let mut hits = Vec::new();
     let mut keys = Vec::new();
-    let mut bytes = 2;
-    for (key, hit) in normalized.into_iter().take(QMD_RESULT_LIMIT) {
-        bytes += key.len() + usize::from(!hits.is_empty());
-        if bytes > QMD_EVIDENCE_MAX_BYTES {
+    let mut seen = BTreeSet::new();
+    let mut bytes = "{\"hits\":[]}".len();
+    for RankedHit {
+        key, hit, clipped, ..
+    } in ranked
+    {
+        if seen.contains(&hit.uri) {
+            continue;
+        }
+        let cost = key.len() + usize::from(!hits.is_empty());
+        if hits.len() == MAX_PASSAGES {
+            *truncated = true;
             break;
         }
+        // One oversized passage must not hide smaller ones that still fit.
+        if bytes + cost > QMD_EVIDENCE_MAX_BYTES {
+            *truncated = true;
+            continue;
+        }
+        seen.insert(hit.uri.clone());
+        *truncated |= clipped;
+        bytes += cost;
         hits.push(hit);
         keys.push(key);
     }
@@ -329,7 +427,7 @@ fn authorized_uri(uri: &str, scope: &QmdScope) -> bool {
             .all(|part| !matches!(part.trim_matches(js_whitespace), "" | "." | ".."))
 }
 
-fn clean(value: &str, max: usize) -> String {
+fn clean(value: &str, max: usize) -> (String, bool) {
     let value: String = value
         .chars()
         .map(|c| if c.is_ascii_control() { ' ' } else { c })
@@ -338,5 +436,7 @@ fn clean(value: &str, max: usize) -> String {
         .replace("<!--", "< !--")
         .replace("-->", "-- >")
         .replace("```", "` ` `");
-    clip_utf16(value.trim_matches(js_whitespace), max).into()
+    let trimmed = value.trim_matches(js_whitespace);
+    let clipped = clip_utf16(trimmed, max);
+    (clipped.into(), clipped.len() < trimmed.len())
 }

@@ -489,7 +489,7 @@ pub fn assert_qmd_cancellation_before_gate() -> Result<()> {
     let qmd = bin.join("qmd");
     fs::write(
         &qmd,
-        "#!/bin/sh\ntouch \"$HOME/qmd-invoked\"\n[ \"$*\" = '--index index search --json -n 5 -c local-docs -- sample.ts' ] || exit 1\ntouch \"$HOME/qmd-started\"\nexec /bin/sleep 60\n",
+        "#!/bin/sh\ntouch \"$HOME/qmd-invoked\"\n[ \"$*\" = '--index index search --json -n 5 -c local-docs -- sample' ] || exit 1\ntouch \"$HOME/qmd-started\"\nexec /bin/sleep 60\n",
     )?;
     fs::set_permissions(&qmd, fs::Permissions::from_mode(0o700))?;
 
@@ -512,9 +512,7 @@ pub fn assert_qmd_cancellation_before_gate() -> Result<()> {
     let command = [
         OsStr::new("-c"),
         OsStr::new(
-            r#"export PATH="$1:$PATH"; shift
-mkdir -p "$HOME/.cache/qmd" && : > "$HOME/.cache/qmd/index.sqlite" || exit 1
-exec "$@""#,
+            r#"export PATH="$1:$PATH"; mkdir -p "$HOME/.cache/qmd"; touch "$HOME/.cache/qmd/index.sqlite"; shift; exec "$@""#,
         ),
         OsStr::new("local-qmd-cancel"),
         bin.as_os_str(),
@@ -614,6 +612,8 @@ exec "$@""#,
     let output = unmapped.wait_output()?;
     assert_eq!(output.status.code(), Some(0), "{output:?}");
     assert!(!unmapped.root().join("qmd-invoked").exists());
+    let output = std::str::from_utf8(&output.stdout)?;
+    assert!(output.contains("\"stage\":\"qmd.unmapped\""));
     assert!(fake.finish()? > 0);
     Ok(())
 }
