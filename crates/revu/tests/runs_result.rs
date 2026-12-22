@@ -153,6 +153,52 @@ fn runs_result_find_uses_saved_identity_and_prefers_newest_then_id() {
 }
 
 #[test]
+fn runs_result_find_uses_parent_repo_unless_leaf_overrides_it() {
+    let ctx = TestContext::new().unwrap();
+    ctx.git(&["init"]).unwrap();
+    ctx.git(&[
+        "remote",
+        "add",
+        "origin",
+        "https://github.com/owner/other.git",
+    ])
+    .unwrap();
+    let mut db = StateDb::open(&ctx.state).unwrap();
+    seed(&mut db, "saved-z", RunStatus::Completed, NEWER, true);
+
+    let lookup = ["find", "--mode", "branch", "--base", BASE, "--head", HEAD];
+    let output = find(&ctx, REPO, "branch", BASE, HEAD);
+    let expected = success(&output);
+    assert_eq!(
+        serde_json::from_str::<Value>(expected).unwrap()["run"]["id"],
+        "saved-z"
+    );
+    assert_eq!(
+        success(&cli(&ctx, &[&["runs"][..], &lookup].concat())),
+        "{\"run\":null}\n"
+    );
+    assert_eq!(
+        success(&cli(
+            &ctx,
+            &[&["runs", "--repo", REPO][..], &lookup].concat()
+        )),
+        expected
+    );
+    assert_eq!(
+        success(&cli(
+            &ctx,
+            &[
+                &["runs", "--repo", "owner/other"][..],
+                &lookup,
+                &["--repo", REPO]
+            ]
+            .concat()
+        )),
+        expected
+    );
+}
+
+#[test]
 fn runs_result_legacy_reads_only_first_event_and_excludes_unfinished_runs() {
     let ctx = TestContext::new().unwrap();
     let mut db = StateDb::open(&ctx.state).unwrap();

@@ -425,11 +425,17 @@ pub(super) fn validate(path: &[&str], args: &ArgMatches) -> Option<Outcome> {
     }
 }
 
-pub(super) fn dispatch(path: &[&str], args: &ArgMatches) -> Option<Outcome> {
+pub(super) fn dispatch(path: &[&str], args: &ArgMatches, root: &ArgMatches) -> Option<Outcome> {
     match path {
         ["runs"] => Some(super::runs::run(args)),
         ["runs", "inspect"] => Some(super::runs_inspect::run(args)),
-        ["runs", "find"] => Some(super::runs_result::find(args)),
+        ["runs", "find"] => {
+            let repo = value(args, "repo").or_else(|| {
+                root.subcommand_matches("runs")
+                    .and_then(|runs| value(runs, "repo"))
+            });
+            Some(super::runs_result::find(args, repo))
+        }
         ["runs", "result"] => Some(super::runs_result::result(args)),
         ["cache", "clear"] => Some(super::cache_clear::run(args)),
         ["prune"] => Some(super::prune::run(args)),

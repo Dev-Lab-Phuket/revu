@@ -11,7 +11,7 @@ use serde_json::json;
 
 use super::{Outcome, database_maintenance::configured_state_path, value};
 
-pub(super) fn find(args: &ArgMatches) -> Outcome {
+pub(super) fn find(args: &ArgMatches, repo: Option<&str>) -> Outcome {
     let lookup = || -> Result<String, Box<dyn std::error::Error>> {
         let mode = value(args, "mode").unwrap_or_default();
         if !matches!(mode, "branch" | "commit") {
@@ -24,7 +24,7 @@ pub(super) fn find(args: &ArgMatches) -> Outcome {
                 return Err(format!("{flag} must be a full Git object ID").into());
             }
         }
-        let repo = match value(args, "repo") {
+        let repo = match repo {
             Some(repo) => normalize_repo(repo)?,
             None => {
                 let git = Git::default();

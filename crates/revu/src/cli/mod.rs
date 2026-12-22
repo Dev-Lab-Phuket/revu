@@ -156,7 +156,7 @@ pub(super) fn evaluate(args: impl IntoIterator<Item = OsString>, tty: bool) -> O
         .or_else(|| maintenance::validate(&names, leaf))
         .or_else(|| init::dispatch(&names, leaf))
         .or_else(|| skills::dispatch(&names, leaf))
-        .or_else(|| maintenance::dispatch(&names, leaf))
+        .or_else(|| maintenance::dispatch(&names, leaf, &matches))
         .or_else(|| auth::evaluate(&names, leaf, tty))
         .or_else(|| decisions::dispatch(&names, leaf))
         .or_else(|| bench::dispatch(&names, leaf))
