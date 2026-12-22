@@ -295,7 +295,8 @@ check the mapped collections. See [setup and migration](docs/qmd-context.md).
 
 With QMD enabled, local and PR reviews show a QMD summary in text and in the TUI.
 `--output-format stream-json` emits a `stage.completed` event named `qmd.<status>`
-(`skipped`, `unmapped`, `unavailable`, `timeout`, `no_hits`, or `success`). The
+(`skipped`, `unmapped`, `unavailable`, `timeout`, `no_hits`, or `success`).
+`unmapped` means Revu found no trusted repository identity or no mapping for it. The
 summary distinguishes hits returned by QMD from passages and bytes actually
 included in reviewer input, counting shared evidence once. It reports elapsed
 time, query count and truncation (`0` or `1` in the event), without exposing

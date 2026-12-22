@@ -541,6 +541,26 @@ pub struct ReviewExecutionResult {
 }
 
 impl ReviewAttempt {
+    /// Whether the prompt was sent. Budget, admission and local credential
+    /// refusals are recorded as attempts but never reach a model.
+    fn dispatched(&self) -> bool {
+        self.meta.application_prompt.is_some()
+            && (self.meta.steps > 0
+                || !matches!(
+                    self.outcome,
+                    ReviewAttemptOutcome::Failed(
+                        RunError::Authority
+                            | RunError::CodexAuth
+                            | RunError::SubscriptionAdmission(_)
+                            | RunError::Transport(
+                                TransportError::Authentication
+                                    | TransportError::Endpoint
+                                    | TransportError::Proxy
+                            )
+                    )
+                ))
+    }
+
     pub fn provenance(&self) -> ReviewerAttemptProvenance {
         let meta = &self.meta;
         let outcome = match self.outcome {
@@ -590,6 +610,32 @@ impl ReviewAttempt {
             variant_downgraded: None,
         }
     }
+}
+
+#[cfg(test)]
+#[test]
+fn review_attempt_dispatched_excludes_refusals_before_send() {
+    let attempt = |outcome, prompt: bool, steps| ReviewAttempt {
+        ordinal: 1,
+        outcome,
+        meta: RunMeta {
+            steps,
+            application_prompt: prompt.then(|| revu_core::runner::RunInputDigest {
+                bytes: 1,
+                sha256: String::new(),
+            }),
+            ..RunMeta::default()
+        },
+    };
+    let failed = ReviewAttemptOutcome::Failed;
+    // An admission guard refuses before the runner records a prompt.
+    assert!(!attempt(failed(RunError::Authority), false, 0).dispatched());
+    let auth = || RunError::Transport(TransportError::Authentication);
+    assert!(!attempt(failed(auth()), true, 0).dispatched());
+    assert!(attempt(failed(auth()), true, 1).dispatched());
+    let timeout = RunError::Transport(TransportError::Timeout);
+    assert!(attempt(failed(timeout), true, 0).dispatched());
+    assert!(attempt(ReviewAttemptOutcome::Accepted, true, 1).dispatched());
 }
 
 fn role_instructions(source: FindingSource) -> (&'static str, &'static str) {
@@ -1638,7 +1684,7 @@ async fn execute_planned(
     )
     .await;
     // A single run-wide bundle may appear in several prompts; count it once.
-    if !result.attempts.is_empty()
+    if result.attempts.iter().any(ReviewAttempt::dispatched)
         && let Some(included) = qmd_included.filter(|cell| cell.get() == (0, 0))
     {
         included.set(pack::qmd_inclusion(&context, &pack));

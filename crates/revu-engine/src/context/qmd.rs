@@ -315,14 +315,18 @@ pub fn qmd_query(files: &[String]) -> String {
 }
 
 fn parse_rows(raw: &[u8]) -> Option<Vec<Value>> {
-    match serde_json::from_slice(raw).ok()? {
-        Value::Array(rows) => Some(rows),
+    let rows = match serde_json::from_slice(raw).ok()? {
+        Value::Array(rows) => rows,
         Value::Object(mut obj) => match obj.remove("results")? {
-            Value::Array(rows) => Some(rows),
-            _ => None,
+            Value::Array(rows) => rows,
+            _ => return None,
         },
-        _ => None,
-    }
+        _ => return None,
+    };
+    // A malformed row makes the response unusable, unlike a row rejected on merit.
+    rows.iter()
+        .all(|row| row["file"].is_string() && row["score"].is_number())
+        .then_some(rows)
 }
 
 struct RankedHit {
@@ -377,9 +381,14 @@ fn select_hits(mut ranked: Vec<RankedHit>, truncated: &mut bool) -> Option<QmdEv
             continue;
         }
         let cost = key.len() + usize::from(!hits.is_empty());
-        if hits.len() == MAX_PASSAGES || bytes + cost > QMD_EVIDENCE_MAX_BYTES {
+        if hits.len() == MAX_PASSAGES {
             *truncated = true;
             break;
+        }
+        // One oversized passage must not hide smaller ones that still fit.
+        if bytes + cost > QMD_EVIDENCE_MAX_BYTES {
+            *truncated = true;
+            continue;
         }
         *truncated |= clipped;
         bytes += cost;

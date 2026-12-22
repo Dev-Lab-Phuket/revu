@@ -387,6 +387,7 @@ printf '%s\n' '[{"file":"qmd://pr-docs/fixture.md","score":0.9,"snippet":"fixtur
     assert!(!prompt.contains("foreign-pr-qmd"));
     let qmd = &records[records.len() - 2];
     assert_eq!(qmd["stage"], "qmd.success");
+    assert_eq!(qmd["ts"], records.last().unwrap()["ts"]);
     assert_eq!(qmd["counts"]["queries"], 2);
     assert_eq!(qmd["counts"]["returned_hits"], 4);
     assert_eq!(qmd["counts"]["included_passages"], 1);

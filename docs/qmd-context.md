@@ -55,5 +55,5 @@ numeric score of at least 0.20 (and at most 1.0) are eligible. QMD scores a term
 found in most documents near zero, so very small collections may return hits
 but contribute no evidence. Revu keeps the
 best passage per document URI, sorts by descending score with deterministic
-ties, and selects a prefix of at most three passages and 8,000 compact JSON
-bytes for the `hits` payload. Retrieved content remains untrusted.
+ties, and takes the best passages that fit within three passages and 8,000
+compact JSON bytes for the `hits` payload. Retrieved content remains untrusted.

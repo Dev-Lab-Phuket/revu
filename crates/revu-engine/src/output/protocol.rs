@@ -369,8 +369,10 @@ impl<'a, W: Write, N: FnMut() -> String, D: FnMut(&str)> JsonEventSink<'a, W, N,
         };
         // Emit once, after reviewer inclusion is known and before the terminal frame.
         if matches!(event.kind(), RunCompleted | RunFailed)
-            && let Some(qmd) = std::mem::take(&mut self.qmd).event()
+            && let Some(mut qmd) = std::mem::take(&mut self.qmd).event()
         {
+            // Share the terminal timestamp so sorting by time keeps the emission order.
+            qmd["ts"] = event.fields.get_str("ts").into();
             if self.format == OutputFormat::Text
                 && let Some(line) = qmd_stage_text(&qmd)
             {

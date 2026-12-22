@@ -1476,7 +1476,8 @@ fn providers_context_qmd_shares_deadline_and_byte_budgets() {
         "qmd",
         r#"for query do :; done
 if [ "$QMD_MODE" = timeout ]; then
-    /bin/sleep 0.4
+    # Each search fits the budget alone, but not both together.
+    /bin/sleep 1.2
 fi
 /bin/cat "$QMD_FIXTURE/$query""#,
     );
@@ -1521,7 +1522,7 @@ fi
         fs::write(cwd.join(query), row.to_string()).unwrap();
     }
     env.insert("QMD_MODE".into(), "timeout".into());
-    let timeout = run(&env, Duration::from_millis(700));
+    let timeout = run(&env, QMD_TIMEOUT);
     assert_eq!(timeout.report.status, QmdStatus::Timeout);
     assert_eq!(
         (timeout.report.queries, timeout.report.returned_hits),
@@ -1561,6 +1562,31 @@ fi
     assert_eq!(evidence.hits.len(), 1);
     assert_eq!(evidence.hits[0].uri, top);
     assert_eq!(evidence.hits[0].snippet.len(), 6_000);
+    // A top passage that cannot fit alone does not hide a smaller one.
+    let oversized = format!("qmd://docs/{}.md", "界".repeat(900));
+    let snippet = "界".repeat(2_000);
+    for (query, row) in [
+        (
+            "alpha modules",
+            fixture(&oversized, 0.9, &snippet, String::new()),
+        ),
+        (
+            "compact event log",
+            fixture(other, 0.8, "passage", String::new()),
+        ),
+    ] {
+        fs::write(cwd.join(query), row.to_string()).unwrap();
+    }
+    let smaller = run(&env, QMD_TIMEOUT);
+    assert!(smaller.report.truncated);
+    let hits = smaller.evidence.unwrap().hits;
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].uri, other);
+    // Malformed rows are a failed search, not an empty result.
+    fs::write(cwd.join("compact event log"), "[null]").unwrap();
+    let malformed = run(&env, QMD_TIMEOUT);
+    assert_eq!(malformed.report.status, QmdStatus::Unavailable);
+    assert!(malformed.evidence.is_none());
     fs::remove_file(sandbox.path("cache/qmd/index.sqlite")).unwrap();
     let missing = run(&env, QMD_TIMEOUT);
     assert_eq!(missing.report.status, QmdStatus::Unavailable);
