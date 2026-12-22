@@ -1174,8 +1174,17 @@ fn repo_git_pr_delta_context_excludes_reviewed_additions_and_ignored_files() {
 
 #[test]
 fn repo_git_pr_delta_context_excludes_merged_base_hunks_in_selected_files() {
+    assert_merged_base_delta_context(false);
+}
+
+#[test]
+fn repo_git_pr_delta_context_excludes_upstream_lines_in_mixed_hunk() {
+    assert_merged_base_delta_context(true);
+}
+
+fn assert_merged_base_delta_context(mixed: bool) {
     let f = Fixture::new();
-    let tail = format!("{}base end\n", "context\n".repeat(12));
+    let tail = format!("anchor\n{}base end\n", "context\n".repeat(12));
     let base_text = format!("base start\n{tail}");
     f.write("api.ts", &base_text);
     let base = f.commit("base");
@@ -1189,7 +1198,12 @@ fn repo_git_pr_delta_context_excludes_merged_base_hunks_in_selected_files() {
     let reviewed = format!("{base_text}function reviewedEarlier() {{}}\n");
     f.write("api.ts", &reviewed);
     let prior = f.commit("prior review");
-    f.write("api.ts", format!("{reviewed}function pushedNow() {{}}\n"));
+    let pushed = if mixed {
+        reviewed.replace("anchor\n", "anchor\nfunction pushedNow() {}\n")
+    } else {
+        format!("{reviewed}function pushedNow() {{}}\n")
+    };
+    f.write("api.ts", pushed);
     f.commit("PR addition");
     f.run(&["merge", "--no-edit", "target"]);
     let head = f.run(&["rev-parse", "HEAD"]);
@@ -1206,17 +1220,31 @@ fn repo_git_pr_delta_context_excludes_merged_base_hunks_in_selected_files() {
     let provider = fake(&head, &target);
     let pr = prepare_pr_input(f.ctx(), f.repo(), PrRequest::Number(7), &provider, &opts).unwrap();
     assert_eq!(pr.scope, PrScope::Incremental);
-    let [upstream, pushed] = pr.delta_hunks.as_deref().unwrap() else {
-        panic!("expected separate upstream and PR delta hunks");
+    let delta = pr.delta_hunks.as_deref().unwrap();
+    let expected = if mixed {
+        let [pushed] = delta else {
+            panic!("expected one mixed upstream and PR delta hunk");
+        };
+        assert!(pushed.text.contains("+function upstreamOnly()"));
+        assert!(pushed.text.contains("+function pushedNow()"));
+        assert_eq!(pushed.added_lines, [2, 4]);
+        let mut expected = pushed.clone();
+        expected.text = expected.text.replace("\n+function upstreamOnly() {}", "");
+        expected.new_lines -= 1;
+        expected.added_lines = vec![4];
+        expected
+    } else {
+        let [upstream, pushed] = delta else {
+            panic!("expected separate upstream and PR delta hunks");
+        };
+        assert_eq!(upstream.file, "api.ts");
+        assert_eq!(pushed.file, "api.ts");
+        assert!(upstream.text.contains("+function upstreamOnly()"));
+        assert!(pushed.text.contains("+function pushedNow()"));
+        pushed.clone()
     };
-    assert_eq!(
-        (upstream.file.as_str(), pushed.file.as_str()),
-        ("api.ts", "api.ts")
-    );
-    assert!(upstream.text.contains("+function upstreamOnly()"));
-    assert!(pushed.text.contains("+function pushedNow()"));
     let input = pr.delta_context_input(&pr.prepared.input).unwrap();
-    assert_eq!(input.hunks.as_slice(), std::slice::from_ref(pushed));
+    assert_eq!(input.hunks, [expected]);
     f.cleanup(pr.prepared);
 }
 

@@ -1,7 +1,10 @@
 # Scoped QMD wiki context
 
 Revu optionally includes bounded, untrusted wiki excerpts in review prompts.
-It searches an existing host QMD index; it does not create, update, or embed one.
+Revu searches an existing host QMD index; it never creates an index, indexes
+documents, or builds embeddings.
+The `qmd` program it runs needs write access to the existing index file and may
+update it during database setup.
 
 1. Make the `qmd` executable available on the host `PATH`. Use an existing
    collection or register your documentation directory yourself, for example

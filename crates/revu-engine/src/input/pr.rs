@@ -93,32 +93,28 @@ impl PreparedPrInput {
         Ok(input)
     }
 
-    /// Context input narrowed to the hunks that changed since the prior review.
-    /// Selected hunks span the whole comparison, so they can also contain
-    /// already reviewed additions. Files without a verified delta keep theirs.
+    /// QMD topic input narrowed to signed changed lines shared by the latest
+    /// push and the selected PR comparison. Unverifiable files keep their hunks.
     pub fn delta_context_input(&self, selected: &ReviewInput) -> std::io::Result<ReviewInput> {
         let mut input = self.context_input(selected)?;
         if let Some(delta) = &self.delta_hunks {
-            // Both diffs use current-head line numbers. Require a selected addition
-            // so upstream-only hunks in the same file do not become QMD topics.
-            let added = full_added_lines(&selected.hunks);
+            let mut selected_lines: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
+            for hunk in &selected.hunks {
+                selected_lines.entry(&hunk.file).or_default().extend(
+                    hunk.text
+                        .split('\n')
+                        .skip(1)
+                        .filter(|line| line.starts_with(['+', '-'])),
+                );
+            }
             input.hunks.retain(|hunk| {
                 self.delta_unverifiable_files
                     .as_ref()
                     .is_some_and(|files| files.contains(&hunk.file))
             });
-            input.hunks.extend(
-                delta
-                    .iter()
-                    .filter(|hunk| {
-                        added.get(&hunk.file).is_some_and(|lines| {
-                            hunk.added_lines
-                                .iter()
-                                .any(|line| lines.binary_search(line).is_ok())
-                        })
-                    })
-                    .cloned(),
-            );
+            input.hunks.extend(delta.iter().filter_map(|hunk| {
+                filter_topic_hunk(hunk, selected_lines.get(hunk.file.as_str())?)
+            }));
         }
         Ok(input)
     }
@@ -166,6 +162,41 @@ impl PreparedPrInput {
     ) -> std::io::Result<Option<crate::context::linked::LinkedEvidence>> {
         linked::collect(&self.context_input(selected)?, links, trivial, env, cancel).await
     }
+}
+
+fn filter_topic_hunk(hunk: &DiffHunk, selected_lines: &BTreeSet<&str>) -> Option<DiffHunk> {
+    let mut lines = hunk.text.split('\n');
+    let mut text = lines.next()?.to_owned();
+    let mut original_additions = hunk.added_lines.iter().copied();
+    let mut added_lines = Vec::new();
+    let mut removed_additions = 0;
+    let mut has_changes = false;
+    for line in lines {
+        let is_addition = line.starts_with('+');
+        let addition = if is_addition {
+            original_additions.next()
+        } else {
+            None
+        };
+        if is_addition || line.starts_with('-') {
+            if !selected_lines.contains(line) {
+                removed_additions += u64::from(is_addition);
+                continue;
+            }
+            has_changes = true;
+            added_lines.extend(addition);
+        }
+        text.push('\n');
+        text.push_str(line);
+    }
+    // Preserve the original header and head coordinates for this topic-only view.
+    has_changes.then(|| DiffHunk {
+        file: hunk.file.clone(),
+        text,
+        new_start: hunk.new_start,
+        new_lines: hunk.new_lines - removed_additions,
+        added_lines,
+    })
 }
 
 pub enum PrRequest<'a> {
