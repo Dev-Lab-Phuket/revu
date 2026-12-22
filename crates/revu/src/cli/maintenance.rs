@@ -38,6 +38,31 @@ enum RunsCommand {
         )]
         include_output: bool,
     },
+    #[command(about = "find a completed local review by repository and object IDs")]
+    Find {
+        #[arg(
+            long,
+            value_name = "branch|commit",
+            help = "review mode: branch or commit"
+        )]
+        mode: String,
+        #[arg(long, value_name = "object-id", help = "full base Git object ID")]
+        base: String,
+        #[arg(long, value_name = "object-id", help = "full head Git object ID")]
+        head: String,
+        #[arg(
+            long,
+            value_name = "repo",
+            allow_hyphen_values = true,
+            help = "repository key (default: current repository)"
+        )]
+        repo: Option<String>,
+    },
+    #[command(about = "print a saved local review JSON result")]
+    Result {
+        #[arg(value_name = "run-id", allow_negative_numbers = true)]
+        run_id: String,
+    },
 }
 
 #[derive(Args)]
@@ -400,10 +425,18 @@ pub(super) fn validate(path: &[&str], args: &ArgMatches) -> Option<Outcome> {
     }
 }
 
-pub(super) fn dispatch(path: &[&str], args: &ArgMatches) -> Option<Outcome> {
+pub(super) fn dispatch(path: &[&str], args: &ArgMatches, root: &ArgMatches) -> Option<Outcome> {
     match path {
         ["runs"] => Some(super::runs::run(args)),
         ["runs", "inspect"] => Some(super::runs_inspect::run(args)),
+        ["runs", "find"] => {
+            let repo = value(args, "repo").or_else(|| {
+                root.subcommand_matches("runs")
+                    .and_then(|runs| value(runs, "repo"))
+            });
+            Some(super::runs_result::find(args, repo))
+        }
+        ["runs", "result"] => Some(super::runs_result::result(args)),
         ["cache", "clear"] => Some(super::cache_clear::run(args)),
         ["prune"] => Some(super::prune::run(args)),
         ["rules"] => super::rules::dispatch(path, args),

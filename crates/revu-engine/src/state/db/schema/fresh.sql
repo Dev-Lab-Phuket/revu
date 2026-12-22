@@ -56,6 +56,10 @@ CREATE TABLE run_events (run_id TEXT NOT NULL, sequence INTEGER NOT NULL, event_
 
 CREATE INDEX run_events_run_sequence_idx ON run_events(run_id, sequence);
 
+CREATE TABLE run_results (run_id TEXT NOT NULL PRIMARY KEY REFERENCES runs(id) ON DELETE CASCADE, repo TEXT NOT NULL, mode TEXT NOT NULL, base_sha TEXT NOT NULL, head_sha TEXT NOT NULL, stdout_json TEXT NOT NULL);
+
+CREATE INDEX run_results_identity_idx ON run_results(repo, mode, base_sha, head_sha);
+
 CREATE INDEX runs_started_at_idx ON runs(started_at);
 
 CREATE INDEX runs_status_updated_idx ON runs(status, updated_at);

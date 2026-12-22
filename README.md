@@ -91,10 +91,24 @@ Risk and caller evidence use the same verified comparison as reviewer impact
 and context tools. Tool access still requires the existing trusted host binding
 and reviewer permissions. For local reviews, the checkout must be listed in
 host-configured `repos` or be a linked worktree of a listed checkout, and graph
-results exclude evidence from ignored review paths. Revu never executes the repository's GitNexus launcher
-or queries its primary graph. Unavailable or incomplete graph coverage is not
-proof of low risk or no callers; caller evidence can fall back to the prepared
-Git checkout.
+results exclude evidence from ignored review paths. Revu never executes the
+repository's GitNexus launcher or queries its primary graph. Unavailable or
+incomplete graph coverage is not proof of low risk or no callers; caller
+evidence can fall back to the prepared Git checkout.
+
+## Reuse a local review result
+
+- `revu runs find --mode <branch|commit> --base <object-id> --head <object-id> [--repo <repository-key>]`
+  matches completed runs by repository, mode and full Git object IDs: the branch
+  merge base or commit first parent (empty tree for a root commit), and the reviewed
+  head. It defaults to the current repository and prefers the newest run with a
+  saved result. It exits 0 with one
+  JSON line, including `{"run":null}` on a miss; invalid input or unreadable state
+  exits nonzero.
+- `revu runs result <run-id>` replays the exact `--json` stdout. Results are kept
+  in local state even for reviews run in text or streaming mode. Replay exits 0
+  regardless of the review's saved `exit_code`. Legacy matches have
+  `result_available: false`; missing or unknown results exit nonzero with no stdout.
 
 ## Private diagnostics
 

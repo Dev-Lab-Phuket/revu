@@ -2033,11 +2033,13 @@ pub(super) async fn review(
             Stage::OptionalPostReview(&equivalent),
         ])
         .collect();
+    let document = output.result_document(opts.format, &stats, &result);
     events.finalize_run(
         run,
         FinishRun {
             status,
             metrics,
+            result: output.recorded_result(&document),
             ..Default::default()
         },
         &stages,
@@ -2064,8 +2066,7 @@ pub(super) async fn review(
         text.push_str("\n\n");
         text.push_str(&fix);
     }
-    let final_result = output.final_result(&stats, &result);
-    events.result(opts.format, &final_result, &text)?;
+    events.result(opts.format, document, &text)?;
     for finding in &result.findings {
         let mut event = json!({"type": "finding.added", "finding": finding });
         if let Some(cache_run) = cache_runs.get(&finding.id) {
