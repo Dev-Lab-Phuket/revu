@@ -318,6 +318,8 @@ impl Context<'_> {
                 && row.statement == saved.statement
                 && row.scope == saved.scope
                 && row.pattern == saved.pattern
+                && row.source == saved.source
+                && row.created == saved.created
         })
     }
 

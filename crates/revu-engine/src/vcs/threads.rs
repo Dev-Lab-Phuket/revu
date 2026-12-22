@@ -59,10 +59,10 @@ impl ThreadComment {
             })
     }
 
-    /// Whether the listing may have cut this body short. Clipping never splits a
-    /// surrogate pair, so a clipped body can be one unit under the limit.
+    /// A clipped body reaches the limit even when the cut splits a surrogate
+    /// pair: `utf16_prefix` replaces the unpaired surrogate with U+FFFD.
     pub(crate) fn may_be_clipped(&self) -> bool {
-        self.body.encode_utf16().count() >= MARKED_BODY_UNITS - 1
+        self.body.encode_utf16().count() >= MARKED_BODY_UNITS
     }
 
     /// Whether `login` wrote this. GraphQL names an app by its bare slug where

@@ -511,6 +511,7 @@ fn service_feedback_verified_retention_runs_after_committed_cursor() {
     )
     .unwrap();
     let (db_path, observed_fp) = (fixture.state.clone(), fp.clone());
+    let saved_store = store.clone();
     let worker = std::thread::spawn(move || {
         assert_eq!(server.reply(200, "{}").unwrap().method, "PUT");
         let post = server
@@ -523,7 +524,7 @@ fn service_feedback_verified_retention_runs_after_committed_cursor() {
                 assert_eq!(row.outcome.as_deref(), Some("instruction"));
                 assert_eq!(row.last_seen_comment_id.as_deref(), Some("directive"));
                 let learning_id = row.learning_id.unwrap();
-                let row = store
+                let row = saved_store
                     .load()
                     .learnings
                     .into_iter()
@@ -634,9 +635,113 @@ fn service_feedback_verified_retention_runs_after_committed_cursor() {
     let server = worker.join().unwrap();
     fs::remove_file(root.join("thread-late.json")).unwrap();
 
+    let skip_after_bank_setup = |before_reply: &(dyn Fn() + Sync)| {
+        std::thread::scope(|scope| {
+            let worker = scope.spawn(|| {
+                let put = server
+                    .reply_with(|_| {
+                        before_reply();
+                        (200, "{}")
+                    })
+                    .unwrap();
+                assert_eq!(put.method, "PUT");
+            });
+            let output = run();
+            assert!(output.status.success(), "{output:?}");
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                stdout.contains("attempted 0, retained 0, failed 0, uncertain 0, skipped 1"),
+                "{stdout}"
+            );
+            worker.join().unwrap();
+        });
+        assert_eq!(
+            server
+                .reply_with_timeout(std::time::Duration::ZERO, |_| (200, "{}"))
+                .unwrap_err()
+                .kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+    };
+
+    let saved = store.load().learnings.pop().unwrap();
+    for (id, second, replacement) in [
+        ("removed", 9, None),
+        (
+            "replaced-source",
+            10,
+            Some(("different-thread", saved.created.as_str())),
+        ),
+        // Keep the source identical so only the creation-time check can reject it.
+        (
+            "replaced-creation",
+            11,
+            Some((saved.source.thread.as_str(), "2000-01-01T00:00:00Z")),
+        ),
+    ] {
+        graph(
+            "thread.json",
+            &[reply(
+                id,
+                &format!("@revu learn: {statement}"),
+                second,
+                false,
+            )],
+            true,
+            true,
+        );
+        skip_after_bank_setup(&|| {
+            assert_eq!(
+                store.load().learnings.as_slice(),
+                std::slice::from_ref(&saved)
+            );
+            store.remove(&saved.id).unwrap();
+            if let Some((thread, created)) = replacement {
+                let mut expected = saved.clone();
+                expected.source.thread = thread.into();
+                expected.created = created.into();
+                assert_ne!(expected, saved);
+                assert_eq!(
+                    store.add_at(expected.clone().into(), created).unwrap(),
+                    expected
+                );
+            }
+        });
+        if replacement.is_some() {
+            store.remove(&saved.id).unwrap();
+        }
+        assert_eq!(
+            store.add_at(saved.clone().into(), &saved.created).unwrap(),
+            saved
+        );
+    }
+
+    // A trusted older reply still quotes the marker when the root loses it.
     graph(
         "thread.json",
-        &[reply("partial", "Accepted", 9, false)],
+        &[
+            reply(
+                "quoted-marker",
+                &format!("<!-- revu:ack -->\nNoted.\n> <!-- revu:{fp} -->"),
+                11,
+                true,
+            ),
+            reply("edited-root", "Accepted", 12, false),
+        ],
+        true,
+        true,
+    );
+    skip_after_bank_setup(&|| {
+        let path = root.join("thread.json");
+        let mut listing: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        listing["data"]["repository"]["pullRequest"]["reviewThreads"]["nodes"][0]["comments"]["nodes"]
+            [0]["body"] = "Edited original without the marker".into();
+        fs::write(path, serde_json::to_vec(&listing).unwrap()).unwrap();
+    });
+
+    graph(
+        "thread.json",
+        &[reply("partial", "Accepted", 13, false)],
         false,
         false,
     );

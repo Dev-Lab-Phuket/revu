@@ -706,6 +706,7 @@ mod tests {
             thread_id: "thread-1".into(),
             seen: Vec::new(),
             expected_bot: None,
+            acknowledgement: "Fixed".into(),
         };
         db.connection()
             .execute(

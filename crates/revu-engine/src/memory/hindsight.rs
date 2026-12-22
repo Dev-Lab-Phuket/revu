@@ -207,13 +207,13 @@ impl HindsightClient {
     }
 
     /// Write observations in place so a cancelled caller keeps what was measured.
-    /// `usable` runs before hits are deduplicated and capped, so a stale hit
-    /// cannot displace a current one.
+    /// `usable` runs once after all requests, before deduplication and capping,
+    /// so a hit invalidated during recall cannot displace a current one.
     pub(crate) async fn recall_observed(
         &self,
         queries: &[String],
         limit: usize,
-        usable: impl Fn(Vec<RecallHit>) -> Vec<RecallHit>,
+        usable: impl FnOnce(Vec<RecallHit>) -> Vec<RecallHit>,
         counts: &mut RecallCounts,
     ) -> RecallResult {
         let queries: Vec<_> = queries
@@ -224,7 +224,7 @@ impl HindsightClient {
             .collect();
         counts.selected_queries = Count::default();
         counts.selected_queries.add(queries.len());
-        let mut hits: BTreeMap<String, RecallHit> = BTreeMap::new();
+        let mut parsed_hits = Vec::new();
         let mut notes = Vec::new();
         let deadline = Instant::now() + self.recall_budget;
         let source_counts = || RecallSourceCounts {
@@ -266,13 +266,7 @@ impl HindsightClient {
                         .add(rows.len());
                 }
                 match result.and_then(|json| parse_hits(&json, &source, &mut notes)) {
-                    Ok(parsed) => {
-                        for hit in usable(parsed) {
-                            if hits.get(&hit.id).is_none_or(|old| hit.score > old.score) {
-                                hits.insert(hit.id.clone(), hit);
-                            }
-                        }
-                    }
+                    Ok(parsed) => parsed_hits.extend(parsed),
                     Err(HindsightError::Http(404)) if source == RecallSource::Review => {
                         add_note(&mut notes, "review bank not created".into())
                     }
@@ -292,6 +286,12 @@ impl HindsightClient {
                     add_note(&mut notes, "recall budget exhausted".into());
                     break 'banks;
                 }
+            }
+        }
+        let mut hits: BTreeMap<String, RecallHit> = BTreeMap::new();
+        for hit in usable(parsed_hits) {
+            if hits.get(&hit.id).is_none_or(|old| hit.score > old.score) {
+                hits.insert(hit.id.clone(), hit);
             }
         }
         let mut hits: Vec<_> = hits.into_values().collect();

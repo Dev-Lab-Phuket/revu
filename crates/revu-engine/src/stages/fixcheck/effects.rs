@@ -229,6 +229,7 @@ async fn fixed(
     let fingerprint = &decision.fingerprint;
     let reply = PendingEffect::FixedReply(input.head);
     let resolve = PendingEffect::FixedResolve(input.head);
+    let mut acknowledgement = None;
     if !matches!(pending, Some(PendingEffect::FixedResolve(_))) {
         if !matches!(pending, Some(PendingEffect::FixedReply(_)))
             && !state.set_fixcheck_pending(lease, fingerprint, pending, Some(reply))?
@@ -253,6 +254,7 @@ async fn fixed(
             )
             .await?;
             guards.check()?;
+            acknowledgement = Some(body);
         }
         if !state.set_fixcheck_pending(lease, fingerprint, Some(reply), Some(resolve))? {
             return Ok(false);
@@ -292,8 +294,8 @@ async fn fixed(
     if resolved
         && decision.verified_fixed
         && pending.is_none()
-        && !acknowledged
         && !input.cancel.is_cancelled()
+        && let Some(acknowledgement) = acknowledgement
     {
         decision.retention = Some(FixedReceipt {
             head: input.head.into(),
@@ -314,6 +316,7 @@ async fn fixed(
             thread_id: thread.id.clone(),
             seen: thread.comments.clone(),
             expected_bot: input.expected_bot.map(str::to_owned),
+            acknowledgement,
         });
     }
     Ok(true)

@@ -116,7 +116,11 @@ async fn verified_retention_requires_effect_and_durable_publication() {
             r#"payload=$(/bin/cat)
 target=$(printf '%s' "$payload" | /usr/bin/sed -n 's/.*"threadId":"\([^"]*\)".*/\1/p')"#,
         )
-        .replace(r"printf 'reply\n'", r#"printf 'reply %s\n' "$target""#)
+        .replace(
+            r"printf 'reply\n'",
+            r#"printf '%s' "$payload" > "$PULL_FIXTURE/reply-$target.json"
+    printf 'reply %s\n' "$target""#,
+        )
         .replace(r"printf 'resolve\n'", r#"printf 'resolve %s\n' "$target""#);
     shell_fixture(&fake, script.as_bytes()).unwrap();
     let env = [
@@ -139,17 +143,19 @@ target=$(printf '%s' "$payload" | /usr/bin/sed -n 's/.*"threadId":"\([^"]*\)".*/
         json!({"id":id,"body":body,"path":"src/fix.rs","createdAt":"2026-01-01T00:00:00Z",
             "author":{"__typename":kind,"login":login}})
     };
+    let below_limit = comment("below-limit", "x".repeat(59_999), "User", "author");
+    let at_limit = comment("at-limit", "x".repeat(60_000), "User", "author");
     let write_threads = |head: &str, resolved: bool, later: &[Value]| {
         let nodes: Vec<_> = [(FP, "original", "thread-1"), (DELETED, "deleted", "thread-2")].map(|(fingerprint, id, thread)| {
             let body = format!("Original private body\n<!-- revu:{fingerprint} -->");
-            let mut comments = vec![comment(id, body, "Bot", "revu")];
+            let mut comments = vec![comment(id, body, "User", "revu-owner"), below_limit.clone()];
             comments.extend_from_slice(later);
             json!({"id":thread,"isResolved":resolved,"viewerCanResolve":true,"path":"src/fix.rs","line":3,
                 "comments":{"pageInfo":{"hasNextPage":false},"nodes":comments}})
         }).into();
         fs::write(temp.path().join("threads.json"), json!({"data":{"repository":{"pullRequest":{"headRefOid":head,"reviewThreads":{"pageInfo":{"hasNextPage":false},"nodes":nodes}}}}}).to_string()).unwrap();
     };
-    write_threads(HEAD, false, &[]);
+    write_threads(HEAD, false, std::slice::from_ref(&at_limit));
     fs::write(temp.path().join("allow-effects"), "").unwrap();
     let provider = Gh::new(fake, &env);
     let git = Git::new(&env);
@@ -167,7 +173,7 @@ target=$(printf '%s' "$payload" | /usr/bin/sed -n 's/.*"threadId":"\([^"]*\)".*/
         head: HEAD,
         head_blobs: None,
         fresh: false,
-        expected_bot: Some("revu[bot]"),
+        expected_bot: Some("revu-owner"),
         cancel: &cancel,
     };
     let mut result = execute(&input, prepared, &mut FixedModel, "fixture/verifier", None).await;
@@ -240,12 +246,11 @@ target=$(printf '%s' "$payload" | /usr/bin/sed -n 's/.*"threadId":"\([^"]*\)".*/
         fs::read_to_string(temp.path().join("writes")).unwrap(),
         "reply thread-2\nresolve thread-2\nreply thread-1\nresolve thread-1\n"
     );
-    let ack = comment(
-        "ack",
-        format!("<!-- revu:ack -->\nFixed in {HEAD}: x"),
-        "Bot",
-        "revu",
-    );
+    let posted: Value =
+        serde_json::from_slice(&fs::read(temp.path().join("reply-thread-1.json")).unwrap())
+            .unwrap();
+    let body = posted["variables"]["body"].as_str().unwrap();
+    let ack = comment("ack", format!(" {body}\n"), "User", "revu-owner");
     write_threads(HEAD, true, std::slice::from_ref(&ack));
     assert_eq!(result.fixed_retention_receipts().count(), 1);
     assert_eq!(
@@ -311,8 +316,11 @@ target=$(printf '%s' "$payload" | /usr/bin/sed -n 's/.*"threadId":"\([^"]*\)".*/
     // After Revu acknowledged the fix, a human disagreed or reopened the thread,
     // or a push landed once the first head check had passed.
     let dispute = comment("dispute", "Still broken".into(), "User", "author");
+    let same_login = comment("same-login", "Still broken".into(), "User", "revu-owner");
     for (head, resolved, later) in [
         (HEAD, true, vec![ack.clone(), dispute]),
+        (HEAD, true, vec![ack.clone(), same_login]),
+        (HEAD, true, vec![ack.clone(), at_limit]),
         (HEAD, false, vec![ack.clone()]),
         (OLD, true, vec![ack.clone()]),
     ] {
@@ -341,13 +349,15 @@ target=$(printf '%s' "$payload" | /usr/bin/sed -n 's/.*"threadId":"\([^"]*\)".*/
         seen.iter()
             .map(|request| request.method.as_str())
             .collect::<Vec<_>>(),
-        ["PUT", "PUT", "PUT", "PUT", "PUT", "POST", "PUT"]
+        [
+            "PUT", "PUT", "PUT", "PUT", "PUT", "PUT", "PUT", "POST", "PUT"
+        ]
     );
     assert!(
         seen.iter()
             .all(|request| request.header("authorization") == Some("Bearer synthetic-token"))
     );
-    let (put, post) = (&seen[4], &seen[5]);
+    let (put, post) = (&seen[6], &seen[7]);
     let bank = "/v1/default/banks/review%3A%3Aowner__repo";
     assert_eq!((put.method.as_str(), put.target.as_str()), ("PUT", bank));
     assert_eq!(post.method, "POST");

@@ -1252,6 +1252,65 @@ fn providers_memory_docs_recall_deadline_and_degradation() {
             ["kept"]
         );
     });
+    // A current projection can be undone while another recall request is pending.
+    let path = sandbox.path("state/recall-undo.db");
+    let mut state = StateDb::open(&path).unwrap();
+    state
+        .retain_outcome(REPO, &finding(), Outcome::Accepted)
+        .unwrap();
+    state.connection().execute(
+        "INSERT INTO tui_actions(id, request_id, session_id, repo, pr, fingerprint, run_id, finding_id,
+         author, outcome, phase, expected_revision, applied_revision, before_json, request_json, created_at, updated_at)
+         VALUES ('act', 'req', 'session', ?1, 0, ?2, 'run', ?2, 'fixture', 'accepted',
+         'committed', 0, 1, '{}', '{}', 'fixture', 'fixture')",
+        rusqlite::params![REPO, FP],
+    ).unwrap();
+    state
+        .connection()
+        .execute(
+            "UPDATE findings SET outcome_action_id = 'act', outcome_revision = 1",
+            [],
+        )
+        .unwrap();
+    assert!(
+        state
+            .has_current_tui_projection(revu_engine::state::db::providers::TuiProjection {
+                repo: REPO,
+                action_id: "act",
+                run_id: "run",
+                target_fingerprint: FP,
+                outcome: Outcome::Accepted,
+            })
+            .unwrap()
+    );
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            let results = json!({"results":[{"id":"undone", "text":"was current", "tags":[
+                "source:tui", "action:act", "run:run", "phase:apply", "outcome:accepted",
+                "retention:2", format!("target:{FP}")
+            ]}]})
+            .to_string();
+            server.reply(200, &results).unwrap();
+            server
+                .reply_with(|_| {
+                    let writer = StateDb::open(&path).unwrap();
+                    writer
+                        .connection()
+                        .execute(
+                            "UPDATE tui_actions SET phase = 'undoing' WHERE id = 'act'",
+                            [],
+                        )
+                        .unwrap();
+                    (404, "{}")
+                })
+                .unwrap();
+        });
+        let result = runtime()
+            .block_on(provider.recall(Some(&state), REPO, &["first".into(), "later".into()], 5))
+            .unwrap();
+        assert!(result.hits.is_empty());
+        assert_eq!(result.status, HindsightStatus::Unavailable);
+    });
     let fallback = build_memory_provider(
         &configured(true),
         local,
