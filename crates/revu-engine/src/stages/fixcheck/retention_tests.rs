@@ -313,11 +313,12 @@ target=$(printf '%s' "$payload" | /usr/bin/sed -n 's/.*"threadId":"\([^"]*\)".*/
         u32::from(drain(&mut db, &result, &cancel, lost).await.attempted),
         0
     );
-    // After Revu acknowledged the fix, a human disagreed or reopened the thread,
-    // or a push landed once the first head check had passed.
+    // After Revu acknowledged the fix, the acknowledgement disappeared, a human
+    // disagreed or reopened the thread, or a push landed after the first head check.
     let dispute = comment("dispute", "Still broken".into(), "User", "author");
     let same_login = comment("same-login", "Still broken".into(), "User", "revu-owner");
     for (head, resolved, later) in [
+        (HEAD, true, vec![]),
         (HEAD, true, vec![ack.clone(), dispute]),
         (HEAD, true, vec![ack.clone(), same_login]),
         (HEAD, true, vec![ack.clone(), at_limit]),
@@ -350,14 +351,14 @@ target=$(printf '%s' "$payload" | /usr/bin/sed -n 's/.*"threadId":"\([^"]*\)".*/
             .map(|request| request.method.as_str())
             .collect::<Vec<_>>(),
         [
-            "PUT", "PUT", "PUT", "PUT", "PUT", "PUT", "PUT", "POST", "PUT"
+            "PUT", "PUT", "PUT", "PUT", "PUT", "PUT", "PUT", "PUT", "POST", "PUT"
         ]
     );
     assert!(
         seen.iter()
             .all(|request| request.header("authorization") == Some("Bearer synthetic-token"))
     );
-    let (put, post) = (&seen[6], &seen[7]);
+    let (put, post) = (&seen[7], &seen[8]);
     let bank = "/v1/default/banks/review%3A%3Aowner__repo";
     assert_eq!((put.method.as_str(), put.target.as_str()), ("PUT", bank));
     assert_eq!(post.method, "POST");

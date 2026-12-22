@@ -84,8 +84,16 @@ fn service_pr_verified_retention_requires_nonpartial_publication() -> Result<()>
         fs::copy(parity.join("pull/pr_fixcheck/gh"), &fake)?;
         // As on GitHub, a resolved thread is listed as resolved from then on.
         let resolve = r#"printf 'resolve\n' >> "$PULL_FIXTURE/writes""#;
+        let reply = r#"printf 'reply\n' >> "$PULL_FIXTURE/writes""#;
         let text = fs::read_to_string(&fake)?;
-        assert!(text.contains(resolve));
+        assert!(text.contains(resolve) && text.contains(reply));
+        let text = text.replace(
+            reply,
+            &format!(
+                r#"{reply}
+    printf '%s' "$payload" > "$PULL_FIXTURE/fix-reply.json""#
+            ),
+        );
         fs::write(
             &fake,
             text.replace(
@@ -125,6 +133,7 @@ fn service_pr_verified_retention_requires_nonpartial_publication() -> Result<()>
         // Keep the listener until the CLI exits, including when no mutation is expected.
         let (stop, stopped) = mpsc::channel();
         let expected_head = head.clone();
+        let listing_root = root.clone();
         let worker = thread::spawn(move || {
             let inventory = completion(&format!(
                 "```json\n{}\n```",
@@ -146,6 +155,7 @@ fn service_pr_verified_retention_requires_nonpartial_publication() -> Result<()>
                 let checks = &mut checks;
                 let database = &database;
                 let expected_head = &expected_head;
+                let listing_root = &listing_root;
                 let reply = server.reply_with_timeout(Duration::from_millis(250), move |request| {
                     match (request.method.as_str(), request.target.as_str()) {
                         ("POST", "/v1/chat/completions") => {
@@ -172,6 +182,18 @@ fn service_pr_verified_retention_requires_nonpartial_publication() -> Result<()>
                             }
                         }
                         ("PUT", BANK) => {
+                            // The final listing must include the actual acknowledgement Revu posted.
+                            let reply: Value = serde_json::from_slice(&fs::read(listing_root.join("fix-reply.json")).unwrap()).unwrap();
+                            let path = listing_root.join("threads.json");
+                            let mut listing: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+                            let node = &mut listing["data"]["repository"]["pullRequest"]["reviewThreads"]["nodes"][0];
+                            assert_eq!(node["id"], reply["variables"]["threadId"]);
+                            let body = reply["variables"]["body"].as_str().unwrap();
+                            node["comments"]["nodes"].as_array_mut().unwrap().push(json!({
+                                "id":"fix-ack","body":body,"createdAt":"2026-01-01T00:00:01Z","path":"api.ts",
+                                "author":{"__typename":"User","login":"fixture-reviewer"}
+                            }));
+                            fs::write(path, serde_json::to_vec(&listing).unwrap()).unwrap();
                             effects.push("create bank");
                             (200, "{}")
                         }

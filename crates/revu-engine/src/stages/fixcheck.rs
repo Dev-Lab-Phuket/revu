@@ -128,21 +128,25 @@ pub(crate) struct FixedReceipt {
 }
 
 impl FixedReceipt {
-    /// The thread is still resolved and contains only unchanged comments or
-    /// Revu's acknowledgement for this fix.
+    /// The thread is still resolved, Revu's acknowledgement is present,
+    /// and every other comment is unchanged.
     pub(crate) fn undisputed(&self, threads: &[ReviewThread]) -> bool {
         // Listings report each thread ID once.
         let Some(thread) = threads.iter().find(|thread| thread.id == self.thread_id) else {
             return false;
         };
+        let is_acknowledgement = |comment: &ThreadComment| {
+            !comment.may_be_clipped()
+                && trusted(comment, self.expected_bot.as_deref())
+                && comment.body.trim() == self.acknowledgement.trim()
+        };
         thread.fingerprint.as_deref() == Some(&self.fingerprint)
             && thread.resolved
+            && thread.comments.iter().any(is_acknowledgement)
             && thread.comments.iter().all(|comment| {
                 // An edit past the cut would not show in a clipped body.
-                !comment.may_be_clipped()
-                    && (self.seen.contains(comment)
-                        || (trusted(comment, self.expected_bot.as_deref())
-                            && comment.body.trim() == self.acknowledgement.trim()))
+                is_acknowledgement(comment)
+                    || (!comment.may_be_clipped() && self.seen.contains(comment))
             })
     }
 }

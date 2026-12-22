@@ -351,7 +351,7 @@ fn service_feedback_verified_retention_runs_after_committed_cursor() {
     let db = revu_engine::state::StateDb::open(&fixture.state).unwrap();
     db.connection().execute_batch("INSERT INTO prs(repo,number,updated_at) VALUES ('owner/repo',7,'2026-01-01T00:00:00.000Z');").unwrap();
     let fp = "a".repeat(40);
-    db.connection().execute("INSERT INTO findings(repo,pr,fingerprint,file,line,severity,comment_id,posted_at) VALUES ('owner/repo',7,?1,'sample.rs',1,'medium','5013553803','2026-01-01T00:00:00.000Z')", [&fp]).unwrap();
+    db.connection().execute("INSERT INTO findings(repo,pr,fingerprint,file,line,severity,comment_id,posted_at,rule_id) VALUES ('owner/repo',7,?1,'sample.rs',1,'medium','5013553803','2026-01-01T00:00:00.000Z','fixture:original-rule')", [&fp]).unwrap();
     let gh = root.join("bin/gh");
     let script = fs::read_to_string(&gh).unwrap();
     let user = "api:user) printf 'fixture-cli\\n' ;;\n*) exit 97 ;;";
@@ -665,18 +665,36 @@ fn service_feedback_verified_retention_runs_after_committed_cursor() {
     };
 
     let saved = store.load().learnings.pop().unwrap();
+    assert_eq!(saved.rule_id.as_deref(), Some("fixture:original-rule"));
     for (id, second, replacement) in [
         ("removed", 9, None),
         (
             "replaced-source",
             10,
-            Some(("different-thread", saved.created.as_str())),
+            Some((
+                "different-thread",
+                saved.created.as_str(),
+                saved.rule_id.as_deref(),
+            )),
         ),
-        // Keep the source identical so only the creation-time check can reject it.
+        // Keep the source and rule identical so only the creation-time check rejects it.
         (
             "replaced-creation",
             11,
-            Some((saved.source.thread.as_str(), "2000-01-01T00:00:00Z")),
+            Some((
+                saved.source.thread.as_str(),
+                "2000-01-01T00:00:00Z",
+                saved.rule_id.as_deref(),
+            )),
+        ),
+        (
+            "replaced-rule",
+            12,
+            Some((
+                saved.source.thread.as_str(),
+                saved.created.as_str(),
+                Some("fixture:other-rule"),
+            )),
         ),
     ] {
         graph(
@@ -696,10 +714,11 @@ fn service_feedback_verified_retention_runs_after_committed_cursor() {
                 std::slice::from_ref(&saved)
             );
             store.remove(&saved.id).unwrap();
-            if let Some((thread, created)) = replacement {
+            if let Some((thread, created, rule_id)) = replacement {
                 let mut expected = saved.clone();
                 expected.source.thread = thread.into();
                 expected.created = created.into();
+                expected.rule_id = rule_id.map(str::to_owned);
                 assert_ne!(expected, saved);
                 assert_eq!(
                     store.add_at(expected.clone().into(), created).unwrap(),
@@ -723,10 +742,10 @@ fn service_feedback_verified_retention_runs_after_committed_cursor() {
             reply(
                 "quoted-marker",
                 &format!("<!-- revu:ack -->\nNoted.\n> <!-- revu:{fp} -->"),
-                11,
+                12,
                 true,
             ),
-            reply("edited-root", "Accepted", 12, false),
+            reply("edited-root", "Accepted", 13, false),
         ],
         true,
         true,
@@ -741,7 +760,7 @@ fn service_feedback_verified_retention_runs_after_committed_cursor() {
 
     graph(
         "thread.json",
-        &[reply("partial", "Accepted", 13, false)],
+        &[reply("partial", "Accepted", 14, false)],
         false,
         false,
     );
