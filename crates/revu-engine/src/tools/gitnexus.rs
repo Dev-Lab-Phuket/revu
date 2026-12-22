@@ -93,8 +93,8 @@ pub async fn run(
         let mut result = normalize(&value, if restrict { SESSION_BYTES } else { RESULT_BYTES })?;
         if restrict {
             result = restrict_result(&result, impact, |path| ctx.resolve(path).is_ok())?;
-            if result.to_string().len() > RESULT_BYTES {
-                return Err(ProcessError::Io);
+            while result.to_string().len() > RESULT_BYTES {
+                drop_furthest(&mut result).ok_or(ProcessError::Io)?;
             }
         }
         result.sort_all_objects();
@@ -216,6 +216,22 @@ fn restrict_result(
     Ok(scoped)
 }
 
+/// Remove the most distant related symbol, so the target and its closest
+/// callers survive the size limit. Restricted results are already `partial`.
+fn drop_furthest(result: &mut Value) -> Option<()> {
+    let depths = result.get_mut("byDepth")?.as_object_mut()?;
+    let furthest = depths
+        .iter()
+        .filter(|(_, rows)| rows.as_array().is_some_and(|rows| !rows.is_empty()))
+        .filter_map(|(depth, _)| depth.parse::<u32>().ok())
+        .max()?;
+    depths
+        .get_mut(&furthest.to_string())?
+        .as_array_mut()?
+        .pop()
+        .map(drop)
+}
+
 async fn session(child: &mut Child, call: Value) -> Result<Value, ProcessError> {
     let mut stdin = child.stdin.take().ok_or(ProcessError::Io)?;
     let mut stdout = child.stdout.take().ok_or(ProcessError::Io)?;
@@ -322,5 +338,21 @@ mod tests {
         assert_eq!(result["byDepth"]["1"], json!([visible]));
         assert_eq!(result["partial"], true);
         assert!(result.get("summary").is_none());
+    }
+
+    #[test]
+    fn gitnexus_oversized_results_keep_the_target_and_closest_callers() {
+        let mut result = json!({"target":"t","byDepth":{"1":["a","b"],"2":["c"],"10":["d"]}});
+        for expected in [
+            json!({"1":["a","b"],"2":["c"],"10":[]}),
+            json!({"1":["a","b"],"2":[],"10":[]}),
+            json!({"1":["a"],"2":[],"10":[]}),
+            json!({"1":[],"2":[],"10":[]}),
+        ] {
+            assert!(drop_furthest(&mut result).is_some());
+            assert_eq!(result["byDepth"], expected);
+        }
+        assert!(drop_furthest(&mut result).is_none());
+        assert!(drop_furthest(&mut json!({"symbol":"s"})).is_none());
     }
 }

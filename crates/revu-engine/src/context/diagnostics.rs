@@ -127,6 +127,8 @@ impl GraphMeasurements {
                     "trusted PATH unavailable"
                     | "snapshot installed Node/GitNexus unavailable"
                     | "snapshot runtime unavailable"
+                    | "snapshot analyzer entrypoint unavailable"
+                    | "snapshot analyzer package unavailable"
                     | "snapshot analyzer unavailable" => SnapshotReason::AnalyzerUnavailable,
                     "snapshot analyzer timed out" | "snapshot deadline exceeded" => {
                         SnapshotReason::Timeout

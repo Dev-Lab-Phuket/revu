@@ -813,9 +813,9 @@ fn enrich(
             && let Err(error) = locate_callers(session, candidate, impact)
         {
             match error.downcast_ref::<McpError>() {
-                Some(McpError::Transport(_)) => {}
-                // The same request would fail again, so do not repeat it.
-                Some(McpError::Overflow | McpError::Malformed) => impact.placed = true,
+                // A fresh session has a new deadline and output budget.
+                Some(McpError::Transport(_) | McpError::Overflow) => {}
+                Some(McpError::Malformed) => impact.placed = true,
                 _ => return Err(error),
             }
             break;
@@ -1146,10 +1146,13 @@ fn map_impact(data: &Value, candidate: &Candidate, threshold: i64) -> SymbolImpa
     impact.no_callers = whole
         && risk == "UNKNOWN"
         && direct == Some(0)
-        && data["byDepthCounts"].get("1").is_none_or(|n| n == 0)
-        && data["byDepth"]
-            .get("1")
-            .is_none_or(|rows| rows.as_array().is_some_and(Vec::is_empty));
+        && [("byDepthCounts", json!(0)), ("byDepth", json!([]))]
+            .into_iter()
+            .all(|(key, none)| match data.get(key) {
+                None => true,
+                Some(Value::Object(depths)) => depths.get("1").is_none_or(|value| *value == none),
+                Some(_) => false,
+            });
     if exact {
         impact.entry.fan_in = identified as i64;
         impact.located = impact.callers.len() == identified;
@@ -1229,6 +1232,8 @@ mod tests {
             ("partial", json!(true)),
             ("epistemic", json!("lower-bound")),
             ("byDepth", json!({"1":"none"})),
+            ("byDepth", json!([])),
+            ("byDepthCounts", json!(null)),
             ("byDepthCounts", json!({"1":"0"})),
         ] {
             let mut degraded = reply(&[], "UNKNOWN");

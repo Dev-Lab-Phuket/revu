@@ -1250,14 +1250,33 @@ async fn review_pinned(
     let check_graph_cache =
         snapshot.is_some() && !options.no_cache && profile.verify && skipped.is_none();
     let graph_context_identity = if check_graph_cache {
-        crate::pipeline::pr_snapshot::cache_identity(
+        let identity = crate::pipeline::pr_snapshot::cache_identity(
             &caller_input,
             snapshot.as_ref(),
             host_binding.as_ref(),
             options.cancel,
             graph,
         )
-        .await?
+        .await;
+        match identity {
+            Ok(identity) => identity,
+            Err(error) => {
+                // Gate inference already ran, so report it before stopping.
+                plan.review_runs += gate.planned as u64;
+                start(
+                    events,
+                    started,
+                    pinned,
+                    &profile,
+                    &plan,
+                    &json!({"chunks":[{"unavailable":"not-recorded"}]}),
+                )?;
+                for event in decisions::task_events(&gate, &gate_tokens, gate_model, &prices) {
+                    events.emit(&event)?;
+                }
+                return Err(error.into());
+            }
+        }
     } else {
         None
     };

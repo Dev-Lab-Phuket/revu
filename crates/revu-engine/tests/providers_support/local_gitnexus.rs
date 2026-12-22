@@ -188,11 +188,15 @@ fn providers_context_gitnexus_local_exact_modes_and_cache() {
     )
     .unwrap();
     fs::create_dir(linked.join(".gitnexus")).unwrap();
+    // The fixture's node is Python, so this marker would record a launch.
+    let launched = s.path("source-launcher-ran");
     fs::write(
         linked.join(".gitnexus/run.cjs"),
-        "throw new Error('must never run');",
+        format!("open({:?}, 'w').write('unexpected')", launched),
     )
     .unwrap();
+    let index = git(&s, &linked, &["ls-files", "--stage"]);
+    let refs = git(&s, &repo, &["show-ref"]);
 
     let staged = prepare_staged_input(ctx(), &linked).unwrap();
     let all = prepare_all_changes_input(ctx(), &linked).unwrap();
@@ -209,8 +213,6 @@ fn providers_context_gitnexus_local_exact_modes_and_cache() {
     assert!(prepare_branch_input(ctx(), &linked, Some("missing-local-ref")).is_err());
     assert_eq!(branch.input.base_sha, root);
     assert_eq!(commit.input.base_sha, root);
-    let index = git(&s, &linked, &["ls-files", "--stage"]);
-    let refs = git(&s, &repo, &["show-ref"]);
     let mut keys = Vec::new();
     for (mut prepared, symbol, expected_head) in [
         (branch, "branchSymbol", &head),
@@ -302,6 +304,7 @@ fn providers_context_gitnexus_local_exact_modes_and_cache() {
             .contains("finalSymbol")
     );
     assert!(linked.join("untracked.ts").is_file());
+    assert!(!launched.exists());
     assert_eq!(fs::read_to_string(registry).unwrap(), "unchanged");
     assert_eq!(fs::read_dir(&tmp).unwrap().count(), 0);
 }

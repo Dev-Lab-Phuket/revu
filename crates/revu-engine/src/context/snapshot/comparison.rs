@@ -336,6 +336,8 @@ fn expect(
     {
         Ok(())
     } else {
+        // A cancelled or expired check says nothing about the comparison.
+        budget.check()?;
         Err(reason)
     }
 }

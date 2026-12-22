@@ -2112,10 +2112,11 @@ fn local_graph_binding(config: &Config, git: &Git, root: &Path) -> Option<GitNex
         };
         let shared = common(&root)?;
         // A listed path inside some other checkout must not stand for it.
-        let main = listed
+        listed
             .iter()
-            .find(|path| path.join(".git").exists() && common(path).as_ref() == Some(&shared))?;
-        GitNexusBinding::from_trusted_repo(main)?.for_linked_worktree(root)
+            .filter(|path| path.join(".git").exists() && common(path).as_ref() == Some(&shared))
+            .find_map(|path| GitNexusBinding::from_trusted_repo(path))?
+            .for_linked_worktree(root)
     };
     Some(binding.with_review_ignores())
 }
