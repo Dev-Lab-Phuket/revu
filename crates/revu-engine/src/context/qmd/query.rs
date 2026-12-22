@@ -1,14 +1,21 @@
 use super::{MAX_QUERIES, QMD_QUERY_MAX_BYTES};
 use revu_core::{provenance::is_safe_repo_relative_path, types::ReviewInput};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 const MAX_FILES: usize = 128;
 const MAX_HUNKS: usize = 128;
 const MAX_HUNK_BYTES: usize = 4096;
 
-pub(super) fn build(input: &ReviewInput) -> (Vec<String>, bool) {
+type Topics<'a> = BTreeMap<String, BTreeSet<&'a str>>;
+
+pub(super) struct Topic<'a> {
+    pub text: String,
+    pub files: BTreeSet<&'a str>,
+}
+
+pub(super) fn build(input: &ReviewInput) -> (Vec<Topic<'_>>, bool) {
     let mut truncated = input.changed_files.len() > MAX_FILES || input.hunks.len() > MAX_HUNKS;
-    let paths = path_queries(&input.changed_files);
+    let mut paths = path_queries(&input.changed_files);
     let allowed: BTreeSet<_> = input
         .changed_files
         .iter()
@@ -16,7 +23,7 @@ pub(super) fn build(input: &ReviewInput) -> (Vec<String>, bool) {
         .filter(|path| safe_path(path))
         .map(String::as_str)
         .collect();
-    let mut symbols = BTreeSet::new();
+    let mut symbols = Topics::new();
     for hunk in input
         .hunks
         .iter()
@@ -48,20 +55,21 @@ pub(super) fn build(input: &ReviewInput) -> (Vec<String>, bool) {
             if let Some(name) = identifier(line) {
                 let topic = terms(name).join(" ");
                 if !topic.is_empty() {
-                    symbols.insert(topic);
+                    symbols.entry(topic).or_default().insert(hunk.file.as_str());
                 }
             }
         }
     }
-    // Prefer more specific topics; the stable sort keeps ties alphabetical.
-    let sort = |topics: BTreeSet<String>| {
-        let mut topics: Vec<_> = topics.into_iter().collect();
-        topics.sort_by_key(|topic| std::cmp::Reverse(topic.split(' ').count()));
-        topics.into_iter()
-    };
-    symbols.retain(|topic| !paths.contains(topic));
-    let mut paths = sort(paths);
-    let mut symbols = sort(symbols);
+    symbols.retain(|topic, files| {
+        if let Some(paths) = paths.get_mut(topic) {
+            paths.append(files);
+            false
+        } else {
+            true
+        }
+    });
+    let mut paths = ordered_topics(paths);
+    let mut symbols = ordered_topics(symbols);
     let candidates = paths
         .next()
         .into_iter()
@@ -71,17 +79,27 @@ pub(super) fn build(input: &ReviewInput) -> (Vec<String>, bool) {
     let mut queries = Vec::new();
     let mut bytes = 0;
     for topic in candidates {
-        if queries.len() == MAX_QUERIES || bytes + topic.len() > QMD_QUERY_MAX_BYTES {
+        if queries.len() == MAX_QUERIES || bytes + topic.text.len() > QMD_QUERY_MAX_BYTES {
             truncated = true;
             break;
         }
-        bytes += topic.len();
+        bytes += topic.text.len();
         queries.push(topic);
     }
     (queries, truncated)
 }
 
-fn path_queries(paths: &[String]) -> BTreeSet<String> {
+fn ordered_topics(topics: Topics<'_>) -> impl Iterator<Item = Topic<'_>> {
+    let mut topics: Vec<_> = topics
+        .into_iter()
+        .map(|(text, files)| Topic { text, files })
+        .collect();
+    // Prefer more specific topics; the stable sort keeps ties alphabetical.
+    topics.sort_by_key(|topic| std::cmp::Reverse(topic.text.split(' ').count()));
+    topics.into_iter()
+}
+
+fn path_queries(paths: &[String]) -> Topics<'_> {
     paths
         .iter()
         .take(MAX_FILES)
@@ -100,9 +118,12 @@ fn path_queries(paths: &[String]) -> BTreeSet<String> {
                 }
                 words.truncate(3);
             }
-            (!words.is_empty()).then(|| words.join(" "))
+            (!words.is_empty()).then(|| (words.join(" "), path.as_str()))
         })
-        .collect()
+        .fold(Topics::new(), |mut topics, (text, file)| {
+            topics.entry(text).or_default().insert(file);
+            topics
+        })
 }
 
 fn safe_path(path: &str) -> bool {

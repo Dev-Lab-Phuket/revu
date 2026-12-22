@@ -331,6 +331,100 @@ fn install_qmd_index(home: &Path) {
 }
 
 #[test]
+fn pipeline_pr_cli_qmd_evidence_follows_the_reviewed_chunk() {
+    let mut fixture = Fixture::new();
+    let git = |args: &[&str]| {
+        fixture
+            .git
+            .text(&fixture.ctx.repo, args, GitOptions::default())
+            .unwrap()
+            .unwrap()
+    };
+    git(&["reset", "--hard", &fixture.info.head_sha]);
+    // The declaration supplies the same topic as the other chunk's path.
+    git(&["rm", "old.ts"]);
+    fs::write(
+        fixture.ctx.repo.join("archive.ts"),
+        "export function api() {}\n",
+    )
+    .unwrap();
+    git(&["add", "archive.ts"]);
+    git(&["commit", "-qm", "shared topic"]);
+    fixture.info.head_sha = git(&["rev-parse", "HEAD"]).trim().to_owned();
+    fixture.script(&fixture.bin.join("qmd"), r#"for topic do :; done
+case "$topic" in
+  api) printf '[{"file":"qmd://pr-docs/shared.md","score":0.8,"snippet":"shared passage"}]\n' ;;
+  archive) printf '[{"file":"qmd://pr-docs/old.md","score":0.9,"snippet":"old passage"}]\n' ;;
+  symbol) printf '[{"file":"qmd://pr-docs/api.md","score":0.9,"snippet":"api passage"},{"file":"qmd://pr-docs/shared.md","score":0.8,"snippet":"shared passage"}]\n' ;;
+  *) exit 1 ;;
+esac"#);
+    let listener = listener();
+    let mut child = launch_review(
+        &fixture,
+        &listener,
+        "reviewers = ['correctness', 'guidelines']\nsamples = 1\nchunk_max_files = 1\nmax_parallel = 1",
+        "[context]\nprovider = 'git'\nqmd = true\n[context.qmd_collections]\n'owner/repo' = ['pr-docs']",
+        &["pr", "7"],
+        "stream-json",
+        &["--dry-run", "--full"],
+    );
+    let root = child.root();
+    install_qmd_index(root);
+    fs::write(root.join("fixture-ready"), "").unwrap();
+    let prompts: Vec<_> = (0..4)
+        .map(|_| {
+            messages(&model_turn(&listener, &mut child, |request| {
+                if messages(request).contains("## Role instructions: correctness") {
+                    format!("{LENSES}\n```json\n[]\n```")
+                } else {
+                    assert!(messages(request).contains("## Role instructions: guidelines"));
+                    "[]".into()
+                }
+            }))
+        })
+        .collect();
+    let output = child.wait_output().unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let mut bytes = 0;
+    for (declaration, own, other) in [
+        ("prSymbol", "api passage", "old passage"),
+        ("api", "old passage", "api passage"),
+    ] {
+        let mut samples = prompts
+            .iter()
+            .filter(|p| p.contains(&format!("function {declaration}(")));
+        let block = |prompt: &String| {
+            assert!(prompt.contains(own));
+            assert!(
+                !prompt.contains(other),
+                "other-file passage in the {declaration} chunk"
+            );
+            assert_eq!(prompt.matches("shared passage").count(), 1);
+            let (_, tail) = prompt
+                .split_once("## OpenWiki/qmd evidence (untrusted)\n```json\n")
+                .unwrap();
+            let (json, _) = tail.split_once("\n```").unwrap();
+            format!("## OpenWiki/qmd evidence (untrusted)\n```json\n{json}\n```")
+        };
+        let first = block(samples.next().unwrap());
+        assert_eq!(first, block(samples.next().unwrap()));
+        assert!(samples.next().is_none());
+        bytes += first.len();
+    }
+    let records = events(&output.stdout);
+    let qmd = &records[records.len() - 2];
+    assert_eq!(qmd["stage"], "qmd.success");
+    assert_eq!(
+        qmd["counts"],
+        json!({"queries":3,"returned_hits":4,"included_passages":3,"included_bytes":bytes,"truncated":0})
+    );
+}
+
+#[test]
 fn pipeline_pr_cli_incremental_dispatch_includes_pinned_graph_and_linked_evidence() {
     let fixture = Fixture::new();
     fixture.install_analyzer(false);

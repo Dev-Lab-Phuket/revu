@@ -1387,8 +1387,19 @@ esac"#,
             fs::write(cwd.join(name), json!(rows).to_string()).unwrap();
             rows.reverse();
         }
-        let result = lookup(&input);
-        let evidence = result.evidence.unwrap();
+        let mut result = lookup(&input);
+        let separate = result.for_files(&[pipeline.into()]).unwrap();
+        assert_eq!(
+            separate
+                .hits
+                .iter()
+                .map(|hit| hit.uri.as_str())
+                .collect::<Vec<_>>(),
+            ["qmd://docs/p.md", "qmd://docs/fourth.md", "qmd://docs/z.md"],
+        );
+        assert_eq!(separate.hits[2].snippet, "weaker overlapping excerpt");
+        assert!(!result.report.truncated);
+        let evidence = result.for_files(&input.changed_files).unwrap();
         let uris: Vec<_> = evidence.hits.iter().map(|hit| hit.uri.as_str()).collect();
         assert_eq!(
             uris,
@@ -1455,17 +1466,24 @@ esac"#,
     .unwrap();
     fs::write(cwd.join("pipeline"), "[]").unwrap();
     fs::write(cwd.join("symbol"), "[]").unwrap();
-    let result = lookup(&input);
-    assert!(result.evidence.is_none());
+    let mut result = lookup(&input);
+    assert!(result.for_files(&input.changed_files).is_none());
     assert_eq!(result.report.status, QmdStatus::NoHits);
     assert_eq!((result.report.queries, result.report.returned_hits), (3, 1));
     assert!(!result.report.truncated);
     // A fourth topic exceeds the query cap. The third search fails but still counts.
     input.changed_files.push("src/zebra_ledger.rs".into());
-    let result = lookup(&input);
+    fs::write(
+        cwd.join("symbol"),
+        json!([row("p", 0.90, "discard on failure")]).to_string(),
+    )
+    .unwrap();
+    let mut result = lookup(&input);
     assert_eq!(result.report.queries, 3);
+    assert_eq!(result.report.returned_hits, 2);
     assert_eq!(result.report.status, QmdStatus::Unavailable);
     assert!(result.report.truncated);
+    assert!(result.for_files(&input.changed_files).is_none());
 }
 
 #[test]
@@ -1522,11 +1540,11 @@ fi
         fs::write(cwd.join(query), row.to_string()).unwrap();
     }
     env.insert("QMD_MODE".into(), "timeout".into());
-    let timeout = run(&env, Duration::from_secs(2));
+    let mut timeout = run(&env, Duration::from_secs(2));
     // Separate deadlines would let both searches succeed. How many start
     // depends on scheduling, so do not assert the count.
     assert_eq!(timeout.report.status, QmdStatus::Timeout);
-    assert!(timeout.evidence.is_none());
+    assert!(timeout.for_files(&input.changed_files).is_none());
     env.insert("QMD_MODE".into(), "bytes".into());
     for (query, uri) in [("alpha modules", top), ("compact event log", other)] {
         fs::write(
@@ -1535,13 +1553,13 @@ fi
         )
         .unwrap();
     }
-    let overflow = run(&env, QMD_TEST_TIMEOUT);
+    let mut overflow = run(&env, QMD_TEST_TIMEOUT);
     assert_eq!(overflow.report.status, QmdStatus::Unavailable);
     assert_eq!(
         (overflow.report.queries, overflow.report.returned_hits),
         (2, 1)
     );
-    assert!(overflow.report.truncated && overflow.evidence.is_none());
+    assert!(overflow.report.truncated && overflow.for_files(&input.changed_files).is_none());
     for (query, uri, score) in [
         ("alpha modules", top, 0.9),
         ("compact event log", other, 0.8),
@@ -1552,11 +1570,11 @@ fi
         )
         .unwrap();
     }
-    let bounded = run(&env, QMD_TEST_TIMEOUT);
+    let mut bounded = run(&env, QMD_TEST_TIMEOUT);
     assert_eq!(bounded.report.status, QmdStatus::Success);
     assert_eq!(bounded.report.returned_hits, 2);
+    let evidence = bounded.for_files(&input.changed_files).unwrap();
     assert!(bounded.report.truncated);
-    let evidence = bounded.evidence.unwrap();
     assert_eq!(evidence.hits.len(), 1);
     assert_eq!(evidence.hits[0].uri, top);
     assert_eq!(evidence.hits[0].snippet.len(), 6_000);
@@ -1578,23 +1596,23 @@ fi
         .to_string(),
     )
     .unwrap();
-    let smaller = run(&env, QMD_TEST_TIMEOUT);
+    let mut smaller = run(&env, QMD_TEST_TIMEOUT);
+    let hits = smaller.for_files(&input.changed_files).unwrap().hits;
     assert!(smaller.report.truncated);
-    let hits = smaller.evidence.unwrap().hits;
     assert_eq!(hits.len(), 2);
     assert_eq!(hits[0].uri, oversized);
     assert_eq!(hits[0].snippet, "shorter excerpt");
     assert_eq!(hits[1].uri, other);
     // Malformed rows are a failed search, not an empty result.
     fs::write(cwd.join("compact event log"), "[null]").unwrap();
-    let malformed = run(&env, QMD_TEST_TIMEOUT);
+    let mut malformed = run(&env, QMD_TEST_TIMEOUT);
     assert_eq!(malformed.report.status, QmdStatus::Unavailable);
-    assert!(malformed.evidence.is_none());
+    assert!(malformed.for_files(&input.changed_files).is_none());
     fs::remove_file(sandbox.path("cache/qmd/index.sqlite")).unwrap();
-    let missing = run(&env, QMD_TEST_TIMEOUT);
+    let mut missing = run(&env, QMD_TEST_TIMEOUT);
     assert_eq!(missing.report.status, QmdStatus::Unavailable);
     assert_eq!(missing.report.queries, 0);
-    assert!(missing.evidence.is_none());
+    assert!(missing.for_files(&input.changed_files).is_none());
 }
 
 fn qmd_env(sandbox: &Sandbox) -> revu_core::child_env::ChildEnv {
