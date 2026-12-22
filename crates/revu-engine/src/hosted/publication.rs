@@ -90,13 +90,26 @@ async fn publish_once(
     // before persisting intent and dispatching. A refusal records no intent.
     api.reauthorize()?;
 
-    // This durable, exclusive intent precedes dispatch. A cancellation or any
-    // non-confirming response leaves the intent unresolved, including on restart.
+    // This durable, exclusive intent precedes dispatch. Once dispatch starts, a
+    // cancellation or any non-confirming response leaves the intent unresolved,
+    // including on restart.
     state.begin_publication(run)?;
+    let mut dispatched = false;
     let response = tokio::select! {
         biased;
-        () = cancel.cancelled() => return Err(UNCERTAIN),
-        response = api.request(write) => response.map_err(|_| UNCERTAIN)?,
+        () = cancel.cancelled() => None,
+        response = async {
+            dispatched = true;
+            api.request(write).await
+        } => Some(response),
+    };
+    let response = match response {
+        Some(response) => response.map_err(|_| UNCERTAIN)?,
+        None if dispatched => return Err(UNCERTAIN),
+        None => {
+            state.withdraw_publication(run).map_err(|_| UNCERTAIN)?;
+            return Err(CANCELLED);
+        }
     };
     let receipt = receipt(&response, run)?;
     state

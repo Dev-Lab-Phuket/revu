@@ -113,8 +113,8 @@ blindly rerun a timed-out, interrupted, or otherwise unconfirmed write. Check
 GitHub from a trusted operator channel against the persisted intent. An attempted
 head or an unresolved write to the same PR blocks posting before the worker starts,
 even after restart; preview is still available subject to the spend ledger. A
-failed stdout write is not proof
-that GitHub did not receive the comment. On missing usage, overrun or
+failed stdout write is not proof that GitHub did not receive the comment; when
+the write was confirmed, the error on stderr names the published review. On missing usage, overrun or
 interrupted accounting, stop and reconcile with the provider out of band; the
 ledger blocks further spend even at UTC midnight. Do not delete, move, replace
 or reset the state directory to bypass a refusal. There is no automatic replay
@@ -131,11 +131,14 @@ container listing is not proof that it is safe to resume.
   use unambiguous relative ASCII components. A comparison must be complete and
   consistent, with at most 250 compared commits, 100 changed files, 32 MiB decoded
   source and a 512 KiB diff; endpoint and reservation limits can be stricter.
-  Forks, renames, copies, special files, unsupported layouts and truncated
-  evidence are refused. No checkout, repository instructions or arbitrary path
+  Forks, renames, copies, binary and special files, mode-only changes,
+  unsupported layouts and truncated evidence are refused. An executable-bit
+  change alongside a text edit is accepted but not shown to the reviewer. No checkout, repository instructions or arbitrary path
   reads.
 - Bundled, tool-free review and verification use only the verified diff. Output
-  has bounded plain-text fields and rejects unsafe content or locations. The
+  has bounded plain-text fields. Candidates the verifier did not confirm are
+  dropped; a confirmed finding with unsafe text or an unsupported location fails
+  the review, and its measured spend still counts. The
   recognizable-secret check is not comprehensive secret detection; do not use
   this mode for source you cannot share with the trusted model endpoint.
 - No webhooks, polling, automatic triggers, fixer, static subprocesses, linked

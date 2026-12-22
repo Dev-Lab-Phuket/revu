@@ -61,6 +61,84 @@ async fn wire_rejects_oversize_wrong_order_wrong_run_and_trailing_bytes() {
     assert!(exchange(trailing).await.is_err());
 }
 
+#[cfg(unix)]
+fn shell(script: &str, file: &Path) -> Child {
+    tokio::process::Command::new("/bin/sh")
+        .arg("-c")
+        .arg(script)
+        .arg(file)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap()
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn startup_distinguishes_containment_refusal_from_a_broken_protocol() {
+    for (script, expected) in [
+        (format!("exit {CONTAINMENT_REFUSED_EXIT}"), UNAVAILABLE),
+        ("exit 1".into(), PROTOCOL),
+        ("exit 0".into(), PROTOCOL),
+    ] {
+        let mut child = shell(&script, Path::new("unused"));
+        let error = await_ready(&mut child).await.err().unwrap();
+        assert_eq!(error.0, expected.0, "{script}");
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn startup_keeps_a_partly_read_ready_frame_when_stderr_closes() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("ready");
+    let frame = encode_frame(&WorkerMessage::Ready { version: VERSION }, MAX_OUTPUT_FRAME).unwrap();
+    std::fs::write(&path, frame).unwrap();
+    let mut child = shell(
+        "head -c 6 \"$0\"; sleep 0.2; exec 2>&-; sleep 0.2; tail -c +7 \"$0\"",
+        &path,
+    );
+    let (_, stderr) = await_ready(&mut child).await.unwrap();
+    assert!(stderr.is_none());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn invalid_reply_is_refused_while_the_worker_keeps_running() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("frames");
+    let ready = WorkerMessage::Ready { version: VERSION };
+    let mut frames = encode_frame(&ready, MAX_OUTPUT_FRAME).unwrap();
+    frames.extend(frames.clone()); // A second Ready is not a terminal reply.
+    std::fs::write(&path, frames).unwrap();
+    let mut child = shell("cat \"$0\"; exec sleep 60", &path);
+    let (stdout, stderr) = await_ready(&mut child).await.unwrap();
+    let (_docker_dir, docker) = fake_docker();
+    let run = run();
+    let mut session = Session {
+        owner: Owner {
+            docker,
+            name: "unused".into(),
+            armed: false,
+        },
+        run: run.clone(),
+        deadline: Instant::now() + Duration::from_secs(60),
+        child,
+        stdout,
+        stderr,
+        used: false,
+    };
+    let result = tokio::time::timeout(
+        Duration::from_secs(10),
+        session.materialize(dummy(run), CancellationToken::new()),
+    )
+    .await
+    .expect("an invalid reply must not wait for worker exit");
+    assert_eq!(result.unwrap_err().0, PROTOCOL.0);
+}
+
 #[tokio::test]
 async fn pre_cancel_timeout_and_output_caps_fail_without_waiting_for_input() {
     use std::future::pending;

@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 
 use revu_core::types::{Finding, FindingKind, FindingSource, Severity, Verdict};
-use serde::Deserialize;
+use serde::{Deserialize, de::IgnoredAny};
 use serde_json::json;
 
 use crate::{
@@ -13,7 +13,6 @@ const INVALID: HostedError = HostedError("invalid hosted model output");
 const MAX_FINDINGS: usize = 12;
 const MAX_TITLE: usize = 160;
 const MAX_BODY: usize = 800;
-const MAX_REASON: usize = 256;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -33,7 +32,10 @@ struct Decision {
     id: String,
     line: u32,
     verdict: Verdict,
-    reason: String,
+    // Requested to ground the verdict, but never published. Its wording must
+    // not discard a review that has already been paid for.
+    #[serde(rename = "reason")]
+    _reason: IgnoredAny,
 }
 
 pub(super) fn review_prompt(diff: &str) -> String {
@@ -113,25 +115,19 @@ pub(super) fn verify(text: &str, findings: &mut [Finding]) -> HostedResult<()> {
     let mut by_id = BTreeMap::new();
     for decision in decisions {
         if decision.verdict == Verdict::NA
-            || decision.reason.is_empty()
-            || decision.reason.len() > MAX_REASON
             || by_id
-                .insert(
-                    decision.id,
-                    (decision.line, decision.verdict, decision.reason),
-                )
+                .insert(decision.id, (decision.line, decision.verdict))
                 .is_some()
         {
             return Err(INVALID);
         }
     }
     for finding in findings {
-        let (line, verdict, reason) = by_id.remove(&finding.id).ok_or(INVALID)?;
+        let (line, verdict) = by_id.remove(&finding.id).ok_or(INVALID)?;
         if u64::from(line) != finding.line {
             return Err(INVALID);
         }
         finding.verdict = verdict;
-        finding.verifier_reason = Some(reason);
     }
     Ok(())
 }

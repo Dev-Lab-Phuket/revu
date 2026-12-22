@@ -226,6 +226,69 @@ async fn forged_and_incomplete_answers_never_continue() {
 }
 
 #[tokio::test]
+async fn optional_usage_details_never_make_a_measured_charge_unknown() {
+    for (pointer, value) in [
+        ("/usage/prompt_tokens_details", Value::Null),
+        ("/usage/completion_tokens_details", Value::Null),
+        ("/usage/prompt_tokens_details/cached_tokens", Value::Null),
+        ("/usage/prompt_tokens_details/cached_tokens", json!(99)),
+    ] {
+        let mut reply = response(EMPTY);
+        *reply.pointer_mut(pointer).unwrap() = value;
+        reply["provider"] = Value::Null;
+        let result = inference(Fixed::new([Reply::Wire(reply)]))
+            .review(&evidence(), CancellationToken::new())
+            .await;
+        assert!(result.result.unwrap().is_empty(), "{pointer}");
+        assert_eq!(result.actual_microusd, Some(18), "{pointer}");
+    }
+}
+
+#[tokio::test]
+async fn malformed_choices_fail_the_review_with_known_spend() {
+    let choice = response(EMPTY)["choices"][0].clone();
+    for choices in [
+        Value::Null,
+        json!([]),
+        json!("text"),
+        json!([choice, choice]),
+        json!([{"index": 0, "finish_reason": "stop"}]),
+        json!([{"index": 0, "finish_reason": "stop",
+            "message": {"role": "assistant", "content": [{"type": "text", "text": EMPTY}]}}]),
+    ] {
+        let mut reply = response(EMPTY);
+        reply["choices"] = choices.clone();
+        let result = inference(Fixed::new([Reply::Wire(reply)]))
+            .review(&evidence(), CancellationToken::new())
+            .await;
+        assert!(result.result.is_err(), "{choices}");
+        assert_eq!(result.actual_microusd, Some(18), "{choices}");
+    }
+}
+
+#[test]
+fn reviewer_prompt_offers_exactly_the_punctuation_the_validator_accepts() {
+    let prompt = include_str!("../../runner/direct/hosted-review.md");
+    let offered = format!("`{}`", crate::hosted::result::TEXT_PUNCTUATION);
+    assert!(prompt.contains(&offered));
+}
+
+#[tokio::test]
+async fn unpublished_verifier_wording_does_not_discard_the_review() {
+    let reason = format!("`a` != `b` {}", "x".repeat(400));
+    let answer = VERIFIED.replace("The diff confirms the changed result.", &reason);
+    let result = inference(Fixed::new([
+        Reply::Wire(response(FINDING)),
+        Reply::Wire(response(&answer)),
+    ]))
+    .review(&evidence(), CancellationToken::new())
+    .await;
+    let findings = result.result.unwrap();
+    assert_eq!(findings[0].verdict, revu_core::types::Verdict::Real);
+    assert_eq!(findings[0].verifier_reason, None);
+}
+
+#[tokio::test]
 async fn verification_requires_exact_ids_and_lines() {
     let wrong_id = VERIFIED.replace("hosted-1", "hosted-2");
     let wrong_line = VERIFIED.replace("\"line\":1", "\"line\":2");
@@ -282,7 +345,10 @@ async fn cancel_during_dispatch_has_unknown_spend() {
     let cancel = CancellationToken::new();
     let worker = evidence();
     let (result, ()) = tokio::join!(profile.review(&worker, cancel.clone()), async {
-        fake.entered.notified().await;
+        // Without a bound, a review that never dispatches would hang the test.
+        tokio::time::timeout(Duration::from_secs(10), fake.entered.notified())
+            .await
+            .expect("review must dispatch before it is cancelled");
         cancel.cancel();
     });
     assert!(result.result.is_err());

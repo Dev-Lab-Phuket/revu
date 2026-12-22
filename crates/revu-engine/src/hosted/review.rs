@@ -18,22 +18,36 @@ use super::{
 };
 
 const CANCELLED: HostedError = HostedError("hosted review cancelled");
+const TIMED_OUT: HostedError = HostedError("hosted review timed out");
 
 pub async fn run(
     config: &OperatorConfig,
     request: ReviewRequest,
     cancel: CancellationToken,
 ) -> HostedResult<ReviewOutcome> {
-    let job_cancel = cancel.child_token();
-    let job = run_job(config, request, &job_cancel);
+    let cancel = cancel.child_token();
+    let limit = Duration::from_secs(MAX_JOB_SECONDS);
+    with_deadline(limit, &cancel, run_job(config, request, &cancel)).await
+}
+
+async fn with_deadline<T>(
+    limit: Duration,
+    cancel: &CancellationToken,
+    job: impl Future<Output = HostedResult<T>>,
+) -> HostedResult<T> {
     tokio::pin!(job);
     tokio::select! {
         biased;
-        () = tokio::time::sleep(Duration::from_secs(MAX_JOB_SECONDS)) => {
+        () = tokio::time::sleep(limit) => {
+            let requested = cancel.is_cancelled();
             // Do not drop an in-flight worker lifecycle, accounting, or write.
-            job_cancel.cancel();
-            job.await?;
-            Err(HostedError("hosted review timed out"))
+            cancel.cancel();
+            match job.await {
+                // This deadline caused the cancellation, so name it. Any other
+                // error, or a confirmed outcome, matters more than the deadline.
+                Err(error) if !requested && error.0.contains("cancelled") => Err(TIMED_OUT),
+                settled => settled,
+            }
         }
         outcome = &mut job => outcome,
     }
@@ -173,5 +187,42 @@ async fn cancellable<T>(
         biased;
         () = cancel.cancelled() => Err(CANCELLED),
         result = future => result,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn deadline_is_named_without_hiding_a_settled_result() {
+        const LIMIT: Duration = Duration::from_secs(5);
+        for (settled, expected) in [
+            (Err(CANCELLED), Err(TIMED_OUT.0)),
+            (
+                Err(HostedError("hosted worker cancelled")),
+                Err(TIMED_OUT.0),
+            ),
+            (Err(HostedError("cleanup failed")), Err("cleanup failed")),
+            (Ok(42), Ok(42)),
+        ] {
+            let cancel = CancellationToken::new();
+            let result = with_deadline(LIMIT, &cancel, async {
+                cancel.cancelled().await;
+                settled
+            })
+            .await;
+            assert_eq!(result.map_err(|error| error.0), expected);
+        }
+
+        // An operator's earlier cancellation is not reported as a deadline.
+        let cancel = CancellationToken::new();
+        cancel.cancel();
+        let result: HostedResult<()> = with_deadline(LIMIT, &cancel, async {
+            tokio::time::sleep(LIMIT * 2).await;
+            Err(CANCELLED)
+        })
+        .await;
+        assert_eq!(result.unwrap_err().0, CANCELLED.0);
     }
 }

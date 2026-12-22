@@ -341,11 +341,27 @@ fn hosted_acceptance_filters_unverified_duplicates_and_rejects_unsafe_output() {
     real.verifier_reason = Some("The new branch doesn’t handle an empty value.".into());
     let mut unverified = real.clone();
     unverified.verdict = Verdict::Unsure;
-    let preview = validate(&scope, vec![unverified, real.clone(), real.clone()]).unwrap();
+    // A rejected candidate is never published, so it cannot cost the others.
+    let mut off_scope = real.clone();
+    off_scope.verdict = Verdict::False;
+    off_scope.line = 2;
+    off_scope.body = "`unsafe`".into();
+    let preview = validate(
+        &scope,
+        vec![unverified, off_scope, real.clone(), real.clone()],
+    )
+    .unwrap();
     assert_eq!(preview.findings, vec![real.clone()]);
     assert_eq!(preview.body.matches(&real.title).count(), 1);
     assert!(preview.body.contains(&real.body));
+    for body in ["The metadata: field is unused.", "Hotel: rooms/beds."] {
+        let mut prose = real.clone();
+        prose.body = body.into();
+        assert!(validate(&scope, vec![prose]).is_ok(), "refused {body:?}");
+    }
     for body in [
+        "data:text/html",
+        "call tel:123",
         "unsafe\noutput",
         "escaped\x1b[0m",
         "zero\u{200b}width",
@@ -440,6 +456,7 @@ allow_post = {allow_post}
 async fn hosted_acceptance_previews_with_pinned_evidence_and_accounts_actual_spend() {
     let (_dir, config) = fixture();
     let mut state = HostedState::open(config.state_dir()).unwrap();
+    let day = utc_day();
     let offline = Offline::new(Scenario::Good);
     let (run, preview) = offline.run(&mut state, &config).await.unwrap();
     assert_eq!(run.head, HEAD);
@@ -478,8 +495,17 @@ async fn hosted_acceptance_previews_with_pinned_evidence_and_accounts_actual_spe
             .is_ok()
     );
     let refused = Offline::new(Scenario::Good);
-    assert!(refused.run(&mut state, &config).await.is_err());
-    assert!(!refused.steps().contains(&"inference"));
+    let attempt = refused.run(&mut state, &config).await;
+    if utc_day() == day {
+        assert!(attempt.is_err());
+        assert!(!refused.steps().contains(&"inference"));
+    }
+}
+
+/// The ledger resets daily, so a cumulative limit is only observable when every
+/// run in the test fell on the same UTC day.
+fn utc_day() -> chrono::NaiveDate {
+    chrono::Utc::now().date_naive()
 }
 
 #[tokio::test]
@@ -566,6 +592,7 @@ async fn hosted_acceptance_reconciles_failures_and_persists_uncertainty_across_r
     ] {
         let (_dir, config) = fixture();
         let mut state = HostedState::open(config.state_dir()).unwrap();
+        let day = utc_day();
         let offline = Offline::new(scenario);
         assert!(
             offline.run(&mut state, &config).await.is_err(),
@@ -588,8 +615,11 @@ async fn hosted_acceptance_reconciles_failures_and_persists_uncertainty_across_r
         if !blocked {
             // Both attempts incurred 30; another 80 must not fit the daily limit.
             let third = Offline::new(Scenario::Good);
-            assert!(third.run(&mut state, &config).await.is_err());
-            assert!(!third.steps().contains(&"inference"));
+            let attempt = third.run(&mut state, &config).await;
+            if utc_day() == day {
+                assert!(attempt.is_err());
+                assert!(!third.steps().contains(&"inference"));
+            }
         }
     }
 }

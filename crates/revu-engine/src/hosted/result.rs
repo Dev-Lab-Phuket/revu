@@ -15,6 +15,8 @@ const MAX_TITLE: usize = 160;
 const MAX_BODY: usize = 800;
 const MAX_METADATA: usize = 256;
 const MAX_RANGE: u32 = 100;
+/// ASCII punctuation the reviewer prompt offers for published text.
+pub(super) const TEXT_PUNCTUATION: &str = ".,;:!?()'\"/-_";
 const INVALID: HostedError = HostedError("invalid hosted review finding");
 
 pub fn validate(scope: &SourceScope, findings: Vec<Finding>) -> HostedResult<ReviewPreview> {
@@ -23,11 +25,14 @@ pub fn validate(scope: &SourceScope, findings: Vec<Finding>) -> HostedResult<Rev
     }
     let mut seen = BTreeSet::new();
     let mut retained = Vec::new();
-    for finding in findings {
+    // Nothing from a candidate the verifier did not confirm is ever published,
+    // so its text or location cannot invalidate the confirmed findings.
+    for finding in findings
+        .into_iter()
+        .filter(|finding| finding.verdict == Verdict::Real)
+    {
         validate_finding(scope, &finding)?;
-        if finding.verdict == Verdict::Real
-            && seen.insert((finding.file.clone(), finding.line, finding.title.clone()))
-        {
+        if seen.insert((finding.file.clone(), finding.line, finding.title.clone())) {
             retained.push(finding);
         }
     }
@@ -89,7 +94,6 @@ fn validate_finding(scope: &SourceScope, finding: &Finding) -> HostedResult<()> 
             FindingKind::Bug | FindingKind::Security | FindingKind::TestGap
         )
         || !(0.0..=1.0).contains(&finding.confidence)
-        || finding.verdict == Verdict::NA
     {
         return Err(INVALID);
     }
@@ -114,7 +118,9 @@ fn safe_text(text: &str, cap: usize) -> bool {
         // Permit common typographic punctuation without admitting invisible
         // Unicode characters or new Markdown delimiters.
         && text.chars().all(|c| {
-            c.is_ascii_alphanumeric() || " .,;:!?()'\"/-_‘’“”–—…".contains(c)
+            c.is_ascii_alphanumeric()
+                || " ‘’“”–—…".contains(c)
+                || TEXT_PUNCTUATION.contains(c)
         })
         && !text.contains("__")
         && !text.contains("---")
@@ -127,9 +133,7 @@ fn safe_content(text: &str) -> bool {
         "://",
         "www.",
         "mailto:",
-        "tel:",
         "javascript:",
-        "data:",
         "private key",
         "authorization:",
         "api_key:",
@@ -149,6 +153,12 @@ fn safe_content(text: &str) -> bool {
     ]
     .iter()
     .any(|marker| lower.contains(marker))
+        // Refuse these as URI schemes, not inside words such as "metadata:".
+        && !["data:", "tel:"].iter().any(|scheme| {
+            lower
+                .match_indices(scheme)
+                .any(|(i, _)| !lower[..i].ends_with(|c: char| c.is_ascii_alphanumeric()))
+        })
         && redact_secrets(text) == text
 }
 

@@ -12,11 +12,16 @@ use std::{
 
 const MAX_CONFIG_BYTES: usize = 64 * 1024;
 
+/// Validated settings and the private file they came from. Only `load` can
+/// construct one, so holding it is proof of operator admission.
+pub struct OperatorConfig {
+    path: PathBuf,
+    settings: Settings,
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct OperatorConfig {
-    #[serde(skip)]
-    path: PathBuf,
+struct Settings {
     enabled: bool,
     state_dir: PathBuf,
     worker_image: String,
@@ -66,18 +71,7 @@ pub struct AuthorizedRepo {
     pub(super) post: bool,
 }
 
-impl OperatorConfig {
-    pub fn load(path: &Path) -> HostedResult<Self> {
-        let contents = read_private_file(path, MAX_CONFIG_BYTES)?;
-        let contents = std::str::from_utf8(&contents)
-            .map_err(|_| HostedError("invalid hosted configuration encoding"))?;
-        let mut config: Self =
-            toml::from_str(contents).map_err(|_| HostedError("invalid hosted configuration"))?;
-        config.validate()?;
-        config.path = path.to_path_buf();
-        Ok(config)
-    }
-
+impl Settings {
     fn validate(&self) -> HostedResult<()> {
         if !self.enabled {
             return Err(HostedError("hosted review is not enabled"));
@@ -107,12 +101,28 @@ impl OperatorConfig {
         }
         Ok(())
     }
+}
+
+impl OperatorConfig {
+    pub fn load(path: &Path) -> HostedResult<Self> {
+        let contents = read_private_file(path, MAX_CONFIG_BYTES)?;
+        let contents = std::str::from_utf8(&contents)
+            .map_err(|_| HostedError("invalid hosted configuration encoding"))?;
+        let settings: Settings =
+            toml::from_str(contents).map_err(|_| HostedError("invalid hosted configuration"))?;
+        settings.validate()?;
+        Ok(Self {
+            path: path.to_path_buf(),
+            settings,
+        })
+    }
 
     pub fn authorize(&self, request: &ReviewRequest) -> HostedResult<AuthorizedRepo> {
-        if !self.enabled || !valid_id(request.pr) || !valid_slug(&request.slug) {
+        if !valid_id(request.pr) || !valid_slug(&request.slug) {
             return Err(HostedError("invalid hosted review request"));
         }
         let rule = self
+            .settings
             .repositories
             .iter()
             .find(|rule| {
@@ -121,7 +131,7 @@ impl OperatorConfig {
                     && rule.slug.eq_ignore_ascii_case(&request.slug)
             })
             .ok_or(HostedError("hosted repository is not authorized"))?;
-        if request.post && !(self.allow_post && rule.allow_post) {
+        if request.post && !(self.settings.allow_post && rule.allow_post) {
             return Err(HostedError("hosted publication is not authorized"));
         }
         Ok(AuthorizedRepo {
@@ -145,10 +155,11 @@ impl OperatorConfig {
 
     pub(super) fn reauthorize_publication(&self, repo: &AuthorizedRepo) -> HostedResult<()> {
         let fresh = Self::load(&self.path)?;
+        // Matches both stable IDs, the slug regardless of case, and posting.
+        fresh.authorize_repo(repo)?;
         if !repo.post
-            || fresh.authorize_repo(repo)? != *repo
-            || fresh.github != self.github
-            || fresh.state_dir != self.state_dir
+            || fresh.settings.github != self.settings.github
+            || fresh.settings.state_dir != self.settings.state_dir
         {
             return Err(HostedError("hosted publication operator identity changed"));
         }
@@ -156,16 +167,16 @@ impl OperatorConfig {
     }
 
     pub fn state_dir(&self) -> &Path {
-        &self.state_dir
+        &self.settings.state_dir
     }
     pub fn worker_image(&self) -> &str {
-        &self.worker_image
+        &self.settings.worker_image
     }
     pub fn inference(&self) -> &InferenceConfig {
-        &self.inference
+        &self.settings.inference
     }
     pub(super) fn github(&self) -> &GitHubConfig {
-        &self.github
+        &self.settings.github
     }
 }
 
@@ -230,7 +241,10 @@ impl InferenceConfig {
         let raw = read_private_file(&self.api_key_file, 4096)?;
         let raw = std::str::from_utf8(&raw)
             .map_err(|_| HostedError("invalid hosted inference credential"))?;
-        let key = raw.strip_suffix('\n').unwrap_or(raw);
+        let key = raw
+            .strip_suffix("\r\n")
+            .or_else(|| raw.strip_suffix('\n'))
+            .unwrap_or(raw);
         if key.is_empty() || !key.bytes().all(|b| b.is_ascii_graphic()) {
             return Err(HostedError("invalid hosted inference credential"));
         }
@@ -407,6 +421,14 @@ slug = "owner/repo"
             operator.inference().read_api_key().unwrap(),
             "synthetic-api-key"
         );
+        put(&api, "synthetic-api-key\r\n");
+        assert_eq!(
+            operator.inference().read_api_key().unwrap(),
+            "synthetic-api-key"
+        );
+        put(&api, "synthetic-api-key\r");
+        assert!(operator.inference().read_api_key().is_err());
+        put(&api, "synthetic-api-key\n");
         let mut request = ReviewRequest {
             installation_id: 3,
             repository_id: 5,

@@ -18,14 +18,18 @@ pub(super) fn added_head_lines(
     let additions = file["additions"].as_u64().ok_or(BAD_COMPARE)?;
     let deletions = file["deletions"].as_u64().ok_or(BAD_COMPARE)?;
     if file["changes"].as_u64() != additions.checked_add(deletions)
-        || (additions == 0 && deletions == 0)
+        || (additions == 0 && deletions == 0) != patch.is_empty()
+        || (kind == ChangeKind::Modified && patch.is_empty())
         || (kind == ChangeKind::Added && deletions != 0)
         || (kind == ChangeKind::Deleted && additions != 0)
     {
         return Err(BAD_COMPARE);
     }
-    let mut lines = patch.split('\n').peekable();
     let mut head = BTreeSet::new();
+    if patch.is_empty() {
+        return Ok(head);
+    }
+    let mut lines = patch.split('\n').peekable();
     let mut removed = 0;
     let (mut old_end, mut new_end) = (0, 0);
     let (mut old_eof, mut new_eof) = (false, false);

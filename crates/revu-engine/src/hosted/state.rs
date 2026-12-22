@@ -98,7 +98,11 @@ impl HostedState {
         sql(db.pragma_update(None, "fullfsync", true))?;
         sql(db.pragma_update(None, "foreign_keys", true))?;
         sql(db.pragma_update(None, "trusted_schema", false))?;
-        if new {
+        // The lock file is marked only after the schema commits, so an unmarked
+        // directory with an empty database is an interrupted first start. It
+        // cannot have recorded any spend.
+        let unmarked = lock.metadata().map_err(|_| state_error())?.len() == 0;
+        if unmarked && is_blank(&db)? {
             let tx = sql(db.transaction())?;
             sql(tx.execute_batch(SCHEMA))?;
             sql(tx.commit())?;
@@ -108,7 +112,7 @@ impl HostedState {
         if application != APPLICATION_ID || version != 1 {
             return Err(HostedError("unsupported hosted state database"));
         }
-        if lock.metadata().map_err(|_| state_error())?.len() == 0 {
+        if unmarked {
             use std::io::Write;
             let mut writer = lock;
             writer
@@ -241,6 +245,19 @@ impl HostedState {
         sql(tx.commit())
     }
 
+    /// Withdraw an intent whose write was provably never dispatched.
+    pub(super) fn withdraw_publication(&mut self, run: &RunIdentity) -> HostedResult<()> {
+        let tx = sql(self.db.transaction())?;
+        let removed = sql(tx.execute(
+            "DELETE FROM publication WHERE repository_id = ?1 AND pr = ?2 AND head = ?3 AND run_id = ?4 AND review_id IS NULL",
+            params![run.repository_id, run.pr, run.head, run.run_id],
+        ))?;
+        if removed != 1 {
+            return Err(HostedError("no matching hosted publication intent"));
+        }
+        sql(tx.commit())
+    }
+
     pub fn finish_publication(
         &mut self,
         run: &RunIdentity,
@@ -281,6 +298,16 @@ fn check_publication(db: &Connection, run: &RunIdentity) -> HostedResult<()> {
         ));
     }
     Ok(())
+}
+
+fn is_blank(db: &Connection) -> HostedResult<bool> {
+    sql(db.query_row(
+        "SELECT (SELECT COUNT(*) FROM sqlite_schema) = 0 \
+         AND (SELECT application_id FROM pragma_application_id) = 0 \
+         AND (SELECT user_version FROM pragma_user_version) = 0",
+        [],
+        |r| r.get(0),
+    ))
 }
 
 fn exists(path: &Path) -> HostedResult<bool> {
@@ -443,6 +470,39 @@ mod tests {
         store.finish_publication(&first, &receipt).unwrap();
         assert!(store.finish_publication(&first, &receipt).is_err());
         assert!(store.begin_publication(&second).is_err());
+    }
+
+    #[test]
+    fn interrupted_first_start_recovers_without_reinitializing_a_used_ledger() {
+        let (_dir, path) = fixture();
+        // A crash after creating both files, before committing the schema.
+        open_file(&path.join("hosted.lock"), true).unwrap();
+        open_file(&path.join("hosted.sqlite3"), true).unwrap();
+        let mut store = HostedState::open(&path).unwrap();
+        store.reserve_on(&run(), 90, 90, 100, "2026-12-22").unwrap();
+        drop(store);
+
+        // A crash after the commit, before the marker, must keep the ledger.
+        let lock = path.join("hosted.lock");
+        OpenOptions::new()
+            .write(true)
+            .open(&lock)
+            .unwrap()
+            .set_len(0)
+            .unwrap();
+        let mut store = HostedState::open(&path).unwrap();
+        assert!(store.reserve_on(&run(), 1, 90, 100, "2026-12-22").is_err());
+        drop(store);
+        assert_ne!(fs::metadata(&lock).unwrap().len(), 0);
+
+        // Once marked, an emptied database is lost accounting, not a new start.
+        fs::File::options()
+            .write(true)
+            .open(path.join("hosted.sqlite3"))
+            .unwrap()
+            .set_len(0)
+            .unwrap();
+        assert!(HostedState::open(&path).is_err());
     }
 
     #[test]

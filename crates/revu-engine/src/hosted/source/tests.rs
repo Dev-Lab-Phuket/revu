@@ -155,6 +155,100 @@ async fn brokers_only_pinned_paths_and_builds_independent_evidence() {
     assert!(brokered.scope.verify_worker(&evidence).is_err());
 }
 
+const EMPTY: &str = "e69de29bb2d1d6434b8b29ae775ad8c2e48c5391";
+
+/// One file "a.txt" compared between the two root trees.
+fn single_file(change: Value, before: Value, after: Value) -> Vec<(&'static str, Value)> {
+    let mut comparison = comparison();
+    comparison["files"] = json!([change]);
+    let mut steps = steps();
+    steps.truncate(5);
+    steps[0].1 = comparison;
+    steps[3].1 = tree(OLD, before);
+    steps[4].1 = tree(NEW, after);
+    steps
+}
+
+#[tokio::test]
+async fn empty_files_need_no_patch_but_other_missing_patches_refuse() {
+    for (status, before, after, diff) in [
+        (
+            "added",
+            json!([]),
+            json!([file("a.txt", EMPTY, 0)]),
+            "diff --git a/a.txt b/a.txt\n--- /dev/null\n+++ b/a.txt\n",
+        ),
+        (
+            "removed",
+            json!([file("a.txt", EMPTY, 0)]),
+            json!([]),
+            "diff --git a/a.txt b/a.txt\n--- a/a.txt\n+++ /dev/null\n",
+        ),
+    ] {
+        let change = json!({"filename": "a.txt", "sha": EMPTY, "status": status, "additions": 0, "deletions": 0, "changes": 0});
+        let mut steps = single_file(change, before, after);
+        steps.push((
+            "blob:e69de29bb2d1d6434b8b29ae775ad8c2e48c5391",
+            json!({"sha": EMPTY, "size": 0, "encoding": "base64", "content": ""}),
+        ));
+        let api = Script::new(steps);
+        let brokered = fetch_source(&api, &run(), 1, &CancellationToken::new())
+            .await
+            .unwrap();
+        api.drained();
+        assert_eq!(brokered.scope.expected_diff, diff);
+        assert!(brokered.scope.head_lines["a.txt"].is_empty());
+    }
+
+    // GitHub reports a binary addition the same way. Its size gives it away
+    // before the blob is read.
+    let change = json!({"filename": "a.txt", "sha": ADDED, "status": "added", "additions": 0, "deletions": 0, "changes": 0});
+    let api = Script::new(single_file(
+        change,
+        json!([]),
+        json!([file("a.txt", ADDED, 6)]),
+    ));
+    assert!(
+        fetch_source(&api, &run(), 1, &CancellationToken::new())
+            .await
+            .is_err()
+    );
+    api.drained();
+}
+
+#[tokio::test]
+async fn text_edit_may_also_change_the_executable_bit() {
+    let change = json!({"filename": "a.txt", "sha": ADDED, "status": "modified", "patch": "@@ -1 +1 @@\n-old\n+hello", "additions": 1, "deletions": 1, "changes": 2});
+    let mut after = file("a.txt", ADDED, 6);
+    after["mode"] = json!("100755");
+    let blobs = [steps()[7].clone(), steps()[6].clone()];
+    let mut edited = single_file(
+        change.clone(),
+        json!([file("a.txt", REMOVED, 4)]),
+        json!([after]),
+    );
+    edited.extend(blobs);
+    let api = Script::new(edited);
+    let brokered = fetch_source(&api, &run(), 1, &CancellationToken::new())
+        .await
+        .unwrap();
+    api.drained();
+    assert_eq!(brokered.scope.head_lines["a.txt"], [1].into());
+
+    // A change of file type is still refused.
+    after["mode"] = json!("120000");
+    let api = Script::new(single_file(
+        change,
+        json!([file("a.txt", REMOVED, 4)]),
+        json!([after]),
+    ));
+    assert!(
+        fetch_source(&api, &run(), 1, &CancellationToken::new())
+            .await
+            .is_err()
+    );
+}
+
 #[test]
 fn head_evidence_excludes_context_and_deletions_across_hunks() {
     let patch = "@@ -1,3 +1,3 @@\n same\n-old\n+new\n context\n@@ -5,0 +6 @@\n+last\n\\ No newline at end of file";

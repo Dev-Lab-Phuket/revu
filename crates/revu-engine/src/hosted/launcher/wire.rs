@@ -40,26 +40,28 @@ pub(super) async fn exchange(
     writer.shutdown().await.map_err(|_| PROTOCOL)?;
     drop(writer);
     drop(bytes);
-    let message = read(reader).await?;
-    if reader.read(&mut [0]).await.map_err(|_| PROTOCOL)? != 0 {
-        return Err(PROTOCOL);
-    }
-    match message {
+    // Judge the reply first: a worker that sent an invalid one is not owed the
+    // rest of the job deadline to close its stream.
+    let evidence = match read(reader).await? {
         WorkerMessage::Evidence {
             version: VERSION,
             evidence,
-        } if evidence.run == run && (1..=MAX_DIFF_BYTES).contains(&evidence.diff.len()) => {
-            Ok(evidence)
-        }
+        } if evidence.run == run && (1..=MAX_DIFF_BYTES).contains(&evidence.diff.len()) => evidence,
         WorkerMessage::Failed {
             version: VERSION,
             run: actual,
             code,
-        } if actual == run => Err(HostedError(match code {
-            WorkerFailure::InvalidSource => "hosted worker refused inconsistent source",
-            WorkerFailure::UnsupportedSource => "hosted worker refused unsupported source",
-            WorkerFailure::LimitExceeded => "hosted worker source limit exceeded",
-        })),
-        _ => Err(PROTOCOL),
+        } if actual == run => {
+            return Err(HostedError(match code {
+                WorkerFailure::InvalidSource => "hosted worker refused inconsistent source",
+                WorkerFailure::UnsupportedSource => "hosted worker refused unsupported source",
+                WorkerFailure::LimitExceeded => "hosted worker source limit exceeded",
+            }));
+        }
+        _ => return Err(PROTOCOL),
+    };
+    if reader.read(&mut [0]).await.map_err(|_| PROTOCOL)? != 0 {
+        return Err(PROTOCOL);
     }
+    Ok(evidence)
 }

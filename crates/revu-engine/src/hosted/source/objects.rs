@@ -69,9 +69,9 @@ impl<'a> Broker<'a> {
             let comparison_entry = match (&change.kind, &before, &after) {
                 (ChangeKind::Added, None, Some(after)) => after,
                 (ChangeKind::Deleted, Some(before), None) => before,
-                (ChangeKind::Modified, Some(before), Some(after))
-                    if before.mode == after.mode && before.sha != after.sha =>
-                {
+                // Both entries are regular files (see resolve), so the only
+                // possible mode change here is the executable bit.
+                (ChangeKind::Modified, Some(before), Some(after)) if before.sha != after.sha => {
                     after
                 }
                 _ => return Err(BAD_OBJECT),
@@ -81,6 +81,10 @@ impl<'a> Broker<'a> {
                 .as_ref()
                 .is_some_and(|sha| *sha != comparison_entry.sha)
             {
+                return Err(BAD_OBJECT);
+            }
+            // Without a patch, only an empty file has complete diff evidence.
+            if change.patch.is_empty() && comparison_entry.size != Some(0) {
                 return Err(BAD_OBJECT);
             }
             for entry in before.iter().chain(&after) {

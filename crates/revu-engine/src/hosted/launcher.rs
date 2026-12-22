@@ -5,10 +5,15 @@ mod wire;
 
 use super::{admission::validate_image, contracts::*};
 use std::{path::Path, process::Stdio, time::Duration};
-use tokio::{process::Child, task::JoinHandle, time::Instant};
+use tokio::{
+    process::{Child, ChildStdout},
+    task::JoinHandle,
+    time::Instant,
+};
 use tokio_util::sync::CancellationToken;
 
 const START_TIMEOUT: Duration = Duration::from_secs(60);
+const REFUSAL_WAIT: Duration = Duration::from_secs(10);
 const MAX_STDERR: usize = 16 * 1024;
 const UNAVAILABLE: HostedError =
     HostedError("hosted Docker worker unavailable or isolation not verified");
@@ -111,24 +116,8 @@ impl DockerLauncher {
                 .stderr(Stdio::piped())
                 .spawn()
                 .map_err(|_| UNAVAILABLE)?;
-            let mut stdout = child.stdout.take().ok_or(PROTOCOL)?;
-            let stderr = child.stderr.take().ok_or(PROTOCOL)?;
-            let mut stderr = Stderr(tokio::spawn(async move {
-                docker::read_bounded(stderr, MAX_STDERR)
-                    .await
-                    .map(|_| ())
-                    .map_err(|_| PROTOCOL)
-            }));
-            tokio::select! {
-                // A closed stderr before Ready is not itself a boundary failure.
-                r = wire::ready(&mut stdout) => r?,
-                r = &mut stderr.0 => {
-                    r.map_err(|_| PROTOCOL)??;
-                    wire::ready(&mut stdout).await?;
-                    return Ok((child, stdout, None));
-                }
-            }
-            Ok((child, stdout, Some(stderr)))
+            let (stdout, stderr) = await_ready(&mut child).await?;
+            Ok((child, stdout, stderr))
         })
         .await;
         match launch {
@@ -195,6 +184,40 @@ impl Drop for Owner {
     }
 }
 
+/// Wait for the worker's own containment check to finish.
+async fn await_ready(child: &mut Child) -> HostedResult<(ChildStdout, Option<Stderr>)> {
+    let mut stdout = child.stdout.take().ok_or(PROTOCOL)?;
+    let stderr = child.stderr.take().ok_or(PROTOCOL)?;
+    let mut stderr = Stderr(tokio::spawn(async move {
+        docker::read_bounded(stderr, MAX_STDERR)
+            .await
+            .map(|_| ())
+            .map_err(|_| PROTOCOL)
+    }));
+    let mut stderr_open = true;
+    let ready = {
+        // Keep polling the same read: it may already hold part of the frame.
+        let ready = wire::ready(&mut stdout);
+        tokio::pin!(ready);
+        tokio::select! {
+            result = &mut ready => result,
+            // A closed stderr before Ready is not itself a boundary failure.
+            result = &mut stderr.0 => {
+                result.map_err(|_| PROTOCOL)??;
+                stderr_open = false;
+                ready.await
+            }
+        }
+    };
+    if let Err(error) = ready {
+        let status = tokio::time::timeout(REFUSAL_WAIT, child.wait()).await;
+        let refused = matches!(status, Ok(Ok(status))
+            if status.code() == Some(i32::from(CONTAINMENT_REFUSED_EXIT)));
+        return Err(if refused { UNAVAILABLE } else { error });
+    }
+    Ok((stdout, stderr_open.then_some(stderr)))
+}
+
 struct Stderr(JoinHandle<HostedResult<()>>);
 
 impl Drop for Stderr {
@@ -208,7 +231,7 @@ struct Session {
     run: RunIdentity,
     deadline: Instant,
     child: Child,
-    stdout: tokio::process::ChildStdout,
+    stdout: ChildStdout,
     stderr: Option<Stderr>,
     used: bool,
 }
@@ -227,24 +250,27 @@ impl WorkerSession for Session {
                 let stdin = self.child.stdin.take().ok_or(PROTOCOL)?;
                 let exchange = wire::exchange(stdin, &mut self.stdout, input);
                 tokio::pin!(exchange);
-                let outcome = match self.stderr.take() {
+                // Only complete evidence earns a wait for a clean exit. Cleanup
+                // removes a worker that refused or broke the protocol.
+                let evidence = match self.stderr.take() {
                     Some(mut stderr) => tokio::select! {
                         result = &mut exchange => {
+                            let evidence = result?;
                             (&mut stderr.0).await.map_err(|_| PROTOCOL)??;
-                            result
+                            evidence
                         }
                         stderr_result = &mut stderr.0 => {
                             stderr_result.map_err(|_| PROTOCOL)??;
-                            exchange.await
+                            exchange.await?
                         }
                     },
-                    None => exchange.await,
+                    None => exchange.await?,
                 };
                 let status = self.child.wait().await.map_err(|_| PROTOCOL)?;
                 if !status.success() {
                     return Err(PROTOCOL);
                 }
-                outcome
+                Ok(evidence)
             })
             .await
         })

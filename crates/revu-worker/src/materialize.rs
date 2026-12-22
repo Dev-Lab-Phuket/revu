@@ -72,12 +72,18 @@ pub fn materialize(mut input: SourceInput) -> Result<WorkerEvidence> {
         }
         let before = blob(file.before, &mut remaining)?;
         let after = blob(file.after, &mut remaining)?;
-        if before == after || !patch::matches(hunks, &before, &after) {
+        // An added or deleted empty file has no hunks and no content to show.
+        let empty = file.kind != ChangeKind::Modified && before.is_empty() && after.is_empty();
+        if hunks.is_empty() != empty
+            || (!empty && (before == after || !patch::matches(hunks, &before, &after)))
+        {
             return Err(InvalidSource);
         }
         diff.push_str(&header);
-        diff.push_str(hunks);
-        diff.push('\n');
+        if !empty {
+            diff.push_str(hunks);
+            diff.push('\n');
+        }
     }
     Ok(WorkerEvidence {
         run: input.run,
@@ -178,6 +184,38 @@ pub(super) mod tests {
         let mut changed = source;
         changed.files[0].patch = "@@ -0,0 +1 @@\n+forged".into();
         assert_eq!(materialize(changed), Err(InvalidSource));
+    }
+
+    #[test]
+    fn empty_files_render_as_headers_but_never_hide_content() {
+        let empty = Blob {
+            sha: "e69de29bb2d1d6434b8b29ae775ad8c2e48c5391".into(),
+            content_base64: String::new(),
+        };
+        let mut added = input();
+        added.files[0].after = Some(empty.clone());
+        added.files[0].patch.clear();
+        assert_eq!(
+            materialize(added.clone()).unwrap().diff,
+            "diff --git a/x.txt b/x.txt\n--- /dev/null\n+++ b/x.txt\n"
+        );
+        let mut deleted = added.clone();
+        deleted.files[0].kind = ChangeKind::Deleted;
+        deleted.files[0].before = deleted.files[0].after.take();
+        assert_eq!(
+            materialize(deleted).unwrap().diff,
+            "diff --git a/x.txt b/x.txt\n--- a/x.txt\n+++ /dev/null\n"
+        );
+        let mut unchanged = added.clone();
+        unchanged.files[0].kind = ChangeKind::Modified;
+        unchanged.files[0].before = Some(empty);
+        assert_eq!(materialize(unchanged), Err(InvalidSource));
+        let mut forged = added;
+        forged.files[0].patch = "@@ -0,0 +1 @@\n+forged".into();
+        assert_eq!(materialize(forged), Err(InvalidSource));
+        let mut hidden = input();
+        hidden.files[0].patch.clear();
+        assert_eq!(materialize(hidden), Err(InvalidSource));
     }
 
     #[test]

@@ -145,10 +145,15 @@ fn comparison_scope(
                     .ok_or(BAD_COMPARE)
             })
             .transpose()?;
-        let patch = file["patch"]
-            .as_str()
-            .filter(|p| p.len() <= MAX_DIFF_BYTES)
-            .ok_or(BAD_COMPARE)?;
+        // GitHub omits the patch of an empty file, but also of a binary or an
+        // oversized one. Only the first is accepted, once its size is known.
+        let patch = match file.get("patch") {
+            None if kind != ChangeKind::Modified && file["changes"].as_u64() == Some(0) => "",
+            patch => patch
+                .and_then(Value::as_str)
+                .filter(|p| !p.is_empty() && p.len() <= MAX_DIFF_BYTES)
+                .ok_or(BAD_COMPARE)?,
+        };
         changed.push((
             ChangedFile {
                 path: path.into(),
@@ -186,8 +191,10 @@ fn comparison_scope(
         let lines = patch::added_head_lines(&file.patch, file.kind, metadata)?;
         scope.head_lines.insert(path.clone(), lines);
         scope.expected_diff.push_str(&header);
-        scope.expected_diff.push_str(&file.patch);
-        scope.expected_diff.push('\n');
+        if !file.patch.is_empty() {
+            scope.expected_diff.push_str(&file.patch);
+            scope.expected_diff.push('\n');
+        }
         planned.push(file);
     }
     Ok((merge_base.into(), planned, scope))

@@ -4,8 +4,13 @@ use std::{
     process::ExitCode,
 };
 
+use anyhow::Context;
 use clap::Parser;
-use revu_engine::hosted::{admission::OperatorConfig, contracts::ReviewRequest, review};
+use revu_engine::hosted::{
+    admission::OperatorConfig,
+    contracts::{ReviewOutcome, ReviewRequest},
+    review,
+};
 use tokio::signal::unix::{SignalKind, signal};
 use tokio_util::sync::CancellationToken;
 
@@ -60,17 +65,48 @@ async fn execute(args: Cli) -> anyhow::Result<()> {
         _ = interrupt.recv() => { cancel.cancel(); job.await }
         outcome = &mut job => outcome,
     }?;
-    let mut stdout = io::stdout().lock();
-    stdout.write_all(outcome.preview.body.as_bytes())?;
-    if let Some(receipt) = outcome.publication {
-        writeln!(
-            stdout,
+    report(&outcome, io::stdout().lock())
+}
+
+fn report(outcome: &ReviewOutcome, mut out: impl Write) -> anyhow::Result<()> {
+    let status = match &outcome.publication {
+        Some(receipt) => format!(
             "Published COMMENT review {} on {}.",
             receipt.review_id, receipt.head
-        )?;
-    } else {
-        writeln!(stdout, "Preview only. No review was posted.")?;
+        ),
+        None => "Preview only. No review was posted.".into(),
+    };
+    // The operator must learn about a confirmed write even if stdout is gone.
+    writeln!(out, "{}{status}", outcome.preview.body)
+        .and_then(|()| out.flush())
+        .with_context(|| format!("could not write the preview to stdout. {status}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use revu_engine::hosted::contracts::{PublicationReceipt, ReviewPreview};
+
+    #[test]
+    fn a_confirmed_publication_survives_a_closed_stdout() {
+        let outcome = ReviewOutcome {
+            preview: ReviewPreview {
+                findings: vec![],
+                body: "Preview body\n".into(),
+            },
+            publication: Some(PublicationReceipt {
+                review_id: 42,
+                head: "b".repeat(40),
+            }),
+        };
+        let status = format!("Published COMMENT review 42 on {}.", "b".repeat(40));
+        let mut out = Vec::new();
+        report(&outcome, &mut out).unwrap();
+        assert_eq!(
+            String::from_utf8(out).unwrap(),
+            format!("Preview body\n{status}\n")
+        );
+        let error = report(&outcome, &mut [0u8; 0][..]).unwrap_err();
+        assert!(error.to_string().contains(&status));
     }
-    stdout.flush()?;
-    Ok(())
 }

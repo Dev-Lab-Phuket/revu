@@ -47,6 +47,7 @@ struct Fake<'a> {
     response: HostedResult<Value>,
     history: Mutex<Vec<&'static str>>,
     cancel_on_dispatch: Option<CancellationToken>,
+    cancel_on_reauthorize: Option<CancellationToken>,
     policy: Option<(&'a OperatorConfig, &'a AuthorizedRepo)>,
     on_snapshot: Option<Box<dyn Fn() + Send + Sync + 'a>>,
 }
@@ -62,6 +63,7 @@ impl<'a> Fake<'a> {
             response: Ok(json!({"id": 12, "state": "COMMENTED", "commit_id": identity().head})),
             history: Mutex::new(vec![]),
             cancel_on_dispatch: None,
+            cancel_on_reauthorize: None,
             policy: None,
             on_snapshot: None,
         }
@@ -121,6 +123,9 @@ impl PublicationApi for Fake<'_> {
     }
 
     fn reauthorize(&self) -> HostedResult<()> {
+        if let Some(cancel) = &self.cancel_on_reauthorize {
+            cancel.cancel();
+        }
         if let Some((config, repo)) = self.policy {
             config.reauthorize_publication(repo)?;
         }
@@ -384,7 +389,8 @@ async fn operator_changes_during_final_refresh_refuse_without_intent_or_write() 
 
     // Recreate the trusted file and verify unchanged policy succeeds through
     // the same path, with the fake observing committed intent at dispatch.
-    std::fs::write(&config_path, &settings).unwrap();
+    // GitHub slugs ignore case, so a case-only edit changes no authorization.
+    std::fs::write(&config_path, settings.replace("owner/repo", "Owner/Repo")).unwrap();
     std::fs::set_permissions(&config_path, std::fs::Permissions::from_mode(0o600)).unwrap();
     let api = Fake {
         snapshot,
@@ -441,6 +447,31 @@ async fn uncertain_write_cannot_replay_after_restart_even_at_a_new_head() {
         );
         next.assert_history(&["installation", "snapshot"]);
     }
+}
+
+#[tokio::test]
+async fn cancellation_that_prevents_dispatch_leaves_no_intent() {
+    let (_dir, path) = fixture();
+    let mut state = HostedState::open(&path).unwrap();
+    let run = identity().new_run();
+    account(&mut state, &run);
+    let cancel = CancellationToken::new();
+    let api = Fake {
+        cancel_on_reauthorize: Some(cancel.clone()),
+        ..Fake::new(&path, &run)
+    };
+    assert_eq!(
+        publish_once(&api, &mut state, &run, BODY, &cancel)
+            .await
+            .unwrap_err()
+            .0,
+        CANCELLED.0
+    );
+    api.assert_history(&["installation", "snapshot"]);
+    let retry = Fake::new(&path, &run);
+    publish_once(&retry, &mut state, &run, BODY, &CancellationToken::new())
+        .await
+        .unwrap();
 }
 
 #[tokio::test]
