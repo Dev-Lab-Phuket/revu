@@ -4127,6 +4127,63 @@ fn providers_context_linked_limits_and_cancellation() {
 }
 
 #[test]
+fn providers_context_linked_mixed_consumer_limit_shares_checkout_slots() {
+    let s = Sandbox::new();
+    let cwd = s.checkout();
+    init(&s, &cwd);
+    let routes = ["/alpha", "/bravo", "/charlie", "/delta"];
+    let identifiers = ["WidgetOne", "WidgetTwo", "WidgetThree", "WidgetFour"];
+    let calls = routes.map(|route| format!("fetch('{route}');\n")).concat();
+    let references = identifiers.map(|name| format!("{name}();\n")).concat();
+    fs::write(cwd.join("client.ts"), calls.repeat(6)).unwrap();
+    fs::write(cwd.join("widgets.ts"), references.repeat(6)).unwrap();
+    let head = commit(&s, &cwd, "mixed consumers");
+    let rg = s.fake(
+        "linked-mixed-cap",
+        "case \" $* \" in\n  *' --type-add '*) exec grep -Hn fetch client.ts ;;\n  *) exec grep -Hn Widget widgets.ts ;;\nesac",
+    );
+    let env = env(&s);
+    let git = Git::new(&env).with_executable("/usr/bin/git");
+    let repos = [cwd.display().to_string()];
+    for (route_count, identifier_count, expected) in [(4, 4, 10), (4, 1, 15), (1, 4, 5)] {
+        let mut review = input(&cwd, &head, &head, &["api.ts"]);
+        let changed: String = routes[..route_count]
+            .iter()
+            .map(|route| format!("+fetch('{route}');\n"))
+            .chain(
+                identifiers[..identifier_count]
+                    .iter()
+                    .map(|name| format!("+export const {name} = 1;\n")),
+            )
+            .collect();
+        review.hunks.push(hunk("api.ts", &changed, 1));
+        let evidence = run_linked_stage(
+            &review,
+            &repos,
+            LinkedOptions {
+                git: &git,
+                rg: rg.as_os_str(),
+                env: &env,
+                cancelled: None,
+            },
+        )
+        .unwrap();
+        assert_eq!(evidence.consumers.len(), 20);
+        assert_eq!(
+            evidence
+                .consumers
+                .iter()
+                .filter(|row| row.symbol.starts_with('/'))
+                .count(),
+            expected,
+            "routes retained with {route_count} route targets and {identifier_count} identifiers"
+        );
+        assert_eq!(evidence.status, LinkedStatus::Partial);
+        assert!(evidence.truncated);
+    }
+}
+
+#[test]
 fn providers_context_linked_global_consumer_limit() {
     let s = Sandbox::new();
     let cwd = s.checkout();

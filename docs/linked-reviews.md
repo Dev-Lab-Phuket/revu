@@ -35,9 +35,11 @@ are not part of reviewer evidence, cache identity, JSON, or streamed events.
 The search is advisory and textual. Revu considers the first eight configured
 entries in order, skipping repeated paths to the same checkout. It searches up to
 25 targets and retains at most five matches per target per checkout, 20 per
-checkout, and 60 total. Each checkout's search is bounded to five seconds and
-256,000 output bytes; in mixed searches the HTTP pass can spend at most half of
-each budget, leaving capacity for identifiers. If one pass fails, results from
+checkout, and 60 total. Routes and identifiers each get half the available
+checkout slots, with unused slots going to the other kind. Each checkout's
+search is bounded to five seconds and 256,000 output bytes; in mixed searches
+the HTTP pass can spend at most half of each budget, leaving capacity for
+identifiers. If one pass fails, results from
 the other pass remain available as partial evidence. HTTP candidate validation
 opens at most 256 script files and reads at most 1 MiB per checkout. A literal
 argument in a multiline call is reported at the verified search hit on the

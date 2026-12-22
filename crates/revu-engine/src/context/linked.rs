@@ -726,8 +726,7 @@ fn collect_consumers(
         .collect();
     selected.sort_by(compare);
     let mut counts = BTreeMap::new();
-    let mut repo_count = 0;
-    for consumer in selected {
+    selected.retain(|consumer| {
         let count = counts.entry(consumer.symbol.clone()).or_insert(0);
         *count += 1;
         if *count == LINKED_MAX_MATCHES_PER_SYMBOL + 1 {
@@ -736,15 +735,37 @@ fn collect_consumers(
                 consumer.symbol
             ));
         }
-        if *count > LINKED_MAX_MATCHES_PER_SYMBOL
-            || repo_count >= LINKED_MAX_CONSUMERS_PER_REPO
-            || out.consumers.len() >= LINKED_MAX_CONSUMERS
-        {
+        if *count > LINKED_MAX_MATCHES_PER_SYMBOL {
+            out.truncated = true;
+            reduced = true;
+            false
+        } else {
+            true
+        }
+    });
+
+    // Reserve half of the available checkout slots for each kind, lending
+    // any unused slots to the other kind after applying the per-target cap.
+    let limit = LINKED_MAX_CONSUMERS_PER_REPO.min(LINKED_MAX_CONSUMERS - out.consumers.len());
+    let identifiers = selected
+        .iter()
+        .filter(|row| !row.symbol.starts_with('/'))
+        .count();
+    let routes = selected.len() - identifiers;
+    let mut route_slots = routes.min(limit - identifiers.min(limit / 2));
+    let mut identifier_slots = limit - route_slots;
+    for consumer in selected {
+        let slots = if consumer.symbol.starts_with('/') {
+            &mut route_slots
+        } else {
+            &mut identifier_slots
+        };
+        if *slots == 0 {
             out.truncated = true;
             reduced = true;
         } else {
+            *slots -= 1;
             out.consumers.push(consumer);
-            repo_count += 1;
         }
     }
     Ok(reduced)
