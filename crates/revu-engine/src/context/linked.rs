@@ -28,7 +28,7 @@ use std::{
 mod discovery;
 mod status;
 
-use status::{LinkedRepoOutcome, LinkedUnavailableReason};
+use status::{LinkedPartialReason, LinkedRepoOutcome, LinkedUnavailableReason};
 pub(crate) use status::{LinkedSkipReason, render_linked_status};
 
 pub const LINKED_MAX_REPOS: usize = 8;
@@ -143,7 +143,10 @@ pub fn collect_linked_targets(input: &ReviewInput) -> LinkedTargets {
     collect_targets(input, None).expect("uncancellable target discovery")
 }
 
-fn collect_targets(input: &ReviewInput, cancel: Cancel<'_>) -> io::Result<LinkedTargets> {
+pub(crate) fn collect_targets(
+    input: &ReviewInput,
+    cancel: Cancel<'_>,
+) -> io::Result<LinkedTargets> {
     // Each category only needs its first 26 distinct names to decide selection and truncation.
     let mut api = BTreeSet::new();
     let mut schema = BTreeSet::new();
@@ -168,7 +171,9 @@ fn collect_targets(input: &ReviewInput, cancel: Cancel<'_>) -> io::Result<Linked
                 .or_default()
                 .push(hunk);
         } else if discovery::is_script(&path) {
-            discovery::changed_targets(&[hunk], false, cancel, |target| add(&mut api, target))?;
+            discovery::changed_targets(&[hunk], &path, false, cancel, |target| {
+                add(&mut api, target)
+            })?;
         }
         for row in hunk.text.lines() {
             check(cancel)?;
@@ -232,9 +237,9 @@ fn collect_targets(input: &ReviewInput, cancel: Cancel<'_>) -> io::Result<Linked
             }
         }
     }
-    for hunks in graphql_hunks.values_mut() {
+    for (file, hunks) in &mut graphql_hunks {
         hunks.sort_by_key(|hunk| hunk.new_start);
-        discovery::changed_targets(hunks, true, cancel, |target| add(&mut api, target))?;
+        discovery::changed_targets(hunks, file, true, cancel, |target| add(&mut api, target))?;
     }
     let truncated = api.union(&schema).count() > LINKED_MAX_SYMBOLS;
     let mut chosen: BTreeSet<_> = api
@@ -303,9 +308,18 @@ pub(crate) fn collect_with_outcomes(
     let env = sanitized_child_env(opts.env);
     let mut degraded = false;
     let mut outcomes = Vec::new();
+    let mut seen = BTreeSet::new();
     for repo in linked.iter().take(LINKED_MAX_REPOS) {
         check(opts.cancelled)?;
         let cwd = Path::new(repo);
+        // Canonicalize only for duplicate detection, not to authorize a search
+        // or change the configured path used for provenance and status.
+        if cwd.is_absolute() && !seen.insert(cwd.canonicalize().unwrap_or_else(|_| cwd.into())) {
+            outcomes.push(LinkedRepoOutcome::Skipped(
+                LinkedSkipReason::DuplicateCheckout,
+            ));
+            continue;
+        }
         let provenance = provenance(repo, &opts);
         check(opts.cancelled)?;
         let Ok(provenance) = provenance else {
@@ -374,13 +388,19 @@ pub(crate) fn collect_with_outcomes(
                         "{repo}: no textual match; lower-bound evidence, not proof of no consumer"
                     ));
                 }
-                let outcome = if dirty || capped || reduced || targets.truncated || failed.is_some()
-                {
-                    degraded = true;
-                    LinkedRepoOutcome::Partial { retained }
-                } else {
-                    LinkedRepoOutcome::Searched { retained }
+                // Report the most actionable cause when several apply.
+                let partial = match failed {
+                    Some(io::ErrorKind::TimedOut) => Some(LinkedPartialReason::SearchTimedOut),
+                    Some(_) => Some(LinkedPartialReason::Search),
+                    None if capped || reduced || targets.truncated => {
+                        Some(LinkedPartialReason::Limit)
+                    }
+                    None => dirty.then_some(LinkedPartialReason::Dirty),
                 };
+                degraded |= partial.is_some();
+                let outcome = partial.map_or(LinkedRepoOutcome::Searched { retained }, |reason| {
+                    LinkedRepoOutcome::Partial { retained, reason }
+                });
                 outcomes.push(outcome);
             }
             Err(error) if error.kind() == io::ErrorKind::Interrupted => return Err(error),
@@ -663,10 +683,12 @@ fn collect_consumers(
             }
         }
         reduced |= hits.peek().is_some();
-        if let Some((&_, &(end, _))) = candidate_lines.last_key_value() {
-            discovery::script_targets(&source[..end], cancel, false, |path, start, _| {
-                if let Some((_, &(end, line))) = candidate_lines.range(..=start).next_back()
-                    && start < end
+        if !candidate_lines.is_empty() {
+            // Use the verified search row for identity. The bounded source is
+            // needed for lexical context and may close the call on a later line.
+            discovery::script_targets(&source, path, cancel, false, |path, _, argument| {
+                if let Some((_, &(end, line))) = candidate_lines.range(..=argument).next_back()
+                    && argument < end
                     && let Ok(index) = out
                         .symbols
                         .binary_search_by(|symbol| symbol.as_str().cmp(path))
@@ -687,7 +709,7 @@ fn collect_consumers(
         .collect();
     selected.sort_by(compare);
     let mut counts = BTreeMap::new();
-    let mut repo_count = out.consumers.iter().filter(|c| c.repo == repo).count();
+    let mut repo_count = 0;
     for consumer in selected {
         let count = counts.entry(consumer.symbol.clone()).or_insert(0);
         *count += 1;

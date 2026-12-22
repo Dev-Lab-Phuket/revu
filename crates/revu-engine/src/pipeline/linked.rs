@@ -11,8 +11,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::{
     context::linked::{
-        LinkedCollection, LinkedOptions, LinkedSkipReason, collect_linked_targets,
-        render_linked_status,
+        LinkedCollection, LinkedOptions, LinkedSkipReason, collect_targets, render_linked_status,
     },
     input::git::Git,
     stages::linked::run_linked_stage_with_outcomes,
@@ -23,13 +22,27 @@ use super::cancellation::{check, context_worker};
 pub(crate) enum ResolvedLinks {
     Paths(Vec<String>),
     VerificationUnavailable,
+    VerificationRejected,
 }
 
 impl ResolvedLinks {
     pub(crate) fn paths(&self) -> &[String] {
         match self {
             Self::Paths(paths) => paths,
-            Self::VerificationUnavailable => &[],
+            Self::VerificationUnavailable | Self::VerificationRejected => &[],
+        }
+    }
+
+    /// Why configured links were withheld from an unverified worktree.
+    fn withheld(&self) -> Option<&'static str> {
+        match self {
+            Self::Paths(_) => None,
+            Self::VerificationUnavailable => {
+                Some("Linked repositories: unavailable (worktree verification unavailable)")
+            }
+            Self::VerificationRejected => {
+                Some("Linked repositories: unavailable (worktree registration not verified)")
+            }
         }
     }
 
@@ -38,8 +51,8 @@ impl ResolvedLinks {
         collection: Option<&LinkedCollection>,
         skip: Option<LinkedSkipReason>,
     ) -> String {
-        if matches!(self, Self::VerificationUnavailable) && skip.is_none() {
-            return "Linked repositories: unavailable (worktree verification unavailable)".into();
+        if let (Some(text), None) = (self.withheld(), skip) {
+            return text.into();
         }
         render_linked_status(self.paths(), collection, skip)
     }
@@ -52,11 +65,14 @@ impl ResolvedLinks {
         cancel: &CancellationToken,
     ) -> io::Result<String> {
         let mut skip = skip_reason(input, trivial);
-        if skip.is_none() && matches!(self, Self::VerificationUnavailable) {
+        if skip.is_none() && self.withheld().is_some() {
             // No paths were authorized, so the collection stage did not discover targets.
             let input = input.clone();
-            let targetless = context_worker(cancel, move |_| {
-                Ok(collect_linked_targets(&input).symbols.is_empty())
+            let targetless = context_worker(cancel, move |token| {
+                let cancelled = || token.is_cancelled();
+                Ok(collect_targets(&input, Some(&cancelled))?
+                    .symbols
+                    .is_empty())
             })
             .await?;
             if targetless {
@@ -129,7 +145,7 @@ pub(crate) fn resolve_paths(
     }
     match worktree::registered(git, &root, &primary, &admin, &|| cancel.is_cancelled()) {
         worktree::Registration::Verified => ResolvedLinks::Paths(links),
-        worktree::Registration::Rejected => empty(),
+        worktree::Registration::Rejected => ResolvedLinks::VerificationRejected,
         worktree::Registration::Unavailable => ResolvedLinks::VerificationUnavailable,
     }
 }

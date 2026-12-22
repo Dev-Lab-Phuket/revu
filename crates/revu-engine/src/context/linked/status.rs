@@ -3,8 +3,13 @@ use std::{fmt::Write, path::Path};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum LinkedRepoOutcome {
-    Searched { retained: usize },
-    Partial { retained: usize },
+    Searched {
+        retained: usize,
+    },
+    Partial {
+        retained: usize,
+        reason: LinkedPartialReason,
+    },
     Skipped(LinkedSkipReason),
     Unavailable(LinkedUnavailableReason),
 }
@@ -15,6 +20,7 @@ pub(crate) enum LinkedSkipReason {
     EmptyDiff,
     NoTargets,
     NoLinkedRepositories,
+    DuplicateCheckout,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -25,6 +31,25 @@ pub(super) enum LinkedUnavailableReason {
     Collection,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum LinkedPartialReason {
+    SearchTimedOut,
+    Search,
+    Limit,
+    Dirty,
+}
+
+impl LinkedPartialReason {
+    fn text(self) -> &'static str {
+        match self {
+            Self::SearchTimedOut => "one search timed out",
+            Self::Search => "one search failed",
+            Self::Limit => "some results or targets were omitted",
+            Self::Dirty => "checkout has uncommitted changes",
+        }
+    }
+}
+
 impl LinkedSkipReason {
     fn text(self) -> &'static str {
         match self {
@@ -32,6 +57,7 @@ impl LinkedSkipReason {
             Self::EmptyDiff => "empty diff",
             Self::NoTargets => "no search targets",
             Self::NoLinkedRepositories => "no linked repositories configured",
+            Self::DuplicateCheckout => "duplicate checkout",
         }
     }
 }
@@ -82,8 +108,8 @@ pub(crate) fn render_linked_status(
             LinkedRepoOutcome::Searched { retained } => {
                 let _ = writeln!(text, "searched ({retained} retained)");
             }
-            LinkedRepoOutcome::Partial { retained } => {
-                let _ = writeln!(text, "partial ({retained} retained; lower-bound evidence)");
+            LinkedRepoOutcome::Partial { retained, reason } => {
+                let _ = writeln!(text, "partial ({retained} retained; {})", reason.text());
             }
             LinkedRepoOutcome::Skipped(reason) => {
                 let _ = writeln!(text, "skipped ({})", reason.text());
@@ -151,14 +177,26 @@ mod tests {
 
     #[test]
     fn linked_status_distinguishes_search_failures_and_lower_bound_counts() {
-        let paths =
-            ["/private/app", "/private/graphql-gateway", "/private/axis"].map(str::to_owned);
+        let paths = [
+            "/private/app",
+            "/private/graphql-gateway",
+            "/private/axis",
+            "/private/web",
+        ]
+        .map(str::to_owned);
         let collection = LinkedCollection {
             evidence: LinkedEvidence::empty(LinkedStatus::Partial),
             outcomes: vec![
                 LinkedRepoOutcome::Unavailable(LinkedUnavailableReason::SearchTimedOut),
                 LinkedRepoOutcome::Unavailable(LinkedUnavailableReason::Search),
-                LinkedRepoOutcome::Partial { retained: 0 },
+                LinkedRepoOutcome::Partial {
+                    retained: 0,
+                    reason: LinkedPartialReason::SearchTimedOut,
+                },
+                LinkedRepoOutcome::Partial {
+                    retained: 2,
+                    reason: LinkedPartialReason::Limit,
+                },
             ],
         };
         assert_eq!(
@@ -168,7 +206,8 @@ mod tests {
             [
                 "Linked repository #1 (app): unavailable (search timed out)",
                 "Linked repository #2 (graphql-gateway): unavailable (search failed)",
-                "Linked repository #3 (axis): partial (0 retained; lower-bound evidence)",
+                "Linked repository #3 (axis): partial (0 retained; one search timed out)",
+                "Linked repository #4 (web): partial (2 retained; some results or targets were omitted)",
             ]
         );
     }

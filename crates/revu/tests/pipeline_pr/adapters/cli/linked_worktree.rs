@@ -257,19 +257,18 @@ fn pipeline_cli_linked_worktree_precedence_and_unrelated_or_forged_checkouts() {
         "{primary}[[repos]]\npath = {:?}\nlinked = []\n",
         alias.to_str().unwrap()
     );
-    for (command, cwd, config) in [
-        (&["changes"][..], subdir.as_path(), &explicit),
-        (&["pr", "7"][..], subdir.as_path(), &explicit),
-        (&["changes"][..], clone.as_path(), &primary),
-        (&["changes"][..], forged.as_path(), &primary),
+    let unconfigured = "Linked repositories: skipped (no linked repositories configured)";
+    let rejected = "Linked repositories: unavailable (worktree registration not verified)";
+    for (command, cwd, config, status) in [
+        (&["changes"][..], subdir.as_path(), &explicit, unconfigured),
+        (&["pr", "7"][..], subdir.as_path(), &explicit, unconfigured),
+        (&["changes"][..], clone.as_path(), &primary, unconfigured),
+        (&["changes"][..], forged.as_path(), &primary, rejected),
     ] {
         let endpoint = listener();
         let mut child = run(&fixture, &endpoint, config, command, cwd, None);
         assert!(!reviewer(&endpoint, &mut child).contains("## Linked repository evidence"));
-        assert_text(
-            &mut child,
-            &["Linked repositories: skipped (no linked repositories configured)"],
-        );
+        assert_text(&mut child, &[status]);
         assert!(!child.root().join("unexpected-linked-search").exists());
     }
 
@@ -348,10 +347,7 @@ exit 1"#,
             !reviewer(&endpoint, &mut child).contains("## Linked repository evidence"),
             "{defect}"
         );
-        assert_text(
-            &mut child,
-            &["Linked repositories: skipped (no linked repositories configured)"],
-        );
+        assert_text(&mut child, &[rejected]);
         assert!(
             !child.root().join("unexpected-linked-search").exists(),
             "{defect}"
@@ -391,7 +387,7 @@ fn pipeline_cli_linked_worktree_rejects_registration_redirected_by_symlink() {
         assert!(!reviewer(&endpoint, &mut child).contains("## Linked repository evidence"));
         assert_text(
             &mut child,
-            &["Linked repositories: skipped (no linked repositories configured)"],
+            &["Linked repositories: unavailable (worktree registration not verified)"],
         );
         assert!(!child.root().join("unexpected-linked-search").exists());
     }
@@ -553,7 +549,7 @@ fn pipeline_cli_linked_worktree_reports_zero_missing_caps_and_skips() {
     reviewer(&endpoint, &mut child);
     assert_text(
         &mut child,
-        &["Linked repository #1 (linked): partial (0 retained; lower-bound evidence)"],
+        &["Linked repository #1 (linked): partial (0 retained; checkout has uncommitted changes)"],
     );
 
     fs::write(checkout.join("internal.ts"), "const internal = 1;\n").unwrap();

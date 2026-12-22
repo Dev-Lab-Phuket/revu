@@ -1459,6 +1459,10 @@ fn providers_context_linked_graphql_and_http() {
         "fetch('/api/widgets.v2');".to_owned(),
         "query GetWidget { newField ...WidgetDetails }".to_owned(),
         "fragment WidgetDetails on Widget { label: publicName }".to_owned(),
+        "window\n  .fetch(\n    '/api/widgets.v2'\n  );".to_owned(),
+        "fetch(\n  '/api/widgets.v2' + suffix);".to_owned(),
+        "// A later line is not needed after this delimiter.\nfetch(\n  '/api/metadata'\n);"
+            .to_owned(),
     ]
     .join("\n");
     fs::write(cwd.join("consumer.ts"), format!("{consumer}\n")).unwrap();
@@ -1594,9 +1598,11 @@ exec /usr/bin/grep -HnE -- "$patterns" $files"#,
         matches,
         [
             ("/api/metadata", 5),
+            ("/api/metadata", 29),
             (route.as_str(), 3),
             ("/api/widgets.v2", 4),
             ("/api/widgets.v2", 18),
+            ("/api/widgets.v2", 23),
             ("ReserveWidget", 1),
             ("SchemaOnly", 1),
             ("UpdateWidget", 2),
@@ -1610,7 +1616,7 @@ exec /usr/bin/grep -HnE -- "$patterns" $files"#,
             ("updateWidget", 2),
         ]
     );
-    assert_eq!(evidence.consumers.len(), 15);
+    assert_eq!(evidence.consumers.len(), 17);
 
     let context = InputPackContext {
         linked: Some(&evidence),
@@ -1654,6 +1660,78 @@ exec /usr/bin/grep -HnE -- "$patterns" $files"#,
     assert_eq!(
         serde_json::from_value::<LinkedEvidence>(serialized).unwrap(),
         evidence
+    );
+}
+
+#[test]
+fn providers_context_linked_prompt_preserves_targets() {
+    use revu_engine::{
+        context::linked::{LINKED_RENDER_MAX_BYTES, LinkedConsumer, LinkedEvidence},
+        input::pack::{
+            InputPackContext, assemble_input_pack, input_pack_cache_parts, prompt_digest,
+        },
+    };
+    let s = Sandbox::new();
+    let review = input(&s.checkout(), "", "", &[]);
+    let mut evidence = LinkedEvidence::empty(LinkedStatus::Ok);
+    let route = "/api/changed-with-no-consumers";
+    evidence.symbols = vec![route.to_owned(), "Widget".to_owned()];
+    evidence.consumers = (1..=20)
+        .map(|line| LinkedConsumer {
+            repo: format!("/{}checkout", "directory/".repeat(45)),
+            symbol: "Widget".into(),
+            file: format!("{}caller.ts", "directory/".repeat(45)),
+            line,
+        })
+        .collect();
+    let rules = Default::default();
+    let context = InputPackContext {
+        linked: Some(&evidence),
+        ..Default::default()
+    };
+    let pack = assemble_input_pack(&review, &rules, &context);
+    let start = pack.find("\n\n## Linked repository evidence").unwrap();
+    let end = pack.find("\n\n## Static analysis").unwrap();
+    let section = &pack[start..end];
+    assert!(section.len() <= LINKED_RENDER_MAX_BYTES);
+    assert!(section.contains(route));
+    assert!(section.contains("\"consumers_omitted\""));
+    assert!(!section.contains("\"symbols_omitted\""));
+    let cache = input_pack_cache_parts(&review, &rules, &context);
+    assert_eq!(cache.policy_parts["linked"], prompt_digest([section]));
+}
+
+#[test]
+fn providers_context_linked_script_and_subscription_edges() {
+    use revu_engine::context::linked::collect_linked_targets;
+    let s = Sandbox::new();
+    let mut review = input(&s.checkout(), "", "", &[]);
+    review.hunks = vec![
+        hunk(
+            "subscription.gql",
+            "+subscription Updates { updatedWidget }",
+            1,
+        ),
+        hunk(
+            "client.tsx",
+            r#"+const expr = () => /['"`]/; fetch('/api/after-arrow');
++const view = <div>fetch('/api/jsx-text');<span>axios.get('/api/nested-text')</span>{fetch('/api/jsx-expression')}</div>;
++const fragment = <>fetch('/api/fragment-text'){fetch('/api/fragment-expression')}</>;
++const doc = gql`subscription Embedded { embeddedWidget }`;"#,
+            1,
+        ),
+    ];
+    assert_eq!(
+        collect_linked_targets(&review).symbols,
+        [
+            "/api/after-arrow",
+            "/api/fragment-expression",
+            "/api/jsx-expression",
+            "Embedded",
+            "Updates",
+            "embeddedWidget",
+            "updatedWidget",
+        ]
     );
 }
 
@@ -3894,13 +3972,23 @@ fn providers_context_linked_limits_and_cancellation() {
         env: &env,
         cancelled: None,
     };
-    let repos = vec![cwd.display().to_string(); 9];
+    let alias = s.path("same-checkout");
+    std::os::unix::fs::symlink(&cwd, &alias).unwrap();
+    let mut repos = vec![cwd.display().to_string(); 9];
+    repos[1] = alias.display().to_string();
     let result = run_linked_stage(&input, &repos, opts()).unwrap();
-    assert_eq!(fs::read_to_string(&probe).unwrap().lines().count(), 8);
+    assert_eq!(fs::read_to_string(&probe).unwrap().lines().count(), 1);
     assert_eq!(result.status, LinkedStatus::Partial);
     assert!(result.truncated);
-    assert_eq!(result.provenance.len(), 8);
-    assert_eq!(result.consumers.len(), 20);
+    assert_eq!(result.provenance.len(), 1);
+    assert_eq!(
+        result
+            .consumers
+            .iter()
+            .map(|row| row.line)
+            .collect::<Vec<_>>(),
+        [1, 2, 3, 4, 5]
+    );
     assert!(
         result
             .diagnostics
