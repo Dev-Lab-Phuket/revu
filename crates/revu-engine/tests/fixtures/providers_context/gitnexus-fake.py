@@ -3,8 +3,10 @@ import os
 import pathlib
 import subprocess
 import sys
+import time
 
 cli, action, *args = sys.argv
+controls = pathlib.Path(cli).parent
 root = pathlib.Path.cwd()
 home = pathlib.Path(os.environ['HOME'])
 registry = pathlib.Path(os.environ['GITNEXUS_HOME'])
@@ -15,10 +17,25 @@ assert 'fallback.json' not in [p.name for p in registry.iterdir()]
 head = subprocess.check_output(['git', 'rev-parse', 'HEAD'], text=True).strip()
 row = dict(path=str(root), lastCommit=head)
 source = (root / 'api.ts').read_text()
+local_label = next((line.split()[-1] for line in source.splitlines()
+                    if line.startswith('// local-symbol ')), None)
 assert not (root / 'linked.ts').is_symlink()
+assert not (root / 'untracked.ts').exists()
+if local_label:
+    assert not (root.parent / 'launcher-ran').exists()
+    assert os.environ['GITNEXUS_LBUG_EXTENSION_INSTALL'] == 'never'
+    assert not os.environ.get('REVU_STATE_PATH')
 
 if action == 'analyze':
     assert args == [str(root), '--index-only', '--skip-fts', '--workers', '1', '--max-file-size', '512']
+    if local_label == 'failedSymbol':
+        sys.exit(1)
+    if (controls / 'block-analysis').exists():
+        receipt = controls / 'analyzer-started'
+        pending = receipt.with_suffix('.pending')
+        pending.write_text(json.dumps(dict(pid=os.getpid(), snapshot=str(root.parent))))
+        pending.rename(receipt)
+        time.sleep(60)
     storage.mkdir()
     ('root_marker' in source) and (home / 'marker').write_text('analyzed')
     (registry / 'registry.json').write_text(json.dumps([row]))
@@ -46,11 +63,27 @@ with (home / 'calls').open('a') as log:
         log.flush()
         if name not in ['initialize', 'list_repos']:
             assert args['repo'] == str(root)
-        label = 'prSymbol' if 'prSymbol' in source else 'baseSymbol'
+        label = local_label or ('prSymbol' if 'prSymbol' in source else 'baseSymbol')
         if name == 'list_repos':
+            close_stdin = controls / 'close-stdin-after-inventory'
+            if close_stdin.exists():
+                close_stdin.unlink()
+                os.close(0)
+                print(json.dumps(dict(jsonrpc='2.0', id=request['id'], result=[row])), flush=True)
+                time.sleep(60)
             result = [row]
         elif name == 'detect_changes':
             assert args['scope'] == 'compare'
+            if local_label:
+                base_path = args['base_ref'] + ':api.ts'
+                base = subprocess.run(['git', 'show', base_path], text=True, capture_output=True)
+                expected = next(line.split()[-1] for line in source.splitlines()
+                                if line.startswith('// local-base '))
+                if expected == 'empty':
+                    assert base.returncode != 0
+                    assert not subprocess.check_output(['git', 'ls-tree', args['base_ref']])
+                else:
+                    assert base.returncode == 0 and f'// local-symbol {expected}\n' in base.stdout
             if (home / 'fail-detect').exists():
                 (home / 'fail-detect').unlink()
                 print(json.dumps(dict(jsonrpc='2.0', id=request['id'], error=dict(code=-32603, message='fixture failure'))), flush=True)
@@ -58,9 +91,15 @@ with (home / 'calls').open('a') as log:
             if (home / 'cancel-detect').exists():
                 (home / 'cancel-detect').unlink()
                 (home / 'cancelled').touch()
-                import time
                 time.sleep(60)
+            if (controls / 'invalidate-on-discovery').exists():
+                (storage / 'gitnexus.json').write_text('{}')
+                (controls / 'invalidate-on-discovery').unlink()
             result = {'changed_symbols': [dict(uid='function:api', file='api.ts', name=label, kind='Function', line=1)]}
+            if local_label:
+                # GitNexus 1.6.12 names changed symbols without a line.
+                result['changed_symbols'] = [dict(id='function:api', name=label, type='Function',
+                                                  filePath='api.ts', change_type='touched')]
             if (home / 'partial-detect').exists():
                 (home / 'partial-detect').unlink()
                 result['partial'] = True
@@ -93,6 +132,12 @@ with (home / 'calls').open('a') as log:
                 result = dict(target=dict(id='function:api'), epistemic='exact', risk='LOW',
                               summary=dict(direct=1), byDepthCounts={'1': 1}, affected_processes=[],
                               byDepth={'1': [dict(filePath='caller.ts', line=1, excerpt=label + '()')]})
+                if local_label:
+                    caller = (root / 'caller.ts').read_text().splitlines()[1]
+                    assert f'return {label}();' in caller
+                    # GitNexus 1.6.12 names callers without a line or an excerpt.
+                    result['byDepth']['1'] = [dict(depth=1, id='Function:caller.ts:callIt', name='callIt',
+                        type='Function', filePath='caller.ts', relationType='CALLS', confidence=0.9, processes=[])]
                 if (home / 'wrong-impact').exists():
                     (home / 'wrong-impact').unlink()
                     result['target']['id'] = 'function:wrong'
@@ -156,15 +201,41 @@ with (home / 'calls').open('a') as log:
             if (home / 'no-excerpts').exists():
                 for caller in result.get('byDepth', {}).get('1', []):
                     caller.pop('excerpt', None)
+            if (home / 'lower-bound').exists():
+                result['epistemic'] = 'lower-bound'
             if (home / 'large-impacts').exists():
                 result['padding'] = 'x' * (600 * 1024)
             if lookup == 'function:api' and (home / 'oversized-first-impact').exists():
                 result['padding'] = 'x' * (2 * 1024 * 1024)
+        elif name == 'context' and 'uid' in args:
+            assert not args.get('include_content')
+            if args['uid'] == 'Function:caller.ts:callIt':
+                result = dict(status='found', symbol=dict(uid=args['uid'], name='callIt', kind='Function',
+                                                          filePath='caller.ts', startLine=2, endLine=2))
+            elif local_label and args['uid'] == 'function:api':
+                result = dict(status='found', symbol=dict(uid=args['uid'], name=label, kind='Function',
+                                                          filePath='api.ts', startLine=1, endLine=1))
+            else:
+                result = {'isError': True}
         elif name in ['impact', 'context']:
             assert args.get('target', args.get('name')) == label
             assert not args.get('include_content')
-            text = json.dumps({'name': label, 'head': head, 'graph': str(root)})
-            if args.get('file_path') == 'bad-footer.ts':
+            fail_context = controls / 'fail-reviewer-context'
+            if name == 'context' and fail_context.exists():
+                fail_context.unlink()
+                print(json.dumps(dict(jsonrpc='2.0', id=request['id'], error=dict(code=-32603, message='fixture failure'))), flush=True)
+                continue
+            if name == 'context' and (controls / 'invalidate-on-context').exists():
+                (storage / 'gitnexus.json').write_text('{}')
+                (controls / 'invalidate-on-context').unlink()
+            node = dict(name=label, filePath='api.ts')
+            text = json.dumps({'name': label, 'head': head, 'graph': str(root), 'target': node, 'symbol': node})
+            not_found = controls / 'reviewer-symbol-not-found'
+            if name == 'context' and not_found.exists():
+                not_found.unlink()
+                text = json.dumps({'error': 'Symbol not found'})
+            elif args.get('file_path') == 'bad-footer.ts' or (name == 'context' and (controls / 'bad-reviewer-footer').exists()):
+                (controls / 'bad-reviewer-footer').unlink(missing_ok=True)
                 text += '\n\n---\n**Next:** unrecognized guidance'
             elif args.get('file_path') == 'oversized.ts':
                 text += ' ' * (16 * 1024)

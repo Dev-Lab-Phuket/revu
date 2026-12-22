@@ -9,7 +9,7 @@ use revu_core::input::repo_contracts::PreparedChange;
 use revu_core::input::{DiffHunk, ReviewInput, ReviewMode};
 use std::collections::BTreeMap;
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use thiserror::Error;
 
 use super::snapshot::{RecordedSnapshotCapture, SnapshotUnavailable, capture_index_snapshot};
@@ -54,7 +54,50 @@ pub struct PreparedInput {
     pub(crate) checkout: Worktree,
 }
 
+/// Host-owned view of a selected local input and its already captured post-image.
+/// The logical repository key in `input` is not a filesystem path.
+#[derive(Clone, Debug)]
+pub struct LocalComparison {
+    pub(crate) input: ReviewInput,
+    pub(crate) repository: PathBuf,
+    pub(crate) reviewed_tree: String,
+}
+
+impl LocalComparison {
+    pub fn input(&self) -> &ReviewInput {
+        &self.input
+    }
+
+    pub fn repository(&self) -> &Path {
+        &self.repository
+    }
+}
+
 impl PreparedInput {
+    /// Bind the graph candidate to the captured checkout, not to the live index
+    /// or the current HEAD of the original checkout.
+    pub fn local_comparison(
+        &self,
+        selected: &ReviewInput,
+        repository: &Path,
+    ) -> Option<LocalComparison> {
+        let pinned = &self.input;
+        (matches!(pinned.mode, ReviewMode::Branch | ReviewMode::Staged)
+            && selected.mode == pinned.mode
+            && selected.repo == pinned.repo
+            && selected.cwd == pinned.cwd
+            && Path::new(&pinned.cwd) == self.cwd()
+            && selected.base_sha == pinned.base_sha
+            && selected.head_sha == pinned.head_sha
+            && pinned.head_sha == self.checkout.head()
+            && is_git_object_id(&self.reviewed_tree))
+        .then(|| LocalComparison {
+            input: selected.clone(),
+            repository: repository.to_owned(),
+            reviewed_tree: self.reviewed_tree.clone(),
+        })
+    }
+
     pub fn cwd(&self) -> &Path {
         self.checkout.cwd()
     }

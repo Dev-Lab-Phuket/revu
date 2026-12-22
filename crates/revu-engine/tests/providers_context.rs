@@ -1,3 +1,5 @@
+#[path = "providers_support/local_gitnexus.rs"]
+mod local_gitnexus;
 mod providers_support;
 mod support {
     pub mod stages;
@@ -2213,7 +2215,7 @@ fn providers_context_gitnexus() {
     assert_eq!(context["result"], impact["result"]);
     assert_eq!(
         value.as_object().unwrap().keys().collect::<Vec<_>>(),
-        ["graph", "head", "name"]
+        ["graph", "head", "name", "symbol", "target"]
     );
     for file in ["bad-footer.ts", "oversized.ts"] {
         let result = runtime
@@ -2750,7 +2752,7 @@ fn providers_context_gitnexus_output_limited_incomplete_counts_stay_unknown() {
         .push(hunk("api.ts", "+export function secondSymbol() {}", 2));
     let (provider, binding) = fixture_graph_provider(&s, &input, &analyzer);
     let home = snapshot_home(&s);
-    for marker in ["large-impacts", "recover-second", "no-excerpts"] {
+    for marker in ["large-impacts", "recover-second", "lower-bound"] {
         fs::write(home.join(marker), "").unwrap();
     }
 
@@ -2769,7 +2771,7 @@ fn providers_context_gitnexus_output_limited_incomplete_counts_stay_unknown() {
     );
 
     // Only a later complete reply can establish exact fan-in and be reused.
-    for marker in ["large-impacts", "no-excerpts"] {
+    for marker in ["large-impacts", "lower-bound"] {
         fs::remove_file(home.join(marker)).unwrap();
     }
     for _ in 0..2 {

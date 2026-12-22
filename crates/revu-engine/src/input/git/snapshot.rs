@@ -9,6 +9,17 @@ use std::{path::Path, sync::Arc};
 
 pub const SNAPSHOT_LIMIT: usize = 4_000_000;
 
+impl Git {
+    /// Only the disposable graph clone may use local file transport.
+    pub(crate) fn with_snapshot_transport(&self, allow_file: bool) -> Self {
+        let mut git = self.clone();
+        let protocols = if allow_file { "file" } else { "" };
+        git.env
+            .insert("GIT_ALLOW_PROTOCOL".into(), protocols.into());
+        git
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SnapshotUnavailable {
     Unsupported,

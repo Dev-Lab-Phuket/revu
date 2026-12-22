@@ -237,6 +237,9 @@ async fn run(
             human,
             async |run| {
                 let mut events = wire::Events::new(run, options.format, &stdout, diagnostic);
+                let graph = std::sync::Arc::new(
+                    crate::context::gitnexus::diagnostics::GraphMeasurements::default(),
+                );
                 let result = async {
                     if let Some(error) = scan_error {
                         return if run.cancel.is_cancelled() {
@@ -343,6 +346,7 @@ async fn run(
                         prepared,
                         execute::PreparedScope {
                             root: &root,
+                            graph: &graph,
                             exact: exact.as_ref(),
                             scan: scan_data.as_ref().map(|(files, exclusions)| {
                                 (files.as_slice(), exclusions.as_slice())
@@ -355,9 +359,10 @@ async fn run(
                     .await
                 }
                 .await;
+                let aborted = result.as_ref().is_err_and(|error| {
+                    matches!(error, CallbackError::Cancelled) || run.cancel.is_cancelled()
+                });
                 if let Err(error) = &result {
-                    let aborted =
-                        matches!(error, CallbackError::Cancelled) || run.cancel.is_cancelled();
                     if !events.run_finalized()
                         && let Err(warn) = run.finish(
                             FinishRun {
@@ -382,11 +387,17 @@ async fn run(
                     ) {
                         human(&format!("Failed to emit terminal event: {warn}"));
                     }
-                    if aborted {
-                        return Err(CallbackError::Cancelled);
-                    }
                 }
-                result
+                if let (Some(graph), Some(state)) = (graph.read(), run.state())
+                    && state.record_gitnexus_diagnostics(run.id, &graph).is_err()
+                {
+                    human("Warning: GitNexus diagnostics not stored.");
+                }
+                if aborted {
+                    Err(CallbackError::Cancelled)
+                } else {
+                    result
+                }
             },
         )
         .await
