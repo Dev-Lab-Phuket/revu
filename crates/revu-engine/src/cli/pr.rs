@@ -793,6 +793,8 @@ async fn review_pinned(
             .map(|rule| rule.rule_id.as_str());
         let queries = match pinned.delta_hunks.as_deref() {
             Some(delta) => build_incremental_recall_queries(input, rule_ids, delta),
+            // File-wide graph symbols are not scoped to the recorded chunk.
+            None if exact.is_some() => build_scoped_recall_queries(input, rule_ids, None),
             None => {
                 build_scoped_recall_queries(input, rule_ids, risk.as_ref().map(|risk| &risk.report))
             }

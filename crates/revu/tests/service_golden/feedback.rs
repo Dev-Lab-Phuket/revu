@@ -664,6 +664,20 @@ fn service_feedback_verified_retention_runs_after_committed_cursor() {
         );
     };
 
+    let cursor = reply("same-second-cursor", "Accepted", 8, false);
+    graph("thread.json", std::slice::from_ref(&cursor), true, true);
+    skip_after_bank_setup(&|| {
+        graph(
+            "thread.json",
+            &[
+                cursor.clone(),
+                reply("contradiction", "Not a bug", 8, false),
+            ],
+            true,
+            true,
+        );
+    });
+
     let saved = store.load().learnings.pop().unwrap();
     assert_eq!(saved.rule_id.as_deref(), Some("fixture:original-rule"));
     for (id, second, replacement) in [

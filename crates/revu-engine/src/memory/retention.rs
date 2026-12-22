@@ -307,14 +307,13 @@ pub(crate) async fn drain_pr_retention(
     {
         return RetentionCounts::default();
     }
-    // One check for the batch. It can wait on SQLite, and losing ownership later
-    // is harmless: each claim is atomic, so another host cannot send it twice.
-    if guards.check().is_err() {
-        let mut counts = RetentionCounts::default();
-        counts.skipped.add(receipts.len());
-        return counts;
-    }
     let mut delivery = Delivery::new(config, &reference.repo, bearer_token, cancel);
+    // Check once within the batch budget because this can wait on SQLite.
+    // Each claim is atomic, so losing ownership later cannot cause a duplicate send.
+    if guards.check().is_err() {
+        delivery.counts.skipped.add(receipts.len());
+        return delivery.counts;
+    }
     let normalized = normalize_repo(&reference.repo).ok();
     for (index, &receipt) in receipts.iter().enumerate() {
         if index >= MAX_BATCH
@@ -331,7 +330,9 @@ pub(crate) async fn drain_pr_retention(
             continue;
         }
         if !delivery.prepare().await {
-            delivery.counts.failed.add(receipts.len() - index);
+            let batch_end = receipts.len().min(MAX_BATCH);
+            delivery.counts.failed.add(batch_end - index);
+            delivery.counts.skipped.add(receipts.len() - batch_end);
             break;
         }
         // Someone can dispute or reopen a fix after Revu resolved its thread.

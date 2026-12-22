@@ -218,7 +218,8 @@ struct Evidence {
 
 impl Evidence {
     /// Every reply used to establish agreement must survive unchanged, with
-    /// nothing newer than the last one except Revu's own acknowledgement.
+    /// no unrecorded reply at or after the last one's timestamp (or with no
+    /// timestamp), except Revu's own acknowledgement.
     fn holds(&self, threads: &[ReviewThread], fingerprint: &str) -> bool {
         let mut correlated = threads
             .iter()
@@ -229,6 +230,7 @@ impl Evidence {
             return false;
         };
         let actor = self.actor.as_deref();
+        let cursor_time = time(cursor);
         thread.id == self.thread
             // The root was authenticated earlier; quoted markers cannot replace it.
             && thread.comments.first() == Some(&self.root)
@@ -241,8 +243,8 @@ impl Evidence {
             })
             && !thread.comments.iter().skip(1).any(|comment| {
                 !is_trusted_feedback_ack(comment, actor)
-                    && (time(comment).is_none()
-                        || (time(comment), &comment.id) > (time(cursor), &cursor.id))
+                    && time(comment).is_none_or(|timestamp| Some(timestamp) >= cursor_time)
+                    && !self.replies.iter().any(|reply| reply.id == comment.id)
             })
     }
 }

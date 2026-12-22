@@ -197,7 +197,7 @@ target=$(printf '%s' "$payload" | /usr/bin/sed -n 's/.*"threadId":"\([^"]*\)".*/
                 Ok(request) => seen.push(request),
                 Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
                     if stopped.load(std::sync::atomic::Ordering::SeqCst) {
-                        return seen;
+                        return (seen, server);
                     }
                 }
                 Err(error) => panic!("HTTP fixture: {error}"),
@@ -343,7 +343,7 @@ target=$(printf '%s' "$payload" | /usr/bin/sed -n 's/.*"threadId":"\([^"]*\)".*/
         0
     );
     stop.store(true, std::sync::atomic::Ordering::SeqCst);
-    let seen = worker.join().unwrap();
+    let (seen, server) = worker.join().unwrap();
     // A moved head, cancellation or lost ownership never reaches Hindsight. An
     // unpublished run, a dispute or a replay sets up the bank but sends no outcome.
     assert_eq!(
@@ -369,4 +369,55 @@ target=$(printf '%s' "$payload" | /usr/bin/sed -n 's/.*"threadId":"\([^"]*\)".*/
     assert!(content.contains("Verified historical fix"));
     assert!(content.contains("File: src/renamed.rs:3"));
     assert!(!content.contains("private"));
+
+    // Bank setup fails before the drain checks thread evidence or claims a receipt.
+    result.decisions = (0..12)
+        .map(|index| {
+            let snapshot = db.lookup_feedback_state(REPO, 7, FP).unwrap().unwrap();
+            let mut decision = Decision::for_finding(snapshot);
+            decision.fingerprint = format!("{index:040x}");
+            decision.status = Status::Fixed;
+            decision.retention = Some(FixedReceipt {
+                head: HEAD.into(),
+                run_id: RUN.into(),
+                repo: REPO.into(),
+                pr: 7,
+                fingerprint: decision.fingerprint.clone(),
+                revision: 1,
+                file: "src/renamed.rs".into(),
+                line: 3,
+                rule_id: None,
+                thread_id: format!("thread-{}", index + 1),
+                seen: Vec::new(),
+                expected_bot: None,
+                acknowledgement: "Fixed".into(),
+            });
+            decision
+        })
+        .collect();
+    let worker = std::thread::spawn(move || {
+        assert_eq!(server.reply(500, "{}").unwrap().method, "PUT");
+        server
+    });
+    let counts = drain(&mut db, &result, &cancel, CommandGuards::default()).await;
+    assert_eq!(
+        [
+            counts.attempted,
+            counts.retained,
+            counts.failed,
+            counts.uncertain,
+            counts.skipped
+        ]
+        .map(u32::from),
+        [0, 0, 8, 0, 4]
+    );
+    assert_eq!(
+        worker
+            .join()
+            .unwrap()
+            .reply_with_timeout(Duration::ZERO, |_| (200, "{}"))
+            .unwrap_err()
+            .kind(),
+        std::io::ErrorKind::WouldBlock
+    );
 }
