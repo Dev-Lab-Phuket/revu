@@ -29,7 +29,17 @@ are not part of reviewer evidence, cache identity, JSON, or streamed events.
 
 The search is advisory and textual. Revu searches up to eight linked checkouts
 and 25 targets, retains at most five matches per target per checkout, 20 per
-checkout, and 60 total. Each search is bounded to five seconds and 256,000 output
-bytes; the reviewer prompt has a separate evidence size limit. Empty, trivial,
-and targetless diffs do not trigger a linked search. A zero count does not prove
-that there are no consumers.
+checkout, and 60 total. Each checkout's search is bounded to five seconds and
+256,000 output bytes; in mixed searches the HTTP pass can spend at most half of
+each budget, leaving capacity for identifiers. If one pass fails, results from
+the other pass remain available as partial evidence. The reviewer prompt has a
+separate evidence size limit. Empty, trivial, and targetless diffs do not
+trigger a linked search. A zero count does not prove that there are no consumers.
+
+Target discovery uses only filtered diff hunks. GraphQL discovery carries
+selection and argument context across adjacent visible hunks of the same file,
+separately for the old and new versions. Missing lines can change that context,
+so a disconnected hunk may miss fields unless it shows a new definition. Script
+calls and tagged templates split across hunks may also be missed. JavaScript
+regex literals are recognized in common expression positions without attempting
+to parse the full language.

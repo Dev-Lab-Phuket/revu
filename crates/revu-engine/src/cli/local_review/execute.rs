@@ -237,10 +237,17 @@ pub(super) async fn review(
     .await
     .map_err(|_| CallbackError::Cancelled)?;
     if opts.format == OutputFormat::Text {
-        human(&links.render_status(
-            linked.as_ref(),
-            linked_context::skip_reason(input, trivial.reason.is_some()),
-        ));
+        let status = links
+            .render_review_status(input, linked.as_ref(), trivial.reason.is_some(), run.cancel)
+            .await
+            .map_err(|error| {
+                if run.cancel.is_cancelled() {
+                    CallbackError::Cancelled
+                } else {
+                    review_error(error)
+                }
+            })?;
+        human(&status);
     }
     let linked = linked.map(|collection| collection.evidence);
     let profile = resolve_profile(ResolveProfileInput {

@@ -153,6 +153,7 @@ fn collect_targets(input: &ReviewInput, cancel: Cancel<'_>) -> io::Result<Linked
             set.pop_last();
         }
     };
+    let mut graphql_hunks = BTreeMap::<_, Vec<_>>::new();
     for hunk in &input.hunks {
         check(cancel)?;
         let path = hunk.file.to_ascii_lowercase();
@@ -161,7 +162,14 @@ fn collect_targets(input: &ReviewInput, cancel: Cancel<'_>) -> io::Result<Linked
                 .split('/')
                 .any(|part| matches!(part, "migration" | "migrations" | "migrate"));
         let graphql = path.ends_with(".gql") || path.ends_with(".graphql");
-        discovery::changed_targets(&path, &hunk.text, cancel, |target| add(&mut api, target))?;
+        if graphql {
+            graphql_hunks
+                .entry(hunk.file.as_str())
+                .or_default()
+                .push(hunk);
+        } else if discovery::is_script(&path) {
+            discovery::changed_targets(&[hunk], false, cancel, |target| add(&mut api, target))?;
+        }
         for row in hunk.text.lines() {
             check(cancel)?;
             if !row.starts_with([' ', '+', '-']) {
@@ -223,6 +231,10 @@ fn collect_targets(input: &ReviewInput, cancel: Cancel<'_>) -> io::Result<Linked
                 add_schema(&m[1]);
             }
         }
+    }
+    for hunks in graphql_hunks.values_mut() {
+        hunks.sort_by_key(|hunk| hunk.new_start);
+        discovery::changed_targets(hunks, true, cancel, |target| add(&mut api, target))?;
     }
     let truncated = api.union(&schema).count() > LINKED_MAX_SYMBOLS;
     let mut chosen: BTreeSet<_> = api
@@ -327,7 +339,20 @@ pub(crate) fn collect_with_outcomes(
         let result = search_candidates(command, &out.symbols, opts.cancelled);
         check(opts.cancelled)?;
         match result {
-            Ok((rows, capped)) => {
+            Ok(SearchCandidates {
+                rows,
+                capped,
+                failed,
+            }) => {
+                if let Some(error) = failed {
+                    let reason = if error == io::ErrorKind::TimedOut {
+                        "search pass timed out"
+                    } else {
+                        "search pass failed"
+                    };
+                    out.diagnostics
+                        .push(format!("{repo}: {reason}; lower-bound evidence"));
+                }
                 let dirty = provenance.dirty;
                 if dirty {
                     degraded = true;
@@ -344,12 +369,13 @@ pub(crate) fn collect_with_outcomes(
                 let before = out.consumers.len();
                 let reduced = collect_consumers(repo, &rows, &mut out, opts.cancelled)?;
                 let retained = out.consumers.len() - before;
-                if retained == 0 && !reduced && !capped {
+                if retained == 0 && !reduced && !capped && failed.is_none() {
                     out.diagnostics.push(format!(
                         "{repo}: no textual match; lower-bound evidence, not proof of no consumer"
                     ));
                 }
-                let outcome = if dirty || capped || reduced || targets.truncated {
+                let outcome = if dirty || capped || reduced || targets.truncated || failed.is_some()
+                {
                     degraded = true;
                     LinkedRepoOutcome::Partial { retained }
                 } else {
@@ -398,17 +424,26 @@ pub(crate) fn collect_with_outcomes(
     })
 }
 
+#[derive(Default)]
+struct SearchCandidates {
+    rows: [String; 2],
+    capped: bool,
+    failed: Option<io::ErrorKind>,
+}
+
 fn search_candidates(
     command: impl Fn() -> Command,
     symbols: &[String],
     cancel: Cancel<'_>,
-) -> io::Result<([String; 2], bool)> {
+) -> io::Result<SearchCandidates> {
     let start = Instant::now();
-    let mut rows = [String::new(), String::new()];
+    let mut result = SearchCandidates::default();
+    let mut completed = false;
     let mut remaining = LINKED_SEARCH_MAX_BYTES;
     let has_http = symbols.iter().any(|symbol| symbol.starts_with('/'));
-    // Separate searches keep HTTP candidates out of non-script files, without
-    // narrowing export/schema search. Both share the original repo budget.
+    let has_identifiers = symbols.iter().any(|symbol| !symbol.starts_with('/'));
+    // Separate searches keep HTTP candidates out of non-script files. Reserve
+    // half the shared budget for identifiers, which can also use any surplus.
     for http in [true, false] {
         let mut targets = symbols
             .iter()
@@ -452,13 +487,35 @@ fn search_candidates(
                 command.args(["-e", symbol]);
             }
         }
-        let time = LINKED_TIMEOUT.saturating_sub(start.elapsed());
-        let (status, stdout, capped) = capture(command.args(["--", "."]), time, remaining, cancel)?;
-        if !matches!(status.code(), Some(0 | 1)) {
-            return Err(io::Error::other("linked search failed"));
+        let reserve = http && has_identifiers;
+        let limit = if reserve { remaining / 2 } else { remaining };
+        let mut time = LINKED_TIMEOUT.saturating_sub(start.elapsed());
+        if reserve {
+            time = time.min(LINKED_TIMEOUT / 2);
         }
+        let captured = capture(command.args(["--", "."]), time, limit, cancel).and_then(
+            |(status, stdout, capped)| {
+                if matches!(status.code(), Some(0 | 1)) {
+                    Ok((status, stdout, capped))
+                } else {
+                    Err(io::Error::other("linked search failed"))
+                }
+            },
+        );
+        let (status, stdout, capped) = match captured {
+            Ok(output) => output,
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => return Err(error),
+            Err(error) => {
+                result.failed = Some(error.kind());
+                // A failed capture does not report how much output it read.
+                remaining -= limit;
+                continue;
+            }
+        };
+        completed = true;
         remaining -= stdout.len();
-        let capped = capped || remaining == 0;
+        let capped = capped || stdout.len() == limit;
+        result.capped |= capped;
         if status.code() == Some(0) {
             let end = if capped && !stdout.ends_with(b"\n") {
                 stdout
@@ -468,13 +525,13 @@ fn search_candidates(
             } else {
                 stdout.len()
             };
-            rows[usize::from(!http)] = String::from_utf8_lossy(&stdout[..end]).into_owned();
-        }
-        if capped {
-            return Ok((rows, true));
+            result.rows[usize::from(!http)] = String::from_utf8_lossy(&stdout[..end]).into_owned();
         }
     }
-    Ok((rows, false))
+    if let Some(error) = result.failed.filter(|_| !completed) {
+        return Err(io::Error::from(error));
+    }
+    Ok(result)
 }
 
 fn provenance(repo: &str, opts: &LinkedOptions<'_>) -> Result<LinkedProvenance, &'static str> {

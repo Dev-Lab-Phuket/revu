@@ -1658,6 +1658,165 @@ exec /usr/bin/grep -HnE -- "$patterns" $files"#,
 }
 
 #[test]
+fn providers_context_linked_discovery_hunks() {
+    use revu_engine::context::linked::collect_linked_targets;
+
+    let s = Sandbox::new();
+    let mut review = input(&s.checkout(), "", "", &[]);
+    review.hunks = vec![
+        hunk("operation.gql", " query GetWidget {\n   widgetList {", 1),
+        hunk("operation.gql", "-    oldField\n+    newField\n   }\n }", 3),
+        hunk("arguments.gql", " query FindWidgets {\n   findWidgets(", 1),
+        hunk(
+            "arguments.gql",
+            "-    filter: OLD\n+    filter: NEW\n   ) {",
+            3,
+        ),
+        hunk("arguments.gql", "+    visibleField\n   }\n }", 5),
+        hunk("gap.gql", " query SearchWidgets {", 1),
+        hunk(
+            "gap.gql",
+            "+  { hiddenArgument: ENUM }\n+  query: { nestedArgument: OTHER }\n   )\n }\n+query RecoveredWidget { recoveredField }",
+            10,
+        ),
+        hunk("unknown.gql", "+  { unknownArgument: ENUM }\n   )\n }", 20),
+        hunk("other.gql", "+  unanchoredField\n }", 3),
+        hunk("shorthand.gql", "+{ topField }", 1),
+        hunk(
+            "client.ts",
+            r#"+const a = /['"`/]/g; fetch('/api/after-regex');
++const b = /\/*not-a-comment/; fetch('/api/after-escaped');
++const c = `${/}/.test(v) ? "{" : "}"}`; fetch('/api/after-template');
++const divisor = numerator / fetch('/api/division') / denominator;
+ fetch(
+   '/api/new-delimiter'
+-  + suffix
++  , options
+ );
+ fetch(
+   '/api/old-delimiter'
+-  )
++  + suffix)
+ fetch(
+   '/api/options-only',
+-  oldOptions
++  newOptions
+ );"#,
+            1,
+        ),
+    ];
+    assert_eq!(
+        collect_linked_targets(&review).symbols,
+        [
+            "/api/after-escaped",
+            "/api/after-regex",
+            "/api/after-template",
+            "/api/division",
+            "/api/new-delimiter",
+            "/api/old-delimiter",
+            "RecoveredWidget",
+            "newField",
+            "oldField",
+            "recoveredField",
+            "topField",
+            "visibleField",
+        ],
+    );
+}
+
+#[test]
+fn providers_context_linked_mixed_search_retains_partial_results() {
+    let s = Sandbox::new();
+    let cwd = s.checkout();
+    init(&s, &cwd);
+    fs::write(
+        cwd.join("consumer.ts"),
+        "const re = /['\"`/]/g; fetch('/api/widget');\nfindWidget();\n",
+    )
+    .unwrap();
+    let head = commit(&s, &cwd, "consumer");
+    let mut review = input(&cwd, &head, &head, &["api.ts"]);
+    review.hunks = vec![hunk(
+        "api.ts",
+        "+export function findWidget() {}\n+fetch('/api/widget');",
+        1,
+    )];
+    let env = env(&s);
+    let git = Git::new(&env).with_executable("/usr/bin/git");
+    let repos = [cwd.display().to_string()];
+    for (name, route_pass, identifier_pass, expected, truncated, diagnostic) in [
+        (
+            "identifier-fails",
+            "/usr/bin/grep -HnF /api/widget consumer.ts",
+            "exit 2",
+            &["/api/widget"][..],
+            false,
+            "search pass failed",
+        ),
+        (
+            "route-fails",
+            "exit 2",
+            "/usr/bin/grep -HnF findWidget consumer.ts",
+            &["findWidget"],
+            false,
+            "search pass failed",
+        ),
+        (
+            "route-caps",
+            "/usr/bin/grep -HnF /api/widget consumer.ts; printf '%300000s' x",
+            "/usr/bin/grep -HnF findWidget consumer.ts",
+            &["/api/widget", "findWidget"],
+            true,
+            "search output truncated",
+        ),
+        (
+            "route-times-out",
+            "exec /bin/sleep 60",
+            "/usr/bin/grep -HnF findWidget consumer.ts",
+            &["findWidget"],
+            false,
+            "search pass timed out",
+        ),
+    ] {
+        let rg = s.fake(
+            name,
+            &format!(
+                "for arg in \"$@\"; do\n  if [ \"$arg\" = --type-add ]; then\n    {route_pass}\n    exit $?\n  fi\ndone\n{identifier_pass}"
+            ),
+        );
+        let evidence = run_linked_stage(
+            &review,
+            &repos,
+            LinkedOptions {
+                git: &git,
+                rg: rg.as_os_str(),
+                env: &env,
+                cancelled: None,
+            },
+        )
+        .unwrap();
+        assert_eq!(evidence.status, LinkedStatus::Partial, "{name}");
+        assert_eq!(evidence.truncated, truncated, "{name}");
+        assert_eq!(evidence.provenance.len(), 1, "{name}");
+        assert!(
+            evidence
+                .diagnostics
+                .iter()
+                .any(|line| line.contains(diagnostic)),
+            "{name}: {:?}",
+            evidence.diagnostics
+        );
+        let mut matches: Vec<_> = evidence
+            .consumers
+            .iter()
+            .map(|row| row.symbol.as_str())
+            .collect();
+        matches.sort_unstable();
+        assert_eq!(matches, expected, "{name}");
+    }
+}
+
+#[test]
 fn providers_context_linked_checkout() {
     let sandbox = Sandbox::new();
     let cwd = sandbox.checkout();

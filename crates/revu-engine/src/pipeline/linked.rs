@@ -10,7 +10,10 @@ use revu_core::{child_env::ChildEnv, types::ReviewInput};
 use tokio_util::sync::CancellationToken;
 
 use crate::{
-    context::linked::{LinkedCollection, LinkedOptions, LinkedSkipReason, render_linked_status},
+    context::linked::{
+        LinkedCollection, LinkedOptions, LinkedSkipReason, collect_linked_targets,
+        render_linked_status,
+    },
     input::git::Git,
     stages::linked::run_linked_stage_with_outcomes,
 };
@@ -39,6 +42,28 @@ impl ResolvedLinks {
             return "Linked repositories: unavailable (worktree verification unavailable)".into();
         }
         render_linked_status(self.paths(), collection, skip)
+    }
+
+    pub(crate) async fn render_review_status(
+        &self,
+        input: &ReviewInput,
+        collection: Option<&LinkedCollection>,
+        trivial: bool,
+        cancel: &CancellationToken,
+    ) -> io::Result<String> {
+        let mut skip = skip_reason(input, trivial);
+        if skip.is_none() && matches!(self, Self::VerificationUnavailable) {
+            // No paths were authorized, so the collection stage did not discover targets.
+            let input = input.clone();
+            let targetless = context_worker(cancel, move |_| {
+                Ok(collect_linked_targets(&input).symbols.is_empty())
+            })
+            .await?;
+            if targetless {
+                skip = Some(LinkedSkipReason::NoTargets);
+            }
+        }
+        Ok(self.render_status(collection, skip))
     }
 }
 

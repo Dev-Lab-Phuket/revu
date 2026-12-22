@@ -249,7 +249,7 @@ fn pipeline_cli_linked_worktree_precedence_and_unrelated_or_forged_checkouts() {
         "export function prSymbol() { return 2; }\n",
     )
     .unwrap();
-    fixture.script(&fixture.bin.join("rg"), "if [ \"$PWD\" = \"$FIXTURE/linked\" ]; then touch \"$HOME/unexpected-linked-search\"; fi\nexit 1");
+    mark_linked_search(&fixture);
     let primary = configured(&fixture, &[]);
     let alias = fixture.ctx.root().join("checkout alias");
     symlink(checkout, &alias).unwrap();
@@ -360,12 +360,11 @@ exit 1"#,
 }
 
 fn mark_linked_search(fixture: &Fixture) {
+    // Keep the sentinel out of the working tree and avoid embedding paths in sh.
+    fs::write(fixture.linked.join(".git/revu-linked-search-fixture"), "").unwrap();
     fixture.script(
         &fixture.bin.join("rg"),
-        &format!(
-            "if [ \"$PWD\" = '{}' ]; then touch \"$HOME/unexpected-linked-search\"; fi\nexit 1",
-            fixture.linked.display(),
-        ),
+        "if [ -f .git/revu-linked-search-fixture ]; then touch \"$HOME/unexpected-linked-search\"; fi\nexit 1",
     );
 }
 
@@ -400,7 +399,7 @@ fn pipeline_cli_linked_worktree_rejects_registration_redirected_by_symlink() {
 
 #[test]
 fn pipeline_cli_linked_worktree_reports_verification_cap_in_both_modes() {
-    let fixture = Fixture::new();
+    let mut fixture = Fixture::new();
     let subdir = worktree(&fixture);
     let checkout = subdir.parent().unwrap();
     fs::write(
@@ -452,6 +451,28 @@ fn pipeline_cli_linked_worktree_reports_verification_cap_in_both_modes() {
         assert!(!stderr.contains("private-lock-reason"), "{stderr}");
         assert!(!child.root().join("unexpected-linked-search").exists());
     }
+
+    // Keep verification over its cap, but give both modes a nontrivial diff with no targets.
+    fixture.info.base_sha = fixture.info.head_sha.clone();
+    fs::write(checkout.join("api.ts"), "export function prSymbol() {}\n").unwrap();
+    fs::write(checkout.join("internal.ts"), "const internal = 1;\n").unwrap();
+    git(&fixture, checkout, &["add", "internal.ts"]);
+    git(&fixture, checkout, &["commit", "-qm", "internal"]);
+    fixture.info.head_sha = fixture
+        .git
+        .resolve_commit(checkout, "HEAD", GitOptions::default())
+        .unwrap();
+    fs::write(checkout.join("internal.ts"), "const internal = 2;\n").unwrap();
+    for command in [&["changes"][..], &["pr", "7"][..]] {
+        let endpoint = listener();
+        let mut child = run(&fixture, &endpoint, &config, command, &subdir, None);
+        assert!(!reviewer(&endpoint, &mut child).contains("## Linked repository evidence"));
+        assert_text(
+            &mut child,
+            &["Linked repositories: skipped (no search targets)"],
+        );
+        assert!(!child.root().join("unexpected-linked-search").exists());
+    }
 }
 
 #[test]
@@ -487,7 +508,12 @@ fn pipeline_cli_linked_worktree_reports_nonempty_trivial_pr_skip() {
 
 #[test]
 fn pipeline_cli_linked_worktree_reports_zero_missing_caps_and_skips() {
-    let fixture = Fixture::new();
+    let mut fixture = Fixture::new();
+    let parent = fixture.ctx.root().join("parent with ' and \" quotes");
+    fs::create_dir(&parent).unwrap();
+    let linked = parent.join("linked");
+    fs::rename(&fixture.linked, &linked).unwrap();
+    fixture.linked = linked;
     let subdir = worktree(&fixture);
     let checkout = subdir.parent().unwrap();
     let missing: Vec<_> = (0..8)
@@ -499,7 +525,7 @@ fn pipeline_cli_linked_worktree_reports_zero_missing_caps_and_skips() {
         })
         .collect();
     let config = configured(&fixture, &missing);
-    fixture.script(&fixture.bin.join("rg"), "if [ -f \"$PWD/.git/HEAD\" ] && [ \"$PWD\" = \"$FIXTURE/linked\" ]; then touch \"$HOME/linked-search\"; fi\nexit 1");
+    mark_linked_search(&fixture);
     let endpoint = listener();
 
     fs::write(
@@ -519,7 +545,7 @@ fn pipeline_cli_linked_worktree_reports_zero_missing_caps_and_skips() {
         &statuses.iter().map(String::as_str).collect::<Vec<_>>(),
     );
     assert!(!stderr.contains("missing-private-"), "{stderr}");
-    assert!(child.root().join("linked-search").exists());
+    assert!(child.root().join("unexpected-linked-search").exists());
 
     let config = configured(&fixture, &[]);
     fs::write(fixture.linked.join("dirty.ts"), "// untracked\n").unwrap();
@@ -556,7 +582,10 @@ fn pipeline_cli_linked_worktree_reports_zero_missing_caps_and_skips() {
         } else {
             assert_text(&mut child, &[&status]);
         }
-        assert!(!child.root().join("linked-search").exists(), "{reason}");
+        assert!(
+            !child.root().join("unexpected-linked-search").exists(),
+            "{reason}"
+        );
     }
 
     // A dry-run incremental PR with nothing new exits before linked collection.
@@ -576,5 +605,5 @@ fn pipeline_cli_linked_worktree_reports_zero_missing_caps_and_skips() {
         &mut child,
         &["Linked repository #1 (linked): skipped (empty diff)"],
     );
-    assert!(!child.root().join("linked-search").exists());
+    assert!(!child.root().join("unexpected-linked-search").exists());
 }

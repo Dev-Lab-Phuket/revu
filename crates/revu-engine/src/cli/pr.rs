@@ -673,10 +673,15 @@ async fn review_pinned(
     if options.format == OutputFormat::Text
         && (!snapshot_options.admission_refused || input.hunks.is_empty())
     {
-        warn(&links.render_status(
-            linked.as_ref(),
-            linked_context::skip_reason(input, snapshot_options.trivial),
-        ));
+        let status = links
+            .render_review_status(
+                input,
+                linked.as_ref(),
+                snapshot_options.trivial,
+                options.cancel,
+            )
+            .await?;
+        warn(&status);
     }
     let linked = linked.map(|collection| collection.evidence);
     let profile = profile_for(

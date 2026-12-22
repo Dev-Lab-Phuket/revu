@@ -1,6 +1,10 @@
-//! Conservative literal discovery from the old and new views of each hunk.
-use crate::context::process::{Cancel, check};
+//! Conservative literal discovery from the old and new views of filtered hunks.
+use crate::{
+    context::process::{Cancel, check},
+    diff::parse::hunk_geometry,
+};
 use regex::Regex;
+use revu_core::types::DiffHunk;
 use std::{io, ops::Range, sync::LazyLock};
 
 pub(crate) const MAX_HTTP_PATH_BYTES: usize = 160;
@@ -12,6 +16,23 @@ pub(super) const SCRIPT_EXTENSIONS: &[&str] =
 static JS: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r#"(?s)//[^\n]*|/\*.*?(?:\*/|\z)|"(?:\\.|[^"\\\n])*(?:"|\n|\z)|'(?:\\.|[^'\\\n])*(?:'|\n|\z)|[A-Za-z_$][A-Za-z0-9_$]*|\S"#).unwrap()
 });
+// Match only a complete single-line literal, allowing escaped slashes and
+// slashes or quotes inside a character class.
+static JS_REGEX: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"\A/(?:\\[^\r\n]|\[(?:\\[^\r\n]|[^\]\\\r\n])*\]|[^/\[\\\r\n])+/[A-Za-z]*").unwrap()
+});
+
+fn regex_literal<'a>(source: &'a str, previous: &str) -> Option<&'a str> {
+    // A slash after a value can be division; do not scan ahead from there.
+    if matches!(
+        previous,
+        "" | "=" | "(" | "[" | "{" | "," | ":" | ";" | "!" | "?" | "return" | "throw"
+    ) {
+        return JS_REGEX.find_iter(source).next().map(|m| m.as_str());
+    }
+    None
+}
+
 static GQL: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
         r#"(?s)#[^\n]*|""".*?(?:"""|\z)|"(?:\\.|[^"\\])*(?:"|\z)|\.\.\.|[A-Za-z_][A-Za-z0-9_]*|\S"#,
@@ -20,49 +41,84 @@ static GQL: LazyLock<Regex> = LazyLock::new(|| {
 });
 
 pub(super) fn changed_targets(
-    file: &str,
-    diff: &str,
+    hunks: &[&DiffHunk],
+    graphql: bool,
     cancel: Cancel<'_>,
     mut add: impl FnMut(&str),
 ) -> io::Result<()> {
-    let graphql = file.ends_with(".gql") || file.ends_with(".graphql");
-    if !graphql && !is_script(file) {
-        return Ok(());
-    }
     for side in ['+', '-'] {
+        let scan =
+            |source: &str, changed: &[Range<usize>], at_file_start, add: &mut dyn FnMut(&str)| {
+                if changed.is_empty() {
+                    return Ok(());
+                }
+                let found = |name: &str, start: usize, end: usize| {
+                    let index = changed.partition_point(|range| range.end <= start);
+                    if changed.get(index).is_some_and(|range| range.start < end) {
+                        add(name);
+                    }
+                };
+                if graphql {
+                    graphql_targets(source, 0, at_file_start, cancel, found)
+                } else {
+                    script_targets(source, cancel, true, found)
+                }
+            };
         let mut source = String::new();
         let mut changed = Vec::<Range<usize>>::new();
-        for row in diff.lines() {
+        let mut next_line = None;
+        let mut at_file_start = false;
+        for hunk in hunks {
             check(cancel)?;
-            if let Some(body) = row.strip_prefix(side) {
-                let start = source.len();
-                let end = start + body.len() + 1;
-                if let Some(last) = changed.last_mut().filter(|range| range.end == start) {
-                    last.end = end;
-                } else {
-                    changed.push(start..end);
+            let coordinates = hunk
+                .text
+                .lines()
+                .next()
+                .and_then(|header| hunk_geometry(header, false).ok().flatten())
+                .map(|g| {
+                    if side == '+' {
+                        (g.new_start, g.new_count)
+                    } else {
+                        (g.old_start, g.old_count)
+                    }
+                });
+            if coordinates.is_some_and(|(_, count)| count == 0) {
+                continue;
+            }
+            let start_line = coordinates.map(|(start, _)| start);
+            // A gap could open or close selections, arguments or strings.
+            // Only join hunks whose visible lines are contiguous on this side.
+            if !graphql || next_line.is_none() || next_line != start_line {
+                scan(&source, &changed, at_file_start, &mut add)?;
+                source.clear();
+                changed.clear();
+                at_file_start = start_line == Some(1);
+            }
+            let mut visible = 0;
+            for row in hunk.text.lines() {
+                check(cancel)?;
+                if let Some(body) = row.strip_prefix(side) {
+                    let start = source.len();
+                    let end = start + body.len() + 1;
+                    if let Some(last) = changed.last_mut().filter(|range| range.end == start) {
+                        last.end = end;
+                    } else {
+                        changed.push(start..end);
+                    }
+                    source.push_str(body);
+                    source.push('\n');
+                    visible += 1;
+                } else if let Some(body) = row.strip_prefix(' ') {
+                    source.push_str(body);
+                    source.push('\n');
+                    visible += 1;
                 }
-                source.push_str(body);
-                source.push('\n');
-            } else if let Some(body) = row.strip_prefix(' ') {
-                source.push_str(body);
-                source.push('\n');
             }
+            next_line = coordinates
+                .filter(|&(_, count)| count == visible)
+                .map(|(start, count)| start + count);
         }
-        if changed.is_empty() {
-            continue;
-        }
-        let found = |name: &str, start: usize, end: usize| {
-            let index = changed.partition_point(|range| range.end <= start);
-            if changed.get(index).is_some_and(|range| range.start < end) {
-                add(name);
-            }
-        };
-        if graphql {
-            graphql_targets(&source, 0, cancel, found)?;
-        } else {
-            script_targets(&source, cancel, true, found)?;
-        }
+        scan(&source, &changed, at_file_start, &mut add)?;
     }
     Ok(())
 }
@@ -91,6 +147,7 @@ impl Token<'_> {
 // Inside substitutions, quoted strings and comments still hide delimiters.
 fn template_end(source: &str, mut at: usize, cancel: Cancel<'_>) -> io::Result<Option<usize>> {
     let mut substitutions = vec![0];
+    let mut previous = "";
     let mut next_check = at;
     while at < source.len() {
         if at >= next_check {
@@ -107,9 +164,11 @@ fn template_end(source: &str, mut at: usize, cancel: Cancel<'_>) -> io::Result<O
                     if substitutions.is_empty() {
                         return Ok(Some(at));
                     }
+                    previous = "`";
                 }
                 b'$' if source.as_bytes().get(at + 1) == Some(&b'{') => {
                     *depth = 1;
+                    previous = "{";
                     at += 2;
                 }
                 _ => at += 1,
@@ -118,13 +177,24 @@ fn template_end(source: &str, mut at: usize, cancel: Cancel<'_>) -> io::Result<O
             let Some(m) = JS.find_iter(&source[at..]).next() else {
                 break;
             };
+            let start = at + m.start();
             at += m.end();
-            match m.as_str() {
+            let text = m.as_str();
+            if text.starts_with("//") || text.starts_with("/*") {
+                continue;
+            }
+            match text {
+                "/" => {
+                    if let Some(literal) = regex_literal(&source[start..], previous) {
+                        at = start + literal.len();
+                    }
+                }
                 "{" => *depth += 1,
                 "}" => *depth -= 1,
                 "`" => substitutions.push(0),
                 _ => {}
             }
+            previous = text;
         }
     }
     Ok(None)
@@ -196,7 +266,7 @@ fn path(text: &str) -> Option<&str> {
 }
 
 // Two lookbehind tokens for a receiver and three lookahead tokens for a call.
-fn http_path<'a>(window: [Token<'a>; 6]) -> Option<(&'a str, usize, usize, usize)> {
+fn http_path<'a>(window: [Token<'a>; 6]) -> Option<(&'a str, usize, usize)> {
     let [receiver, dot, name, open, arg, next] = window;
     if open.text != "(" || !matches!(next.text, "," | ")") {
         return None;
@@ -216,7 +286,7 @@ fn http_path<'a>(window: [Token<'a>; 6]) -> Option<(&'a str, usize, usize, usize
         return None;
     }
     let start = if method { receiver.start } else { name.start };
-    Some((path(arg.text)?, start, arg.end(), next.end()))
+    Some((path(arg.text)?, start, next.end()))
 }
 
 pub(super) fn script_targets(
@@ -235,7 +305,13 @@ pub(super) fn script_targets(
         if text.starts_with("//") || text.starts_with("/*") {
             continue;
         }
-        if text == "`" {
+        if text == "/"
+            && let Some(literal) = regex_literal(&source[start..], window[5].text)
+        {
+            text = literal;
+            offset = start + literal.len();
+            tokens = JS.find_iter(&source[offset..]);
+        } else if text == "`" {
             let Some(end) = template_end(source, start + 1, cancel)? else {
                 break;
             };
@@ -243,16 +319,22 @@ pub(super) fn script_targets(
             offset = end;
             tokens = JS.find_iter(&source[offset..]);
             if discover_graphql && window[5].text == "gql" && !text.contains("${") {
-                graphql_targets(&text[1..text.len() - 1], start + 1, cancel, &mut found)?;
+                graphql_targets(
+                    &text[1..text.len() - 1],
+                    start + 1,
+                    true,
+                    cancel,
+                    &mut found,
+                )?;
             }
         }
         window.rotate_left(1);
         window[5] = Token { text, start };
-        if let Some((path, start, arg_end, call_end)) = http_path(window) {
+        if let Some((path, start, call_end)) = http_path(window) {
             // Changed calls may span lines; linked consumers must be on the
             // candidate line, including the argument's following delimiter.
             if discover_graphql || !source[start..call_end].contains('\n') {
-                found(path, start, arg_end);
+                found(path, start, call_end);
             }
         }
     }
@@ -262,13 +344,15 @@ pub(super) fn script_targets(
 fn graphql_targets(
     source: &str,
     offset: usize,
+    at_document_start: bool,
     cancel: Cancel<'_>,
     mut found: impl FnMut(&str, usize, usize),
 ) -> io::Result<()> {
     let mut tokens = GQL.find_iter(source).peekable();
     let mut groups = Vec::new();
     let mut arguments = 0;
-    let (mut definition, mut selection, mut top) = (false, false, true);
+    let (mut definition, mut selection) = (false, false);
+    let mut top = at_document_start;
     let mut emit = |token: regex::Match<'_>| {
         let name = token.as_str();
         if name.len() <= 64 {
@@ -292,13 +376,26 @@ fn graphql_targets(
         let text = token.as_str();
         match text {
             "query" | "mutation" if groups.is_empty() => {
-                definition = true;
                 skip_ignored(&mut tokens)?;
-                if let Some(name) = tokens.next_if(|m| starts_name(m.as_str())) {
+                let name = tokens.next_if(|m| starts_name(m.as_str()));
+                skip_ignored(&mut tokens)?;
+                // In an incomplete hunk, `query: { ... }` may just be an
+                // argument. Require a visible operation header there.
+                definition = at_document_start
+                    || tokens
+                        .peek()
+                        .is_some_and(|m| matches!(m.as_str(), "(" | "{" | "@"));
+                if definition && let Some(name) = name {
                     emit(name);
                 }
             }
-            "fragment" if groups.is_empty() => definition = true,
+            "fragment" if groups.is_empty() => {
+                skip_ignored(&mut tokens)?;
+                if tokens.next_if(|m| starts_name(m.as_str())).is_some() {
+                    skip_ignored(&mut tokens)?;
+                    definition = tokens.next_if(|m| m.as_str() == "on").is_some();
+                }
+            }
             "{" => {
                 if groups.is_empty() {
                     selection = definition || top;
