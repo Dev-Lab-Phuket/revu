@@ -27,8 +27,9 @@ periods, underscores, or hyphens are omitted; the ordinal still appears. Revu
 never prints checkout paths or command errors in these status lines. It reports
 retained matches (including zero), partial evidence with its main cause, or a skip
 or failure reason, including when review results are reused from cache. If a run
-guard refuses a PR review with a nonempty diff, the linked search does not run
-and no linked status is printed. These labels and outcomes
+guard refuses a PR review with a nonempty diff before context is collected, the
+linked search does not run and no linked status is printed. A later refusal can
+still follow a completed search and its status. These labels and outcomes
 are not part of reviewer evidence, cache identity, JSON, or streamed events.
 
 The search is advisory and textual. Revu considers the first eight configured
@@ -41,7 +42,7 @@ the other pass remain available as partial evidence. HTTP candidate validation
 opens at most 256 script files and reads at most 1 MiB per checkout. A literal
 argument in a multiline call is reported at the verified search hit on the
 argument line. The reviewer prompt's linked evidence is capped at 8,000 bytes;
-match details are dropped before changed targets. Empty, trivial, and targetless
+match details are dropped before checkout details and changed targets. Empty, trivial, and targetless
 diffs do not trigger a linked search. A zero count does not prove that there are
 no consumers.
 

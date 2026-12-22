@@ -1084,10 +1084,11 @@ fn render_linked(linked: Option<&LinkedEvidence>) -> String {
             return section;
         }
         truncated = true;
-        // Keep the changed targets even when there is no retained consumer.
+        // A match is only useful with the checkout state it came from, and the
+        // changed targets matter even when there is no retained consumer.
         if diagnostics.pop().is_none()
-            && provenance.pop().is_none()
             && consumers.pop().is_none()
+            && provenance.pop().is_none()
             && symbols.pop().is_none()
         {
             return section;

@@ -1666,7 +1666,9 @@ exec /usr/bin/grep -HnE -- "$patterns" $files"#,
 #[test]
 fn providers_context_linked_prompt_preserves_targets() {
     use revu_engine::{
-        context::linked::{LINKED_RENDER_MAX_BYTES, LinkedConsumer, LinkedEvidence},
+        context::linked::{
+            LINKED_RENDER_MAX_BYTES, LinkedConsumer, LinkedEvidence, LinkedProvenance,
+        },
         input::pack::{
             InputPackContext, assemble_input_pack, input_pack_cache_parts, prompt_digest,
         },
@@ -1674,6 +1676,14 @@ fn providers_context_linked_prompt_preserves_targets() {
     let s = Sandbox::new();
     let review = input(&s.checkout(), "", "", &[]);
     let mut evidence = LinkedEvidence::empty(LinkedStatus::Ok);
+    let commit = "c".repeat(40);
+    evidence.provenance = vec![LinkedProvenance {
+        repo: format!("/{}checkout", "directory/".repeat(45)),
+        branch: "main".into(),
+        commit: commit.clone(),
+        index: "git-text".into(),
+        dirty: true,
+    }];
     let route = "/api/changed-with-no-consumers";
     evidence.symbols = vec![route.to_owned(), "Widget".to_owned()];
     evidence.consumers = (1..=20)
@@ -1695,6 +1705,8 @@ fn providers_context_linked_prompt_preserves_targets() {
     let section = &pack[start..end];
     assert!(section.len() <= LINKED_RENDER_MAX_BYTES);
     assert!(section.contains(route));
+    assert!(section.contains(&commit));
+    assert!(section.contains("caller.ts"));
     assert!(section.contains("\"consumers_omitted\""));
     assert!(!section.contains("\"symbols_omitted\""));
     let cache = input_pack_cache_parts(&review, &rules, &context);
@@ -1846,6 +1858,14 @@ fn providers_context_linked_mixed_search_retains_partial_results() {
             &["/api/widget", "findWidget"],
             true,
             "search output truncated",
+        ),
+        (
+            "route-source-limit",
+            "/usr/bin/grep -HnF /api/widget consumer.ts; i=0; while [ $i -lt 256 ]; do i=$((i+1)); echo \"missing$i.ts:1:fetch('/api/widget')\"; done",
+            "/usr/bin/grep -HnF findWidget consumer.ts",
+            &["/api/widget", "findWidget"],
+            true,
+            "HTTP source limit reached",
         ),
         (
             "route-times-out",

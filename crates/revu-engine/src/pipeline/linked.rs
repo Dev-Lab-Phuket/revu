@@ -140,7 +140,15 @@ pub(crate) fn resolve_paths(
         return empty();
     };
     let links = paths(entry);
-    if links.is_empty() || configured.next().is_some() {
+    if let Some((_, other)) = configured.next() {
+        // More than one configured primary claims this Git directory.
+        return if links.is_empty() && paths(other).is_empty() {
+            empty()
+        } else {
+            ResolvedLinks::VerificationRejected
+        };
+    }
+    if links.is_empty() {
         return empty();
     }
     match worktree::registered(git, &root, &primary, &admin, &|| cancel.is_cancelled()) {

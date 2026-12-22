@@ -332,7 +332,18 @@ exit 1"#,
     for file in ["HEAD", "commondir", "gitdir"] {
         fs::copy(admin.join(file), duplicate.join(file)).unwrap();
     }
-    for defect in ["ambiguous", "stale"] {
+    let second = fixture.ctx.root().join("second primary");
+    fs::create_dir(&second).unwrap();
+    symlink(fixture.ctx.repo.join(".git"), second.join(".git")).unwrap();
+    let two_primaries = format!(
+        "{primary}[[repos]]\npath = {:?}\n",
+        second.to_str().unwrap()
+    );
+    for (defect, config) in [
+        ("two primaries", &two_primaries),
+        ("ambiguous", &primary),
+        ("stale", &primary),
+    ] {
         if defect == "stale" {
             fs::remove_dir_all(&duplicate).unwrap();
             fs::write(
@@ -342,7 +353,7 @@ exit 1"#,
             .unwrap();
         }
         let endpoint = listener();
-        let mut child = run(&fixture, &endpoint, &primary, &["changes"], &subdir, None);
+        let mut child = run(&fixture, &endpoint, config, &["changes"], &subdir, None);
         assert!(
             !reviewer(&endpoint, &mut child).contains("## Linked repository evidence"),
             "{defect}"

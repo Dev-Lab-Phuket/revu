@@ -656,6 +656,10 @@ fn collect_consumers(
     for (index, (file, hits)) in http_hits.into_iter().enumerate() {
         if index == LINKED_MAX_HTTP_SOURCE_FILES || remaining == 0 {
             reduced = true;
+            out.truncated = true;
+            out.diagnostics.push(format!(
+                "{repo}: HTTP source limit reached; lower-bound evidence"
+            ));
             break;
         }
         check(cancel)?;
