@@ -1,7 +1,7 @@
 //! Canonical repository discovery and bounded legacy alias lookup.
 
 use crate::input::git::{Git, GitError, GitOptions, git_options};
-use revu_core::input::repo_identity::repo_key;
+use revu_core::{input::repo_identity::repo_key, path::parse_github_origin};
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -86,6 +86,31 @@ pub fn safe_repo_key(git: &Git, root: &Path, options: GitOptions<'_>) -> Result<
         Err(error) => return Err(identity_error(error)),
     };
     Ok(repo_key(root, origin.as_deref()))
+}
+
+/// QMD needs exactly one checkout-local origin, not a state key or a
+/// worktree/global config override. Git reads the shared config for linked worktrees.
+pub(crate) fn qmd_repo_identity(git: &Git, cwd: &Path, options: GitOptions<'_>) -> Option<String> {
+    let options = with_identity_limits(options);
+    let root = local_review_root(git, cwd, options).ok()?;
+    let origin = git
+        .text(
+            &root,
+            &[
+                "config",
+                "--local",
+                "--no-includes",
+                "--get-all",
+                "remote.origin.url",
+            ],
+            options,
+        )
+        .ok()??;
+    let origin = origin.strip_suffix('\n')?;
+    if origin.contains(['\n', '\r']) {
+        return None;
+    }
+    parse_github_origin(origin).ok()
 }
 
 fn identity_error(error: GitError) -> GitError {

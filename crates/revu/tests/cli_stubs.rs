@@ -177,6 +177,112 @@ fn doctor_dispatch_reports_invalid_config_without_booting_other_checks() {
 }
 
 #[test]
+fn doctor_qmd_reports_scoped_health_without_creating_index_or_leaking_output() {
+    use revu_core::test_support::shell_fixture;
+
+    let fixture = TestContext::new().unwrap();
+    fixture.git(&["init", "-q", "--template="]).unwrap();
+    fixture
+        .git(&[
+            "remote",
+            "add",
+            "origin",
+            "https://github.com/owner/repo.git",
+        ])
+        .unwrap();
+    let config = fixture.root().join("revu/config.toml");
+    fs::create_dir_all(config.parent().unwrap()).unwrap();
+    fs::write(
+        config,
+        "[context]\nqmd = true\n[context.qmd_collections]\n'owner/repo' = ['docs', 'missing']\n",
+    )
+    .unwrap();
+    let bin = fixture.root().join("bin");
+    fs::create_dir(&bin).unwrap();
+    shell_fixture(
+        &bin.join("qmd"),
+        r#"
+mkdir -p "$XDG_CACHE_HOME/qmd"
+touch "$XDG_CACHE_HOME/qmd/index.sqlite"
+printf '%s\n' "$*" >> "$XDG_CACHE_HOME/qmd-calls"
+printf '%s\n' 'private subprocess canary' >&2
+case "$*" in
+  '--index index ls docs') printf '%s\n' 'No files found in collection: docs';;
+  *) printf '%s\n' 'private listing canary'; exit 1;;
+esac
+"#,
+    )
+    .unwrap();
+    let run = || {
+        let args = [
+            OsStr::new("-c"),
+            OsStr::new(
+                r#"export PATH="$1/bin:$PATH" XDG_CONFIG_HOME="$1" XDG_CACHE_HOME="$1/cache"; exec "$2" doctor"#,
+            ),
+            OsStr::new("doctor-fixture"),
+            fixture.root().as_os_str(),
+            OsStr::new(env!("CARGO_BIN_EXE_revu")),
+        ];
+        let output = fixture
+            .spawn_in("/bin/sh", &args, ChildLimits::default(), &fixture.repo)
+            .unwrap()
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8(output.stdout).unwrap();
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        assert!(stdout.contains("[pass] config:"), "{stdout}");
+        assert!(
+            !stdout.contains("canary") && !stderr.contains("canary"),
+            "{stdout}\n{stderr}"
+        );
+        stdout
+    };
+    let index = fixture.root().join("cache/qmd/index.sqlite");
+    let calls = fixture.root().join("cache/qmd-calls");
+    let missing = run();
+    assert!(
+        missing.contains("[warn] qmd:docs: unavailable"),
+        "{missing}"
+    );
+    assert!(!index.exists() && !calls.exists());
+
+    fs::create_dir_all(index.parent().unwrap()).unwrap();
+    fs::write(&index, "").unwrap();
+    let existing = run();
+    assert!(
+        existing.contains("[pass] qmd:docs: available (0 indexed documents)"),
+        "{existing}"
+    );
+    assert!(
+        existing.contains("[warn] qmd:missing: unavailable"),
+        "{existing}"
+    );
+    assert_eq!(
+        fs::read_to_string(&calls).unwrap(),
+        "--index index ls docs\n--index index ls missing\n"
+    );
+    fs::remove_file(&calls).unwrap();
+
+    fixture
+        .git(&["config", "extensions.worktreeConfig", "true"])
+        .unwrap();
+    fixture
+        .git(&[
+            "config",
+            "--worktree",
+            "remote.origin.url",
+            "https://github.com/fork/repo.git",
+        ])
+        .unwrap();
+    let mismatched = run();
+    assert!(
+        mismatched.contains("[warn] qmd: no trusted repository collection binding"),
+        "{mismatched}"
+    );
+    assert!(!calls.exists());
+}
+
+#[test]
 fn decisions_setup_dispatch_validates_backend_before_loading_config() {
     let output = invoke(&[
         "decisions",
