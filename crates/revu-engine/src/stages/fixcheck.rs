@@ -130,15 +130,16 @@ impl FixedReceipt {
     /// The thread is still resolved, and nobody but Revu has added or edited a
     /// comment since the fix was acknowledged.
     pub(crate) fn undisputed(&self, threads: &[ReviewThread]) -> bool {
-        let mut matching = threads.iter().filter(|thread| {
-            thread.id == self.thread_id && thread.fingerprint.as_deref() == Some(&self.fingerprint)
-        });
-        let (Some(thread), None) = (matching.next(), matching.next()) else {
+        // Listings report each thread ID once.
+        let Some(thread) = threads.iter().find(|thread| thread.id == self.thread_id) else {
             return false;
         };
-        thread.resolved
+        thread.fingerprint.as_deref() == Some(&self.fingerprint)
+            && thread.resolved
             && thread.comments.iter().all(|comment| {
-                self.seen.contains(comment) || trusted(comment, self.expected_bot.as_deref())
+                // An edit past the cut would not show in a clipped body.
+                (self.seen.contains(comment) && !comment.may_be_clipped())
+                    || trusted(comment, self.expected_bot.as_deref())
             })
     }
 }

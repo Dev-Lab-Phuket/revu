@@ -207,7 +207,8 @@ impl HindsightClient {
     }
 
     /// Write observations in place so a cancelled caller keeps what was measured.
-    /// `usable` runs before the shared cap, so stale hits cannot crowd out others.
+    /// `usable` runs before hits are deduplicated and capped, so a stale hit
+    /// cannot displace a current one.
     pub(crate) async fn recall_observed(
         &self,
         queries: &[String],
@@ -266,7 +267,7 @@ impl HindsightClient {
                 }
                 match result.and_then(|json| parse_hits(&json, &source, &mut notes)) {
                     Ok(parsed) => {
-                        for hit in parsed {
+                        for hit in usable(parsed) {
                             if hits.get(&hit.id).is_none_or(|old| hit.score > old.score) {
                                 hits.insert(hit.id.clone(), hit);
                             }
@@ -293,7 +294,7 @@ impl HindsightClient {
                 }
             }
         }
-        let mut hits = usable(hits.into_values().collect());
+        let mut hits: Vec<_> = hits.into_values().collect();
         hits.sort_by(|a, b| {
             b.score
                 .partial_cmp(&a.score)

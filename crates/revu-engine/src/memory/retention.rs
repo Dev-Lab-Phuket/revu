@@ -298,51 +298,50 @@ pub(crate) async fn drain_pr_retention(
     guards: CommandGuards<'_>,
     cancel: &CancellationToken,
 ) -> RetentionCounts {
-    let mut receipts = fix.fixed_retention_receipts().peekable();
+    let receipts: Vec<_> = fix.fixed_retention_receipts().collect();
     if !retention_enabled(config)
-        || receipts.peek().is_none()
+        || receipts.is_empty()
         || fix.stopped.is_some()
         || fix.incomplete_threads
         || fix.completed != fix.successful
     {
         return RetentionCounts::default();
     }
+    // One check for the batch. It can wait on SQLite, and losing ownership later
+    // is harmless: each claim is atomic, so another host cannot send it twice.
+    if guards.check().is_err() {
+        let mut counts = RetentionCounts::default();
+        counts.skipped.add(receipts.len());
+        return counts;
+    }
     let mut delivery = Delivery::new(config, &reference.repo, bearer_token, cancel);
     let normalized = normalize_repo(&reference.repo).ok();
-    for (index, receipt) in receipts.enumerate() {
+    for (index, &receipt) in receipts.iter().enumerate() {
         if index >= MAX_BATCH
             || receipt.head != head
             || receipt.run_id != run_id
             || normalized.as_deref() != Some(&receipt.repo)
             || u64::try_from(receipt.pr).ok() != Some(reference.number)
-            // Ownership checks can wait on SQLite, so never start one out of time.
             || !delivery.available()
-            || guards.check().is_err()
+            // Never create a bank for a head that has already moved.
+            || (delivery.bank_ready.is_none()
+                && !delivery.pin_is_live(provider, reference, head).await)
         {
             delivery.counts.skipped.add(1);
             continue;
         }
-        if delivery.bank_ready.is_none() {
-            // Never create a bank for a head that has already moved.
-            if !delivery.pin_is_live(provider, reference, head).await {
-                delivery.counts.skipped.add(1);
-                continue;
-            }
-            if !delivery.prepare().await {
-                delivery.counts.failed.add(1);
-                continue;
-            }
+        if !delivery.prepare().await {
+            delivery.counts.failed.add(receipts.len() - index);
+            break;
         }
         // Someone can dispute or reopen a fix after Revu resolved its thread.
-        let undisputed = delivery
+        if !delivery
             .within(provider.list_threads(reference))
             .await
             .and_then(Result::ok)
-            .is_some_and(|listing| listing.status == "ok" && receipt.undisputed(&listing.threads));
-        if !undisputed
-            || !delivery.pin_is_live(provider, reference, head).await
-            || !delivery.available()
-            || guards.check().is_err()
+            .is_some_and(|listing| {
+                listing.complete_at(head) && receipt.undisputed(&listing.threads)
+            })
         {
             delivery.counts.skipped.add(1);
             continue;

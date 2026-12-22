@@ -69,11 +69,14 @@ async fn verified_retention_requires_effect_and_durable_publication() {
     db.connection()
         .execute_batch("INSERT INTO prs(repo,number,updated_at) VALUES ('owner/repo',7,'now');")
         .unwrap();
-    for (fingerprint, comment) in [(FP, "original"), (DELETED, "deleted")] {
+    for (fingerprint, comment, thread) in [
+        (FP, "original", "thread-1"),
+        (DELETED, "deleted", "thread-2"),
+    ] {
         db.connection().execute(
             "INSERT INTO findings(repo,pr,fingerprint,file,line,severity,comment_id,thread_id,outcome)
-             VALUES ('owner/repo',7,?1,'src/fix.rs',3,'medium',?2,'thread-1','open')",
-            [fingerprint, comment],
+             VALUES ('owner/repo',7,?1,'src/fix.rs',3,'medium',?2,?3,'open')",
+            [fingerprint, comment, thread],
         ).unwrap();
     }
     let classified = |fingerprint, reason| {
@@ -82,7 +85,7 @@ async fn verified_retention_requires_effect_and_durable_publication() {
             .unwrap()
             .unwrap();
         let mut decision = Decision::for_finding(snapshot);
-        decision.thread_id = Some("thread-1".into());
+        decision.thread_id = decision.snapshot.thread_id.clone();
         decision.set(Status::Fixed, reason);
         decision
     };
@@ -102,11 +105,20 @@ async fn verified_retention_requires_effect_and_durable_publication() {
         ..Default::default()
     };
     let fake = temp.path().join("gh");
-    shell_fixture(
-        &fake,
-        include_bytes!("../../../../../parity/pull/pr_fixcheck/gh"),
-    )
-    .unwrap();
+    // Two findings have two threads, so record which thread each write targets.
+    let script = include_str!("../../../../../parity/pull/pr_fixcheck/gh")
+        .replace(
+            r#"'"threadId":"thread-1"'"#,
+            r#"'"threadId":"thread-'[12]'"'"#,
+        )
+        .replace(
+            "payload=$(/bin/cat)",
+            r#"payload=$(/bin/cat)
+target=$(printf '%s' "$payload" | /usr/bin/sed -n 's/.*"threadId":"\([^"]*\)".*/\1/p')"#,
+        )
+        .replace(r"printf 'reply\n'", r#"printf 'reply %s\n' "$target""#)
+        .replace(r"printf 'resolve\n'", r#"printf 'resolve %s\n' "$target""#);
+    shell_fixture(&fake, script.as_bytes()).unwrap();
     let env = [
         ("PULL_FIXTURE".into(), temp.path().as_os_str().to_owned()),
         ("PATH".into(), "/usr/bin:/bin".into()),
@@ -127,17 +139,17 @@ async fn verified_retention_requires_effect_and_durable_publication() {
         json!({"id":id,"body":body,"path":"src/fix.rs","createdAt":"2026-01-01T00:00:00Z",
             "author":{"__typename":kind,"login":login}})
     };
-    let write_threads = |resolved: bool, later: &[Value]| {
-        let nodes: Vec<_> = [(FP, "original"), (DELETED, "deleted")].map(|(fingerprint, id)| {
+    let write_threads = |head: &str, resolved: bool, later: &[Value]| {
+        let nodes: Vec<_> = [(FP, "original", "thread-1"), (DELETED, "deleted", "thread-2")].map(|(fingerprint, id, thread)| {
             let body = format!("Original private body\n<!-- revu:{fingerprint} -->");
             let mut comments = vec![comment(id, body, "Bot", "revu")];
             comments.extend_from_slice(later);
-            json!({"id":"thread-1","isResolved":resolved,"viewerCanResolve":true,"path":"src/fix.rs","line":3,
+            json!({"id":thread,"isResolved":resolved,"viewerCanResolve":true,"path":"src/fix.rs","line":3,
                 "comments":{"pageInfo":{"hasNextPage":false},"nodes":comments}})
         }).into();
-        fs::write(temp.path().join("threads.json"), json!({"data":{"repository":{"pullRequest":{"reviewThreads":{"pageInfo":{"hasNextPage":false},"nodes":nodes}}}}}).to_string()).unwrap();
+        fs::write(temp.path().join("threads.json"), json!({"data":{"repository":{"pullRequest":{"headRefOid":head,"reviewThreads":{"pageInfo":{"hasNextPage":false},"nodes":nodes}}}}}).to_string()).unwrap();
     };
-    write_threads(false, &[]);
+    write_threads(HEAD, false, &[]);
     fs::write(temp.path().join("allow-effects"), "").unwrap();
     let provider = Gh::new(fake, &env);
     let git = Git::new(&env);
@@ -226,7 +238,7 @@ async fn verified_retention_requires_effect_and_durable_publication() {
         .unwrap();
     assert_eq!(
         fs::read_to_string(temp.path().join("writes")).unwrap(),
-        "reply\nresolve\nreply\nresolve\n"
+        "reply thread-2\nresolve thread-2\nreply thread-1\nresolve thread-1\n"
     );
     let ack = comment(
         "ack",
@@ -234,7 +246,7 @@ async fn verified_retention_requires_effect_and_durable_publication() {
         "Bot",
         "revu",
     );
-    write_threads(true, std::slice::from_ref(&ack));
+    write_threads(HEAD, true, std::slice::from_ref(&ack));
     assert_eq!(result.fixed_retention_receipts().count(), 1);
     assert_eq!(
         result
@@ -296,18 +308,20 @@ async fn verified_retention_requires_effect_and_durable_publication() {
         u32::from(drain(&mut db, &result, &cancel, lost).await.attempted),
         0
     );
-    // A human disagreed, or reopened the thread, after Revu acknowledged the fix.
+    // After Revu acknowledged the fix, a human disagreed or reopened the thread,
+    // or a push landed once the first head check had passed.
     let dispute = comment("dispute", "Still broken".into(), "User", "author");
-    for (resolved, later) in [
-        (true, vec![ack.clone(), dispute]),
-        (false, vec![ack.clone()]),
+    for (head, resolved, later) in [
+        (HEAD, true, vec![ack.clone(), dispute]),
+        (HEAD, false, vec![ack.clone()]),
+        (OLD, true, vec![ack.clone()]),
     ] {
-        write_threads(resolved, &later);
+        write_threads(head, resolved, &later);
         let disputed = drain(&mut db, &result, &cancel, CommandGuards::default()).await;
         assert_eq!(u32::from(disputed.attempted), 0);
         assert_eq!(u32::from(disputed.skipped), 1);
     }
-    write_threads(true, &[ack]);
+    write_threads(HEAD, true, &[ack]);
     let sent = drain(&mut db, &result, &cancel, CommandGuards::default()).await;
     assert_eq!(u32::from(sent.retained), 1);
     assert_eq!(u32::from(sent.attempted), 1);
@@ -327,13 +341,13 @@ async fn verified_retention_requires_effect_and_durable_publication() {
         seen.iter()
             .map(|request| request.method.as_str())
             .collect::<Vec<_>>(),
-        ["PUT", "PUT", "PUT", "PUT", "POST", "PUT"]
+        ["PUT", "PUT", "PUT", "PUT", "PUT", "POST", "PUT"]
     );
     assert!(
         seen.iter()
             .all(|request| request.header("authorization") == Some("Bearer synthetic-token"))
     );
-    let (put, post) = (&seen[3], &seen[4]);
+    let (put, post) = (&seen[4], &seen[5]);
     let bank = "/v1/default/banks/review%3A%3Aowner__repo";
     assert_eq!((put.method.as_str(), put.target.as_str()), ("PUT", bank));
     assert_eq!(post.method, "POST");

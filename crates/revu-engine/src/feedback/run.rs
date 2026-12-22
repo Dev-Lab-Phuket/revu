@@ -203,7 +203,7 @@ struct FeedbackReceipt {
     revision: i64,
     cursor: String,
     outcome: Outcome,
-    learning: Option<String>,
+    learning: Option<Learning>,
     memory: OutcomeMemory,
     evidence: Evidence,
 }
@@ -211,6 +211,7 @@ struct FeedbackReceipt {
 /// The replies that established a disposition, for re-checking before delivery.
 struct Evidence {
     thread: String,
+    root: ThreadComment,
     replies: Vec<ThreadComment>,
     actor: Option<String>,
 }
@@ -229,6 +230,8 @@ impl Evidence {
         };
         let actor = self.actor.as_deref();
         thread.id == self.thread
+            // The root was authenticated earlier; quoted markers cannot replace it.
+            && thread.comments.first() == Some(&self.root)
             && self.replies.iter().all(|reply| {
                 let mut matching = thread
                     .comments
@@ -236,7 +239,6 @@ impl Evidence {
                     .filter(|comment| comment.id == reply.id);
                 matching.next() == Some(reply) && matching.next().is_none()
             })
-            // The root is authenticated separately; marker text alone cannot exempt a reply.
             && !thread.comments.iter().skip(1).any(|comment| {
                 !is_trusted_feedback_ack(comment, actor)
                     && (time(comment).is_none()
@@ -267,19 +269,12 @@ impl Context<'_> {
         for (index, receipt) in receipts.iter().enumerate() {
             // Replies can be edited or contradicted at any point before this
             // send, including while an earlier outcome was being delivered.
-            // The head check comes last, so a push during the listing is caught.
             let listing = delivery
                 .within(self.opts.provider.list_threads(self.opts.reference))
-                .await;
-            if !delivery
-                .pin_is_live(self.opts.provider, self.opts.reference, head)
                 .await
-            {
-                delivery.counts.skipped.add(receipts.len() - index);
-                break;
-            }
-            if !listing.and_then(Result::ok).is_some_and(|listing| {
-                listing.status == "ok"
+                .and_then(Result::ok);
+            if !listing.is_some_and(|listing| {
+                listing.complete_at(head)
                     && receipt
                         .evidence
                         .holds(&listing.threads, &receipt.fingerprint)
@@ -291,6 +286,14 @@ impl Context<'_> {
                 .deliver(
                     index,
                     || {
+                        // An operator can also undo a learning before the claim.
+                        if receipt
+                            .learning
+                            .as_ref()
+                            .is_some_and(|saved| !self.still_learned(saved))
+                        {
+                            return Ok(false);
+                        }
                         self.opts
                             .state
                             .claim_feedback_retention(FeedbackRetentionKey {
@@ -299,7 +302,7 @@ impl Context<'_> {
                                 revision: receipt.revision,
                                 cursor: &receipt.cursor,
                                 outcome: receipt.outcome,
-                                learning: receipt.learning.as_deref(),
+                                learning: receipt.learning.as_ref().map(|row| row.id.as_str()),
                             })
                     },
                     &receipt.memory,
@@ -307,6 +310,15 @@ impl Context<'_> {
                 .await;
         }
         delivery.counts
+    }
+
+    fn still_learned(&self, saved: &Learning) -> bool {
+        self.opts.store.load().learnings.iter().any(|row| {
+            row.id == saved.id
+                && row.statement == saved.statement
+                && row.scope == saved.scope
+                && row.pattern == saved.pattern
+        })
     }
 
     fn renew(&self, result: &mut FeedbackResult) -> Result<bool, ProviderError> {
@@ -804,8 +816,10 @@ impl Context<'_> {
                 explicit_retention(&trusted, cursor, classification.outcome)
             && feedback_retention_target(thread, &record, retention_actor)
             && feedback_retention_target(target, &record, retention_actor)
+            && let Some(root) = target.comments.first()
             && let evidence = (Evidence {
                 thread: thread.id.clone(),
+                root: root.clone(),
                 replies: trusted.clone(),
                 actor: retention_actor.map(str::to_owned),
             })
@@ -828,7 +842,7 @@ impl Context<'_> {
                 }) else {
                     return Ok(());
                 };
-                Some(row.id.clone())
+                Some(row.clone())
             } else {
                 None
             };

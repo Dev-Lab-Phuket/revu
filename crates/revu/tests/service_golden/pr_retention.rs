@@ -107,8 +107,12 @@ fn service_pr_verified_retention_requires_nonpartial_publication() -> Result<()>
                 r#""id":"comment-1""#,
                 r#""id":"PRRC_kwDOVu_Dd88AAAABKtTCiw","fullDatabaseId":"5013553803""#,
             )
-            .replace("revu[bot]", "revu");
-        assert!(text.contains("fullDatabaseId"));
+            .replace("revu[bot]", "revu")
+            .replace(
+                r#""pullRequest":{"#,
+                &format!(r#""pullRequest":{{"headRefOid":"{head}","#),
+            );
+        assert!(text.contains("fullDatabaseId") && text.contains(&head));
         fs::write(&threads, text)?;
         if mode == "--post" {
             fs::write(root.join("allow-post"), "")?;

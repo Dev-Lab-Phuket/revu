@@ -395,7 +395,7 @@ fn service_feedback_verified_retention_runs_after_committed_cursor() {
         // GitHub returns the REST ID separately from the opaque node ID.
         comments[0]["fullDatabaseId"] = "5013553803".into();
         comments.extend_from_slice(replies);
-        fs::write(root.join(file),serde_json::to_vec(&serde_json::json!({"data":{"repository":{"pullRequest":{"reviewThreads":{
+        fs::write(root.join(file),serde_json::to_vec(&serde_json::json!({"data":{"repository":{"pullRequest":{"headRefOid":head,"reviewThreads":{
             "pageInfo":{"hasNextPage":false},"nodes":[{"id":"thread","path":"sample.rs","line":1,"isResolved":resolved,"viewerCanResolve":can_resolve,
             "comments":{"pageInfo":{"hasNextPage":false},"nodes":comments}}]}}}}})).unwrap()).unwrap();
     };
@@ -642,7 +642,12 @@ fn service_feedback_verified_retention_runs_after_committed_cursor() {
     );
     let partial = run();
     assert_eq!(partial.status.code(), Some(1));
-    assert!(!String::from_utf8_lossy(&partial.stdout).contains("Feedback memory:"));
+    let stdout = String::from_utf8_lossy(&partial.stdout);
+    assert!(
+        stdout.contains("acked, resolve manually: thread"),
+        "{stdout}"
+    );
+    assert!(!stdout.contains("Feedback memory:"));
     assert_eq!(
         server
             .reply_with_timeout(std::time::Duration::ZERO, |_| (200, "{}"))

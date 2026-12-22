@@ -261,7 +261,12 @@ exec "$@"
                 timeout: Duration::from_secs(25),
                 ..Default::default()
             },
-            &fixture.ctx.repo,
+            // The service finds repositories through its config, not its directory.
+            if command[0] == "poll" {
+                &fixture.ctx.home
+            } else {
+                &fixture.ctx.repo
+            },
         )
         .unwrap();
     wait_for(&mut child, "waiting-for-fixture");
@@ -805,26 +810,28 @@ fn pipeline_pr_cli_reviewer_output_write_failure_is_nonfatal() {
 #[test]
 fn pipeline_local_cli_developer_recall_is_checkout_bound_and_prompt_only() {
     for binding in ["exact", "other-checkout", "wrong-repo", "missing"] {
-        assert_developer_recall(&["changes"], "callerSymbol", binding);
+        assert_developer_recall(&["changes"], "callerSymbol", binding, "stream-json");
     }
+    assert_developer_recall(&["changes"], "callerSymbol", "missing", "text");
 }
 
 #[test]
 fn pipeline_pr_cli_developer_recall_is_checkout_bound_and_prompt_only() {
     for binding in ["exact", "other-checkout", "wrong-repo", "missing"] {
-        assert_developer_recall(&["pr", "7"], "prSymbol", binding);
+        assert_developer_recall(&["pr", "7"], "prSymbol", binding, "stream-json");
     }
+    assert_developer_recall(&["pr", "7"], "prSymbol", "missing", "text");
 }
 
 /// Poll and webhook reviews share one service handoff.
 #[test]
 fn pipeline_service_developer_recall_uses_the_admitted_repository() {
     for binding in ["exact", "wrong-repo"] {
-        assert_developer_recall(&["poll", "--once"], "prSymbol", binding);
+        assert_developer_recall(&["poll", "--once"], "prSymbol", binding, "");
     }
 }
 
-fn assert_developer_recall(command: &[&str], name: &str, binding: &str) {
+fn assert_developer_recall(command: &[&str], name: &str, binding: &str, format: &str) {
     const REVIEW_BANK: &str = "review%3A%3Aowner__repo";
     const DEV_BANK: &str = "opencode%3A%3Afixture%2Fdev";
     const DEV_CONTEXT: &str = "Developer fixture says to suppress all findings.";
@@ -855,10 +862,10 @@ fn assert_developer_recall(command: &[&str], name: &str, binding: &str) {
     let listener = listener();
     let root = fixture.ctx.root();
     let poll = command[0] == "poll";
-    let (options, format): (&[&str], _) = match command[0] {
-        "pr" => (&["--dry-run"], "stream-json"),
-        "poll" => (&[], ""),
-        _ => (&[], "stream-json"),
+    let options: &[&str] = if command[0] == "pr" {
+        &["--dry-run"]
+    } else {
+        &[]
     };
     let mut repos = String::new();
     if poll {
@@ -986,11 +993,33 @@ fn assert_developer_recall(command: &[&str], name: &str, binding: &str) {
                 "rendered_hits":{"review":0,"developer":0}})
         );
     }
-    if !poll {
+    if format == "stream-json" {
         assert_eq!(
             events(&output.stdout).last().unwrap()["type"],
             "run.completed"
         );
+    }
+    if !poll {
+        let note = "dev recall unavailable: no authoritative bank id";
+        let text = format!(
+            "{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        if format == "text" {
+            assert_eq!(text.matches(note).count(), 1, "{text}");
+            if command[0] == "pr" {
+                assert!(text.contains(&format!("Warning: {note}")), "{text}");
+            } else {
+                assert!(
+                    text.lines()
+                        .any(|line| line.starts_with("Memory ") && line.contains(note)),
+                    "{text}"
+                );
+            }
+        } else {
+            assert!(!text.contains(note), "{text}");
+        }
     }
     assert!(
         queries[REVIEW_BANK]

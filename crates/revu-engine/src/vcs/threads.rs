@@ -9,6 +9,7 @@ const COMMENTS_LIMIT: usize = 1_000;
 const PAGE_LIMIT: usize = 100;
 const MARKED_QUERY: &str = r#"query RevuReviewThreads($owner: String!, $name: String!, $number: Int!, $after: String) {
   repository(owner: $owner, name: $name) { pullRequest(number: $number) {
+    headRefOid
     reviewThreads(first: 100, after: $after) { pageInfo { hasNextPage endCursor }
       nodes { id isResolved viewerCanResolve path line startLine comments(first: 100) {
         pageInfo { hasNextPage endCursor }
@@ -97,6 +98,8 @@ pub struct ReviewThread {
 #[derive(Debug, PartialEq, Eq)]
 pub struct MarkedThreads {
     pub status: &'static str,
+    /// The PR head these threads were read with.
+    pub head_sha: Option<String>,
     pub threads: Vec<ReviewThread>,
     pub notes: Vec<&'static str>,
 }
@@ -111,11 +114,20 @@ pub struct AllThreads {
     pub threads: Vec<ReviewThread>,
 }
 
+impl MarkedThreads {
+    /// A complete listing taken while `head` was the PR head.
+    pub(crate) fn complete_at(&self, head: &str) -> bool {
+        self.status == "ok" && self.head_sha.as_deref() == Some(head)
+    }
+}
+
 impl Gh {
     pub async fn list_threads(&self, reference: &PrRef) -> Result<MarkedThreads, GhError> {
         let repo = pr_repo(reference)?;
         let mut notes = Vec::new();
         let mut threads = Vec::new();
+        let mut listed = HashSet::new();
+        let mut head_sha = None;
         let mut after = None;
         let mut comment_total = 0;
         'pages: for page in 0..5 {
@@ -128,11 +140,24 @@ impl Gh {
                     None,
                 )
                 .await?;
-            let conn = &pr(&value)["reviewThreads"];
+            let view = pr(&value);
+            let conn = &view["reviewThreads"];
             let nodes = conn["nodes"]
                 .as_array()
                 .ok_or(GhError::Malformed("listThreads"))?;
+            let head = revision(view, "headRefOid");
+            if page == 0 {
+                head_sha = head;
+            } else if head != head_sha {
+                note(&mut notes, "head changed");
+            }
             for node in nodes {
+                // Pages overlap when threads change while they are listed, so
+                // neither copy is known to be the current one.
+                if string(&node["id"]).is_some_and(|id| !listed.insert(id)) {
+                    note(&mut notes, "threads changed while listing");
+                    continue;
+                }
                 if node.is_null() || threads.len() >= THREAD_LIMIT {
                     note(&mut notes, "thread cap reached");
                     break 'pages;
@@ -177,10 +202,7 @@ impl Gh {
                             .and_then(|c| c.original_start_line.or(c.original_line))
                     })
                     .or(Some(0));
-                // Pages can overlap when threads change while they are listed.
-                if !threads.contains(&thread) {
-                    threads.push(thread);
-                }
+                threads.push(thread);
             }
             if conn["pageInfo"]["hasNextPage"].as_bool() != Some(true) {
                 break;
@@ -192,6 +214,7 @@ impl Gh {
         }
         Ok(MarkedThreads {
             status: if notes.is_empty() { "ok" } else { "partial" },
+            head_sha,
             threads,
             notes,
         })

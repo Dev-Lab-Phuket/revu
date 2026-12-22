@@ -578,11 +578,13 @@ impl crate::state::memory_diagnostics::ReviewerMemoryCounts {
             || matches!(
                 failure,
                 // These protocol errors are produced while decoding a received response.
-                Some(RunError::Transport(
-                    TransportError::Http { .. }
-                        | TransportError::Redirect
-                        | TransportError::Protocol(
-                            "malformed chat completion response"
+                Some(
+                    RunError::CodexExhausted(_)
+                        | RunError::Transport(
+                            TransportError::Http { .. }
+                                | TransportError::Redirect
+                                | TransportError::Protocol(
+                                    "malformed chat completion response"
                                 | "malformed Anthropic message response"
                                 | "incomplete Anthropic message response"
                                 | "response body exceeds 8 MiB"
@@ -593,8 +595,9 @@ impl crate::state::memory_diagnostics::ReviewerMemoryCounts {
                                 | "Codex request size"
                                 | "Codex request rate_limit"
                                 | "Codex request provider_transient"
+                                )
                         )
-                ))
+                )
             )
         {
             self.fresh_submissions.add(1);
@@ -684,6 +687,24 @@ mod memory_submission_tests {
                 }
             );
         }
+    }
+
+    #[test]
+    fn codex_exhaustion_confirms_dispatch() {
+        use crate::runner::codex_admission::Classification;
+
+        let mut memory = ReviewerMemoryCounts::default();
+        let mut rendered = SourceCounts::default();
+        rendered.add(&RecallSource::Dev, 1);
+        let attempt = ReviewAttempt {
+            ordinal: 1,
+            outcome: ReviewAttemptOutcome::Failed(RunError::CodexExhausted(Classification::Known)),
+            meta: RunMeta::default(),
+        };
+        memory.record_initial(&attempt, rendered);
+        assert_eq!(u32::from(memory.fresh_submissions), 1);
+        assert_eq!(u32::from(memory.uncertain_submissions), 0);
+        assert_eq!(memory.rendered_hits, rendered);
     }
 
     #[test]

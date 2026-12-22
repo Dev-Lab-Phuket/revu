@@ -647,15 +647,16 @@ fn providers_memory_docs_incremental_hints_require_selected_delta_evidence() {
         );
     }
     // An unsupported name is skipped, never truncated into a different one.
-    let unicode = [DiffHunk {
-        text: "@@ -1 +1,2 @@\n export function Earlier() {}\n+export function Selectedé() {}"
-            .into(),
-        ..delta[0].clone()
-    }];
-    assert_eq!(
-        build_incremental_recall_queries(&input, [], &unicode),
-        baseline
-    );
+    for head in ["export function Selectedé() {}", "pub fn r#type() {}"] {
+        let unsupported = [DiffHunk {
+            text: format!("@@ -1 +1,2 @@\n export function Earlier() {{}}\n+{head}"),
+            ..delta[0].clone()
+        }];
+        assert_eq!(
+            build_incremental_recall_queries(&input, [], &unsupported),
+            baseline
+        );
+    }
     input.hunks[0].added_lines = vec![1];
     assert_eq!(
         build_incremental_recall_queries(&input, [], &delta),
@@ -1219,27 +1220,36 @@ fn providers_memory_docs_recall_deadline_and_degradation() {
     );
     std::thread::scope(|scope| {
         scope.spawn(|| {
-            let stale: Vec<_> = (0..20)
-                .map(|id| json!({"id":format!("stale-{id}"),"text":"undone","score":9,"tags":["source:tui"]}))
-                .collect();
+            // Five hits for each of four queries fill the cap; one shares the current ID.
+            let stale = (0..4).map(|query| {
+                (0..5)
+                    .map(|hit| {
+                        let id = match query * 5 + hit {
+                            0 => "current".to_owned(),
+                            id => format!("stale-{id}"),
+                        };
+                        json!({"id":id,"text":"undone","score":9,"tags":["source:tui"]})
+                    })
+                    .collect::<Value>()
+            });
             let current = json!([{"id":"current","text":"kept","score":1,"tags":[]}]);
-            for results in [json!(stale), current] {
+            for results in stale.chain(std::iter::repeat_n(current, 4)) {
                 server
                     .reply(200, &json!({"results":results}).to_string())
                     .unwrap();
             }
         });
         let result = runtime()
-            .block_on(both.recall(None, REPO, &["test".into()], 5))
+            .block_on(both.recall(None, REPO, &["a", "b", "c", "d"].map(String::from), 5))
             .unwrap();
         assert_eq!(result.status, HindsightStatus::Ok);
         assert_eq!(
             result
                 .hits
                 .iter()
-                .map(|hit| hit.id.as_str())
+                .map(|hit| hit.text.as_str())
                 .collect::<Vec<_>>(),
-            ["current"]
+            ["kept"]
         );
     });
     let fallback = build_memory_provider(

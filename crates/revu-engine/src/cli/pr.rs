@@ -799,6 +799,15 @@ async fn review_pinned(
             result = recall_review(options.config, Some(state), recall_identity, &queries, hindsight_token(env), &mut counts) => result,
         };
         measured.recall = Some(counts);
+        // The posted summary carries recall notes, but a dry run has no summary.
+        if options.format == OutputFormat::Text
+            && let Some(note) = result
+                .iter()
+                .flat_map(|recall| &recall.notes)
+                .find(|note| *note == crate::providers::DEV_RECALL_UNAVAILABLE)
+        {
+            warn(&format!("Warning: {note}"));
+        }
         if options.cancel.is_cancelled() {
             return Err(ABORTED.into());
         }

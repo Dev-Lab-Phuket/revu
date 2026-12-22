@@ -936,13 +936,6 @@ pub(super) async fn review(
                 _ = run.cancel.cancelled() => None,
                 result = recall_review(config, state.as_deref(), identity, &queries, token, &mut counts) => result,
             };
-            if let Some(note) = result
-                .iter()
-                .flat_map(|recall| &recall.notes)
-                .find(|note| *note == crate::providers::DEV_RECALL_UNAVAILABLE)
-            {
-                human(note);
-            }
             if let Some(state) = &state
                 && state
                     .checkpoint_memory(run.id, MemoryCheckpoint::Recall(counts))
