@@ -9,7 +9,7 @@ use std::{
     time::Instant,
 };
 
-use revu_core::test_support::{ChildLimits, TestChild, origin_git_shim};
+use revu_core::test_support::{ChildLimits, TEST_WATCHDOG, TestChild, origin_git_shim};
 use revu_engine::state::{
     StateDb,
     db::{
@@ -31,7 +31,7 @@ fn listener() -> TcpListener {
 }
 
 fn accept(listener: &TcpListener, child: &mut TestChild<'_>) -> TcpStream {
-    let deadline = Instant::now() + Duration::from_secs(15);
+    let deadline = Instant::now() + TEST_WATCHDOG;
     loop {
         match listener.accept() {
             Ok((stream, _)) => {
@@ -244,7 +244,8 @@ exec "$@"
             "/bin/sh",
             &argv,
             ChildLimits {
-                timeout: Duration::from_secs(25),
+                // Outlast the watchdogs that wait on this child.
+                timeout: TEST_WATCHDOG * 2,
                 ..Default::default()
             },
             &fixture.ctx.repo,
@@ -255,7 +256,7 @@ exec "$@"
 }
 
 fn wait_for(child: &mut TestChild<'_>, marker: &str) {
-    let deadline = Instant::now() + Duration::from_secs(15);
+    let deadline = Instant::now() + TEST_WATCHDOG;
     while !child.root().join(marker).exists() {
         if child.try_wait().unwrap().is_some() {
             let output = child.wait_output().unwrap();
@@ -1115,7 +1116,7 @@ fn pipeline_local_cli_gitnexus_cache_separates_availability_and_tool_grant() {
             &[],
         );
         fs::write(child.root().join("fixture-ready"), "").unwrap();
-        let until = Instant::now() + Duration::from_secs(18);
+        let until = Instant::now() + TEST_WATCHDOG;
         let mut dispatched = 0;
         while child.try_wait().unwrap().is_none() {
             assert!(Instant::now() < until, "step {step} did not finish");
@@ -1302,7 +1303,7 @@ fn pipeline_pr_cli_cancel_during_qmd_before_gate_dispatch() {
     // Respond to any wrongly dispatched gate call so the old ordering reaches
     // the same blocked QMD lookup, then assert that no model calls were made.
     let mut requests = Vec::new();
-    let deadline = Instant::now() + Duration::from_secs(15);
+    let deadline = Instant::now() + TEST_WATCHDOG;
     while !root.join("qmd-started").exists() {
         match listener.accept() {
             Ok((stream, _)) => {
