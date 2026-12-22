@@ -1102,6 +1102,18 @@ fn render_callers(evidence: Option<&PackCallerEvidence>) -> String {
     })
 }
 
+pub(crate) fn qmd_inclusion(context: &InputPackContext<'_>, prompt: &str) -> (usize, usize) {
+    let Some(evidence) = context.qmd else {
+        return (0, 0);
+    };
+    let block = render_qmd(context);
+    if !block.is_empty() && prompt.contains(&block) {
+        (evidence.hits.len(), block.len())
+    } else {
+        (0, 0)
+    }
+}
+
 fn render_qmd(context: &InputPackContext<'_>) -> String {
     if context
         .chunk
