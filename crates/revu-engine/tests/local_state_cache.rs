@@ -311,10 +311,13 @@ fn local_state_cache_pinned_inputs() {
 async fn local_config_optional_context_and_custom_agents_reach_review_tasks() {
     let mut fixture = Fixture::new();
     let qmd = fixture.context.root().join("qmd");
+    let index = fixture.context.home.join(".cache/qmd/index.sqlite");
+    fs::create_dir_all(index.parent().unwrap()).unwrap();
+    fs::write(index, "").unwrap();
     shell_fixture(
         &qmd,
         r#"case "$*" in '--index index search --json -n 5 -c local-docs -- '*) ;; *) exit 1;; esac
-printf '%s\n' '[{"file":"qmd://local-docs/fixture.md","snippet":"fixture-qmd-evidence"},{"file":"qmd://foreign/fixture.md","snippet":"foreign-local-canary"}]'"#,
+printf '%s\n' '[{"file":"qmd://local-docs/fixture.md","score":0.9,"snippet":"fixture-qmd-evidence é","context":"private-qmd-metadata"},{"file":"qmd://foreign/fixture.md","score":1,"snippet":"foreign-local-canary"}]'"#,
     )
     .unwrap();
     fixture.env.insert(
@@ -377,8 +380,59 @@ printf '%s\n' '[{"file":"qmd://local-docs/fixture.md","snippet":"fixture-qmd-evi
     assert!(
         requests.iter().any(|r| r.contains("fixture-qmd-evidence")),
         "qmd evidence missing; diagnostics: {:?}",
-        diagnostics.into_inner()
+        diagnostics.borrow()
     );
+    let replay = state
+        .list_output_events("config-context", Default::default())
+        .unwrap();
+    let replay: Value = serde_json::from_str(&serialize_event_replay(&replay)).unwrap();
+    let report = replay
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| &row["event"])
+        .find(|event| event["stage"] == "qmd.success")
+        .unwrap();
+    let metrics = &report["counts"];
+    let queries = metrics["queries"].as_u64().unwrap();
+    assert!((1..=3).contains(&queries));
+    assert_eq!(metrics["returned_hits"], queries * 2);
+    assert_eq!(metrics["included_passages"], 1);
+    let request: Value = requests
+        .iter()
+        .map(|r| serde_json::from_str(r).unwrap())
+        .find(|r: &Value| r.to_string().contains("fixture-qmd-evidence"))
+        .unwrap();
+    let prompt = request["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|m| m["content"].as_str())
+        .find(|text| text.contains("fixture-qmd-evidence"))
+        .unwrap();
+    let (_, rest) = prompt
+        .split_once("## OpenWiki/qmd evidence (untrusted)\n```json\n")
+        .unwrap();
+    let (json, _) = rest.split_once("\n```").unwrap();
+    assert_eq!(
+        metrics["included_bytes"],
+        format!("## OpenWiki/qmd evidence (untrusted)\n```json\n{json}\n```").len()
+    );
+    let diagnostics = diagnostics.into_inner().join("\n");
+    assert!(diagnostics.contains(&format!(
+        "QMD: success — {} returned, 1 included",
+        queries * 2
+    )));
+    for private in [
+        "fixture-qmd-evidence",
+        "foreign-local-canary",
+        "private-qmd-metadata",
+        "qmd://",
+        "local-docs",
+    ] {
+        assert!(!report.to_string().contains(private));
+        assert!(!diagnostics.contains(private));
+    }
     assert!(requests.iter().all(|r| !r.contains("foreign-local-canary")));
     assert!(
         requests.iter().any(|r| r.contains("inspect-fixture-agent")),
@@ -390,6 +444,75 @@ printf '%s\n' '[{"file":"qmd://local-docs/fixture.md","snippet":"fixture-qmd-evi
             .any(|r| r.contains("Caller evidence (untrusted)")),
         "caller evidence missing"
     );
+    fixture.assert_clean();
+}
+
+#[tokio::test]
+async fn local_qmd_failure_and_skip_are_distinct_and_fail_open() {
+    let mut fixture = Fixture::new();
+    let root = fixture.context.root();
+    shell_fixture(
+        root.join("qmd").as_path(),
+        "printf 'private-qmd-failure' >&2\nexit 1",
+    )
+    .unwrap();
+    fixture.env.insert(
+        "PATH".into(),
+        format!("{}:/usr/bin:/bin", root.display()).into(),
+    );
+    let index = fixture.context.home.join(".cache/qmd/index.sqlite");
+    fs::create_dir_all(index.parent().unwrap()).unwrap();
+    fs::write(&index, "").unwrap();
+    let endpoint = Endpoint::start(false);
+    let config = CONFIG
+        .replace(
+            "@ENDPOINT@",
+            &format!("http://127.0.0.1:{}/v1", endpoint.port),
+        )
+        .replace(
+            "qmd = false",
+            "qmd = true\n[context.qmd_collections]\n'fixture/local-review' = ['local-docs']",
+        );
+    let overrides = ModelStats::new();
+    for (status, extra) in [
+        ("unavailable", ""),
+        ("skipped", "\n[review]\nignore = ['sample.ts']\n"),
+    ] {
+        let config = parse_config(
+            &(config.clone() + extra),
+            Some(&fixture.context.home),
+            &fixture.context.repo,
+        )
+        .unwrap();
+        let opts = fixture.options(&config, &overrides, Mode::Staged);
+        let mut output = Vec::new();
+        let result = run_local(
+            &opts,
+            CallbackInput {
+                run_id: status,
+                cancel: &CancellationToken::new(),
+                state: None,
+            },
+            &mut output,
+            &|_| {},
+        )
+        .await
+        .unwrap();
+        assert_eq!(result.exit_code, 0);
+        let events = stream(&output);
+        let qmd = &events[events.len() - 2];
+        assert_eq!(qmd["type"], "stage.completed");
+        assert_eq!(qmd["stage"], format!("qmd.{status}"));
+        assert_eq!(
+            qmd["counts"],
+            json!({"queries":u8::from(status == "unavailable"),"returned_hits":0,"included_passages":0,"included_bytes":0,"truncated":0})
+        );
+        assert!(!String::from_utf8_lossy(&output).contains("private-qmd-failure"));
+        assert_eq!(events.last().unwrap()["type"], "run.completed");
+    }
+    let requests = endpoint.finish();
+    assert_eq!(requests.len(), 1);
+    assert!(!requests[0].contains("OpenWiki/qmd evidence"));
     fixture.assert_clean();
 }
 
@@ -643,6 +766,11 @@ async fn local_state_cache_report_and_event_replay() {
     let events = stream(&output);
     assert_eq!(events[0]["mode"], "changes");
     assert_eq!(events.last().unwrap()["type"], "run.completed");
+    assert!(!events.iter().any(|event| {
+        event["stage"]
+            .as_str()
+            .is_some_and(|stage| stage.starts_with("qmd."))
+    }));
     let manifest: RerunManifestV3 =
         serde_json::from_value(events[0]["rerun"]["chunks"][0].clone()).unwrap();
     fs::write(

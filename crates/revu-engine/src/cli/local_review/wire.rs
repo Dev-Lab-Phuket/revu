@@ -72,6 +72,10 @@ impl<'a, 'w> Events<'a, 'w> {
         self.sink.emit(&value)
     }
 
+    pub(super) fn qmd_sink(&mut self) -> &mut Sink<'a, 'w> {
+        &mut self.sink
+    }
+
     pub fn stage(
         &mut self,
         stage: &str,

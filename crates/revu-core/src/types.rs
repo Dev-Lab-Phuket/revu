@@ -686,6 +686,32 @@ pub struct RiskReport {
     pub notes: Option<Vec<String>>,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum QmdStatus {
+    #[default]
+    Disabled,
+    Unmapped,
+    Unavailable,
+    Timeout,
+    NoHits,
+    Success,
+}
+
+/// Operator diagnostics only. Never part of prompt rendering or cache identity.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QmdReport {
+    pub status: QmdStatus,
+    pub queries: usize,
+    /// Rows in complete responses, before authorization, thresholding, or deduplication.
+    pub returned_hits: usize,
+    pub elapsed_ms: u64,
+    pub truncated: bool,
+    /// Set by the consumer from evidence actually included in review input.
+    pub included_passages: usize,
+    pub included_bytes: usize,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct DiffHunk {
     pub file: String,

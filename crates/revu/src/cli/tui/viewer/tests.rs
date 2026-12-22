@@ -288,6 +288,43 @@ fn tui_replay_follows_terminal_appended_after_the_run_row_finishes() {
 }
 
 #[test]
+fn tui_qmd_renders_status_and_only_sanitized_metrics() {
+    use revu_tui::viewer::progress_rows;
+    for (status, label, returned, included, truncated) in [
+        ("timeout", "timeout", 2, 0, 0),
+        ("no_hits", "no hits", 0, 0, 0),
+        ("success", "success", 4, 1, 1),
+    ] {
+        let mut state = ProgressState::default();
+        for payload in [
+            start(),
+            json!({"type":"stage.completed","stage":format!("qmd.{status}"),"duration_ms":12,
+            "counts":{"queries":2,"returned_hits":returned,"included_passages":included,"included_bytes":included * 123,"truncated":truncated,"private-metadata":9}}),
+            json!({"type":"run.completed","exit_code":0,"stats":{"findings_n":0}}),
+        ] {
+            reduce(
+                &mut state,
+                &OutputEvent::from_json(&raw(payload, ID)).unwrap(),
+            )
+            .unwrap();
+        }
+        let rows = progress_rows(&state, 100, 12);
+        let row = rows
+            .iter()
+            .find(|row| row.text.starts_with("QMD:"))
+            .unwrap();
+        let suffix = if truncated == 1 { ", truncated" } else { "" };
+        assert_eq!(
+            row.text,
+            format!(
+                "QMD: {label} — {returned} returned, {included} included ({} B), 2 queries, 12 ms{suffix}",
+                included * 123
+            )
+        );
+    }
+}
+
+#[test]
 fn tui_replay_guard_refusal_preserves_reason_and_exit_code() {
     use revu_tui::viewer::{Outcome, progress_rows};
     for (refusal, reason, label) in [

@@ -107,6 +107,7 @@ pub struct ProgressState {
     retry_keys: HashSet<String>,
     pub live_turns: BTreeMap<String, (String, u64, u64)>,
     pub skipped: Option<String>,
+    pub qmd: Option<String>,
     pub terminal: Option<TerminalEvent>,
 }
 
@@ -452,6 +453,9 @@ pub fn progress_rows(state: &ProgressState, width: usize, height: usize) -> Vec<
                 .fg("warning")
                 .bold(true),
         );
+    }
+    if let Some(qmd) = &state.qmd {
+        summary.push(qmd.clone().into());
     }
     body.push("".into());
     let mut body = styled_rows(&body, width);

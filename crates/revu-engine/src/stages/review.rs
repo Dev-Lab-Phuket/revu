@@ -1222,7 +1222,7 @@ pub async fn run_configured_reviews(
     runners: &mut [&mut dyn Runner],
     options: &ReviewRunOptions<'_>,
 ) -> Result<ReviewStageResult, ReviewStopped> {
-    run_planned_reviews(&plan, runners, options, None).await
+    run_planned_reviews(&plan, runners, options, None, None).await
 }
 
 /// Borrow the routing plan so cache completion uses the same task identities.
@@ -1231,6 +1231,7 @@ pub(crate) async fn run_planned_reviews(
     runners: &mut [&mut dyn Runner],
     options: &ReviewRunOptions<'_>,
     resolved_repo: Option<&str>,
+    qmd_included: Option<&std::cell::Cell<(usize, usize)>>,
 ) -> Result<ReviewStageResult, ReviewStopped> {
     let tasks = plan.tasks.as_slice();
     let mut stage = ReviewStageResult {
@@ -1321,7 +1322,7 @@ pub(crate) async fn run_planned_reviews(
                     let runner = slot.take().expect("idle reviewer session");
                     let task = group.pop_front().expect("active reviewer group");
                     *job = Some(Box::pin(async move {
-                        let result = execute_planned(task, &mut *runner, options, prepared, cancel).await;
+                        let result = execute_planned(task, &mut *runner, options, prepared, cancel, qmd_included).await;
                         (runner, group, key, task.task_index, result)
                     }));
                     break;
@@ -1548,6 +1549,7 @@ async fn execute_planned(
     options: &ReviewRunOptions<'_>,
     prepared: &pack::PreparedInputPack<'_>,
     cancel: &CancellationToken,
+    qmd_included: Option<&std::cell::Cell<(usize, usize)>>,
 ) -> ReviewExecutionResult {
     if cancel.is_cancelled() {
         return ReviewExecutionResult {
@@ -1635,6 +1637,12 @@ async fn execute_planned(
         &pack,
     )
     .await;
+    // A single run-wide bundle may appear in several prompts; count it once.
+    if !result.attempts.is_empty()
+        && let Some(included) = qmd_included.filter(|cell| cell.get() == (0, 0))
+    {
+        included.set(pack::qmd_inclusion(&context, &pack));
+    }
     result.findings.retain_mut(|finding| {
         finding.custom_agent_name = task.custom_agent.map(|a| a.name.clone());
         contract.is_none_or(|contract| contract_owns_finding(contract, finding))

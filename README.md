@@ -293,6 +293,16 @@ If you previously used `qmd = true` alone, add a mapping or turn it off: there i
 no unscoped fallback. Run `revu doctor` from the checkout or linked worktree to
 check the mapped collections. See [setup and migration](docs/qmd-context.md).
 
+With QMD enabled, local and PR reviews show a QMD summary in text and in the TUI.
+`--output-format stream-json` emits a `stage.completed` event named `qmd.<status>`
+(`skipped`, `unmapped`, `unavailable`, `timeout`, `no_hits`, or `success`). The
+summary distinguishes hits returned by QMD from passages and bytes actually
+included in reviewer input, counting shared evidence once. It reports elapsed
+time, query count and truncation (`0` or `1` in the event), without exposing
+queries, excerpts, or collection and document names.
+Disabled runs omit diagnostics. Use the stream, not the single `json` result, to
+read QMD diagnostics programmatically.
+
 ## Opt-in maintainability review
 
 Enable structural complexity review in trusted `~/.config/revu/config.toml`:
