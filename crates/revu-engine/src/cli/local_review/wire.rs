@@ -9,7 +9,7 @@ use crate::{
         local_runtime::{CallbackError, LocalRun},
         poll,
     },
-    output::protocol::{JsonEventSink, OutputPlan, ProtocolError, write_final_json},
+    output::protocol::{JsonEventSink, OutputPlan, ProtocolError},
 };
 
 use super::{Mode, review_error};
@@ -180,12 +180,17 @@ impl<'a, 'w> Events<'a, 'w> {
     pub fn result(
         &mut self,
         format: OutputFormat,
-        value: &Value,
+        document: Result<String, ProtocolError>,
         text: &str,
     ) -> Result<(), CallbackError> {
         match format {
             OutputFormat::StreamJson => Ok(()),
-            OutputFormat::Json => write_final_json(self.stdout, value).map_err(Into::into),
+            OutputFormat::Json => {
+                self.stdout
+                    .write_all(document?.as_bytes())
+                    .map_err(ProtocolError::Io)?;
+                Ok(())
+            }
             OutputFormat::Text if !text.is_empty() => {
                 writeln!(&mut &*self.stdout, "{text}").map_err(review_error)
             }

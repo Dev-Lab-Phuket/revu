@@ -9,6 +9,7 @@ pub mod events;
 pub mod fixcheck;
 mod migrations;
 pub mod providers;
+pub mod run_results;
 pub mod scan;
 mod schema;
 pub mod service;
