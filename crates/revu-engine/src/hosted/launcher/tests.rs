@@ -248,13 +248,11 @@ async fn pre_cancel_timeout_and_output_caps_fail_without_waiting_for_input() {
 
 #[cfg(unix)]
 fn fake_docker() -> (std::sync::Arc<tempfile::TempDir>, docker::Docker) {
-    use std::{fs, os::unix::fs::PermissionsExt, sync::Arc};
+    use std::{process::Command, sync::Arc};
 
     let dir = Arc::new(tempfile::tempdir().unwrap());
     let executable = dir.path().join("docker");
-    fs::write(
-        &executable,
-        r#"#!/bin/sh
+    let script = r#"#!/bin/sh
 set -eu
 [ "$1" = --config ] && [ "$3" = --host ]
 cd "$2"
@@ -298,10 +296,19 @@ case "$1 $2" in
         exit 1
         ;;
 esac
-"#,
-    )
-    .unwrap();
-    fs::set_permissions(&executable, fs::Permissions::from_mode(0o700)).unwrap();
+"#;
+    // A child writes the script so concurrent forks cannot inherit its writer and cause ETXTBSY.
+    let status = Command::new("/bin/sh")
+        .args([
+            "-c",
+            "printf '%s' \"$2\" > \"$1\" && /bin/chmod 700 \"$1\"",
+            "sh",
+        ])
+        .arg(&executable)
+        .arg(script)
+        .status()
+        .unwrap();
+    assert!(status.success(), "creating fake Docker failed: {status}");
     let docker = docker::Docker::fixture(executable, dir.clone(), Duration::from_secs(5));
     (dir, docker)
 }
@@ -398,10 +405,16 @@ async fn startup_cancellation_awaits_removal_without_attaching() {
         cancel.cancel();
         fs::write(dir.path().join("release"), "").unwrap();
     };
-    let (result, ()) = tokio::join!(
-        launcher.start_on(docker, run(), cancel.clone(), None),
-        cancel_during_create,
-    );
+    let launch = launcher.start_on(docker, run(), cancel.clone(), None);
+    tokio::pin!(launch);
+    tokio::select! {
+        result = &mut launch => match result {
+            Err(error) => panic!("launch failed before cancellation: {}", error.0),
+            Ok(_) => panic!("launch completed before cancellation"),
+        },
+        () = cancel_during_create => {}
+    }
+    let result = launch.await;
     assert_eq!(
         result.err().expect("cancelled launch must fail").0,
         CANCELLED.0
