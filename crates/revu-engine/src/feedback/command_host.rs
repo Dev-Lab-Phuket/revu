@@ -5,7 +5,7 @@ use std::path::Path;
 
 use crate::{
     ask::service::AskOptions,
-    cli::pr::{PrOptions, PrOutput, run_pr_guarded},
+    cli::pr::{PrOptions, PrOutput, run_admitted_pr},
     fix::{
         agent::DirectFixRunner,
         command::{FixMode, handle_fix_comment, render_fix_result},
@@ -206,7 +206,7 @@ impl CommandHost<'_> {
         guards: CommandGuards<'_>,
     ) -> Result<PrOutput, ProviderError> {
         let post = self.repo["post"] == true;
-        run_pr_guarded(
+        run_admitted_pr(
             PrOptions {
                 config: self.config,
                 config_dir: self.config_dir,
@@ -231,8 +231,9 @@ impl CommandHost<'_> {
                 abort_reason: None,
             },
             std::io::sink(),
-            Some(intent),
+            intent,
             guards,
+            &reference.repo,
         )
         .await
         .map_err(|error| error.to_string().into())

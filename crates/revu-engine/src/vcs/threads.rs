@@ -9,10 +9,11 @@ const COMMENTS_LIMIT: usize = 1_000;
 const PAGE_LIMIT: usize = 100;
 const MARKED_QUERY: &str = r#"query RevuReviewThreads($owner: String!, $name: String!, $number: Int!, $after: String) {
   repository(owner: $owner, name: $name) { pullRequest(number: $number) {
+    headRefOid
     reviewThreads(first: 100, after: $after) { pageInfo { hasNextPage endCursor }
       nodes { id isResolved viewerCanResolve path line startLine comments(first: 100) {
         pageInfo { hasNextPage endCursor }
-        nodes { id body createdAt path originalLine originalStartLine originalCommit { oid } author { __typename login } }
+        nodes { id fullDatabaseId body createdAt path originalLine originalStartLine originalCommit { oid } author { __typename login } }
       } }
     }
   } }
@@ -28,9 +29,13 @@ const ALL_QUERY: &str = r#"query RevuAllReviewThreads($owner: String!, $name: St
   } }
 }"#;
 
+const MARKED_BODY_UNITS: usize = 60_000;
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ThreadComment {
     pub id: String,
+    /// The REST comment ID, when the listing requests it.
+    pub database_id: Option<String>,
     pub body: String,
     pub author: String,
     pub author_type: String,
@@ -40,6 +45,39 @@ pub struct ThreadComment {
     pub original_start_line: Option<u64>,
     pub original_commit_id: Option<String>,
 }
+
+impl ThreadComment {
+    /// Whether this is the comment a finding stored when it was posted. REST
+    /// returns a numeric ID, while thread listings key comments by node ID.
+    pub(crate) fn has_id(&self, stored: &str) -> bool {
+        use base64::{Engine as _, engine::general_purpose::STANDARD};
+        self.id == stored
+            || self.database_id.as_deref() == Some(stored)
+            || stored.parse::<u64>().is_ok_and(|id| {
+                // Node ID format used by older listings.
+                self.id == STANDARD.encode(format!("024:PullRequestReviewComment{id}"))
+            })
+    }
+
+    /// A clipped body reaches the limit even when the cut splits a surrogate
+    /// pair: `utf16_prefix` replaces the unpaired surrogate with U+FFFD.
+    pub(crate) fn may_be_clipped(&self) -> bool {
+        self.body.encode_utf16().count() >= MARKED_BODY_UNITS
+    }
+
+    /// Whether `login` wrote this. GraphQL names an app by its bare slug where
+    /// REST adds `[bot]`, so those logins also require a bot author.
+    pub(crate) fn written_by(&self, login: &str) -> bool {
+        let same = |name: &str| !name.is_empty() && self.author.eq_ignore_ascii_case(name);
+        match login.strip_suffix("[bot]") {
+            Some(slug) => {
+                self.author_type.eq_ignore_ascii_case("bot") && (same(slug) || same(login))
+            }
+            None => same(login),
+        }
+    }
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub struct ReviewThread {
     pub id: String,
@@ -60,6 +98,8 @@ pub struct ReviewThread {
 #[derive(Debug, PartialEq, Eq)]
 pub struct MarkedThreads {
     pub status: &'static str,
+    /// The PR head these threads were read with.
+    pub head_sha: Option<String>,
     pub threads: Vec<ReviewThread>,
     pub notes: Vec<&'static str>,
 }
@@ -74,11 +114,20 @@ pub struct AllThreads {
     pub threads: Vec<ReviewThread>,
 }
 
+impl MarkedThreads {
+    /// A complete listing taken while `head` was the PR head.
+    pub(crate) fn complete_at(&self, head: &str) -> bool {
+        self.status == "ok" && self.head_sha.as_deref() == Some(head)
+    }
+}
+
 impl Gh {
     pub async fn list_threads(&self, reference: &PrRef) -> Result<MarkedThreads, GhError> {
         let repo = pr_repo(reference)?;
         let mut notes = Vec::new();
         let mut threads = Vec::new();
+        let mut listed = HashSet::new();
+        let mut head_sha = None;
         let mut after = None;
         let mut comment_total = 0;
         'pages: for page in 0..5 {
@@ -91,11 +140,24 @@ impl Gh {
                     None,
                 )
                 .await?;
-            let conn = &pr(&value)["reviewThreads"];
+            let view = pr(&value);
+            let conn = &view["reviewThreads"];
             let nodes = conn["nodes"]
                 .as_array()
                 .ok_or(GhError::Malformed("listThreads"))?;
+            let head = revision(view, "headRefOid");
+            if page == 0 {
+                head_sha = head;
+            } else if head != head_sha {
+                note(&mut notes, "head changed");
+            }
             for node in nodes {
+                // Pages overlap when threads change while they are listed, so
+                // neither copy is known to be the current one.
+                if string(&node["id"]).is_some_and(|id| !listed.insert(id)) {
+                    note(&mut notes, "threads changed while listing");
+                    continue;
+                }
                 if node.is_null() || threads.len() >= THREAD_LIMIT {
                     note(&mut notes, "thread cap reached");
                     break 'pages;
@@ -152,6 +214,7 @@ impl Gh {
         }
         Ok(MarkedThreads {
             status: if notes.is_empty() { "ok" } else { "partial" },
+            head_sha,
             threads,
             notes,
         })
@@ -365,12 +428,13 @@ fn parse_comment(item: &Value, marked: bool) -> Option<ThreadComment> {
         return None;
     }
     let body = if marked {
-        utf16_prefix(raw, 60_000)
+        utf16_prefix(raw, MARKED_BODY_UNITS)
     } else {
         utf16_prefix(&strip_agent_prompt(raw), 16_384)
     };
     Some(ThreadComment {
         id,
+        database_id: string(&item["fullDatabaseId"]),
         body,
         author: string(&item["author"]["login"]).unwrap_or_default(),
         author_type: string(&item["author"]["__typename"]).unwrap_or_default(),

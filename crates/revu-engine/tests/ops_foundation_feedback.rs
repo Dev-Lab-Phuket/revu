@@ -128,6 +128,7 @@ async fn ops_learnings_classification_precedence_and_strict_fake_output() {
 fn comment(id: &str, body: &str, date: &str) -> ThreadComment {
     ThreadComment {
         id: id.into(),
+        database_id: None,
         body: body.into(),
         author: "trusted".into(),
         author_type: "User".into(),

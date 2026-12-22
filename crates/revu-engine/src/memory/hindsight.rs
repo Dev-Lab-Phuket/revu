@@ -11,6 +11,8 @@ use sha2::{Digest, Sha256};
 use thiserror::Error;
 use tokio::time::Instant;
 
+use crate::state::memory_diagnostics::{Count, RecallCounts, RecallSourceCounts};
+
 use super::{RECALL_HIT_CAP, RECALL_QUERY_CAP, RecallHit, RecallSource, learnings::clip_utf16};
 
 const MAX_BYTES: usize = 512_000;
@@ -200,19 +202,45 @@ impl HindsightClient {
     }
 
     pub async fn recall(&self, queries: &[String], limit: usize) -> RecallResult {
+        self.recall_observed(queries, limit, |hits| hits, &mut RecallCounts::default())
+            .await
+    }
+
+    /// Write observations in place so a cancelled caller keeps what was measured.
+    /// `usable` runs once after all requests, before deduplication and capping,
+    /// so a hit invalidated during recall cannot displace a current one.
+    pub(crate) async fn recall_observed(
+        &self,
+        queries: &[String],
+        limit: usize,
+        usable: impl FnOnce(Vec<RecallHit>) -> Vec<RecallHit>,
+        counts: &mut RecallCounts,
+    ) -> RecallResult {
         let queries: Vec<_> = queries
             .iter()
             .map(|q| clip(q, 500))
             .filter(|q| !q.is_empty())
             .take(RECALL_QUERY_CAP)
             .collect();
-        let mut hits: BTreeMap<String, RecallHit> = BTreeMap::new();
+        counts.selected_queries = Count::default();
+        counts.selected_queries.add(queries.len());
+        let mut parsed_hits = Vec::new();
         let mut notes = Vec::new();
         let deadline = Instant::now() + self.recall_budget;
+        let source_counts = || RecallSourceCounts {
+            returned_hits: queries.is_empty().then(Count::default),
+            ..Default::default()
+        };
+        counts.review = Some(source_counts());
+        counts.developer = self.dev_bank.as_ref().map(|_| source_counts());
         let banks = std::iter::once((&self.review_bank, RecallSource::Review))
             .chain(self.dev_bank.iter().map(|id| (id, RecallSource::Dev)));
         'banks: for (bank, source) in banks {
             let path = format!("{}/memories/recall", bank_path(bank));
+            let observed = counts
+                .source_mut(&source)
+                .as_mut()
+                .expect("configured recall source");
             for query in &queries {
                 let left = deadline.saturating_duration_since(Instant::now());
                 if left.is_zero() {
@@ -221,21 +249,24 @@ impl HindsightClient {
                 }
                 let body = json!({"query": query, "limit": limit.min(RECALL_HIT_CAP)});
                 let result = self
-                    .request(
+                    .request_observed(
                         Method::POST,
                         &path,
                         Some(body),
                         left.min(self.recall_timeout),
+                        Some(&mut observed.attempted_requests),
                     )
                     .await;
+                if let Ok(json) = &result
+                    && let Some(rows) = json.get("results").and_then(Value::as_array)
+                {
+                    observed
+                        .returned_hits
+                        .get_or_insert_default()
+                        .add(rows.len());
+                }
                 match result.and_then(|json| parse_hits(&json, &source, &mut notes)) {
-                    Ok(parsed) => {
-                        for hit in parsed {
-                            if hits.get(&hit.id).is_none_or(|old| hit.score > old.score) {
-                                hits.insert(hit.id.clone(), hit);
-                            }
-                        }
-                    }
+                    Ok(parsed) => parsed_hits.extend(parsed),
                     Err(HindsightError::Http(404)) if source == RecallSource::Review => {
                         add_note(&mut notes, "review bank not created".into())
                     }
@@ -255,6 +286,12 @@ impl HindsightClient {
                     add_note(&mut notes, "recall budget exhausted".into());
                     break 'banks;
                 }
+            }
+        }
+        let mut hits: BTreeMap<String, RecallHit> = BTreeMap::new();
+        for hit in usable(parsed_hits) {
+            if hits.get(&hit.id).is_none_or(|old| hit.score > old.score) {
+                hits.insert(hit.id.clone(), hit);
             }
         }
         let mut hits: Vec<_> = hits.into_values().collect();
@@ -287,7 +324,11 @@ impl HindsightClient {
         note: Option<&str>,
         context: Option<&TuiRetention<'_>>,
     ) -> RetainResult {
-        match self.retain(finding, outcome, note, context).await {
+        let retained = match self.ensure_review_bank().await {
+            Ok(()) => self.send_outcome(finding, outcome, note, context).await,
+            Err(error) => Err(error),
+        };
+        match retained {
             Ok(()) => RetainResult {
                 status: HindsightStatus::Ok,
                 retained: true,
@@ -301,7 +342,14 @@ impl HindsightClient {
         }
     }
 
-    async fn retain(
+    pub(crate) async fn ensure_review_bank(&self) -> Result<(), HindsightError> {
+        self.request(Method::PUT, &bank_path(&self.review_bank), Some(json!({"name": self.review_bank,
+            "mission": "Store revu review outcomes for this repository.", "disposition": {"skepticism": 1, "literalism": 1, "empathy": 1}})), self.mutation_timeout).await?;
+        Ok(())
+    }
+
+    /// Submit one outcome to a review bank that `ensure_review_bank` has set up.
+    pub(crate) async fn send_outcome(
         &self,
         finding: &Finding,
         outcome: Outcome,
@@ -309,8 +357,6 @@ impl HindsightClient {
         context: Option<&TuiRetention<'_>>,
     ) -> Result<(), HindsightError> {
         let path = bank_path(&self.review_bank);
-        self.request(Method::PUT, &path, Some(json!({"name": self.review_bank,
-            "mission": "Store revu review outcomes for this repository.", "disposition": {"skepticism": 1, "literalism": 1, "empathy": 1}})), self.mutation_timeout).await?;
         let fingerprint = finding.fingerprint.as_deref().unwrap_or(&finding.id);
         let kind = serde_json::to_value(finding.kind).expect("wire kind");
         let rule = finding
@@ -388,6 +434,18 @@ impl HindsightClient {
         body: Option<Value>,
         timeout: Duration,
     ) -> Result<Value, HindsightError> {
+        self.request_observed(method, path, body, timeout, None)
+            .await
+    }
+
+    async fn request_observed(
+        &self,
+        method: Method,
+        path: &str,
+        body: Option<Value>,
+        timeout: Duration,
+        attempted: Option<&mut Count>,
+    ) -> Result<Value, HindsightError> {
         let url = self.base.join(path).map_err(|_| HindsightError::Url)?;
         let mut request = self
             .client
@@ -400,17 +458,21 @@ impl HindsightClient {
             request = request.json(&body);
         }
         tokio::time::timeout(timeout, async {
+            if let Some(attempted) = attempted {
+                attempted.add(1);
+            }
             let mut response = request.send().await.map_err(network)?;
             let code = response.status();
+            // The status is definitive even if an error body stalls or is oversized.
+            if !code.is_success() {
+                return Err(HindsightError::Http(code.as_u16()));
+            }
             let mut bytes = Vec::new();
             while let Some(chunk) = response.chunk().await.map_err(network)? {
                 if bytes.len() + chunk.len() > MAX_BYTES {
                     return Err(HindsightError::Oversized);
                 }
                 bytes.extend_from_slice(&chunk);
-            }
-            if !code.is_success() {
-                return Err(HindsightError::Http(code.as_u16()));
             }
             if bytes.is_empty() {
                 Ok(Value::Null)

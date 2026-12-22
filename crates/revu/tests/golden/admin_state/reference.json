@@ -333,6 +333,11 @@
         "unavailable": 1,
         "note": "Only recorded failed tasks are listed. Missing historical details cannot be recovered; static failures may be reported in static checks."
       },
+      "memory_diagnostics": {
+        "recall": null,
+        "reviewer": null,
+        "retention": null
+      },
       "skipped": {
         "guidelines": 2
       },
@@ -444,6 +449,11 @@
         "counted": 1,
         "unavailable": 1,
         "note": "Only recorded failed tasks are listed. Missing historical details cannot be recovered; static failures may be reported in static checks."
+      },
+      "memory_diagnostics": {
+        "recall": null,
+        "reviewer": null,
+        "retention": null
       },
       "skipped": {
         "guidelines": 2

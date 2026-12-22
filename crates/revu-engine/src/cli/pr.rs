@@ -92,7 +92,7 @@ use crate::{
         scope::trivial_skip,
         walkthrough as walkthrough_output,
     },
-    providers::build_github_vcs_provider,
+    providers::{RecallIdentity, build_github_vcs_provider, recall_review},
     rules::coderabbit::{MatchRulesOptions, match_rules_with_diagnostics},
     runner::{contracts::Runner, decision::DecisionCancellation, direct::create_runner},
     stages::{
@@ -100,6 +100,7 @@ use crate::{
         filter::{FilterInput, location_key},
         finding_equivalence::EquivalenceExecution,
         fixcheck::{self, FixCheckInput, Status as FixStatus},
+        recall::{build_incremental_recall_queries, build_scoped_recall_queries},
         review::{ReviewConfig, ReviewPlanInput, ReviewRunOptions},
         r#static::{
             StaticStageOptions, StaticToolConfig, has_failed_builtin, project_static_checks,
@@ -109,6 +110,7 @@ use crate::{
     state::{
         StateDb,
         db::transactions::{FinishRun, RunMetrics, RunStatus, StartRun, parse_reviewed_blobs},
+        memory_diagnostics::{MemoryCheckpoint, RecallCounts},
     },
     tools::policy::{GitNexusBinding, ToolPolicy, Worktree},
     vcs::{Gh, PrRef},
@@ -190,6 +192,39 @@ async fn run_pr_inner(
     intent: Option<ReviewIntent>,
     guards: CommandGuards<'_>,
 ) -> Result<PrOutput> {
+    run_pr_with_identity(options, stream, run_id, exact, intent, guards, None).await
+}
+
+/// Service handoff for poll/webhook: pass the independently admitted GitHub
+/// repository, not a slug inferred from the service checkout's origin.
+pub async fn run_admitted_pr(
+    options: PrOptions<'_>,
+    stream: impl Write,
+    intent: ReviewIntent,
+    guards: CommandGuards<'_>,
+    admitted_repo: &str,
+) -> Result<PrOutput> {
+    run_pr_with_identity(
+        options,
+        stream,
+        None,
+        None,
+        Some(intent),
+        guards,
+        Some(admitted_repo),
+    )
+    .await
+}
+
+async fn run_pr_with_identity(
+    options: PrOptions<'_>,
+    stream: impl Write,
+    run_id: Option<&str>,
+    exact: Option<crate::input::chunk::ReviewChunk>,
+    intent: Option<ReviewIntent>,
+    guards: CommandGuards<'_>,
+    admitted_repo: Option<&str>,
+) -> Result<PrOutput> {
     if let Some(run_id) = run_id {
         if !options.dry_run || options.post {
             return Err("owned PR review requires a dry run without posting".into());
@@ -219,17 +254,33 @@ async fn run_pr_inner(
         timeout: Some(Duration::from_secs(30)),
         ..Default::default()
     };
-    let origin = required(git.text(
-        options.root,
-        &["config", "--get", "remote.origin.url"],
-        git_options,
-    )?)?;
-    let repo = parse_github_origin(origin.trim_end())?;
+    let root = local_review_root(&git, options.root, git_options)?;
+    let repo = if let Some(repo) = admitted_repo {
+        repo.to_owned()
+    } else {
+        let origin = required(git.text(
+            &root,
+            &["config", "--get", "remote.origin.url"],
+            git_options,
+        )?)?;
+        parse_github_origin(origin.trim_end())?
+    };
     let reference = PrRef {
         repo,
         number: options.number,
     };
-    let root = local_review_root(&git, options.root, git_options)?;
+    let origin_repo = (options.config["hindsight"]["enabled"] == true
+        && options.config["hindsight"]["recall_dev_bank"] == true)
+        .then(|| crate::providers::recall_origin_repo(&git, &root, git_options))
+        .flatten();
+    let recall_identity = RecallIdentity {
+        original_checkout: &root,
+        repo: &reference.repo,
+        origin_repo: origin_repo.as_deref(),
+        admitted_repo,
+        // Intents on the legacy guarded API do not convey an admitted identity.
+        require_admitted: intent.is_some(),
+    };
     let configured = options.config["repos"]
         .as_array()
         .into_iter()
@@ -380,6 +431,7 @@ async fn run_pr_inner(
             intent,
             guards,
             exact,
+            recall_identity,
             &graph,
         ))
         .await;
@@ -413,6 +465,8 @@ async fn run_pr_inner(
             if !started && !aborted {
                 started = events.emit(&json!({"type":"run.started","mode":"pr","repo":reference.repo,"profile":"unknown","reason":"unavailable","plan":empty_plan()})).is_ok();
             }
+            // Recall can be interrupted before the run has any public event.
+            measured.checkpoint_recall(&state, &id, &warn);
             if started {
                 let mut stats = measured.stats(0);
                 record_approval(
@@ -493,6 +547,7 @@ async fn review_pinned(
     intent: Option<ReviewIntent>,
     guards: CommandGuards<'_>,
     exact: Option<crate::input::chunk::ReviewChunk>,
+    recall_identity: RecallIdentity<'_>,
     graph: &std::sync::Arc<crate::context::gitnexus::diagnostics::GraphMeasurements>,
 ) -> Result<u8> {
     guards.check()?;
@@ -727,20 +782,44 @@ async fn review_pinned(
         result.status == revu_core::types::StaticStatus::Pending
             && static_tools.iter().any(|tool| tool.name == result.tool)
     });
-    let queries = crate::stages::recall::build_recall_queries(
-        input,
-        rules
+    let recall = if skipped.is_none()
+        && !snapshot_options.admission_refused
+        && options.config["hindsight"]["enabled"] == true
+    {
+        let rule_ids = rules
             .rules
             .values()
             .flatten()
-            .map(|rule| rule.rule_id.as_str()),
-    );
-    let recall = if skipped.is_none() && !snapshot_options.admission_refused {
-        tokio::select! {
+            .map(|rule| rule.rule_id.as_str());
+        let queries = match pinned.delta_hunks.as_deref() {
+            Some(delta) => build_incremental_recall_queries(input, rule_ids, delta),
+            // File-wide graph symbols are not scoped to the recorded chunk.
+            None if exact.is_some() => build_scoped_recall_queries(input, rule_ids, None),
+            None => {
+                build_scoped_recall_queries(input, rule_ids, risk.as_ref().map(|risk| &risk.report))
+            }
+        };
+        let mut counts = RecallCounts::default();
+        counts.selected_queries.add(queries.len());
+        let result = tokio::select! {
             biased;
-            _ = options.cancel.cancelled() => return Err(ABORTED.into()),
-            result = crate::providers::recall_review(options.config, Some(state), repo, &queries, None) => result,
+            _ = options.cancel.cancelled() => None,
+            result = recall_review(options.config, Some(state), recall_identity, &queries, hindsight_token(env), &mut counts) => result,
+        };
+        measured.recall = Some(counts);
+        // The posted summary carries recall notes, but a dry run has no summary.
+        if options.format == OutputFormat::Text
+            && let Some(note) = result
+                .iter()
+                .flat_map(|recall| &recall.notes)
+                .find(|note| *note == crate::providers::DEV_RECALL_UNAVAILABLE)
+        {
+            warn(&format!("Warning: {note}"));
         }
+        if options.cancel.is_cancelled() {
+            return Err(ABORTED.into());
+        }
+        result
     } else {
         None
     };
@@ -1226,12 +1305,14 @@ async fn review_pinned(
     } else {
         GitContextProvider::new(env).tool_hints()
     };
+    let memory_submissions = std::sync::Mutex::new(Default::default());
     let qmd = qmd.map(|mut retrieval| {
         let evidence = retrieval.for_chunks(planned.tasks.iter().map(|task| task.chunk.as_ref()));
         events.qmd_retrieved(retrieval.report);
         evidence
     });
     let pack = InputPackContext {
+        memory_submissions: Some(&memory_submissions),
         qmd_by_chunk: qmd.as_ref(),
         caller_evidence_by_chunk: caller_context
             .as_ref()
@@ -1362,6 +1443,7 @@ async fn review_pinned(
     } else {
         BTreeMap::new()
     };
+    measured.checkpoint_recall(state, id, warn);
     measured.cache(&cache.accounting);
     let doc_settings = docs::Settings::new(options.config, std::env::var("CONTEXT7_API_KEY").ok());
     let documentation = documentation_output(doc_settings.enabled, &[]);
@@ -1737,6 +1819,15 @@ async fn review_pinned(
         Err(_) => None,
     };
     if let Some(observed) = observed {
+        if skipped.is_none()
+            && options.config["hindsight"]["enabled"] == true
+            && let Ok(counts) = memory_submissions.lock()
+            && state
+                .checkpoint_memory(id, MemoryCheckpoint::Reviewer(*counts))
+                .is_err()
+        {
+            warn("Warning: reviewer memory diagnostics not stored.");
+        }
         measured.skipped = reviewer_skips(observed);
         // Checkpoint the metadata before any later stage can refuse or abort.
         let summary = set_reviewer_metrics(
@@ -2489,6 +2580,35 @@ async fn review_pinned(
         0
     };
     measured.posted = should_post;
+    // Publication has committed the reviewed pin and completed the run. Only
+    // verified receipts from guarded fix effects can authorize this late drain.
+    if should_post
+        && !partial
+        && !static_pending
+        && !options.cancel.is_cancelled()
+        && options.config["hindsight"]["enabled"] == true
+        && options.config["memory"]["provider"] == "hindsight"
+    {
+        let counts = Box::pin(crate::memory::retention::drain_pr_retention(
+            options.config,
+            state,
+            provider,
+            &pinned.reference,
+            &input.head_sha,
+            id,
+            &fix,
+            hindsight_token(env),
+            guards,
+            options.cancel,
+        ))
+        .await;
+        if state
+            .checkpoint_memory(id, MemoryCheckpoint::Retention(counts))
+            .is_err()
+        {
+            warn("Warning: memory retention diagnostics not stored.");
+        }
+    }
     if !should_post && options.format == OutputFormat::Text {
         if let Some(reason) = skipped {
             stdout.extend_from_slice(format!("Skipped review: {reason}\n\n").as_bytes());
@@ -2821,6 +2941,10 @@ fn dry_run_text(findings: &[Finding], inline: usize, overflow: usize, verify: bo
     lines.join("\n")
 }
 
+fn hindsight_token(env: &ChildEnv) -> Option<&str> {
+    env.get(std::ffi::OsStr::new("HINDSIGHT_API_KEY"))?.to_str()
+}
+
 #[derive(Default)]
 struct Accounting {
     posted: bool,
@@ -2835,9 +2959,20 @@ struct Accounting {
     static_checks: Vec<revu_core::types::StaticCheckStat>,
     skipped: ReviewerSkippedStats,
     reviewer_metrics: RunMetrics,
+    recall: Option<RecallCounts>,
 }
 
 impl Accounting {
+    fn checkpoint_recall(&mut self, state: &StateDb, id: &str, warn: &dyn Fn(&str)) {
+        if let Some(counts) = self.recall.take()
+            && state
+                .checkpoint_memory(id, MemoryCheckpoint::Recall(counts))
+                .is_err()
+        {
+            warn("Warning: memory recall diagnostics not stored.");
+        }
+    }
+
     fn stage(&mut self, accounting: &StageAccounting, counts: &TaskCounts) {
         let reported = accounting.cost_reported();
         self.add(

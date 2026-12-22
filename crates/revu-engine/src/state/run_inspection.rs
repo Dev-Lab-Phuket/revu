@@ -91,6 +91,7 @@ fn project(
         "tasks": task_rows,
         "tasks_omitted": run.instances.len().saturating_sub(LIMIT),
         "failure_diagnostics": diagnostics,
+        "memory_diagnostics": state.memory_diagnostics(id),
         "skipped": run.skipped,
         "events": {"status": event_status, "capped": events_capped, "rows": events.iter().map(events::metadata).collect::<Vec<_>>()},
         "chunks": chunks,
