@@ -276,6 +276,23 @@ After a crash before record persistence, manually removing the learning then ret
 can recreate it; stop retrying that proposal after manual removal.
 See [the current specification](docs/plans/missed-finding-feedback.md).
 
+## Opt-in QMD wiki context
+
+Use an existing host QMD index for lexical review evidence. In the trusted Revu
+`config.toml` (not `.revu.yaml`), enable QMD and bind each repository explicitly:
+
+```toml
+[context]
+qmd = true
+
+[context.qmd_collections]
+"owner/repo" = ["team-docs", "api-notes"]
+```
+
+If you previously used `qmd = true` alone, add a mapping or turn it off: there is
+no unscoped fallback. Run `revu doctor` from the checkout or linked worktree to
+check the mapped collections. See [setup and migration](docs/qmd-context.md).
+
 ## Opt-in maintainability review
 
 Enable structural complexity review in trusted `~/.config/revu/config.toml`:

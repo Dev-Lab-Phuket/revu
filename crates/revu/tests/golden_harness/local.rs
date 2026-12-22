@@ -330,7 +330,7 @@ pub fn assert_qmd_cancellation_before_gate() -> Result<()> {
     let qmd = bin.join("qmd");
     fs::write(
         &qmd,
-        "#!/bin/sh\ntouch \"$HOME/qmd-started\"\nexec /bin/sleep 60\n",
+        "#!/bin/sh\ntouch \"$HOME/qmd-invoked\"\n[ \"$*\" = '--index index search --json -n 5 -c local-docs -- sample.ts' ] || exit 1\ntouch \"$HOME/qmd-started\"\nexec /bin/sleep 60\n",
     )?;
     fs::set_permissions(&qmd, fs::Permissions::from_mode(0o700))?;
 
@@ -344,12 +344,19 @@ pub fn assert_qmd_cancellation_before_gate() -> Result<()> {
         &config,
         CONFIG
             .replace("@ENDPOINT@", &format!("http://127.0.0.1:{}/v1", fake.port))
-            .replace("qmd = false", "qmd = true")
+            .replace(
+                "qmd = false",
+                "qmd = true\n[context.qmd_collections]\n'fixture/local-review' = ['local-docs']",
+            )
             + "\n[review]\ngate = 'on'\nescalate_on_risk = false\n",
     )?;
     let command = [
         OsStr::new("-c"),
-        OsStr::new(r#"export PATH="$1:$PATH"; shift; exec "$@""#),
+        OsStr::new(
+            r#"export PATH="$1:$PATH"; shift
+mkdir -p "$HOME/.cache/qmd" && : > "$HOME/.cache/qmd/index.sqlite" || exit 1
+exec "$@""#,
+        ),
         OsStr::new("local-qmd-cancel"),
         bin.as_os_str(),
         OsStr::new(env!("CARGO_BIN_EXE_revu")),
@@ -426,6 +433,29 @@ pub fn assert_qmd_cancellation_before_gate() -> Result<()> {
         .collect::<Result<Vec<_>, _>>()?;
     assert!(events.iter().all(|event| event["type"] != "task.completed"));
     assert!(!context.repo.join(".revu/reports").exists());
+
+    // The same checkout cannot enable QMD through reviewed configuration, and
+    // a different host mapping must not cause a subprocess to be dispatched.
+    let fake = Fake::start()?;
+    fs::write(
+        &config,
+        CONFIG
+            .replace("@ENDPOINT@", &format!("http://127.0.0.1:{}/v1", fake.port))
+            .replace(
+                "qmd = false",
+                "qmd = true\n[context.qmd_collections]\n'fixture/other' = ['local-docs']",
+            ),
+    )?;
+    fs::write(
+        context.repo.join(".revu.yaml"),
+        "revu:\n  context:\n    qmd: true\n    qmd_collections:\n      fixture/local-review: [local-docs]\n",
+    )?;
+    let mut unmapped =
+        context.spawn_in("/bin/sh", &command, ChildLimits::default(), &context.repo)?;
+    let output = unmapped.wait_output()?;
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    assert!(!unmapped.root().join("qmd-invoked").exists());
+    assert!(fake.finish()? > 0);
     Ok(())
 }
 
