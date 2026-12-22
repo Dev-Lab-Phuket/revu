@@ -49,6 +49,7 @@ pub struct InputPackContext<'a> {
     pub risk: Option<&'a RiskReport>,
     pub linked: Option<&'a LinkedEvidence>,
     pub qmd: Option<&'a QmdEvidence>,
+    pub qmd_by_chunk: Option<&'a BTreeMap<String, QmdEvidence>>,
     pub static_results: Option<&'a [StaticResult]>,
     pub learnings: &'a [Learning],
     pub recall: Option<&'a RecallResult>,
@@ -1102,16 +1103,13 @@ fn render_callers(evidence: Option<&PackCallerEvidence>) -> String {
     })
 }
 
-pub(crate) fn qmd_inclusion(context: &InputPackContext<'_>, prompt: &str) -> (usize, usize) {
-    let Some(evidence) = context.qmd else {
-        return (0, 0);
-    };
+pub(crate) fn qmd_inclusion<'a>(
+    context: &InputPackContext<'a>,
+    prompt: &str,
+) -> Option<(&'a QmdEvidence, usize)> {
+    let evidence = context.qmd?;
     let block = render_qmd(context);
-    if !block.is_empty() && prompt.contains(&block) {
-        (evidence.hits.len(), block.len())
-    } else {
-        (0, 0)
-    }
+    (!block.is_empty() && prompt.contains(&block)).then_some((evidence, block.len()))
 }
 
 fn render_qmd(context: &InputPackContext<'_>) -> String {
