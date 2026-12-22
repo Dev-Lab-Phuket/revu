@@ -8,6 +8,8 @@ pub mod diff;
 pub mod feedback;
 pub mod fix;
 pub mod github_app;
+#[cfg(unix)]
+pub mod hosted;
 pub mod input;
 pub mod memory;
 pub mod output;

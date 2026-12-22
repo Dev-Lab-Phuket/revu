@@ -26,6 +26,7 @@ ort = { workspace = true, optional = true }
 regex.workspace = true
 reqwest.workspace = true
 revu-core.workspace = true
+revu-hosted-protocol.workspace = true
 rusqlite.workspace = true
 rustix = { workspace = true, features = ["termios"] }
 ryu-js.workspace = true

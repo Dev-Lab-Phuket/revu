@@ -1,0 +1,255 @@
+use super::*;
+use crate::hosted::contracts::{BoxFuture, MAX_SOURCE_BYTES, WorkerEvidence};
+use serde_json::json;
+use std::{collections::VecDeque, sync::Mutex};
+
+const BASE: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+const HEAD: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+const MERGE: &str = "cccccccccccccccccccccccccccccccccccccccc";
+const OLD: &str = "dddddddddddddddddddddddddddddddddddddddd";
+const NEW: &str = "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee";
+const SUBTREE: &str = "ffffffffffffffffffffffffffffffffffffffff";
+const ADDED: &str = "ce013625030ba8dba906f756967f9e9ca394464a";
+const REMOVED: &str = "3367afdbbf91e638efe983616377c60477cc6612";
+
+fn run() -> RunIdentity {
+    RunIdentity {
+        run_id: "00000000-0000-4000-8000-000000000001".into(),
+        installation_id: 1,
+        repository_id: 2,
+        pr: 3,
+        base: BASE.into(),
+        head: HEAD.into(),
+    }
+}
+
+fn comparison() -> Value {
+    json!({
+        "status": "diverged", "behind_by": 1, "ahead_by": 1, "total_commits": 1,
+        "base_commit": {"sha": BASE}, "merge_base_commit": {"sha": MERGE},
+        "commits": [{"sha": HEAD}],
+        "files": [
+            {"filename": "z.txt", "sha": REMOVED, "status": "removed", "patch": "@@ -1 +0,0 @@\n-old", "additions": 0, "deletions": 1, "changes": 1},
+            {"filename": "src/a.txt", "sha": ADDED, "status": "added", "patch": "@@ -0,0 +1 @@\n+hello\n", "additions": 1, "deletions": 0, "changes": 1}
+        ]
+    })
+}
+
+fn tree(sha: &str, entries: Value) -> Value {
+    json!({"sha": sha, "truncated": false, "tree": entries})
+}
+
+fn file(path: &str, sha: &str, size: usize) -> Value {
+    json!({"path": path, "sha": sha, "mode": "100644", "type": "blob", "size": size})
+}
+
+struct Script(Mutex<VecDeque<(&'static str, Value)>>);
+
+impl Script {
+    fn new(steps: impl IntoIterator<Item = (&'static str, Value)>) -> Self {
+        Self(Mutex::new(steps.into_iter().collect()))
+    }
+
+    fn drained(&self) {
+        assert!(self.0.lock().unwrap().is_empty());
+    }
+}
+
+impl GitHubApi for Script {
+    fn request(&self, request: GitHubRequest) -> BoxFuture<'_, HostedResult<Value>> {
+        Box::pin(async move {
+            let (expected, response) = self
+                .0
+                .lock()
+                .unwrap()
+                .pop_front()
+                .expect("unexpected request");
+            match request {
+                GitHubRequest::Compare { base, head } => {
+                    assert_eq!((base.as_str(), head.as_str()), (BASE, HEAD));
+                    assert_eq!(expected, "compare");
+                }
+                GitHubRequest::Commit { sha } => assert_eq!(format!("commit:{sha}"), expected),
+                GitHubRequest::Tree { sha } => assert_eq!(format!("tree:{sha}"), expected),
+                GitHubRequest::Blob { sha } => assert_eq!(format!("blob:{sha}"), expected),
+                _ => panic!("source must not use another route"),
+            }
+            Ok(response)
+        })
+    }
+}
+
+fn steps() -> Vec<(&'static str, Value)> {
+    vec![
+        ("compare", comparison()),
+        (
+            "commit:cccccccccccccccccccccccccccccccccccccccc",
+            json!({"sha": MERGE, "tree": {"sha": OLD}}),
+        ),
+        (
+            "commit:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            json!({"sha": HEAD, "tree": {"sha": NEW}}),
+        ),
+        (
+            "tree:dddddddddddddddddddddddddddddddddddddddd",
+            tree(
+                OLD,
+                json!([file("z.txt", REMOVED, 4), file("unrelated", OLD, 99)]),
+            ),
+        ),
+        (
+            "tree:eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+            tree(
+                NEW,
+                json!([{"path": "src", "sha": SUBTREE, "mode": "040000", "type": "tree"}]),
+            ),
+        ),
+        (
+            "tree:ffffffffffffffffffffffffffffffffffffffff",
+            tree(SUBTREE, json!([file("a.txt", ADDED, 6)])),
+        ),
+        (
+            "blob:ce013625030ba8dba906f756967f9e9ca394464a",
+            json!({"sha": ADDED, "size": 6, "encoding": "base64", "content": "aGVs\nbG8K\n", "url": "https://unused.invalid"}),
+        ),
+        (
+            "blob:3367afdbbf91e638efe983616377c60477cc6612",
+            json!({"sha": REMOVED, "size": 4, "encoding": "base64", "content": "b2xkCg=="}),
+        ),
+    ]
+}
+
+#[tokio::test]
+async fn brokers_only_pinned_paths_and_builds_independent_evidence() {
+    let api = Script::new(steps());
+    let run = run();
+    let brokered = fetch_source(&api, &run, 2, &CancellationToken::new())
+        .await
+        .unwrap();
+    api.drained();
+    assert_eq!(brokered.input.run, run);
+    assert_eq!(brokered.input.merge_base, MERGE);
+    assert_eq!(
+        brokered.input.files[0]
+            .after
+            .as_ref()
+            .unwrap()
+            .content_base64,
+        "aGVsbG8K"
+    );
+    assert!(brokered.input.files[0].before.is_none());
+    assert_eq!(
+        brokered.input.files[1].before.as_ref().unwrap().sha,
+        REMOVED
+    );
+    assert!(brokered.input.files[1].after.is_none());
+    assert_eq!(brokered.scope.head_lines["src/a.txt"], [1].into());
+    assert!(brokered.scope.head_lines["z.txt"].is_empty());
+    let diff = "diff --git a/src/a.txt b/src/a.txt\n--- /dev/null\n+++ b/src/a.txt\n@@ -0,0 +1 @@\n+hello\ndiff --git a/z.txt b/z.txt\n--- a/z.txt\n+++ /dev/null\n@@ -1 +0,0 @@\n-old\n";
+    let mut evidence = WorkerEvidence {
+        run,
+        diff: diff.into(),
+    };
+    brokered.scope.verify_worker(&evidence).unwrap();
+    evidence.diff = diff.replace("+hello", "+forged");
+    assert!(brokered.scope.verify_worker(&evidence).is_err());
+}
+
+#[test]
+fn head_evidence_excludes_context_and_deletions_across_hunks() {
+    let patch = "@@ -1,3 +1,3 @@\n same\n-old\n+new\n context\n@@ -5,0 +6 @@\n+last\n\\ No newline at end of file";
+    let metadata = json!({"additions": 2, "deletions": 1, "changes": 3});
+    assert_eq!(
+        patch::added_head_lines(patch, ChangeKind::Modified, &metadata).unwrap(),
+        [2, 6].into()
+    );
+    let inconsistent = patch.replace("-5,0", "-4,0");
+    assert!(patch::added_head_lines(&inconsistent, ChangeKind::Modified, &metadata).is_err());
+}
+
+#[tokio::test]
+async fn incomplete_and_unsupported_comparisons_never_reach_object_reads() {
+    for (path, wrong) in [
+        ("/commits/0/sha", json!(BASE)),
+        ("/base_commit/sha", json!(MERGE)),
+        ("/merge_base_commit/sha", json!(HEAD)),
+        ("/total_commits", json!(2)),
+        ("/ahead_by", json!(251)),
+        ("/files", json!([])),
+        ("/files/0/filename", json!("src/A.txt")),
+        ("/files/0/filename", json!("src")),
+        ("/files/0/filename", json!(".Git/x")),
+        ("/files/0/status", json!("renamed")),
+        ("/files/0/patch", Value::Null),
+        ("/files/1/patch", json!("@@ -0,0 +1,2 @@\n+hello")),
+        ("/files/1/patch", json!("@@ -0,0 +4294967295,2 @@\n+x\n+y")),
+        ("/files/1/patch", json!("@@ -0,0 +1 @@\n+hello\n\n")),
+        ("/files/1/additions", json!(2)),
+    ] {
+        let mut comparison = comparison();
+        *comparison.pointer_mut(path).unwrap() = wrong;
+        let api = Script::new([("compare", comparison)]);
+        assert!(
+            fetch_source(&api, &run(), 2, &CancellationToken::new())
+                .await
+                .is_err(),
+            "accepted {path}"
+        );
+        api.drained();
+    }
+}
+
+#[tokio::test]
+async fn forged_truncated_and_nonregular_objects_refuse_before_returning_source() {
+    for (i, path, wrong) in [
+        (2, "/sha", json!(BASE)),
+        (3, "/truncated", json!(true)),
+        (4, "/tree/0/mode", json!("160000")),
+        (5, "/tree/0/sha", json!(REMOVED)),
+        (5, "/tree/0/mode", json!("120000")),
+        (5, "/tree/0/size", json!(MAX_SOURCE_BYTES)),
+        (
+            5,
+            "/tree",
+            json!([file("a.txt", ADDED, 6), file("A.txt", ADDED, 6)]),
+        ),
+        (
+            5,
+            "/tree",
+            json!([file("a.txt", ADDED, 6), file("a.txt", ADDED, 6)]),
+        ),
+        (6, "/sha", json!(REMOVED)),
+        (6, "/size", json!(7)),
+        (6, "/encoding", json!("utf-8")),
+        (6, "/content", json!("aGV=")),
+        (7, "/content", json!("b2xkCh==")),
+    ] {
+        let mut steps = steps();
+        steps.truncate(i + 1);
+        *steps[i].1.pointer_mut(path).unwrap() = wrong;
+        let api = Script::new(steps);
+        assert!(
+            fetch_source(&api, &run(), 2, &CancellationToken::new())
+                .await
+                .is_err(),
+            "accepted {path}"
+        );
+        api.drained();
+    }
+}
+
+#[tokio::test]
+async fn cancelled_or_invalid_request_does_not_read_source() {
+    let api = Script::new([]);
+    let cancel = CancellationToken::new();
+    let mut invalid = run();
+    invalid.head = "https://invalid.example/".into();
+    assert!(fetch_source(&api, &invalid, 2, &cancel).await.is_err());
+    assert!(
+        fetch_source(&api, &run(), MAX_FILES + 1, &cancel)
+            .await
+            .is_err()
+    );
+    cancel.cancel();
+    assert!(fetch_source(&api, &run(), 2, &cancel).await.is_err());
+}
