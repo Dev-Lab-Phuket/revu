@@ -321,7 +321,11 @@ impl HindsightClient {
         note: Option<&str>,
         context: Option<&TuiRetention<'_>>,
     ) -> RetainResult {
-        match self.retain(finding, outcome, note, context).await {
+        let retained = match self.ensure_review_bank().await {
+            Ok(()) => self.send_outcome(finding, outcome, note, context).await,
+            Err(error) => Err(error),
+        };
+        match retained {
             Ok(()) => RetainResult {
                 status: HindsightStatus::Ok,
                 retained: true,
@@ -335,7 +339,14 @@ impl HindsightClient {
         }
     }
 
-    async fn retain(
+    pub(crate) async fn ensure_review_bank(&self) -> Result<(), HindsightError> {
+        self.request(Method::PUT, &bank_path(&self.review_bank), Some(json!({"name": self.review_bank,
+            "mission": "Store revu review outcomes for this repository.", "disposition": {"skepticism": 1, "literalism": 1, "empathy": 1}})), self.mutation_timeout).await?;
+        Ok(())
+    }
+
+    /// Submit one outcome to a review bank that `ensure_review_bank` has set up.
+    pub(crate) async fn send_outcome(
         &self,
         finding: &Finding,
         outcome: Outcome,
@@ -343,8 +354,6 @@ impl HindsightClient {
         context: Option<&TuiRetention<'_>>,
     ) -> Result<(), HindsightError> {
         let path = bank_path(&self.review_bank);
-        self.request(Method::PUT, &path, Some(json!({"name": self.review_bank,
-            "mission": "Store revu review outcomes for this repository.", "disposition": {"skepticism": 1, "literalism": 1, "empathy": 1}})), self.mutation_timeout).await?;
         let fingerprint = finding.fingerprint.as_deref().unwrap_or(&finding.id);
         let kind = serde_json::to_value(finding.kind).expect("wire kind");
         let rule = finding

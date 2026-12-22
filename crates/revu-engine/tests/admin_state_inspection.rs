@@ -40,8 +40,10 @@ fn admin_state_inspection_corruption_does_not_leak_later_or_other_run_data() {
     assert!(inspect_run(&state, "another-run", true).unwrap().is_none());
 }
 
-fn checkpoint(state: &StateDb, sequence: i64, stage: &str, counts: Value) {
-    let event = json!({"type":"stage.completed","ts":STAMP,"run_id":"run",
+// Production stores checkpoints below the public event range.
+fn checkpoint(state: &StateDb, offset: i64, stage: &str, counts: Value) {
+    let sequence = 1 - offset;
+    let event = json!({"type":"memory.checkpoint",
         "stage":format!("memory-diagnostics:{stage}"),"counts":counts});
     state
         .connection()

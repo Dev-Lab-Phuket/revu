@@ -255,11 +255,11 @@ fn admin_state_inspect_memory_diagnostics() {
         let state = StateDb::open(&ctx.state).unwrap();
         let db = state.connection();
         db.execute("INSERT INTO runs(id, repo, mode, started_at) VALUES ('run-memory', 'o/r', 'branch', ?)", [stamp]).unwrap();
-        let event = json!({"type":"stage.completed","ts":stamp,"run_id":"run-memory",
+        let event = json!({"type":"memory.checkpoint",
             "stage":"memory-diagnostics:reviewer","counts":reviewer,
             "receipt":"private-receipt-sentinel"});
         db.execute(
-            "INSERT INTO run_events VALUES ('run-memory', 1, ?)",
+            "INSERT INTO run_events VALUES ('run-memory', 0, ?)",
             [event.to_string()],
         )
         .unwrap();

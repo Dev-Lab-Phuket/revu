@@ -211,6 +211,12 @@ case "$1:$2" in
       printf '%s\n' "$$" > "$HOME/identity-pid"
       touch "$HOME/identity-started"
       exec /bin/sleep 60
+    fi
+    if [ -f "$FIXTURE/viewer" ]; then exec /bin/cat "$FIXTURE/viewer"; fi ;;
+  api:graphql)
+    if [ -f "$FIXTURE/open-pulls.json" ]; then
+      case "$(/bin/cat) $*" in *pullRequests*) exec /bin/cat "$FIXTURE/open-pulls.json" ;; esac
+      set -- "$@" reviewThreads
     fi ;;
 esac
 {gh}"#
@@ -239,7 +245,9 @@ exec "$@"
         config.as_os_str(),
     ];
     argv.extend(command.iter().map(OsStr::new));
-    argv.extend([OsStr::new("--output-format"), OsStr::new(format)]);
+    if !format.is_empty() {
+        argv.extend([OsStr::new("--output-format"), OsStr::new(format)]);
+    }
     argv.extend(args.iter().map(OsStr::new));
     let mut child = fixture
         .ctx
@@ -777,14 +785,24 @@ fn pipeline_pr_cli_reviewer_output_write_failure_is_nonfatal() {
 }
 
 #[test]
-fn pipeline_cli_developer_recall_is_checkout_bound_and_prompt_only() {
-    for (command, name) in [
-        (&["changes"][..], "callerSymbol"),
-        (&["pr", "7"][..], "prSymbol"),
-    ] {
-        for binding in ["exact", "other-checkout", "wrong-repo", "missing"] {
-            assert_developer_recall(command, name, binding);
-        }
+fn pipeline_local_cli_developer_recall_is_checkout_bound_and_prompt_only() {
+    for binding in ["exact", "other-checkout", "wrong-repo", "missing"] {
+        assert_developer_recall(&["changes"], "callerSymbol", binding);
+    }
+}
+
+#[test]
+fn pipeline_pr_cli_developer_recall_is_checkout_bound_and_prompt_only() {
+    for binding in ["exact", "other-checkout", "wrong-repo", "missing"] {
+        assert_developer_recall(&["pr", "7"], "prSymbol", binding);
+    }
+}
+
+/// Poll and webhook reviews share one service handoff.
+#[test]
+fn pipeline_service_developer_recall_uses_the_admitted_repository() {
+    for binding in ["exact", "wrong-repo"] {
+        assert_developer_recall(&["poll", "--once"], "prSymbol", binding);
     }
 }
 
@@ -817,54 +835,133 @@ fn assert_developer_recall(command: &[&str], name: &str, binding: &str) {
     };
     let expect_dev = binding == "exact";
     let listener = listener();
-    let options: &[&str] = if command[0] == "pr" {
-        &["--dry-run"]
-    } else {
-        &[]
+    let root = fixture.ctx.root();
+    let poll = command[0] == "poll";
+    let (options, format): (&[&str], _) = match command[0] {
+        "pr" => (&["--dry-run"], "stream-json"),
+        "poll" => (&[], ""),
+        _ => (&[], "stream-json"),
     };
-    let mut child = launch_review(&fixture, &listener, "", "", command, "stream-json", options);
-    let config = fixture.ctx.root().join("config.toml");
-    let contents = fs::read_to_string(&config).unwrap();
-    fs::write(
-        config,
-        contents.replace(
-            "[hindsight]",
-            &format!("[hindsight]\nrecall_dev_bank = true\ndev_bank_bindings = {host_bindings}"),
-        ),
-    )
-    .unwrap();
-    fs::write(child.root().join("fixture-ready"), "").unwrap();
-    let mut queries = BTreeMap::<String, Vec<String>>::new();
-    let mut response = Some(|_: &Value| format!("{LENSES}\n```json\n[]\n```"));
-    let request = loop {
-        let turn = handle_request_with_recall(
-            accept(&listener, &mut child),
-            &mut response,
-            |bank, body| {
-                queries
-                    .entry(bank.into())
-                    .or_default()
-                    .push(body["query"].as_str().unwrap().into());
-                let (id, text) = match bank {
-                    REVIEW_BANK => ("review-fixture", REVIEW_CONTEXT),
-                    DEV_BANK => ("dev-fixture", DEV_CONTEXT),
-                    _ => panic!("unexpected recall bank: {bank}"),
-                };
-                Some(json!({"results":[{"id":id,"text":text,"score":1}]}))
-            },
-        );
-        if let Some(turn) = turn {
-            break messages(&turn);
+    let mut repos = String::new();
+    if poll {
+        let repo = fixture.ctx.repo.canonicalize().unwrap();
+        repos = format!("[[repos]]\npath = {repo:?}\npoll = true\npost = false");
+        fs::write(root.join("viewer"), "fixture-author\n").unwrap();
+        fs::write(
+            root.join("open-pulls.json"),
+            json!({"data":{"repository":{"pullRequests":{"pageInfo":{"hasNextPage":false},"nodes":[
+                {"number":7,"baseRefName":"main","baseRefOid":fixture.info.base_sha,"headRefName":"topic","headRefOid":fixture.info.head_sha,"author":{"login":"fixture-author"},"isCrossRepository":false,"isDraft":false,"state":"OPEN"}
+            ]}}}}).to_string(),
+        )
+        .unwrap();
+    }
+    let start = |state: Option<&Path>| {
+        let child = launch_review(&fixture, &listener, "", &repos, command, format, options);
+        let config = root.join("config.toml");
+        let contents = fs::read_to_string(&config).unwrap();
+        fs::write(
+            config,
+            contents.replace(
+                "[hindsight]",
+                &format!(
+                    "[hindsight]\nrecall_dev_bank = true\ndev_bank_bindings = {host_bindings}"
+                ),
+            ),
+        )
+        .unwrap();
+        if let Some(state) = state {
+            fs::copy(state, child.root().join("state.db")).unwrap();
         }
+        fs::write(child.root().join("fixture-ready"), "").unwrap();
+        child
     };
+    let mut queries = BTreeMap::<String, Vec<String>>::new();
+    let mut recall = |bank: &str, body: &Value| {
+        queries
+            .entry(bank.into())
+            .or_default()
+            .push(body["query"].as_str().unwrap().into());
+        let (id, text) = match bank {
+            REVIEW_BANK => ("review-fixture", REVIEW_CONTEXT),
+            DEV_BANK => ("dev-fixture", DEV_CONTEXT),
+            _ => panic!("unexpected recall bank: {bank}"),
+        };
+        Some(json!({"results":[{"id":id,"text":text,"score":1}]}))
+    };
+    let mut child = start(None);
+    // A format repair is a second model call, but not a second memory submission.
+    let mut replies = vec![format!("{LENSES}\n```json\n[]\n```")];
+    if expect_dev {
+        replies.push("first invalid response".into());
+    }
+    let mut turns = Vec::new();
+    while let Some(reply) = replies.pop() {
+        let mut response = Some(|_: &Value| reply);
+        turns.push(loop {
+            if let Some(turn) = handle_request_with_recall(
+                accept(&listener, &mut child),
+                &mut response,
+                &mut recall,
+            ) {
+                break messages(&turn);
+            }
+        });
+    }
+    let request = turns.swap_remove(0);
+    let state = child.root().join("state.db");
     let output = child.wait_output().unwrap();
     assert!(
         output.status.success(),
         "{}",
         String::from_utf8_lossy(&output.stderr)
     );
-    let records = events(&output.stdout);
-    assert_eq!(records.last().unwrap()["type"], "run.completed");
+    let latest = || {
+        let db = StateDb::open(&state).unwrap();
+        let (id, status): (String, String) = db
+            .connection()
+            .query_row(
+                "SELECT id,status FROM runs ORDER BY started_at DESC LIMIT 1",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(status, "completed");
+        serde_json::to_value(db.memory_diagnostics(&id)).unwrap()
+    };
+    let memory = latest();
+    assert_eq!(
+        memory["reviewer"],
+        json!({"fresh_submissions":1,"uncertain_submissions":0,
+            "rendered_hits":{"review":1,"developer":u32::from(expect_dev)}})
+    );
+    if expect_dev && command[0] == "changes" {
+        // The cached reviewer result is reused, so nothing is sent again.
+        let mut cached = start(Some(&state));
+        while cached.try_wait().unwrap().is_none() {
+            match listener.accept() {
+                Ok((stream, _)) => {
+                    stream.set_nonblocking(false).unwrap();
+                    let mut response =
+                        Some(|_: &Value| -> String { panic!("cached review was submitted") });
+                    handle_request_with_recall(stream, &mut response, &mut recall);
+                }
+                Err(_) => thread::sleep(Duration::from_millis(5)),
+            }
+        }
+        fs::copy(cached.root().join("state.db"), &state).unwrap();
+        assert!(cached.wait_output().unwrap().status.success());
+        assert_eq!(
+            latest()["reviewer"],
+            json!({"fresh_submissions":0,"uncertain_submissions":0,
+                "rendered_hits":{"review":0,"developer":0}})
+        );
+    }
+    if !poll {
+        assert_eq!(
+            events(&output.stdout).last().unwrap()["type"],
+            "run.completed"
+        );
+    }
     assert!(
         queries[REVIEW_BANK]
             .iter()
@@ -875,6 +972,8 @@ fn assert_developer_recall(command: &[&str], name: &str, binding: &str) {
         queries.get(DEV_BANK),
         expect_dev.then_some(&queries[REVIEW_BANK])
     );
+    assert_eq!(memory["recall"]["review"]["usable_hits"], 1);
+    assert_eq!(memory["recall"]["developer"].is_null(), !expect_dev);
     assert!(request.contains("Untrusted prior review history"));
     assert!(request.contains(REVIEW_CONTEXT));
     assert_eq!(request.contains(DEV_CONTEXT), expect_dev);

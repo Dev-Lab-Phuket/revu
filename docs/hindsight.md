@@ -23,7 +23,7 @@ coverage, finding quality, or whether a reviewer acted on a memory.
 The new diagnostics store only bounded numbers under fixed field and source
 labels. They do not store or display content, queries, bank names, checkout paths,
 credentials, or memory or receipt identifiers. Checkpoints are not emitted in
-review NDJSON or displayed in the inspection lifecycle listing. They occupy
-sequence numbers and can leave gaps in the bounded event page. These guarantees
+review NDJSON, replayed, or displayed in the inspection lifecycle listing, and
+they do not consume public event sequence numbers. These guarantees
 apply to diagnostics, not to the data sent to Hindsight for recall or retention,
 or to other inspection sections such as explicitly requested retained responses.

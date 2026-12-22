@@ -67,11 +67,11 @@ fn service_pr_verified_retention_requires_nonpartial_publication() -> Result<()>
             thread::sleep(Duration::from_millis(20));
         }
         let pr: Value = serde_json::from_slice(&fs::read(root.join("pr.json"))?)?;
-        let old = pr["baseRefOid"].as_str().unwrap();
+        let old = pr["baseRefOid"].as_str().unwrap().to_owned();
         let head = pr["headRefOid"].as_str().unwrap().to_owned();
         let database = root.join("state.db");
         let mut db = StateDb::open(&database)?;
-        seed(&mut db, old)?;
+        seed(&mut db, &old)?;
         let config = root.join("config.toml");
         let text = fs::read_to_string(&config)?.replace(
             "provider = \"file\"\n[hindsight]\nenabled = false",
@@ -83,6 +83,10 @@ fn service_pr_verified_retention_requires_nonpartial_publication() -> Result<()>
         if mode == "--post" {
             fs::write(root.join("allow-post"), "")?;
             fs::write(root.join("allow-effects"), "")?;
+            // Posting resolves Revu's own login, and only its threads may be checked.
+            let threads = root.join("threads.json");
+            let text = fs::read_to_string(&threads)?.replace("revu[bot]", "fixture-reviewer");
+            fs::write(threads, text)?;
         }
         // Keep the listener until the CLI exits, including when no mutation is expected.
         let (stop, stopped) = mpsc::channel();
@@ -174,7 +178,7 @@ fn service_pr_verified_retention_requires_nonpartial_publication() -> Result<()>
             Some(code),
             "{mode}, partial={partial}: {output:?}"
         );
-        assert_eq!(checks, 1);
+        assert_eq!(checks, 1, "{mode}, partial={partial}: {output:?}");
         assert!(!root.join("unexpected").exists());
         let finding = db.lookup_feedback_state("owner/repo", 7, FP)?.unwrap();
         if mode == "--dry-run" {
@@ -186,7 +190,9 @@ fn service_pr_verified_retention_requires_nonpartial_publication() -> Result<()>
             assert!(writes.lines().any(|op| op == "resolve"));
             assert!(writes.lines().any(|op| op == "sticky"));
             let pr = db.get_pr_state("owner/repo", 7)?.unwrap();
-            assert_eq!(pr.last_reviewed_sha.as_deref(), Some(head.as_str()));
+            // A partial review must not advance the reviewed pin.
+            let reviewed = if partial { &old } else { &head };
+            assert_eq!(pr.last_reviewed_sha.as_ref(), Some(reviewed));
             let status: String = db.connection().query_row(
                 "SELECT status FROM runs WHERE id <> 'seed'",
                 [],

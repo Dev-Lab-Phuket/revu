@@ -31,7 +31,8 @@ use crate::{
         file::FileMemory,
         learnings::{AddLearning, LearningStore},
         retention::{
-            Delivery, MAX_BATCH, OutcomeMemory, OutcomeProjection, push_bounded, retention_enabled,
+            Delivery, MAX_BATCH, OutcomeMemory, OutcomeProjection, head_is_live, push_bounded,
+            retention_enabled,
         },
     },
     providers::build_memory_provider,
@@ -184,7 +185,7 @@ pub async fn run_feedback(opts: FeedbackOptions<'_>) -> Result<FeedbackResult, P
         && !context.opts.cancel.is_cancelled()
         && retention_enabled(context.opts.config)
     {
-        result.retention = Some(context.retain(head, &receipts).await);
+        result.retention = Some(Box::pin(context.retain(head, &receipts)).await);
     }
     if let Err(error) = context.opts.state.release_pull_lease(lease) {
         result.partial(&format!("feedback claim release failed: {error}"));
@@ -237,6 +238,14 @@ impl Context<'_> {
                             })
                     },
                     &receipt.memory,
+                    async {
+                        head_is_live(self.opts.provider, self.opts.reference, head).await
+                            && self
+                                .opts
+                                .state
+                                .renew_pull_lease(self.lease, None)
+                                .unwrap_or(false)
+                    },
                 )
                 .await;
         }

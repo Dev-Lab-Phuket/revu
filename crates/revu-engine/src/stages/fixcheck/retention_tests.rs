@@ -170,9 +170,9 @@ async fn verified_retention_requires_effect_and_durable_publication() {
     .unwrap();
     let drain =
         async |db: &mut StateDb, result: &FixCheckResult, cancel: &CancellationToken, guards| {
-            drain_pr_retention(
+            Box::pin(drain_pr_retention(
                 &config, db, &provider, &reference, HEAD, RUN, result, guards, cancel,
-            )
+            ))
             .await
         };
     assert_eq!(

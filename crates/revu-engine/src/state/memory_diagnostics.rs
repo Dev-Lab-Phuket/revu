@@ -1,16 +1,5 @@
 //! Storage-only memory diagnostics. No prompt, repo, bank, or receipt data is stored here.
-//!
-//! Shared integration contracts:
-//! - `stages::recall::build_scoped_recall_queries(&ReviewInput, impl IntoIterator<Item = &str>,
-//!   Option<&RiskReport>) -> Vec<String>` consumes the selected input and risk scoped to it.
-//! - `cli::pr::run_admitted_pr(options, stream, intent, guards, admitted_repo)` is the service
-//!   entry point; pass the independently admitted repository, not a value derived from origin.
-//! - `memory::retention::drain_pr_retention(&Config, &mut StateDb, &Gh, &PrRef, head: &str,
-//!   run_id: &str, &FixCheckResult, CommandGuards<'_>, &CancellationToken)` is async and returns
-//!   `RetentionCounts`. Only the delivery writer qualifies receipts, checks the live pin,
-//!   establishes deduplication, and decides which observed outcomes to count.
-//! - Inspect projects `StateDb::memory_diagnostics(run_id)` under schema 1. Reserved
-//!   `memory-diagnostics:*` stage rows are not ordinary pipeline lifecycle events.
+//! Rows share `run_events` at nonpositive sequences, outside the public replay range.
 
 use std::time::Duration;
 
@@ -18,10 +7,7 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::json;
 
 use super::{StateDb, db::events::EventStorageError};
-use crate::{
-    memory::RecallSource,
-    output::protocol::{OutputEvent, valid_run_id},
-};
+use crate::{memory::RecallSource, output::protocol::valid_run_id};
 
 // All cumulative counts saturate rather than overflowing or leaking arbitrary metadata.
 const MAX_COUNT: u32 = 1_000_000;
@@ -145,8 +131,8 @@ const REVIEWER: &str = "memory-diagnostics:reviewer";
 const RETENTION: &str = "memory-diagnostics:retention";
 
 impl StateDb {
-    /// A closed payload stored as an existing event kind, never passed to a live
-    /// event sink. Call before the run's terminal event and at most once per stage.
+    /// A closed payload stored beside the run's events at a nonpositive sequence,
+    /// never passed to a live event sink. Call at most once per stage.
     pub(crate) fn checkpoint_memory(
         &self,
         id: &str,
@@ -157,15 +143,12 @@ impl StateDb {
             MemoryCheckpoint::Reviewer(counts) => (REVIEWER, json!(counts)),
             MemoryCheckpoint::Retention(counts) => (RETENTION, json!(counts)),
         };
-        let event = OutputEvent::new(
-            &chrono::Utc::now().to_rfc3339(),
-            id,
-            &json!({"type":"stage.completed", "stage":stage, "counts":counts}),
-        )?;
         if !valid_run_id(id) {
             return Err(EventStorageError::RunId);
         }
-        let payload = event.validated_json()?;
+        // Not a wire event: public `counts` are flat, and replay must never see this row.
+        let payload =
+            json!({"type":"memory.checkpoint", "stage":stage, "counts":counts}).to_string();
         let conn = self.connection();
         let insert = || {
             // Start private rows at zero so replay ignores them and the first
@@ -205,7 +188,7 @@ impl StateDb {
         let mut query = self
             .connection()
             .prepare(
-                "SELECT event_json FROM run_events WHERE run_id=?1 AND
+                "SELECT event_json FROM run_events WHERE run_id=?1 AND sequence<=0 AND
              CASE WHEN length(CAST(event_json AS BLOB)) <= ?3 AND json_valid(event_json)
                   THEN json_extract(event_json,'$.stage')=?2 END LIMIT 2",
             )
@@ -213,12 +196,6 @@ impl StateDb {
         let mut rows = query.query((id, stage, MAX_CHECKPOINT_BYTES)).ok()?;
         let payload: String = rows.next().ok()??.get(0).ok()?;
         if rows.next().ok()?.is_some() {
-            return None;
-        }
-        let event = OutputEvent::from_json(&payload).ok()?;
-        if event.run_id() != id
-            || event.kind() != crate::output::protocol::EventKind::StageCompleted
-        {
             return None;
         }
         let mut value: serde_json::Value = serde_json::from_str(&payload).ok()?;
@@ -332,7 +309,7 @@ mod tests {
                 id,
                 repo: "org/repo",
                 pr: None,
-                mode: "changes",
+                mode: "branch",
                 started_at: None,
                 pid: None,
                 metrics: Default::default(),

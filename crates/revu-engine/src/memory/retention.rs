@@ -13,7 +13,7 @@ use sha2::{Digest, Sha256};
 use tokio::time::{Instant, timeout_at};
 use tokio_util::sync::CancellationToken;
 
-use super::hindsight::HindsightClient;
+use super::hindsight::{HindsightClient, HindsightError};
 use crate::{
     feedback::command_host::CommandGuards,
     input::git::is_git_object_id,
@@ -135,7 +135,17 @@ pub(crate) struct Delivery<'a> {
     client: Option<HindsightClient>,
     deadline: Instant,
     cancel: &'a CancellationToken,
+    /// Result of this batch's single review-bank setup, once tried.
+    bank_ready: Option<bool>,
     pub(crate) counts: RetentionCounts,
+}
+
+/// The candidate's evidence was established at `head`; a moved PR invalidates it.
+pub(crate) async fn head_is_live(provider: &Gh, reference: &PrRef, head: &str) -> bool {
+    provider
+        .pull_request(reference)
+        .await
+        .is_ok_and(|pull| pull.info.head_sha == head)
 }
 
 impl<'a> Delivery<'a> {
@@ -151,6 +161,7 @@ impl<'a> Delivery<'a> {
                 .and_then(|repo| review_retention_client(config, &repo, None)),
             deadline: Instant::now() + budget,
             cancel,
+            bank_ready: None,
             counts: RetentionCounts::default(),
         }
     }
@@ -168,16 +179,19 @@ impl<'a> Delivery<'a> {
             && self.client.is_some()
             && Instant::now() < self.deadline
             && self
-                .within(provider.pull_request(reference))
+                .within(head_is_live(provider, reference, head))
                 .await
-                .is_some_and(|pull| pull.is_ok_and(|pull| pull.info.head_sha == head))
+                .unwrap_or(false)
     }
 
+    /// `still_current` runs only if bank setup delayed this outcome after the
+    /// caller's own live check.
     pub(crate) async fn deliver(
         &mut self,
         index: usize,
         claim: impl FnOnce() -> rusqlite::Result<bool>,
         memory: &OutcomeMemory,
+        still_current: impl Future<Output = bool>,
     ) {
         let Some(client) = &self.client else {
             self.counts.skipped.add(1);
@@ -185,6 +199,10 @@ impl<'a> Delivery<'a> {
         };
         if index >= MAX_BATCH || self.cancel.is_cancelled() || Instant::now() >= self.deadline {
             self.counts.skipped.add(1);
+            return;
+        }
+        if self.bank_ready == Some(false) {
+            self.counts.failed.add(1);
             return;
         }
         match claim() {
@@ -198,13 +216,26 @@ impl<'a> Delivery<'a> {
                 return;
             }
         }
+        if self.bank_ready.is_none() {
+            let ready = matches!(self.within(client.ensure_review_bank()).await, Some(Ok(())));
+            self.bank_ready = Some(ready);
+            if !ready {
+                // No outcome was submitted, so this is never an uncertain delivery.
+                self.counts.failed.add(1);
+                return;
+            }
+            if self.within(still_current).await != Some(true) {
+                self.counts.skipped.add(1);
+                return;
+            }
+        }
         if self.cancel.is_cancelled() || Instant::now() >= self.deadline {
             self.counts.skipped.add(1);
             return;
         }
         self.counts.attempted.add(1);
         let result = self
-            .within(client.retain_outcome(
+            .within(client.send_outcome(
                 &memory.finding,
                 memory.outcome,
                 memory.directive.as_deref(),
@@ -212,17 +243,11 @@ impl<'a> Delivery<'a> {
             ))
             .await;
         match result {
-            Some(result) if result.retained => self.counts.retained.add(1),
+            Some(Ok(())) => self.counts.retained.add(1),
             // A definite HTTP rejection is distinct from a timeout, disconnect,
             // malformed success response or cancellation before a response.
-            Some(result)
-                if result.notes.iter().any(|note| {
-                    note.strip_prefix("HTTP ")
-                        .and_then(|code| code.parse::<u16>().ok())
-                        .is_some_and(|code| {
-                            (300..500).contains(&code) && !matches!(code, 408 | 409)
-                        })
-                }) =>
+            Some(Err(HindsightError::Http(code)))
+                if (300..500).contains(&code) && !matches!(code, 408 | 409) =>
             {
                 self.counts.failed.add(1);
             }
@@ -282,6 +307,7 @@ pub(crate) async fn drain_pr_retention(
                     outcome: Outcome::Fixed,
                     directive: None,
                 }),
+                async { head_is_live(provider, reference, head).await && guards.check().is_ok() },
             )
             .await;
     }
@@ -371,10 +397,20 @@ mod tests {
             let cancel = CancellationToken::new();
             let mut delivery = Delivery::new(&config, REPO, &cancel);
             delivery
-                .deliver(MAX_BATCH, || panic!("capped candidate claimed"), &memory())
+                .deliver(
+                    MAX_BATCH,
+                    || panic!("capped candidate claimed"),
+                    &memory(),
+                    async { true },
+                )
                 .await;
             delivery
-                .deliver(0, || db.claim_feedback_retention(feedback_key()), &memory())
+                .deliver(
+                    0,
+                    || db.claim_feedback_retention(feedback_key()),
+                    &memory(),
+                    async { true },
+                )
                 .await;
             assert_eq!(u32::from(delivery.counts.attempted), 1);
             assert_eq!(u32::from(delivery.counts.skipped), 1);
@@ -406,6 +442,7 @@ mod tests {
                     0,
                     || reopened.claim_feedback_retention(feedback_key()),
                     &memory(),
+                    async { true },
                 )
                 .await;
             assert_eq!(u32::from(delivery.counts.attempted), 0);
@@ -462,7 +499,12 @@ mod tests {
         });
         let mut delivery = Delivery::new(&config, REPO, &cancel);
         delivery
-            .deliver(0, || db.claim_feedback_retention(feedback_key()), &memory())
+            .deliver(
+                0,
+                || db.claim_feedback_retention(feedback_key()),
+                &memory(),
+                async { true },
+            )
             .await;
         finished.send(()).unwrap();
         let server = worker.join().unwrap();
@@ -480,6 +522,7 @@ mod tests {
                 0,
                 || reopened.claim_feedback_retention(feedback_key()),
                 &memory(),
+                async { true },
             )
             .await;
         assert_eq!(u32::from(delivery.counts.attempted), 0);
@@ -493,6 +536,67 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn verified_retention_sets_up_the_bank_once_and_rechecks_before_sending() {
+        // Bank status, whether evidence is still current after setup, expected
+        // [attempted, retained, failed, skipped] for two outcomes, and requests.
+        for (status, current, expected, requests) in [
+            (200, true, [2, 2, 0, 0], ["PUT", "POST", "POST"].as_slice()),
+            (200, false, [1, 1, 0, 1], &["PUT", "POST"]),
+            (500, true, [0, 0, 2, 0], &["PUT"]),
+        ] {
+            let sandbox = tempfile::tempdir().unwrap();
+            let server = test_support::Server::bind();
+            let config = parse_config(
+                &format!(
+                    "[memory]\nprovider='hindsight'\n[hindsight]\nenabled=true\nurl='{}'\n",
+                    server.origin()
+                ),
+                None,
+                sandbox.path(),
+            )
+            .unwrap();
+            let worker = std::thread::spawn(move || {
+                let seen: Vec<_> = requests
+                    .iter()
+                    .map(|method| {
+                        let status = if *method == "PUT" { status } else { 200 };
+                        server.reply(status, "{}").unwrap().method
+                    })
+                    .collect();
+                (seen, server)
+            });
+            let cancel = CancellationToken::new();
+            let mut delivery = Delivery::new(&config, REPO, &cancel);
+            for index in 0..2 {
+                delivery
+                    .deliver(index, || Ok(true), &memory(), async { current })
+                    .await;
+            }
+            let counts = delivery.counts;
+            assert_eq!(
+                [
+                    counts.attempted,
+                    counts.retained,
+                    counts.failed,
+                    counts.skipped
+                ]
+                .map(u32::from),
+                expected
+            );
+            assert_eq!(u32::from(counts.uncertain), 0);
+            let (seen, server) = worker.join().unwrap();
+            assert_eq!(seen, requests);
+            assert_eq!(
+                server
+                    .reply_with_timeout(Duration::ZERO, |_| (200, "{}"))
+                    .unwrap_err()
+                    .kind(),
+                std::io::ErrorKind::WouldBlock
+            );
+        }
+    }
+
     #[tokio::test(start_paused = true)]
     async fn verified_retention_does_not_claim_after_cancel_or_total_budget() {
         let sandbox = tempfile::tempdir().unwrap();
@@ -502,12 +606,22 @@ mod tests {
         let mut delivery = Delivery::new(&config, REPO, &cancel);
         assert_eq!(delivery.within(std::future::pending::<()>()).await, None);
         delivery
-            .deliver(0, || panic!("expired candidate claimed"), &memory())
+            .deliver(
+                0,
+                || panic!("expired candidate claimed"),
+                &memory(),
+                async { true },
+            )
             .await;
         let mut cancelled = Delivery::new(&config, REPO, &cancel);
         cancel.cancel();
         cancelled
-            .deliver(0, || panic!("cancelled candidate claimed"), &memory())
+            .deliver(
+                0,
+                || panic!("cancelled candidate claimed"),
+                &memory(),
+                async { true },
+            )
             .await;
         for counts in [delivery.counts, cancelled.counts] {
             assert_eq!(u32::from(counts.attempted), 0);

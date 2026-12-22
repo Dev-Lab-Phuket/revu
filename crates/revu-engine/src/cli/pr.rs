@@ -2499,9 +2499,7 @@ async fn review_pinned(
         && options.config["hindsight"]["enabled"] == true
         && options.config["memory"]["provider"] == "hindsight"
     {
-        // Writer contract: return bounded RetentionCounts; verify the live pin,
-        // ownership/cancellation, and durable completion before any HTTP write.
-        let counts = crate::memory::retention::drain_pr_retention(
+        let counts = Box::pin(crate::memory::retention::drain_pr_retention(
             options.config,
             state,
             provider,
@@ -2511,7 +2509,7 @@ async fn review_pinned(
             &fix,
             guards,
             options.cancel,
-        )
+        ))
         .await;
         if state
             .checkpoint_memory(id, MemoryCheckpoint::Retention(counts))

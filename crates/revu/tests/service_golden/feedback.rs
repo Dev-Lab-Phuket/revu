@@ -372,6 +372,8 @@ fn service_feedback_verified_retention_runs_after_committed_cursor() {
             "author":if bot { serde_json::json!({"login":"revu[bot]","__typename":"Bot"}) } else { serde_json::json!({"login":"author","__typename":"User"}) }
         })
     };
+    let head = fs::read_to_string(root.join("head")).unwrap();
+    let head = head.trim();
     let graph = |file: &str, replies: &[Value], resolved, can_resolve| {
         let mut comments = vec![reply(
             "original",
@@ -379,6 +381,8 @@ fn service_feedback_verified_retention_runs_after_committed_cursor() {
             0,
             true,
         )];
+        comments[0]["originalCommit"] = serde_json::json!({"oid":head});
+        comments[0]["originalLine"] = 1.into();
         comments.extend_from_slice(replies);
         fs::write(root.join(file),serde_json::to_vec(&serde_json::json!({"data":{"repository":{"pullRequest":{"reviewThreads":{
             "pageInfo":{"hasNextPage":false},"nodes":[{"id":"thread","path":"sample.rs","line":1,"isResolved":resolved,"viewerCanResolve":can_resolve,
@@ -477,7 +481,7 @@ fn service_feedback_verified_retention_runs_after_committed_cursor() {
         revu_engine::memory::learning_context::LearningMode::User,
         "owner/repo",
         root,
-        &root.join("config-home"),
+        root,
     )
     .unwrap();
     let (db_path, observed_fp) = (fixture.state.clone(), fp.clone());
