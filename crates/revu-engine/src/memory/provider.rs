@@ -4,7 +4,14 @@ use std::{future::Future, pin::Pin};
 
 use revu_core::types::{Finding, Outcome};
 
-use crate::{providers::build_tui_hit_filter, state::db::StateDb};
+use crate::{
+    memory::RecallSource,
+    providers::build_tui_hit_filter,
+    state::{
+        db::StateDb,
+        memory_diagnostics::{Count, RecallCounts},
+    },
+};
 
 use super::{
     file::FileMemory,
@@ -68,14 +75,47 @@ pub(crate) async fn recall_hindsight(
     queries: &[String],
     limit: usize,
 ) -> RecallResult {
+    recall_hindsight_observed(
+        client,
+        state,
+        repo,
+        queries,
+        limit,
+        &mut RecallCounts::default(),
+    )
+    .await
+}
+
+pub(crate) async fn recall_hindsight_observed(
+    client: &HindsightClient,
+    state: Option<&StateDb>,
+    repo: &str,
+    queries: &[String],
+    limit: usize,
+    counts: &mut RecallCounts,
+) -> RecallResult {
+    let mut result = client.recall_observed(queries, limit, counts).await;
     if queries.is_empty() {
-        return unavailable_recall();
-    }
-    let mut result = client.recall(queries, limit).await;
-    if result.status != HindsightStatus::Unavailable {
+        result = unavailable_recall();
+    } else if result.status != HindsightStatus::Unavailable {
         result.hits = build_tui_hit_filter(state)(repo, result.hits);
         if result.status == HindsightStatus::Partial && result.hits.is_empty() {
             result.status = HindsightStatus::Unavailable;
+        }
+    }
+    for source in [RecallSource::Review, RecallSource::Dev] {
+        if let Some(observed) = counts.source_mut(&source)
+            && observed.returned_hits.is_some()
+        {
+            let mut usable = Count::default();
+            usable.add(
+                result
+                    .hits
+                    .iter()
+                    .filter(|hit| hit.source == source)
+                    .count(),
+            );
+            observed.usable_hits = Some(usable);
         }
     }
     result

@@ -1,6 +1,8 @@
 //! Classify historical findings against pinned revisions before applying effects.
 
 mod effects;
+#[cfg(test)]
+mod retention_tests;
 pub use effects::apply_effects;
 pub(crate) use effects::apply_guarded_effects;
 
@@ -70,6 +72,10 @@ pub struct Decision {
     blob: Option<String>,
     #[serde(skip)]
     thread_id: Option<String>,
+    #[serde(skip)]
+    verified_fixed: bool,
+    #[serde(skip)]
+    retention: Option<FixedReceipt>,
 }
 
 impl Decision {
@@ -91,6 +97,8 @@ impl Decision {
             reason: None,
             blob: None,
             thread_id: None,
+            verified_fixed: false,
+            retention: None,
         }
     }
 
@@ -98,6 +106,20 @@ impl Decision {
         self.status = status;
         self.reason = Some(reason.into());
     }
+}
+
+/// A verifier-backed fixed decision with a committed guarded effect. Mapping
+/// deletion and replay of legacy pending effects cannot mint this receipt.
+pub(crate) struct FixedReceipt {
+    pub head: String,
+    pub run_id: String,
+    pub repo: String,
+    pub pr: i64,
+    pub fingerprint: String,
+    pub revision: i64,
+    pub file: String,
+    pub line: u64,
+    pub rule_id: Option<String>,
 }
 
 pub struct FixCheckInput<'a> {
@@ -176,6 +198,15 @@ pub struct FixCheckResult {
     pub incomplete_threads: bool,
     pub stopped: Option<RunError>,
     pub documentation: Option<DocumentationInventoryResult>,
+}
+
+impl FixCheckResult {
+    pub(crate) fn fixed_retention_receipts(&self) -> impl Iterator<Item = &FixedReceipt> {
+        self.decisions
+            .iter()
+            .filter(|decision| decision.status == Status::Fixed)
+            .filter_map(|decision| decision.retention.as_ref())
+    }
 }
 
 pub async fn prepare(
@@ -535,6 +566,7 @@ pub async fn execute(
                     decision.line = Some(line);
                 }
                 if let Some(inventory) = &documentation {
+                    decision.verified_fixed = verdict.status == Status::Fixed;
                     finding.file = decision.file.clone().unwrap_or(finding.file);
                     finding.line = decision.line.unwrap_or(finding.line);
                     record_conclusion(&mut verified, inventory, finding, &verdict);
@@ -545,6 +577,7 @@ pub async fn execute(
                 {
                     decision.set(Status::Unsure, "documentation qualification unavailable");
                 } else {
+                    decision.verified_fixed = verdict.status == Status::Fixed;
                     decision.set(verdict.status, verdict.reason);
                 }
             } else {
@@ -563,9 +596,13 @@ pub async fn execute(
                 .findings
                 .iter()
                 .find(|f| f.id == decision.fingerprint)
-                && qualified.get(&decision.fingerprint).copied() != Some(conclusion)
             {
-                decision.set(Status::Unsure, "documentation qualification unavailable");
+                if qualified.get(&decision.fingerprint).copied() != Some(conclusion) {
+                    decision.verified_fixed = false;
+                    decision.set(Status::Unsure, "documentation qualification unavailable");
+                }
+            } else {
+                decision.verified_fixed = false;
             }
         }
     }

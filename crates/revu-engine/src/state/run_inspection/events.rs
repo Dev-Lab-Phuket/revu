@@ -26,7 +26,14 @@ pub(super) fn read(state: &StateDb, id: &str) -> (Events, bool, &'static str) {
             if row.event.run_id() != id {
                 return Err("event saved under a different run".into());
             }
-            events.push((row.sequence, serde_json::from_str(&raw)?));
+            let event: Value = serde_json::from_str(&raw)?;
+            // Storage checkpoints are projected separately, never as review lifecycle rows.
+            if !event["stage"]
+                .as_str()
+                .is_some_and(|stage| stage.starts_with("memory-diagnostics:"))
+            {
+                events.push((row.sequence, event));
+            }
         }
         Ok((events, capped))
     };

@@ -25,7 +25,7 @@ use crate::{
         pack,
     },
     runner::{
-        contracts::{RunError, RunMeta, RunOptions, Runner},
+        contracts::{RunError, RunFailure, RunMeta, RunOptions, Runner},
         json_fence::{JsonFenceError, extract_fenced_json, extract_json},
     },
     stages::prompts,
@@ -521,7 +521,7 @@ pub enum ReviewAttemptOutcome {
     Accepted,
     InvalidResponse,
     Failed(RunError),
-    Interrupted,
+    Interrupted(Option<RunError>),
 }
 
 #[derive(Debug)]
@@ -538,6 +538,166 @@ pub struct ReviewExecutionResult {
     pub complete: bool,
     pub cancelled: bool,
     pub diagnostic: Option<String>,
+    rendered_memory: crate::state::memory_diagnostics::SourceCounts,
+}
+
+impl ReviewExecutionResult {
+    fn record_failure(&mut self, ordinal: usize, error: RunFailure, cancel: &CancellationToken) {
+        let aborted = error.kind.is_aborted();
+        self.cancelled = aborted || (cancel.is_cancelled() && !error.kind.is_terminal());
+        self.diagnostic = Some(pack::bounded(&error.kind.to_string(), 800));
+        self.attempts.push(ReviewAttempt {
+            ordinal,
+            outcome: if self.cancelled && !aborted {
+                ReviewAttemptOutcome::Interrupted(Some(error.kind))
+            } else {
+                ReviewAttemptOutcome::Failed(error.kind)
+            },
+            meta: *error.meta,
+        });
+    }
+}
+
+impl crate::state::memory_diagnostics::ReviewerMemoryCounts {
+    fn record_initial(
+        &mut self,
+        attempt: &ReviewAttempt,
+        rendered: crate::state::memory_diagnostics::SourceCounts,
+    ) {
+        let failure = match &attempt.outcome {
+            ReviewAttemptOutcome::Accepted
+            | ReviewAttemptOutcome::InvalidResponse
+            | ReviewAttemptOutcome::Interrupted(None) => None,
+            ReviewAttemptOutcome::Failed(error)
+            | ReviewAttemptOutcome::Interrupted(Some(error)) => Some(error),
+        };
+        let meta = &attempt.meta;
+        if failure.is_none()
+            || meta.steps > 0
+            || meta.first_step_usage.is_some()
+            || meta.usage_complete_before_abort.is_some()
+            || matches!(
+                failure,
+                // This specific protocol error is produced while decoding a received response.
+                Some(RunError::Transport(
+                    TransportError::Http { .. }
+                        | TransportError::Redirect
+                        | TransportError::Protocol("malformed chat completion response")
+                ))
+            )
+        {
+            self.fresh_submissions.add(1);
+            self.rendered_hits.merge(rendered);
+        } else if !matches!(
+            failure,
+            Some(
+                RunError::Authority
+                    | RunError::Policy(_)
+                    | RunError::SubscriptionAdmission(_)
+                    | RunError::Transport(
+                        TransportError::Authentication
+                            | TransportError::Endpoint
+                            | TransportError::Proxy
+                    )
+            )
+        ) {
+            // A timeout/abort/transport error without a receipt can happen before
+            // or after submission; neither treat it as sent nor as measured zero.
+            self.uncertain_submissions.add(1);
+        }
+    }
+}
+
+#[cfg(test)]
+mod memory_submission_tests {
+    use super::*;
+    use crate::{
+        memory::RecallSource,
+        state::memory_diagnostics::{ReviewerMemoryCounts, SourceCounts},
+    };
+
+    #[test]
+    fn initial_memory_submission_requires_dispatch_evidence() {
+        let mut memory = ReviewerMemoryCounts::default();
+        let mut rendered = SourceCounts::default();
+        rendered.add(&RecallSource::Dev, 2);
+        let mut attempt = ReviewAttempt {
+            ordinal: 1,
+            outcome: ReviewAttemptOutcome::Failed(RunError::Authority),
+            meta: RunMeta::default(),
+        };
+        memory.record_initial(&attempt, rendered);
+        assert_eq!(memory, ReviewerMemoryCounts::default());
+        attempt.outcome =
+            ReviewAttemptOutcome::Failed(RunError::Transport(TransportError::Timeout));
+        memory.record_initial(&attempt, rendered);
+        assert_eq!(u32::from(memory.uncertain_submissions), 1);
+        assert_eq!(memory.rendered_hits, SourceCounts::default());
+        attempt.outcome = ReviewAttemptOutcome::InvalidResponse;
+        memory.record_initial(&attempt, rendered);
+        assert_eq!(u32::from(memory.fresh_submissions), 1);
+        assert_eq!(memory.rendered_hits, rendered);
+    }
+
+    #[test]
+    fn only_known_post_response_protocol_error_proves_dispatch() {
+        let mut rendered = SourceCounts::default();
+        rendered.add(&RecallSource::Dev, 1);
+        for (message, submitted) in [
+            ("malformed chat completion response", true),
+            ("other protocol error", false),
+        ] {
+            let mut memory = ReviewerMemoryCounts::default();
+            let attempt = ReviewAttempt {
+                ordinal: 1,
+                outcome: ReviewAttemptOutcome::Failed(RunError::Transport(
+                    TransportError::Protocol(message),
+                )),
+                meta: RunMeta::default(),
+            };
+            memory.record_initial(&attempt, rendered);
+            assert_eq!(u32::from(memory.fresh_submissions), u32::from(submitted));
+            assert_eq!(
+                u32::from(memory.uncertain_submissions),
+                u32::from(!submitted)
+            );
+            assert_eq!(
+                memory.rendered_hits,
+                if submitted {
+                    rendered
+                } else {
+                    SourceCounts::default()
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn cancellation_racing_timeout_does_not_prove_dispatch() {
+        let mut result = ReviewExecutionResult::default();
+        let cancel = CancellationToken::new();
+        cancel.cancel();
+        result.record_failure(
+            1,
+            RunFailure {
+                kind: RunError::Transport(TransportError::Timeout),
+                meta: Box::default(),
+            },
+            &cancel,
+        );
+        let [attempt] = result.attempts.as_slice() else {
+            panic!("expected one interrupted attempt");
+        };
+        assert!(result.cancelled);
+        assert_eq!(attempt.provenance().outcome, AttemptOutcome::Cancelled);
+        let mut rendered = SourceCounts::default();
+        rendered.add(&RecallSource::Dev, 1);
+        let mut memory = ReviewerMemoryCounts::default();
+        memory.record_initial(attempt, rendered);
+        assert_eq!(u32::from(memory.uncertain_submissions), 1);
+        assert_eq!(u32::from(memory.fresh_submissions), 0);
+        assert_eq!(memory.rendered_hits, SourceCounts::default());
+    }
 }
 
 impl ReviewAttempt {
@@ -546,7 +706,7 @@ impl ReviewAttempt {
         let outcome = match self.outcome {
             ReviewAttemptOutcome::Accepted => AttemptOutcome::Success,
             ReviewAttemptOutcome::InvalidResponse => AttemptOutcome::InvalidResponse,
-            ReviewAttemptOutcome::Interrupted => AttemptOutcome::Cancelled,
+            ReviewAttemptOutcome::Interrupted(_) => AttemptOutcome::Cancelled,
             ReviewAttemptOutcome::Failed(ref error) if error.is_aborted() => {
                 AttemptOutcome::Cancelled
             }
@@ -660,7 +820,7 @@ pub async fn run_review_task(
                 }
                 result.attempts.push(ReviewAttempt {
                     ordinal,
-                    outcome: ReviewAttemptOutcome::Interrupted,
+                    outcome: ReviewAttemptOutcome::Interrupted(None),
                     meta: run.meta,
                 });
                 result.cancelled = true;
@@ -726,19 +886,7 @@ pub async fn run_review_task(
                 }
             },
             Err(error) => {
-                let aborted = error.kind.is_aborted();
-                result.cancelled =
-                    aborted || (task.cancel.is_cancelled() && !error.kind.is_terminal());
-                result.diagnostic = Some(pack::bounded(&error.kind.to_string(), 800));
-                result.attempts.push(ReviewAttempt {
-                    ordinal,
-                    outcome: if result.cancelled && !aborted {
-                        ReviewAttemptOutcome::Interrupted
-                    } else {
-                        ReviewAttemptOutcome::Failed(error.kind)
-                    },
-                    meta: *error.meta,
-                });
+                result.record_failure(ordinal, error, task.cancel);
                 break;
             }
         }
@@ -1252,6 +1400,7 @@ pub(crate) async fn run_planned_reviews(
         complete: true,
         sample_plans: plan.sample_plans.clone(),
     };
+    let mut memory = crate::state::memory_diagnostics::ReviewerMemoryCounts::default();
     let cancel = options.cancel.child_token();
     let prepared = pack::prepare_input_pack(options.input, options.rules, &options.pack);
     let mut grouped: BTreeMap<_, usize> = BTreeMap::new();
@@ -1396,6 +1545,9 @@ pub(crate) async fn run_planned_reviews(
                     .or(options.pack.caller_evidence),
             ));
         }
+        if let Some(attempt) = result.attempts.first() {
+            memory.record_initial(attempt, result.rendered_memory);
+        }
         for attempt in result.attempts {
             if stage.attempts == 0 {
                 stage.usage.first_turn_cache_read = attempt.meta.usage.first_turn_cache_read;
@@ -1450,6 +1602,11 @@ pub(crate) async fn run_planned_reviews(
             Err(error) => Some(error.to_string()),
         }
     };
+    if let Some(observed) = options.pack.memory_submissions
+        && let Ok(mut observed) = observed.lock()
+    {
+        *observed = memory;
+    }
     let error = terminal.or_else(|| options.cancel.is_cancelled().then_some(RunError::Aborted));
     if let Some(message) = error
         .as_ref()
@@ -1571,8 +1728,9 @@ async fn execute_planned(
         };
     }
     let (context, budget) = review_pack_context(task, options.input, options.profile, options.pack);
+    let (history, rendered_memory) = pack::render_recall_observed(context.recall);
     let mut pack = match options.build_pack.map_or_else(
-        || Ok(prepared.render(&context)),
+        || Ok(prepared.render_with_history(&context, &history)),
         |build| build(task, &context),
     ) {
         Ok(pack) => pack,
@@ -1583,6 +1741,8 @@ async fn execute_planned(
             };
         }
     };
+    // Custom builders may omit history. Only count the exact generated block.
+    let included = options.build_pack.is_none() || pack.contains(&history);
     if let Some(contract) = contract {
         pack.push_str("\n\n");
         pack.push_str(&contract.block);
@@ -1635,6 +1795,9 @@ async fn execute_planned(
         &pack,
     )
     .await;
+    if included {
+        result.rendered_memory = rendered_memory;
+    }
     result.findings.retain_mut(|finding| {
         finding.custom_agent_name = task.custom_agent.map(|a| a.name.clone());
         contract.is_none_or(|contract| contract_owns_finding(contract, finding))

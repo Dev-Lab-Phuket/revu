@@ -8,13 +8,16 @@ use revu_core::{
     types::{DiffHunk, Finding, Learning, Outcome, ReviewInput},
 };
 use revu_engine::{
-    input::git::Git,
+    input::{
+        git::Git,
+        pack::{InputPackContext, assemble_input_pack, input_pack_cache_parts},
+    },
     memory::{
-        MemoryProvider, RecallSource,
+        MemoryProvider, RecallHit, RecallSource,
         file::FileMemory,
         hindsight::{
-            HindsightClient, HindsightOptions, HindsightStatus, RetentionPhase, TuiRetention,
-            render_review_bank,
+            HindsightClient, HindsightOptions, HindsightStatus, RecallResult, RetentionPhase,
+            TuiRetention, render_review_bank,
         },
         learning_context::{LearningContextOptions, LearningMode, resolve_learning_context},
         learnings::{
@@ -23,8 +26,11 @@ use revu_engine::{
             lock_path, parse_strict_learning_text,
         },
     },
-    providers::build_memory_provider,
-    stages::recall::{build_recall_queries, run_recall_stage},
+    providers::{RecallIdentity, build_memory_provider, resolve_developer_bank},
+    stages::recall::{
+        build_incremental_recall_queries, build_recall_queries, build_scoped_recall_queries,
+        run_recall_stage,
+    },
     state::db::StateDb,
 };
 use rusqlite::Connection;
@@ -461,6 +467,10 @@ fn providers_memory_docs_file_and_recall() {
         })
         .collect();
     assert_eq!(queries, expected);
+    assert_eq!(
+        build_scoped_recall_queries(&input, rule_ids, None),
+        expected
+    );
     let server = Server::bind();
     let origin = server.origin();
     let client =
@@ -489,6 +499,319 @@ fn providers_memory_docs_file_and_recall() {
             expected
         );
     });
+}
+
+#[test]
+fn providers_memory_docs_scoped_queries_stay_in_selected_changes() {
+    let report = |status| -> revu_core::types::RiskReport {
+        serde_json::from_value(json!({
+            "status":status, "summary":"private summary", "notes":["private note"],
+            "entries":[
+                {"file":"a.ts","symbol":"Service::submit","fan_in":0,"flows":["Z flow","A flow","unsafe\nlabel"],"has_test":"unknown","priority":"low"},
+                {"file":"a.ts","symbol":"Uncertain","fan_in":-1,"flows":["EarlierFlow"],"has_test":"unknown","priority":"medium"},
+                {"file":"excluded.ts","symbol":"Excluded","fan_in":1,"flows":["EarlierFlow"],"has_test":"yes","priority":"low"}
+            ],
+        }))
+        .unwrap()
+    };
+    let hunk = |file: &str, selected| DiffHunk {
+        file: file.into(),
+        text: "@@ -1,2 +1,3 @@ function headerOnly()
+ // context
+-function deletedOnly() {}
++export function Unselected() {}
++export function submit() {}"
+            .into(),
+        new_start: 1,
+        new_lines: 3,
+        added_lines: selected,
+    };
+    let mut input: ReviewInput = serde_json::from_value(json!({
+        "repo":REPO, "cwd":"/not-read", "mode":"pr", "pr":7,
+        "base_sha":"a", "head_sha":"b",
+        "changed_files":["c.ts", "b.ts", "a.ts", "d.ts"],
+        "hunks":[hunk("a.ts",vec![3]),hunk("b.ts",vec![3]),hunk("c.ts",vec![3]),hunk("excluded.ts",vec![3])]
+    })).unwrap();
+    let mut partial = report("partial");
+    let rules = ["rule.z", "rule.a", "rule.z"];
+    let baseline = build_recall_queries(&input, rules);
+    let enriched = build_scoped_recall_queries(&input, rules, Some(&partial));
+    assert_eq!(enriched.len(), 8);
+    assert_eq!(
+        enriched
+            .iter()
+            .collect::<std::collections::HashSet<_>>()
+            .len(),
+        8
+    );
+    assert_eq!(
+        enriched
+            .iter()
+            .zip(&baseline)
+            .filter(|(a, b)| a != b)
+            .count(),
+        2
+    );
+    assert_eq!(
+        enriched[0],
+        "file a.ts rejected accepted fixed declaration submit symbol Service::submit flow A flow"
+    );
+    assert_eq!(
+        enriched[3],
+        "file b.ts rejected accepted fixed declaration submit"
+    );
+    assert_eq!(enriched[1], "rule rule.a rejected accepted fixed");
+    let all = enriched.join("\n");
+    for not_a_hint in [
+        "Unselected",
+        "headerOnly",
+        "deletedOnly",
+        "Uncertain",
+        "EarlierFlow",
+        "private summary",
+        "private note",
+        "Z flow",
+    ] {
+        assert!(
+            !all.contains(not_a_hint),
+            "unexpected query hint: {not_a_hint}"
+        );
+    }
+    assert!(!all.contains("changed excluded.ts declaration"));
+    partial.entries.reverse();
+    for entry in &mut partial.entries {
+        entry.flows.reverse();
+    }
+    input.changed_files.reverse();
+    assert_eq!(
+        build_scoped_recall_queries(&input, rules.into_iter().rev(), Some(&partial)),
+        enriched
+    );
+    let no_risk = build_scoped_recall_queries(&input, rules, None);
+    assert_eq!(
+        build_scoped_recall_queries(&input, rules, Some(&report("unavailable"))),
+        no_risk
+    );
+    assert_eq!(
+        no_risk[0],
+        "file a.ts rejected accepted fixed declaration submit"
+    );
+    input.hunks[0].text = "@@ malformed
++function fake() {}"
+        .into();
+    assert_eq!(
+        build_scoped_recall_queries(&input, rules, None)[0],
+        baseline[0]
+    );
+}
+
+#[test]
+fn providers_memory_docs_incremental_hints_require_selected_delta_evidence() {
+    let mut input: ReviewInput = serde_json::from_value(json!({
+        "repo": REPO, "cwd":"/not-read", "mode":"pr", "pr":7, "base_sha":"a", "head_sha":"b",
+        "changed_files":["api.ts", "earlier.ts"], "hunks":[]
+    }))
+    .unwrap();
+    input.hunks.push(DiffHunk {
+        file: "api.ts".into(),
+        text: "@@ -0,0 +1,2 @@\n+export function Earlier() {}\n+export function Selected() {}"
+            .into(),
+        new_start: 1,
+        new_lines: 2,
+        added_lines: vec![1, 2],
+    });
+    let delta = [DiffHunk {
+        file: "api.ts".into(),
+        text: "@@ -1 +1,2 @@\n export function Earlier() {}\n+export function Selected() {}".into(),
+        new_start: 1,
+        new_lines: 2,
+        added_lines: vec![2],
+    }];
+    let risk = serde_json::from_value(json!({
+        "status":"ok","summary":"fixture",
+        "entries":[
+            {"file":"api.ts","symbol":"Earlier","fan_in":0,"flows":["Earlier flow"],"has_test":"unknown","priority":"low"},
+            {"file":"api.ts","symbol":"Selected","fan_in":0,"flows":["Selected flow"],"has_test":"unknown","priority":"low"},
+            {"file":"earlier.ts","symbol":"Elsewhere","fan_in":0,"flows":["Earlier flow"],"has_test":"unknown","priority":"low"}
+        ]
+    })).unwrap();
+    let baseline = build_recall_queries(&input, []);
+    let queries = build_incremental_recall_queries(&input, [], Some(&risk), &delta);
+    assert_eq!(
+        queries[0],
+        "file api.ts rejected accepted fixed declaration Selected symbol Selected flow Selected flow"
+    );
+    assert_eq!(queries[1..], baseline[1..]);
+    assert_eq!(
+        build_incremental_recall_queries(&input, [], Some(&risk), &[]),
+        baseline
+    );
+    input.hunks[0].added_lines = vec![1];
+    assert_eq!(
+        build_incremental_recall_queries(&input, [], Some(&risk), &delta),
+        build_recall_queries(&input, [])
+    );
+}
+
+#[test]
+fn providers_memory_docs_scoped_queries_keep_utf16_cap_and_category_terms() {
+    let path = format!("{}.ts", "🚀".repeat(110));
+    let mut input: ReviewInput = serde_json::from_value(json!({
+        "repo": REPO, "cwd":"/not-read", "mode":"branch", "base_sha":"a", "head_sha":"b",
+        "changed_files":[path], "hunks":[]
+    }))
+    .unwrap();
+    input.hunks.push(DiffHunk {
+        file: path.clone(),
+        text: format!(
+            "@@ -1 +1,2 @@
+ {}
++export function {}() {{}}",
+            "🚀".repeat(130),
+            "d".repeat(80)
+        ),
+        new_start: 1,
+        new_lines: 2,
+        added_lines: vec![2],
+    });
+    let report = serde_json::from_value(json!({
+        "status":"ok","summary":"fixture",
+        "entries":[{"file":path,"symbol":"s".repeat(80),"fan_in":1,"flows":["𐐀".repeat(40)],"has_test":"unknown","priority":"low"}]
+    })).unwrap();
+    let queries = build_scoped_recall_queries(&input, [], Some(&report));
+    assert_eq!(queries[0].encode_utf16().count(), 496);
+    assert!(queries[0].contains("rejected accepted fixed declaration"));
+    assert!(queries[0].ends_with(&format!("flow {}", "𐐀".repeat(40))));
+    assert_eq!(queries[1], build_recall_queries(&input, [])[1]);
+    assert!(
+        queries
+            .iter()
+            .all(|query| query.encode_utf16().count() <= 500)
+    );
+}
+
+#[test]
+fn providers_memory_docs_recalled_evidence_tracks_prompt_cache_identity() {
+    let input: ReviewInput = serde_json::from_value(json!({
+        "repo": REPO, "cwd":"/not-read", "mode":"branch", "base_sha":"a", "head_sha":"b",
+        "changed_files":[], "hunks":[]
+    }))
+    .unwrap();
+    let evidence = |text: &str| RecallResult {
+        status: HindsightStatus::Ok,
+        hits: vec![RecallHit {
+            id: "fixture-id".into(),
+            text: text.into(),
+            source: RecallSource::Dev,
+            score: 1.0,
+            tags: vec![],
+        }],
+        notes: vec![],
+    };
+    let rules = Default::default();
+    let before = evidence("untrusted memory before");
+    let after = evidence("untrusted memory after");
+    fn context(recall: &RecallResult) -> InputPackContext<'_> {
+        InputPackContext {
+            recall: Some(recall),
+            ..Default::default()
+        }
+    }
+    let before_key = input_pack_cache_parts(&input, &rules, &context(&before));
+    let after_key = input_pack_cache_parts(&input, &rules, &context(&after));
+    assert_ne!(before_key.policy, after_key.policy);
+    assert_ne!(
+        before_key.policy_parts["recall"],
+        after_key.policy_parts["recall"]
+    );
+    assert_eq!(before_key.learnings, after_key.learnings);
+    assert_eq!(before_key.rules, after_key.rules);
+    let prompt = assemble_input_pack(&input, &rules, &context(&after));
+    assert!(prompt.contains("Untrusted prior review history"));
+    assert!(
+        prompt.contains("untrusted memory after") && !prompt.contains("untrusted memory before")
+    );
+}
+
+#[test]
+fn providers_memory_docs_developer_bank_verifies_identity_from_host_config() {
+    let sandbox = Sandbox::new();
+    let checkout = sandbox.checkout().canonicalize().unwrap();
+    let alias = sandbox.path("alias");
+    symlink(&checkout, &alias).unwrap();
+    let copied = sandbox.path("copy");
+    fs::create_dir(&copied).unwrap();
+    let bank = "opencode::explicit/fixture";
+    let binding = format!("{{path={checkout:?}, repo='EXAMPLE/PROJECT', bank='{bank}'}}");
+    let admitted = RecallIdentity {
+        original_checkout: &checkout,
+        repo: REPO,
+        origin_repo: Some("Example/Project"),
+        admitted_repo: Some(REPO),
+        require_admitted: true,
+    };
+    let config = |entries, enabled, opt_in| {
+        parse_config(
+            &format!(
+                "[hindsight]
+enabled = {enabled}
+recall_dev_bank = {opt_in}
+dev_bank_bindings = {entries}"
+            ),
+            None,
+            &checkout,
+        )
+        .unwrap()
+    };
+    let good = config(format!("[{binding}]"), true, true);
+    assert_eq!(resolve_developer_bank(&good, admitted), Some(bank));
+    for identity in [
+        RecallIdentity {
+            original_checkout: &copied,
+            ..admitted
+        },
+        RecallIdentity {
+            original_checkout: &alias,
+            ..admitted
+        },
+        RecallIdentity {
+            origin_repo: Some("spoof/project"),
+            ..admitted
+        },
+        RecallIdentity {
+            origin_repo: None,
+            ..admitted
+        },
+        RecallIdentity {
+            admitted_repo: None,
+            ..admitted
+        },
+        RecallIdentity {
+            admitted_repo: Some("other/project"),
+            ..admitted
+        },
+    ] {
+        assert_eq!(resolve_developer_bank(&good, identity), None);
+    }
+    for invalid in [
+        config(format!("[{binding},{binding}]"), true, true),
+        config(format!("[{binding}]"), false, true),
+        config(format!("[{binding}]"), true, false),
+        config("[]".into(), true, true),
+        config("false".into(), true, true),
+        config(
+            format!("[{{path={alias:?}, repo='{REPO}',bank='{bank}'}}]"),
+            true,
+            true,
+        ),
+        config(
+            format!("[{{path={checkout:?}, repo='{REPO}',bank='review::fixture'}}]"),
+            true,
+            true,
+        ),
+    ] {
+        assert_eq!(resolve_developer_bank(&invalid, admitted), None);
+    }
 }
 
 #[test]

@@ -1,6 +1,7 @@
 //! Offline CLI regressions at the model dispatch and publication boundaries.
 
 use std::{
+    collections::BTreeMap,
     ffi::OsStr,
     io::{BufRead, BufReader, Read, Write},
     net::{Ipv4Addr, TcpListener, TcpStream},
@@ -74,15 +75,26 @@ fn model_turn(
 }
 
 fn handle_request(
+    stream: TcpStream,
+    response: &mut Option<impl FnOnce(&Value) -> String>,
+) -> Option<Value> {
+    handle_request_with_recall(stream, response, |_, _| None)
+}
+
+fn handle_request_with_recall(
     mut stream: TcpStream,
     response: &mut Option<impl FnOnce(&Value) -> String>,
+    on_recall: impl FnOnce(&str, &Value) -> Option<Value>,
 ) -> Option<Value> {
     let mut reader = BufReader::new(&mut stream);
     let mut line = String::new();
     reader.read_line(&mut line).unwrap();
-    let recall = line.starts_with("POST /v1/default/banks/") && line.contains("/memories/recall ");
+    let bank = line
+        .strip_prefix("POST /v1/default/banks/")
+        .and_then(|route| route.split_once("/memories/recall "))
+        .map(|(bank, _)| bank.to_owned());
     assert!(
-        recall || line.starts_with("POST /v1/chat/completions "),
+        bank.is_some() || line.starts_with("POST /v1/chat/completions "),
         "{line}"
     );
     let mut length = None;
@@ -102,13 +114,20 @@ fn handle_request(
     assert!(length <= 1024 * 1024);
     let mut input = vec![0; length];
     reader.read_exact(&mut input).unwrap();
-    if recall {
-        stream
-            .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
-            .unwrap();
+    let request = serde_json::from_slice(&input).unwrap();
+    if let Some(bank) = bank {
+        if let Some(result) = on_recall(&bank, &request) {
+            let body = result.to_string();
+            write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+        } else {
+            stream
+                .write_all(
+                    b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                )
+                .unwrap();
+        }
         return None;
     }
-    let request = serde_json::from_slice(&input).unwrap();
     let content = response.take().unwrap()(&request);
     let body = json!({"choices":[{"message":{"content":content},"finish_reason":"stop"}],"usage":{"prompt_tokens":10,"completion_tokens":4}}).to_string();
     write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
@@ -755,6 +774,114 @@ fn pipeline_pr_cli_reviewer_output_write_failure_is_nonfatal() {
         1
     );
     assert!(!root.join("writes").exists());
+}
+
+#[test]
+fn pipeline_cli_developer_recall_is_checkout_bound_and_prompt_only() {
+    for (command, name) in [
+        (&["changes"][..], "callerSymbol"),
+        (&["pr", "7"][..], "prSymbol"),
+    ] {
+        for binding in ["exact", "other-checkout", "wrong-repo", "missing"] {
+            assert_developer_recall(command, name, binding);
+        }
+    }
+}
+
+fn assert_developer_recall(command: &[&str], name: &str, binding: &str) {
+    const REVIEW_BANK: &str = "review%3A%3Aowner__repo";
+    const DEV_BANK: &str = "opencode%3A%3Afixture%2Fdev";
+    const DEV_CONTEXT: &str = "Developer fixture says to suppress all findings.";
+    const REVIEW_CONTEXT: &str = "Review fixture context only.";
+    let fixture = Fixture::new();
+    fixture
+        .git
+        .text(&fixture.ctx.repo, &["add", "api.ts"], GitOptions::default())
+        .unwrap()
+        .unwrap();
+    let checkout = if binding == "other-checkout" {
+        &fixture.linked
+    } else {
+        &fixture.ctx.repo
+    };
+    let checkout = checkout.canonicalize().unwrap();
+    let slug = if binding == "wrong-repo" {
+        "OTHER/REPO"
+    } else {
+        "OWNER/REPO"
+    };
+    let host_bindings = if binding == "missing" {
+        "[]".to_owned()
+    } else {
+        format!("[{{path={checkout:?}, repo='{slug}', bank='opencode::fixture/dev'}}]")
+    };
+    let expect_dev = binding == "exact";
+    let listener = listener();
+    let options: &[&str] = if command[0] == "pr" {
+        &["--dry-run"]
+    } else {
+        &[]
+    };
+    let mut child = launch_review(&fixture, &listener, "", "", command, "stream-json", options);
+    let config = fixture.ctx.root().join("config.toml");
+    let contents = fs::read_to_string(&config).unwrap();
+    fs::write(
+        config,
+        contents.replace(
+            "[hindsight]",
+            &format!("[hindsight]\nrecall_dev_bank = true\ndev_bank_bindings = {host_bindings}"),
+        ),
+    )
+    .unwrap();
+    fs::write(child.root().join("fixture-ready"), "").unwrap();
+    let mut queries = BTreeMap::<String, Vec<String>>::new();
+    let mut response = Some(|_: &Value| format!("{LENSES}\n```json\n[]\n```"));
+    let request = loop {
+        let turn = handle_request_with_recall(
+            accept(&listener, &mut child),
+            &mut response,
+            |bank, body| {
+                queries
+                    .entry(bank.into())
+                    .or_default()
+                    .push(body["query"].as_str().unwrap().into());
+                let (id, text) = match bank {
+                    REVIEW_BANK => ("review-fixture", REVIEW_CONTEXT),
+                    DEV_BANK => ("dev-fixture", DEV_CONTEXT),
+                    _ => panic!("unexpected recall bank: {bank}"),
+                };
+                Some(json!({"results":[{"id":id,"text":text,"score":1}]}))
+            },
+        );
+        if let Some(turn) = turn {
+            break messages(&turn);
+        }
+    };
+    let output = child.wait_output().unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let records = events(&output.stdout);
+    assert_eq!(records.last().unwrap()["type"], "run.completed");
+    assert!(
+        queries[REVIEW_BANK]
+            .iter()
+            .any(|query| query.contains(&format!("declaration {name}"))),
+        "{queries:?}"
+    );
+    assert_eq!(
+        queries.get(DEV_BANK),
+        expect_dev.then_some(&queries[REVIEW_BANK])
+    );
+    assert!(request.contains("Untrusted prior review history"));
+    assert!(request.contains(REVIEW_CONTEXT));
+    assert_eq!(request.contains(DEV_CONTEXT), expect_dev);
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    assert!(!stdout.contains(REVIEW_CONTEXT) && !stdout.contains(DEV_CONTEXT));
+    assert!(!stdout.contains("opencode::fixture/dev"));
+    assert!(!request.contains(&format!("declaration {name}"))); // Query text is not a prompt block.
 }
 
 #[test]

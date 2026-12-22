@@ -11,6 +11,8 @@ use sha2::{Digest, Sha256};
 use thiserror::Error;
 use tokio::time::Instant;
 
+use crate::state::memory_diagnostics::{Count, RecallCounts, RecallSourceCounts};
+
 use super::{RECALL_HIT_CAP, RECALL_QUERY_CAP, RecallHit, RecallSource, learnings::clip_utf16};
 
 const MAX_BYTES: usize = 512_000;
@@ -200,19 +202,42 @@ impl HindsightClient {
     }
 
     pub async fn recall(&self, queries: &[String], limit: usize) -> RecallResult {
+        self.recall_observed(queries, limit, &mut RecallCounts::default())
+            .await
+    }
+
+    /// Write observations in place so a cancelled caller keeps what was measured.
+    pub(crate) async fn recall_observed(
+        &self,
+        queries: &[String],
+        limit: usize,
+        counts: &mut RecallCounts,
+    ) -> RecallResult {
         let queries: Vec<_> = queries
             .iter()
             .map(|q| clip(q, 500))
             .filter(|q| !q.is_empty())
             .take(RECALL_QUERY_CAP)
             .collect();
+        counts.selected_queries = Count::default();
+        counts.selected_queries.add(queries.len());
         let mut hits: BTreeMap<String, RecallHit> = BTreeMap::new();
         let mut notes = Vec::new();
         let deadline = Instant::now() + self.recall_budget;
+        let source_counts = || RecallSourceCounts {
+            returned_hits: queries.is_empty().then(Count::default),
+            ..Default::default()
+        };
+        counts.review = Some(source_counts());
+        counts.developer = self.dev_bank.as_ref().map(|_| source_counts());
         let banks = std::iter::once((&self.review_bank, RecallSource::Review))
             .chain(self.dev_bank.iter().map(|id| (id, RecallSource::Dev)));
         'banks: for (bank, source) in banks {
             let path = format!("{}/memories/recall", bank_path(bank));
+            let observed = counts
+                .source_mut(&source)
+                .as_mut()
+                .expect("configured recall source");
             for query in &queries {
                 let left = deadline.saturating_duration_since(Instant::now());
                 if left.is_zero() {
@@ -221,13 +246,22 @@ impl HindsightClient {
                 }
                 let body = json!({"query": query, "limit": limit.min(RECALL_HIT_CAP)});
                 let result = self
-                    .request(
+                    .request_observed(
                         Method::POST,
                         &path,
                         Some(body),
                         left.min(self.recall_timeout),
+                        Some(&mut observed.attempted_requests),
                     )
                     .await;
+                if let Ok(json) = &result
+                    && let Some(rows) = json.get("results").and_then(Value::as_array)
+                {
+                    observed
+                        .returned_hits
+                        .get_or_insert_default()
+                        .add(rows.len());
+                }
                 match result.and_then(|json| parse_hits(&json, &source, &mut notes)) {
                     Ok(parsed) => {
                         for hit in parsed {
@@ -388,6 +422,18 @@ impl HindsightClient {
         body: Option<Value>,
         timeout: Duration,
     ) -> Result<Value, HindsightError> {
+        self.request_observed(method, path, body, timeout, None)
+            .await
+    }
+
+    async fn request_observed(
+        &self,
+        method: Method,
+        path: &str,
+        body: Option<Value>,
+        timeout: Duration,
+        attempted: Option<&mut Count>,
+    ) -> Result<Value, HindsightError> {
         let url = self.base.join(path).map_err(|_| HindsightError::Url)?;
         let mut request = self
             .client
@@ -400,6 +446,9 @@ impl HindsightClient {
             request = request.json(&body);
         }
         tokio::time::timeout(timeout, async {
+            if let Some(attempted) = attempted {
+                attempted.add(1);
+            }
             let mut response = request.send().await.map_err(network)?;
             let code = response.status();
             let mut bytes = Vec::new();

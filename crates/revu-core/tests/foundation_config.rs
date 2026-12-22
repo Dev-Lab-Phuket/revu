@@ -266,6 +266,42 @@ fn base_config_discovery_and_runtime_boundaries() {
 }
 
 #[test]
+fn developer_bank_bindings_are_host_only_and_do_not_default_to_opt_in() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().canonicalize().unwrap();
+    let missing = parse_config("", None, &path).unwrap();
+    assert_eq!(missing["hindsight"]["recall_dev_bank"], false);
+    assert!(missing["hindsight"].get("dev_bank_bindings").is_none());
+    let host = parse_config(
+        &format!(
+            "[hindsight]\nenabled = true\nrecall_dev_bank = true\n\
+             [[hindsight.dev_bank_bindings]]\npath = {path:?}\n\
+             repo = 'Owner/Repo'\nbank = 'opencode::fixture'"
+        ),
+        None,
+        &path,
+    )
+    .unwrap();
+    assert_eq!(
+        host["hindsight"]["dev_bank_bindings"],
+        json!([{ "path": path, "repo": "Owner/Repo", "bank": "opencode::fixture" }])
+    );
+    // Invalid optional bindings must not prevent the review bank from working.
+    assert!(parse_config("[hindsight]\ndev_bank_bindings = false", None, &path).is_ok());
+    let runtime = repo_runtime_overrides_with(|name| {
+        Ok((name == ".revu.yaml").then(|| {
+            "revu:\n  scan: true\n  hindsight:\n    recall_dev_bank: true\n    dev_bank_bindings: []\n"
+                .into()
+        }))
+    });
+    assert_eq!(runtime.overrides, json!({"scan": true}));
+    assert_eq!(
+        host["hindsight"]["dev_bank_bindings"][0]["bank"],
+        "opencode::fixture"
+    );
+}
+
+#[test]
 fn base_config_yaml_selection_does_not_rewrite_and_resolves_profiles() {
     let fixture = revu_core::test_support::TestContext::new().unwrap();
     let primary = fixture.repo.join(".revu.yaml");

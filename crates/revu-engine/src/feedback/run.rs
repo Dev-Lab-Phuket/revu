@@ -30,6 +30,9 @@ use crate::{
     memory::{
         file::FileMemory,
         learnings::{AddLearning, LearningStore},
+        retention::{
+            Delivery, MAX_BATCH, OutcomeMemory, OutcomeProjection, push_bounded, retention_enabled,
+        },
     },
     providers::build_memory_provider,
     runner::{
@@ -42,9 +45,11 @@ use crate::{
         StateDb,
         db::{
             fixcheck::{LeaseKind, PullLease},
+            providers::FeedbackRetentionKey,
             service::{FeedbackOutcome, FindingCursor},
             transactions::FindingRecord,
         },
+        memory_diagnostics::RetentionCounts,
     },
     tools::policy::{ToolPolicy, Worktree as ToolWorktree},
     vcs::{
@@ -56,7 +61,7 @@ use crate::{
 use super::{
     classify::{
         Classifier, LearningCandidate, ThreadInput, classify_batch, directive_scope,
-        extract_learning_candidate, line_touched,
+        extract_learning_candidate, line_touched, retention_disposition,
     },
     commands::is_command_reply,
     finding::{FeedbackState, finding_from_thread},
@@ -78,6 +83,7 @@ pub struct FeedbackResult {
     pub learned: usize,
     pub questions: usize,
     pub diagnostics: Vec<String>,
+    pub retention: Option<RetentionCounts>,
 }
 
 impl FeedbackResult {
@@ -98,14 +104,25 @@ impl FeedbackResult {
     }
 
     pub fn summary(&self) -> String {
-        format!(
+        let summary = format!(
             "Feedback {}: processed {}, learned {}, acked {}, resolved {}",
             if self.partial { "partial" } else { "ok" },
             self.processed,
             self.learned,
             self.acked,
             self.resolved
-        )
+        );
+        match self.retention {
+            Some(counts) => format!(
+                "{summary}\nFeedback memory: attempted {}, retained {}, failed {}, uncertain {}, skipped {}",
+                u32::from(counts.attempted),
+                u32::from(counts.retained),
+                u32::from(counts.failed),
+                u32::from(counts.uncertain),
+                u32::from(counts.skipped),
+            ),
+            None => summary,
+        }
     }
 }
 
@@ -151,15 +168,23 @@ pub async fn run_feedback(opts: FeedbackOptions<'_>) -> Result<FeedbackResult, P
         result.diagnostics.clear();
         return Ok(result);
     }
-    let context = Context {
+    let mut context = Context {
         lease,
         git: Git::new(opts.env),
         opts,
         worktree: std::cell::OnceCell::new(),
     };
-    let sync = context.sync(&mut result).await;
-    if let Some(worktree) = context.worktree.into_inner() {
+    let mut receipts = Vec::new();
+    let sync = context.sync(&mut result, &mut receipts).await;
+    if let Some(worktree) = context.worktree.take() {
         worktree.cleanup_after_failure(&context.git, |message| result.partial(message));
+    }
+    if let Ok(Some(head)) = &sync
+        && !result.partial
+        && !context.opts.cancel.is_cancelled()
+        && retention_enabled(context.opts.config)
+    {
+        result.retention = Some(context.retain(head, &receipts).await);
     }
     if let Err(error) = context.opts.state.release_pull_lease(lease) {
         result.partial(&format!("feedback claim release failed: {error}"));
@@ -175,7 +200,49 @@ struct Context<'a> {
     worktree: std::cell::OnceCell<Worktree>,
 }
 
+struct FeedbackReceipt {
+    fingerprint: String,
+    revision: i64,
+    cursor: String,
+    outcome: Outcome,
+    learning: Option<String>,
+    memory: OutcomeMemory,
+}
+
 impl Context<'_> {
+    async fn retain(&self, head: &str, receipts: &[FeedbackReceipt]) -> RetentionCounts {
+        let mut delivery = Delivery::new(self.opts.config, self.lease.repo, self.opts.cancel);
+        for (index, receipt) in receipts.iter().enumerate() {
+            if index >= MAX_BATCH
+                || !delivery
+                    .pin_is_live(self.opts.provider, self.opts.reference, head)
+                    .await
+            {
+                delivery.counts.skipped.add(receipts.len() - index);
+                break;
+            }
+            delivery
+                .deliver(
+                    index,
+                    || {
+                        self.opts
+                            .state
+                            .claim_feedback_retention(FeedbackRetentionKey {
+                                lease: self.lease,
+                                fingerprint: &receipt.fingerprint,
+                                revision: receipt.revision,
+                                cursor: &receipt.cursor,
+                                outcome: receipt.outcome,
+                                learning: receipt.learning.as_deref(),
+                            })
+                    },
+                    &receipt.memory,
+                )
+                .await;
+        }
+        delivery.counts
+    }
+
     fn renew(&self, result: &mut FeedbackResult) -> Result<bool, ProviderError> {
         let owned = !self.opts.cancel.is_cancelled()
             && self.opts.state.renew_pull_lease(self.lease, None)?;
@@ -212,10 +279,14 @@ impl Context<'_> {
         Ok(self.worktree.get().expect("prepared worktree").cwd())
     }
 
-    async fn sync(&self, result: &mut FeedbackResult) -> Result<(), ProviderError> {
+    async fn sync(
+        &self,
+        result: &mut FeedbackResult,
+        receipts: &mut Vec<FeedbackReceipt>,
+    ) -> Result<Option<String>, ProviderError> {
         let mut listing = tokio::select! {
             biased;
-            _ = self.opts.cancel.cancelled() => return Ok(()),
+            _ = self.opts.cancel.cancelled() => return Ok(None),
             listing = self.opts.provider.list_threads(self.opts.reference) => listing?,
         };
         if listing.status != "ok" {
@@ -224,19 +295,19 @@ impl Context<'_> {
             }
             result.partial = true;
             result.diagnostics.clear();
-            return Ok(());
+            return Ok(None);
         }
         let pull = tokio::select! {
             biased;
-            _ = self.opts.cancel.cancelled() => return Ok(()),
+            _ = self.opts.cancel.cancelled() => return Ok(None),
             pull = self.opts.provider.pull_request(self.opts.reference) => pull,
         };
-        let author = match pull {
-            Ok(pr) => pr.author,
+        let (author, head) = match pull {
+            Ok(pr) => (pr.author, pr.info.head_sha),
             Err(error) => {
                 result.partial(&format!("pr info lookup failed: {error}"));
                 result.diagnostics.clear();
-                return Ok(());
+                return Ok(None);
             }
         };
         listing.threads.sort_by_cached_key(|thread| {
@@ -281,6 +352,34 @@ impl Context<'_> {
             run_id: None,
             warn: &warn,
         };
+        let retention = retention_enabled(self.opts.config);
+        let current_user = if retention
+            && self.opts.expected_bot.is_none()
+            && listing.threads.iter().any(|thread| {
+                thread
+                    .comments
+                    .first()
+                    .is_some_and(|root| !feedback_retention_author(root, None))
+            }) {
+            tokio::select! {
+                biased;
+                _ = self.opts.cancel.cancelled() => return Ok(None),
+                login = tokio::time::timeout(Duration::from_secs(1), self.opts.provider.current_user()) => login.ok().and_then(Result::ok),
+            }
+        } else {
+            None
+        };
+        let retention_actor = self.opts.expected_bot.or(current_user.as_deref());
+        let unique = |thread: &ReviewThread| {
+            thread.fingerprint.as_ref().is_some_and(|fingerprint| {
+                listing
+                    .threads
+                    .iter()
+                    .filter(|other| other.fingerprint.as_ref() == Some(fingerprint))
+                    .count()
+                    == 1
+            })
+        };
         for thread in &listing.threads {
             if !self.renew(result)? {
                 break;
@@ -293,6 +392,7 @@ impl Context<'_> {
                     models.get(&ModelStage::Classifier).map(String::as_str),
                     &decision,
                     result,
+                    (retention && unique(thread)).then_some((&mut *receipts, retention_actor)),
                 )
                 .await
             {
@@ -304,9 +404,10 @@ impl Context<'_> {
                 result.note(message);
             }
         }
-        Ok(())
+        Ok(Some(head))
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn process(
         &self,
         thread: &ReviewThread,
@@ -315,6 +416,7 @@ impl Context<'_> {
         model: Option<&str>,
         decision: &DecisionCoordinator<'_>,
         result: &mut FeedbackResult,
+        retention: Option<(&mut Vec<FeedbackReceipt>, Option<&str>)>,
     ) -> Result<(), ProviderError> {
         let Some(fingerprint) = thread.fingerprint.as_deref() else {
             return Ok(());
@@ -475,7 +577,7 @@ impl Context<'_> {
         }
         if matches!(classification.outcome, Outcome::Open | Outcome::Question) {
             result.questions += usize::from(classification.outcome == Outcome::Question);
-            return self.advance(&record, cursor, result);
+            return self.advance(&record, cursor, result).map(|_| ());
         }
         result.actionable += 1;
         let mut learning = record.learning_id.as_ref().and_then(|id| {
@@ -523,6 +625,7 @@ impl Context<'_> {
                 result.learned += 1;
             }
         }
+        let retention_revision = revision + 1 + i64::from(learning.is_some());
         if let Some(learning) = &learning
             && !self.outcome(
                 fingerprint,
@@ -538,7 +641,8 @@ impl Context<'_> {
         if !self.renew(result)? {
             return Ok(());
         }
-        let mut outcome_db = StateDb::open(self.opts.state_path)?;
+        // Preserve the legacy file projection (including the file fallback on
+        // Hindsight construction failure), without any early network export.
         let memory = build_memory_provider(
             self.opts.config,
             FileMemory::new(self.opts.store.clone()),
@@ -547,21 +651,21 @@ impl Context<'_> {
             None,
             |message| result.note(message),
         );
-        let retention = memory
-            .retain_outcome(
-                Some(&mut outcome_db),
-                self.lease.repo,
-                &finding,
-                classification.outcome,
-                Some(classification.note.as_str()).filter(|note| !note.is_empty()),
-                None,
-            )
-            .await;
-        if !retention.retained {
-            result.partial(&format!(
-                "hindsight retain failed: {}",
-                retention.notes.join("; ")
-            ));
+        if memory.name() == "file" {
+            let mut outcome_db = StateDb::open(self.opts.state_path)?;
+            let retained = memory
+                .retain_outcome(
+                    Some(&mut outcome_db),
+                    self.lease.repo,
+                    &finding,
+                    classification.outcome,
+                    None,
+                    None,
+                )
+                .await;
+            if !retained.retained {
+                result.partial("local memory unavailable");
+            }
         }
         if !self.renew(result)? {
             return Ok(());
@@ -591,7 +695,8 @@ impl Context<'_> {
             cancellation: Some(self.opts.cancel),
             before_write: Some(&fence),
         };
-        if !has_ack(target) {
+        let acknowledged = has_ack(target);
+        if !acknowledged {
             if !self.renew(result)? {
                 return Ok(());
             }
@@ -627,7 +732,76 @@ impl Context<'_> {
                 }
             }
         }
-        self.advance(&record, cursor, result)
+        if self.advance(&record, cursor, result)?
+            && let Some((receipts, retention_actor)) = retention
+            && (!acknowledged || trusted_feedback_ack(target, retention_actor))
+            && source == ReplySource::Explicit
+            && let Some((outcome, directive)) =
+                explicit_retention(&trusted, cursor, classification.outcome)
+            && feedback_retention_target(thread, &record, retention_actor)
+            && fresh
+                .threads
+                .iter()
+                .filter(|row| row.fingerprint.as_deref() == Some(fingerprint))
+                .count()
+                == 1
+            && feedback_retention_target(target, &record, retention_actor)
+            // Every reply used to establish agreement must survive the re-read unchanged.
+            && trusted.iter().all(|reply| {
+                let mut matching = target
+                    .comments
+                    .iter()
+                    .filter(|comment| comment.id == reply.id);
+                matching.next() == Some(reply) && matching.next().is_none()
+            })
+            // The root was authenticated above; marker text alone cannot exempt a reply.
+            && !target.comments.iter().skip(1).any(|comment| {
+                !is_trusted_feedback_ack(comment, retention_actor)
+                    && (time(comment).is_none()
+                        || (time(comment), &comment.id) > (time(cursor), &cursor.id))
+            })
+            && let Ok(repo) = revu_core::state::normalize_repo(self.lease.repo)
+        {
+            let learning = if let Some(statement) = &directive {
+                let normalized =
+                    |value: &str| value.split_whitespace().collect::<Vec<_>>().join(" ");
+                let Some(row) = learning.as_ref().filter(|row| {
+                    normalized(&row.statement)
+                        == normalized(&super::classify::durable_directive_statement(statement))
+                        && row.source.thread == thread.id
+                        && row.source.pr == self.opts.reference.number
+                        && row.source.author.eq_ignore_ascii_case(&cursor.author)
+                        && row.source.origin.is_none()
+                }) else {
+                    return Ok(());
+                };
+                Some(row.id.clone())
+            } else {
+                None
+            };
+            push_bounded(
+                receipts,
+                FeedbackReceipt {
+                    fingerprint: fingerprint.into(),
+                    revision: retention_revision,
+                    cursor: cursor.id.clone(),
+                    outcome,
+                    learning,
+                    memory: OutcomeMemory::new(OutcomeProjection {
+                        repo: &repo,
+                        pr: self.lease.pr,
+                        fingerprint,
+                        cursor: Some(&cursor.id),
+                        file: &record.file,
+                        line: finding.line,
+                        rule_id: record.rule_id.as_deref(),
+                        outcome,
+                        directive: directive.as_deref(),
+                    }),
+                },
+            );
+        }
+        Ok(())
     }
 
     fn runner(&self, model: &str) -> Result<crate::runner::direct::DirectRunner, ProviderError> {
@@ -826,9 +1000,9 @@ impl Context<'_> {
         row: &FindingRecord,
         cursor: &ThreadComment,
         result: &mut FeedbackResult,
-    ) -> Result<(), ProviderError> {
+    ) -> Result<bool, ProviderError> {
         if !self.renew(result)? {
-            return Ok(());
+            return Ok(false);
         }
         let at = cursor
             .created_at
@@ -847,8 +1021,62 @@ impl Context<'_> {
         if !changed {
             result.partial("feedback cursor advance lost");
         }
-        Ok(())
+        Ok(changed)
     }
+}
+
+fn feedback_retention_target(
+    thread: &ReviewThread,
+    row: &FindingRecord,
+    expected: Option<&str>,
+) -> bool {
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
+    let Some(root) = thread.comments.first() else {
+        return false;
+    };
+    let legacy_root = row
+        .comment_id
+        .parse::<u64>()
+        .ok()
+        .map(|id| STANDARD.encode(format!("024:PullRequestReviewComment{id}")));
+    thread.fingerprint.as_deref() == Some(&row.fingerprint)
+        && root
+            .body
+            .contains(&format!("<!-- revu:{} -->", row.fingerprint))
+        && (root.id == row.comment_id || legacy_root.as_ref() == Some(&root.id))
+        && row.thread_id.as_ref().is_none_or(|id| id == &thread.id)
+        && feedback_retention_author(root, expected)
+}
+
+fn feedback_retention_author(comment: &ThreadComment, expected: Option<&str>) -> bool {
+    expected.is_some_and(|login| !login.is_empty() && comment.author.eq_ignore_ascii_case(login))
+        || (comment.author_type.eq_ignore_ascii_case("bot")
+            && comment.author.eq_ignore_ascii_case("revu[bot]"))
+}
+
+fn trusted_feedback_ack(thread: &ReviewThread, expected: Option<&str>) -> bool {
+    thread
+        .comments
+        .iter()
+        .any(|comment| is_trusted_feedback_ack(comment, expected))
+}
+
+fn is_trusted_feedback_ack(comment: &ThreadComment, expected: Option<&str>) -> bool {
+    feedback_retention_author(comment, expected)
+        && comment.body.starts_with("<!-- revu:ack -->\nNoted.")
+}
+
+fn explicit_retention(
+    trusted: &[ThreadComment],
+    cursor: &ThreadComment,
+    expected: Outcome,
+) -> Option<(Outcome, Option<String>)> {
+    let disposition = retention_disposition(&cursor.body)?;
+    (disposition.0 == expected
+        && trusted
+            .iter()
+            .all(|comment| retention_disposition(&comment.body).as_ref() == Some(&disposition)))
+    .then_some(disposition)
 }
 
 fn reply_classification(value: super::classify::Classification) -> ReplyClassification {

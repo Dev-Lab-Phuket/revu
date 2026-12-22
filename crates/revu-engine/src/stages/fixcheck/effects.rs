@@ -18,8 +18,8 @@ use crate::{
 };
 
 use super::{
-    Decision, FixCheckInput, FixCheckResult, Status, correlated, effect_head, human_newer,
-    still_marker, trusted_ack, trusted_marker,
+    Decision, FixCheckInput, FixCheckResult, FixedReceipt, Status, correlated, effect_head,
+    human_newer, still_marker, trusted_ack, trusted_marker,
 };
 
 use crate::feedback::command_host::CommandGuards;
@@ -112,7 +112,10 @@ pub(crate) async fn apply_guarded_effects(
                 decision.set(Status::Skipped, "finding state changed");
                 continue;
             }
-            let Some(thread) = threads.iter().find(|thread| Some(thread.id.as_str()) == decision.thread_id.as_deref() && correlated(thread, &decision.snapshot, input.expected_bot)) else {
+            let mut matches = threads.iter().filter(|thread| correlated(thread, &decision.snapshot, input.expected_bot));
+            let Some(thread) = matches.next().filter(|thread| {
+                Some(thread.id.as_str()) == decision.thread_id.as_deref() && matches.next().is_none()
+            }) else {
                 decision.set(Status::Skipped, "thread status unavailable");
                 continue;
             };
@@ -120,7 +123,8 @@ pub(crate) async fn apply_guarded_effects(
                 decision.set(Status::Skipped, "human reply pending feedback sync");
                 continue;
             }
-            let pending = decision.snapshot.fix_pending_effect.as_deref().and_then(PendingEffect::parse);
+            let stored_pending = decision.snapshot.fix_pending_effect.clone();
+            let pending = stored_pending.as_deref().and_then(PendingEffect::parse);
             let current = pending.filter(|effect| effect_head(*effect) == input.head);
             let ack = trusted_ack(thread, input.head, input.expected_bot);
             if thread.resolved && !(matches!(current, Some(PendingEffect::FixedResolve(_))) || matches!(current, Some(PendingEffect::FixedReply(_))) && ack) {
@@ -157,6 +161,11 @@ pub(crate) async fn apply_guarded_effects(
         Ok(())
     }).await;
     let released = state.release_pull_lease(lease);
+    if applied.is_err() || !matches!(released, Ok(true)) || input.cancel.is_cancelled() {
+        for decision in &mut result.decisions {
+            decision.retention = None;
+        }
+    }
     applied.and_then(|()| released.map(|_| ()).map_err(Into::into))
 }
 
@@ -207,7 +216,7 @@ async fn fixed(
     state: &StateDb,
     fence: &Mutex<StateDb>,
     lease: PullLease<'_>,
-    decision: &Decision,
+    decision: &mut Decision,
     thread: &ReviewThread,
     pending: Option<PendingEffect<'_>>,
     acknowledged: bool,
@@ -246,7 +255,8 @@ async fn fixed(
             return Ok(false);
         }
     }
-    if !thread.resolved {
+    let mut resolved = thread.resolved;
+    if !resolved {
         let manual = if thread.viewer_can_resolve == Some(false) {
             true
         } else {
@@ -270,9 +280,31 @@ async fn fixed(
         if manual {
             diagnostics.push(format!("acked, resolve manually: {}", thread.id));
         }
+        resolved = !manual;
     }
     guards.check()?;
-    Ok(state.complete_fixcheck_effect(lease, fingerprint, resolve)?)
+    let Some(revision) = state.complete_fixcheck_revision(lease, fingerprint, resolve)? else {
+        return Ok(false);
+    };
+    if resolved
+        && decision.verified_fixed
+        && pending.is_none()
+        && !acknowledged
+        && !input.cancel.is_cancelled()
+    {
+        decision.retention = Some(FixedReceipt {
+            head: input.head.into(),
+            run_id: lease.owner.into(),
+            repo: revu_core::state::normalize_repo(lease.repo)?,
+            pr: lease.pr,
+            fingerprint: fingerprint.clone(),
+            revision,
+            file: decision.snapshot.file.clone(),
+            line: u64::try_from(decision.snapshot.line).unwrap_or_default(),
+            rule_id: decision.snapshot.rule_id.clone(),
+        });
+    }
+    Ok(true)
 }
 
 #[allow(clippy::too_many_arguments)]
