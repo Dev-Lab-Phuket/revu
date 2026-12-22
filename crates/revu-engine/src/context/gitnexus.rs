@@ -812,12 +812,19 @@ fn enrich(
             && !impact.placed
             && let Err(error) = locate_callers(session, candidate, impact)
         {
-            match error.downcast_ref::<McpError>() {
-                // A fresh session has a new deadline and output budget.
-                Some(McpError::Transport(_) | McpError::Overflow) => {}
-                Some(McpError::Malformed) => impact.placed = true,
+            // A fresh session has a new deadline and output budget.
+            measurements.analysis_failed(match error.downcast_ref::<McpError>() {
+                Some(McpError::Overflow) => AnalysisFailure::OutputLimit,
+                Some(McpError::Transport(err)) if err.kind() == std::io::ErrorKind::TimedOut => {
+                    AnalysisFailure::Timeout
+                }
+                Some(McpError::Transport(_)) => AnalysisFailure::QueryFailed,
+                Some(McpError::Malformed) => {
+                    impact.placed = true;
+                    AnalysisFailure::InvalidResponse
+                }
                 _ => return Err(error),
-            }
+            });
             break;
         }
     }
@@ -1144,7 +1151,7 @@ fn map_impact(data: &Value, candidate: &Candidate, threshold: i64) -> SymbolImpa
         && rows.is_some_and(|rows| rows.len() == identified);
     // The analyzer reports an unreferenced symbol as UNKNOWN, not as zero.
     impact.no_callers = whole
-        && risk == "UNKNOWN"
+        && data["risk"] == "UNKNOWN"
         && direct == Some(0)
         && [("byDepthCounts", json!(0)), ("byDepth", json!([]))]
             .into_iter()
@@ -1231,6 +1238,7 @@ mod tests {
         for (key, value) in [
             ("partial", json!(true)),
             ("epistemic", json!("lower-bound")),
+            ("risk", json!(null)),
             ("byDepth", json!({"1":"none"})),
             ("byDepth", json!([])),
             ("byDepthCounts", json!(null)),

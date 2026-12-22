@@ -2103,8 +2103,12 @@ fn local_graph_binding(config: &Config, git: &Git, root: &Path) -> Option<GitNex
         .iter()
         .filter_map(|item| Path::new(item["path"].as_str()?).canonicalize().ok())
         .collect();
-    let binding = if listed.contains(&root) {
-        GitNexusBinding::from_trusted_repo(&root)?
+    let own = listed
+        .contains(&root)
+        .then(|| GitNexusBinding::from_trusted_repo(&root))
+        .flatten();
+    let binding = if let Some(own) = own {
+        own
     } else {
         let common = |cwd: &Path| {
             let path = git
@@ -2209,5 +2213,14 @@ mod tests {
             assert_eq!(binding.repository(), checkout.canonicalize().unwrap());
             assert_eq!(binding.launcher(), main_launcher);
         }
+        // Listing a worktree that has no launcher must not hide the main one.
+        let both = parse_config(
+            &format!("[[repos]]\npath = {linked:?}\n[[repos]]\npath = {root:?}"),
+            None,
+            dir.path(),
+        )
+        .unwrap();
+        let binding = local_graph_binding(&both, &git, &linked).unwrap();
+        assert_eq!(binding.launcher(), main_launcher);
     }
 }
