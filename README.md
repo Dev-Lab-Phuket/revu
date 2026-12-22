@@ -78,6 +78,20 @@ change the syntax exclusion. Oversized hand-written configs still fail the
 check as incomplete coverage, and the secrets scan still checks added diff
 text in generated files.
 
+## Reuse a local review result
+
+- `revu runs find --mode <branch|commit> --base <object-id> --head <object-id> [--repo <repository-key>]`
+  matches completed runs by repository, mode and full Git object IDs: the branch
+  merge base or commit first parent (empty tree for a root commit), and the reviewed
+  head. It defaults to the current repository and prefers the newest run with a
+  saved result. It exits 0 with one
+  JSON line, including `{"run":null}` on a miss; invalid input or unreadable state
+  exits nonzero.
+- `revu runs result <run-id>` replays the exact `--json` stdout. Results are kept
+  in local state even for reviews run in text or streaming mode. Replay exits 0
+  regardless of the review's saved `exit_code`. Legacy matches have
+  `result_available: false`; missing or unknown results exit nonzero with no stdout.
+
 ## Private diagnostics
 
 - `revu runs inspect <run-id>` prints recorded run/task metadata and chunk file
@@ -292,6 +306,17 @@ qmd = true
 If you previously used `qmd = true` alone, add a mapping or turn it off: there is
 no unscoped fallback. Run `revu doctor` from the checkout or linked worktree to
 check the mapped collections. See [setup and migration](docs/qmd-context.md).
+
+With QMD enabled, local and PR reviews show a QMD summary in text and in the TUI.
+`--output-format stream-json` emits a `stage.completed` event named `qmd.<status>`
+(`skipped`, `unmapped`, `unavailable`, `timeout`, `no_hits`, or `success`).
+`unmapped` means Revu found no trusted repository identity or no mapping for it. The
+summary distinguishes hits returned by QMD from passages and bytes actually
+included in reviewer input, counting shared evidence once. It reports elapsed
+time, query count and truncation (`0` or `1` in the event), without exposing
+queries, excerpts, or collection and document names.
+Disabled runs omit diagnostics. Use the stream, not the single `json` result, to
+read QMD diagnostics programmatically.
 
 ## Opt-in maintainability review
 

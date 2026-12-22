@@ -18,7 +18,7 @@ use serde_json::{Value, json};
 
 use crate::{
     cli::{
-        local_cache::{self, CachedReviewError, PrepareLocalCache, run_cached_reviews},
+        local_cache::{self, CachedReviewError, PrepareLocalCache, run_cached_reviews_with_qmd},
         local_cache_fresh::BuildFreshCacheGroups,
         local_learnings::Projection,
         local_runtime::{CallbackError, LocalRun},
@@ -119,6 +119,10 @@ pub(super) async fn review(
         }
     };
     let config = opts.config;
+    let qmd_enabled = config["context"]["qmd"] == true;
+    if qmd_enabled {
+        events.qmd_sink().enable_qmd_diagnostics();
+    }
     let configured = config["repos"]
         .as_array()
         .into_iter()
@@ -697,17 +701,18 @@ pub(super) async fn review(
     }
     // Gather cancellable context before gate inference, so a QMD abort cannot
     // discard completed gate usage or task events.
-    let qmd = if skip.is_none() {
-        config_context::qmd(
+    let qmd = if qmd_enabled && skip.is_none() {
+        let retrieval = config_context::qmd(
             &config["context"],
             (opts.git, root, run.repo),
             input,
             opts.env,
             run.cancel,
-            &human,
         )
         .await
-        .map_err(|_| CallbackError::Cancelled)?
+        .map_err(|_| CallbackError::Cancelled)?;
+        events.qmd_sink().qmd_retrieved(retrieval.report);
+        retrieval.evidence
     } else {
         None
     };
@@ -1231,7 +1236,15 @@ pub(super) async fn review(
         progress("review", "start");
         events.stage("review", "started", None)?;
         run.check_cancelled()?;
-        let result = run_cached_reviews(&cache, &runner, &run_options).await;
+        let included = std::cell::Cell::default();
+        let result = run_cached_reviews_with_qmd(
+            &cache,
+            &runner,
+            &run_options,
+            qmd.as_ref().map(|_| &included),
+        )
+        .await;
+        events.qmd_sink().qmd_included(included.get());
         let observed = match &result {
             Ok(review) => Some(review),
             Err(CachedReviewError::Stopped(stopped)) => Some(stopped.partial.as_ref()),
@@ -1978,11 +1991,13 @@ pub(super) async fn review(
             Stage::OptionalPostReview(&equivalent),
         ])
         .collect();
+    let document = output.result_document(opts.format, &stats, &result);
     events.finalize_run(
         run,
         FinishRun {
             status,
             metrics,
+            result: output.recorded_result(&document),
             ..Default::default()
         },
         &stages,
@@ -2009,8 +2024,7 @@ pub(super) async fn review(
         text.push_str("\n\n");
         text.push_str(&fix);
     }
-    let final_result = output.final_result(&stats, &result);
-    events.result(opts.format, &final_result, &text)?;
+    events.result(opts.format, document, &text)?;
     for finding in &result.findings {
         let mut event = json!({"type": "finding.added", "finding": finding });
         if let Some(cache_run) = cache_runs.get(&finding.id) {

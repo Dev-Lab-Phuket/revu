@@ -12,6 +12,7 @@ pub use review::{
 
 pub use merge::{MergedFindings, merge_findings};
 pub use persist::{PersistLocalCache, persist_local_cache};
+pub(crate) use review::run_cached_reviews_with_qmd;
 
 use std::collections::{BTreeMap, BTreeSet};
 

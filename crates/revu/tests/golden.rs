@@ -226,6 +226,11 @@ fn cli_surface() {
 }
 
 #[test]
+fn cli_help_runs() {
+    golden_harness::run_group("cli_surface/help/runs").unwrap_or_else(|e| panic!("{e:#}"));
+}
+
+#[test]
 fn admin_files() {
     golden_harness::run_group("admin_files").unwrap_or_else(|e| panic!("{e:#}"));
 }

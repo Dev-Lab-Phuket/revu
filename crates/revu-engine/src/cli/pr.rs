@@ -35,7 +35,8 @@ use tokio_util::sync::CancellationToken;
 use crate::{
     cli::{
         local_cache::{
-            CachedReviewError, PrepareLocalCache, prepare_cache_for_runner, run_cached_reviews,
+            CachedReviewError, PrepareLocalCache, prepare_cache_for_runner,
+            run_cached_reviews_with_qmd,
         },
         local_cache_fresh::BuildFreshCacheGroups,
         local_repo::local_review_root,
@@ -543,6 +544,10 @@ async fn review_pinned(
     let raw = &pinned.prepared.input;
     if options.cancel.is_cancelled() {
         return Err(ABORTED.into());
+    }
+    let qmd_enabled = options.config["context"]["qmd"] == true;
+    if qmd_enabled {
+        events.enable_qmd_diagnostics();
     }
     let no_op = pinned.scope == PrScope::Incremental && input.hunks.is_empty();
     let profile = profile_for(
@@ -1115,17 +1120,17 @@ async fn review_pinned(
     runner.freeze_routes(&routes)?;
     // Gather cancellable context before gate inference, so a QMD abort cannot
     // discard completed gate usage or task events.
-    let qmd_input = pinned.context_input(input)?;
-    let qmd = if skipped.is_none() && !snapshot_options.admission_refused {
-        config_context::qmd(
+    let qmd = if qmd_enabled && skipped.is_none() && !snapshot_options.admission_refused {
+        let retrieval = config_context::qmd(
             &options.config["context"],
             (git, options.root, repo),
-            &qmd_input,
+            &pinned.delta_context_input(input)?,
             env,
             options.cancel,
-            warn,
         )
-        .await?
+        .await?;
+        events.qmd_retrieved(retrieval.report);
+        retrieval.evidence
     } else {
         None
     };
@@ -1736,7 +1741,15 @@ async fn review_pinned(
         build_pack: options.debug_artifacts.then_some(&render),
         on_reviewer_output: Some(&observe),
     };
-    let review = run_cached_reviews(&cache, &runner, &review_options).await;
+    let included = std::cell::Cell::default();
+    let review = run_cached_reviews_with_qmd(
+        &cache,
+        &runner,
+        &review_options,
+        qmd.as_ref().map(|_| &included),
+    )
+    .await;
+    events.qmd_included(included.get());
     let observed = match &review {
         Ok(review) => Some(review),
         Err(CachedReviewError::Stopped(error)) => Some(error.partial.as_ref()),

@@ -10,3 +10,6 @@ Options:
 
 Commands:
   inspect [options] <run-id>  inspect recorded metadata; no source or prompts
+  find [options]              find a completed local review by repository and
+                              object IDs
+  result <run-id>             print a saved local review JSON result

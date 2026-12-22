@@ -372,8 +372,11 @@ fn pipeline_pr_cli_incremental_dispatch_includes_pinned_graph_and_linked_evidenc
     fixture.script(&fixture.bin.join("rg"), "case \"$*\" in *earlierSymbol*|*callerSymbol*) exit 12;; esac\ncase \"$*\" in *prSymbol*) printf './consumer.ts:1:prSymbol()\\n';; *) exit 13;; esac");
     fixture.script(
         &fixture.bin.join("qmd"),
-        r#"[ "$*" = '--index index search --json -n 5 -c pr-docs -- api.ts' ] || exit 1
-printf '%s\n' '[{"file":"qmd://pr-docs/fixture.md","snippet":"fixture-pr-qmd"},{"file":"qmd://fork-docs/fixture.md","snippet":"foreign-pr-qmd"}]'"#,
+        r#"case "$*" in
+  '--index index search --json -n 5 -c pr-docs -- api'|'--index index search --json -n 5 -c pr-docs -- symbol') ;;
+  *) exit 1;;
+esac
+printf '%s\n' '[{"file":"qmd://pr-docs/fixture.md","score":0.9,"snippet":"fixture-pr-qmd"},{"file":"qmd://fork-docs/fixture.md","score":1,"snippet":"foreign-pr-qmd"}]'"#,
     );
     let listener = listener();
     let mut child = launch_review(
@@ -417,6 +420,15 @@ printf '%s\n' '[{"file":"qmd://pr-docs/fixture.md","snippet":"fixture-pr-qmd"},{
     let prompt = messages(&request);
     assert!(prompt.contains("fixture-pr-qmd"));
     assert!(!prompt.contains("foreign-pr-qmd"));
+    let qmd = &records[records.len() - 2];
+    assert_eq!(qmd["stage"], "qmd.success");
+    assert_eq!(qmd["ts"], records.last().unwrap()["ts"]);
+    assert_eq!(qmd["counts"]["queries"], 2);
+    assert_eq!(qmd["counts"]["returned_hits"], 4);
+    assert_eq!(qmd["counts"]["included_passages"], 1);
+    assert!(qmd["counts"]["included_bytes"].as_u64().unwrap() > 0);
+    assert!(!String::from_utf8_lossy(&output.stdout).contains("qmd://"));
+    assert!(!String::from_utf8_lossy(&output.stdout).contains("fixture-pr-qmd"));
     let (_, callers) = prompt.split_once("## Caller evidence (untrusted)").unwrap();
     let (_, callers) = callers.split_once("```json\n").unwrap();
     let (callers, _) = callers.split_once("\n```").unwrap();
