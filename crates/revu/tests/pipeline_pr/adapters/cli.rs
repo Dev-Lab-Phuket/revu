@@ -1107,6 +1107,7 @@ fn pipeline_local_cli_gitnexus_cache_separates_availability_and_tool_grant() {
     let invalidate_discovery = controls.join("invalidate-on-discovery");
     let close_stdin = controls.join("close-stdin-after-inventory");
     let fail_context = controls.join("fail-reviewer-context");
+    let bad_footer = controls.join("bad-reviewer-footer");
     let not_found = controls.join("reviewer-symbol-not-found");
     for (step, requests, reused, tools, marker) in [
         (0, 1, 0, false, None),
@@ -1114,13 +1115,14 @@ fn pipeline_local_cli_gitnexus_cache_separates_availability_and_tool_grant() {
         (2, 2, 0, true, Some(&invalidate_context)),
         (3, 2, 0, true, Some(&close_stdin)),
         (4, 2, 0, true, Some(&fail_context)),
-        (5, 2, 0, true, Some(&not_found)), // Failures in steps 2–4 must not be reused.
-        (6, 0, 1, true, None),             // A valid not-found reply can be cached.
-        (7, 2, 0, true, Some(&fail_context)), // A transport failure with ignores still cannot be reused.
-        (8, 2, 0, true, Some(&not_found)),    // Filtering a valid reply does not prevent caching.
-        (9, 0, 1, true, None),
-        (10, 1, 0, false, None), // Invalidate a ready graph during risk, before cache lookup.
-        (11, 1, 0, false, None), // Analyzer unavailable from the beginning.
+        (5, 2, 0, true, Some(&bad_footer)),
+        (6, 2, 0, true, Some(&not_found)), // Failures in steps 2–5 must not be reused.
+        (7, 0, 1, true, None),             // A valid not-found reply can be cached.
+        (8, 2, 0, true, Some(&fail_context)), // A transport failure with ignores still cannot be reused.
+        (9, 2, 0, true, Some(&not_found)),    // Filtering a valid reply does not prevent caching.
+        (10, 0, 1, true, None),
+        (11, 1, 0, false, None), // Invalidate a ready graph during risk, before cache lookup.
+        (12, 1, 0, false, None), // Analyzer unavailable from the beginning.
     ] {
         if step == 2 {
             fs::create_dir(launcher.parent().unwrap()).unwrap();
@@ -1129,13 +1131,13 @@ fn pipeline_local_cli_gitnexus_cache_separates_availability_and_tool_grant() {
                 "throw new Error('source launcher must not run');",
             )
             .unwrap();
-        } else if step == 10 {
-            fs::write(&invalidate_discovery, "").unwrap();
         } else if step == 11 {
+            fs::write(&invalidate_discovery, "").unwrap();
+        } else if step == 12 {
             fs::remove_file(&analyzer).unwrap();
             fs::remove_file(&launcher).unwrap();
         }
-        let restricted = (7..=9).contains(&step);
+        let restricted = (8..=10).contains(&step);
         let mut child = launch_review(
             &fixture,
             &listener,
@@ -1197,7 +1199,7 @@ fn pipeline_local_cli_gitnexus_cache_separates_availability_and_tool_grant() {
                                         "result": r#"{"error":"Symbol not found"}"#,
                                     })
                                 );
-                            } else if marker == &not_found {
+                            } else if marker == &not_found || marker == &bad_footer {
                                 assert_eq!(
                                     result,
                                     json!({"ok": false, "error": "gitnexus context failed"})
@@ -1259,7 +1261,7 @@ fn pipeline_local_cli_gitnexus_cache_separates_availability_and_tool_grant() {
                 "{graph}"
             );
         }
-        if step == 10 {
+        if step == 11 {
             assert!(
                 !invalidate_discovery.exists(),
                 "risk did not reach the graph"
@@ -1341,6 +1343,96 @@ fn pipeline_local_cli_gitnexus_cancel_during_analyzer() {
     let graph = &inspect(&fixture, &root, &id)["gitnexus"];
     assert_eq!(graph["snapshot_state"], "unavailable", "{graph}");
     assert_eq!(graph["snapshot_reason"], "cancelled", "{graph}");
+}
+
+#[test]
+fn pipeline_local_cli_gitnexus_cancel_during_cache_validation_preserves_gate_usage() {
+    let fixture = Fixture::new();
+    fixture.install_analyzer(false);
+    fixture
+        .git
+        .text(&fixture.ctx.repo, &["add", "api.ts"], GitOptions::default())
+        .unwrap()
+        .unwrap();
+    fixture.script(
+        &fixture.bin.join("git"),
+        r#"
+controls=${0%/*}
+case "$PWD" in
+    */graph)
+        if [ -f "$controls/block-validation" ]; then
+            touch "$controls/validation-started"
+            exec /bin/sleep 60
+        fi ;;
+esac
+exec /usr/bin/git "$@"
+"#,
+    );
+    let listener = listener();
+    let mut child = launch_review(
+        &fixture,
+        &listener,
+        "caller_evidence = false\ngate = 'on'",
+        "[context]\nprovider = 'gitnexus'\n[prices.'fixture/reviewer']\ninput = 1000\noutput = 0",
+        &["staged"],
+        "stream-json",
+        &[],
+    );
+    let config = fixture.ctx.root().join("config.toml");
+    let text = fs::read_to_string(&config).unwrap();
+    fs::write(
+        &config,
+        text.replace("[models]", "[models]\ngate = 'fixture/reviewer'")
+            .replace("[hindsight]", "[hindsight]\nenabled = false"),
+    )
+    .unwrap();
+    let root = child.root().to_owned();
+    fs::write(root.join("fixture-ready"), "").unwrap();
+    model_turn(&listener, &mut child, |request| {
+        let prompt = messages(request);
+        let (_, payload) = prompt.rsplit_once("\n\n[").unwrap();
+        let files: Value = serde_json::from_str(&format!("[{payload}")).unwrap();
+        assert_eq!(files[0]["path"], "api.ts");
+        fs::write(fixture.bin.join("block-validation"), "").unwrap();
+        r#"[{"path":"api.ts","treatment":"full","reason":"fixture gate"}]"#.into()
+    });
+    wait_for(
+        &mut child,
+        fixture.bin.join("validation-started").to_str().unwrap(),
+    );
+    assert!(
+        Command::new("/bin/kill")
+            .args(["-INT", &child.id().to_string()])
+            .status()
+            .unwrap()
+            .success()
+    );
+    let output = child.wait_output().unwrap();
+    assert_eq!(output.status.code(), Some(130), "{output:?}");
+    let records = events(&output.stdout);
+    let terminal = records.last().unwrap();
+    assert_eq!(terminal["type"], "run.failed");
+    assert_eq!(terminal["status"], "aborted");
+    let id = terminal["run_id"].as_str().unwrap();
+    let db = StateDb::open(root.join("state.db")).unwrap();
+    let run = db.get_run(id).unwrap().unwrap();
+    assert_eq!(run.status, "aborted");
+    assert_eq!(run.metrics.tokens_input, Some(10));
+    assert_eq!(run.metrics.tokens_output, Some(4));
+    assert_eq!(run.metrics.cost_usd, Some(0.01));
+    assert_eq!(run.metrics.successful, Some(1));
+    assert_eq!(terminal["stats"]["tokens_input"], 10);
+    assert_eq!(
+        records
+            .iter()
+            .filter(|event| event["type"] == "task.completed")
+            .count(),
+        1
+    );
+    assert_eq!(
+        listener.accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
 }
 
 #[test]

@@ -234,7 +234,8 @@ with (home / 'calls').open('a') as log:
             if name == 'context' and not_found.exists():
                 not_found.unlink()
                 text = json.dumps({'error': 'Symbol not found'})
-            elif args.get('file_path') == 'bad-footer.ts':
+            elif args.get('file_path') == 'bad-footer.ts' or (name == 'context' and (controls / 'bad-reviewer-footer').exists()):
+                (controls / 'bad-reviewer-footer').unlink(missing_ok=True)
                 text += '\n\n---\n**Next:** unrecognized guidance'
             elif args.get('file_path') == 'oversized.ts':
                 text += ' ' * (16 * 1024)

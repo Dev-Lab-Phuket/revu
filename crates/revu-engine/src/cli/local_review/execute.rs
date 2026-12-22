@@ -1047,7 +1047,38 @@ pub(super) async fn review(
         && profile.verify
         && run.state().is_some()
         && skip.is_none();
+    let active_cost = GateCost::new(&gate_run.gate);
+    let active_stages: Vec<_> = (!gate_run.gate.attempts.is_empty())
+        .then(|| active_cost.input(gate_model))
+        .into_iter()
+        .collect();
+    let accounting = aggregate_run_costs(&[], &models, &prices, &active_stages);
     let graph_identity = if check_graph_cache {
+        // Cache validation can abort after gate inference has already settled.
+        if !active_stages.is_empty() {
+            let runnable = planned
+                .tasks
+                .iter()
+                .filter(|task| task.skip_reason.is_none());
+            let cache = revu_core::types::CacheAccounting {
+                cache: local_cache::summary(
+                    revu_core::types::CacheStatus::Off,
+                    Some("pending GitNexus cache validation"),
+                    local_cache::chunk_count(runnable.clone()),
+                ),
+                tasks_reused: 0,
+                tasks_total: runnable.count() as u64,
+            };
+            events.stats(&outcome::stats(
+                &accounting,
+                &cache,
+                &models,
+                &static_checks,
+                gate_run.gate.task_counts(),
+                (gate_run.gate.attempts.len(), gate_run.gate.usage.turns),
+                0,
+            ));
+        }
         pr_snapshot::cache_identity(
             input,
             snapshot.as_ref(),
@@ -1144,12 +1175,6 @@ pub(super) async fn review(
         events.stage("risk", "completed", None)?;
         events.stage("recall", "completed", None)?;
     }
-    let active_cost = GateCost::new(&gate_run.gate);
-    let active_stages: Vec<_> = (!gate_run.gate.attempts.is_empty())
-        .then(|| active_cost.input(gate_model))
-        .into_iter()
-        .collect();
-    let accounting = aggregate_run_costs(&[], &models, &prices, &active_stages);
     let mut chargeable = initial_plan.chargeable();
     let mut stats = outcome::stats(
         &accounting,

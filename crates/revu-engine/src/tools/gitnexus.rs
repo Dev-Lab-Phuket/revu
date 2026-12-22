@@ -97,7 +97,8 @@ pub async fn run(
             }
         };
         // Bound what the reviewer receives, not the evidence removed before it.
-        let mut result = normalize(&value, if restrict { SESSION_BYTES } else { RESULT_BYTES })?;
+        let mut result = normalize(&value, if restrict { SESSION_BYTES } else { RESULT_BYTES })
+            .inspect_err(|_| binding.mark_dispatch_failed())?;
         if restrict {
             result = restrict_result(&result, impact, |path| ctx.resolve(path).is_ok())?;
             while result.to_string().len() > RESULT_BYTES {
