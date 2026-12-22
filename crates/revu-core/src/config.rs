@@ -9,7 +9,9 @@ pub use repo::{
     resolve_repo_runtime_config,
 };
 pub use routing::{DIRECT_MIGRATION, direct_url};
-pub use schema::{DEFAULT_DECISION_HTTP_URL, parse_decision_http_url};
+pub use schema::{
+    DEFAULT_DECISION_HTTP_URL, MAX_QMD_COLLECTIONS, parse_decision_http_url, valid_qmd_collection,
+};
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::fs;
@@ -81,7 +83,18 @@ pub fn load_config(
     let default = default_config_path(home, xdg);
     let path = cwd.join(explicit.unwrap_or(&default));
     match fs::read_to_string(path) {
-        Ok(data) => parse_config(&data, home, cwd),
+        Ok(data) => {
+            let mut raw: toml::Table = toml::from_str(&data)?;
+            // An implicit checkout-relative config cannot authorize host QMD access.
+            if explicit.is_none()
+                && default.is_relative()
+                && let Some(context) = raw.get_mut("context").and_then(toml::Value::as_table_mut)
+            {
+                context.remove("qmd");
+                context.remove("qmd_collections");
+            }
+            resolve_config(toml_to_json(toml::Value::Table(raw)), home, cwd)
+        }
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
             resolve_config(json!({}), home, cwd)
         }

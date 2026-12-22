@@ -11,7 +11,7 @@ use tokio_util::sync::CancellationToken;
 use crate::{
     context::{
         ContextProvider,
-        qmd::{QMD_TIMEOUT, QmdEvidence, QmdOptions, qmd_evidence},
+        qmd::{QMD_TIMEOUT, QmdEvidence, QmdOptions, QmdScope, qmd_evidence},
     },
     input::{
         chunk::ReviewChunk,
@@ -28,22 +28,43 @@ use crate::{
 };
 
 pub(crate) async fn qmd(
-    enabled: bool,
+    host_context: &Value,
+    origin: (&Git, &Path, &str),
     input: &ReviewInput,
     env: &ChildEnv,
     cancel: &CancellationToken,
     warn: &dyn Fn(&str),
 ) -> io::Result<Option<QmdEvidence>> {
-    if !enabled {
+    if host_context["qmd"] != true {
         return Ok(None);
     }
     let input = input.clone();
     let env = env.clone();
+    let host_context = host_context.clone();
+    let (git, root, repo) = (origin.0.clone(), origin.1.to_owned(), origin.2.to_owned());
     let (evidence, diagnostics) = super::cancellation::context_worker(cancel, move |token| {
+        let cancelled = || token.is_cancelled();
+        let Some(scope) = QmdScope::resolve(
+            &host_context,
+            &git,
+            &root,
+            Some(&repo),
+            GitOptions {
+                cancelled: Some(&cancelled),
+                timeout: Some(QMD_TIMEOUT),
+                ..Default::default()
+            },
+        ) else {
+            return Ok((
+                None,
+                vec!["qmd context skipped: no trusted repository collection binding".into()],
+            ));
+        };
         let mut diagnostics = Vec::new();
         let evidence = qmd_evidence(
             &input,
             QmdOptions {
+                scope: &scope,
                 executable: OsStr::new("qmd"),
                 env: &env,
                 timeout: QMD_TIMEOUT,

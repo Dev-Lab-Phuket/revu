@@ -4,6 +4,18 @@ use serde_json::{Map, Value, json};
 use std::collections::HashSet;
 
 pub const DEFAULT_DECISION_HTTP_URL: &str = "http://127.0.0.1:7791";
+pub const MAX_QMD_COLLECTIONS: usize = 8;
+
+pub fn valid_qmd_collection(name: &str) -> bool {
+    name.len() <= 64
+        && name
+            .as_bytes()
+            .first()
+            .is_some_and(u8::is_ascii_alphanumeric)
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+}
 
 /// Allow only literal HTTP loopback addresses, not URL-parser aliases or userinfo.
 pub fn parse_decision_http_url(value: &str) -> Option<url::Url> {
@@ -277,6 +289,10 @@ pub(super) fn host(raw: &Value) -> Result<Value> {
             object(o(vec![
                 Field("provider", d(Choice("gitnexus git"), json!("git"))),
                 Field("qmd", d(Bool, json!(false))),
+                Field(
+                    "qmd_collections",
+                    opt(dict(List(Box::new(Text), 1, MAX_QMD_COLLECTIONS), "")),
+                ),
             ])),
         ),
         Field(
@@ -742,6 +758,28 @@ fn balanced_glob(value: &str) -> bool {
 }
 
 fn transform_host(out: &mut Value) -> Result<()> {
+    for (repo, collections) in out["context"]["qmd_collections"]
+        .as_object()
+        .into_iter()
+        .flatten()
+    {
+        let path = format!("context.qmd_collections.{repo}");
+        if !crate::path::parse_github_origin(&format!("https://github.com/{repo}"))
+            .is_ok_and(|canonical| canonical == *repo)
+        {
+            return Err(invalid(&path, "expected canonical GitHub owner/repo"));
+        }
+        let mut seen = HashSet::new();
+        if !collections.as_array().unwrap().iter().all(|value| {
+            let name = value.as_str().unwrap();
+            valid_qmd_collection(name) && seen.insert(name)
+        }) {
+            return Err(invalid(
+                &path,
+                "expected distinct safe QMD collection names",
+            ));
+        }
+    }
     for (group, key, max) in [
         ("documentation", "packages", 214),
         ("checks", "osv_packages", 214),
