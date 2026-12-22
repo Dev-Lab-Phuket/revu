@@ -86,6 +86,7 @@ use crate::{
         decisions::{self, GateChunkTreatments},
         documentation as docs, equivalence,
         execute::{ReviewFollowups, ReviewPipeline, VerifyEvidence, write_review_cache},
+        linked as linked_context,
         observed_cost::{self, GateCost},
         planned_cost::{ReviewPlan, estimated_followups},
         scope::trivial_skip,
@@ -229,6 +230,8 @@ async fn run_pr_inner(
         number: options.number,
     };
     let root = local_review_root(&git, options.root, git_options)?;
+    let links =
+        linked_context::resolve_paths(&options.config["repos"], &root, &git, options.cancel);
     let configured = options.config["repos"]
         .as_array()
         .into_iter()
@@ -367,6 +370,7 @@ async fn run_pr_inner(
             &input,
             selected,
             repository.as_ref(),
+            &links,
             prior,
             &mut events,
             &mut started,
@@ -472,6 +476,7 @@ async fn review_pinned(
     pinned: &PreparedPrInput,
     selected: crate::input::selection::SelectionResult,
     repository: Option<&Value>,
+    links: &linked_context::ResolvedLinks,
     prior: Option<&crate::state::db::transactions::PrState>,
     events: &mut Events<'_>,
     started: &mut bool,
@@ -531,6 +536,7 @@ async fn review_pinned(
         );
         if options.format == OutputFormat::Text {
             warn(reason);
+            warn(&links.render_status(None, linked_context::skip_reason(input, false)));
         }
         final_json(
             options,
@@ -656,21 +662,23 @@ async fn review_pinned(
         _ => None,
     };
     let linked = pinned
-        .collect_linked_context(
+        .collect_linked_context_with_outcomes(
             input,
-            &strings(&repo_cfg["linked"]),
+            links.paths(),
             snapshot_options.trivial || snapshot_options.admission_refused,
             env,
             options.cancel,
         )
         .await?;
     if options.format == OutputFormat::Text
-        && let Some(linked) = &linked
+        && (!snapshot_options.admission_refused || input.hunks.is_empty())
     {
-        for note in &linked.diagnostics {
-            warn(&format!("Linked: {note}"));
-        }
+        warn(&links.render_status(
+            linked.as_ref(),
+            linked_context::skip_reason(input, snapshot_options.trivial),
+        ));
     }
+    let linked = linked.map(|collection| collection.evidence);
     let profile = profile_for(
         options,
         repository,

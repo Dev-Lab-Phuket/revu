@@ -1,17 +1,123 @@
 //! Collect only the linked checkouts authorized by the host repository configuration.
 
-use std::{ffi::OsStr, io};
+mod worktree;
+
+use std::{ffi::OsStr, io, path::Path};
+
+use serde_json::Value;
 
 use revu_core::{child_env::ChildEnv, types::ReviewInput};
 use tokio_util::sync::CancellationToken;
 
 use crate::{
-    context::linked::{LinkedEvidence, LinkedOptions},
+    context::linked::{LinkedCollection, LinkedOptions, LinkedSkipReason, render_linked_status},
     input::git::Git,
-    stages::linked::run_linked_stage,
+    stages::linked::run_linked_stage_with_outcomes,
 };
 
 use super::cancellation::{check, context_worker};
+
+pub(crate) enum ResolvedLinks {
+    Paths(Vec<String>),
+    VerificationUnavailable,
+}
+
+impl ResolvedLinks {
+    pub(crate) fn paths(&self) -> &[String] {
+        match self {
+            Self::Paths(paths) => paths,
+            Self::VerificationUnavailable => &[],
+        }
+    }
+
+    pub(crate) fn render_status(
+        &self,
+        collection: Option<&LinkedCollection>,
+        skip: Option<LinkedSkipReason>,
+    ) -> String {
+        if matches!(self, Self::VerificationUnavailable) && skip.is_none() {
+            return "Linked repositories: unavailable (worktree verification unavailable)".into();
+        }
+        render_linked_status(self.paths(), collection, skip)
+    }
+}
+
+/// Resolve only linked paths. The caller's repository, runtime and rules are unchanged.
+pub(crate) fn resolve_paths(
+    repos: &Value,
+    root: &Path,
+    git: &Git,
+    cancel: &CancellationToken,
+) -> ResolvedLinks {
+    let empty = || ResolvedLinks::Paths(Vec::new());
+    let Some(repos) = repos.as_array() else {
+        return empty();
+    };
+    let Ok(root) = root.canonicalize() else {
+        return empty();
+    };
+    fn entries<'a>(repos: &'a [Value], root: &'a Path) -> impl Iterator<Item = &'a Value> {
+        repos.iter().filter(move |entry| {
+            entry["path"].as_str().is_some_and(|path| {
+                Path::new(path)
+                    .canonicalize()
+                    .is_ok_and(|path| path == root)
+            })
+        })
+    }
+    let paths = |entry: &Value| {
+        entry["linked"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .map(str::to_owned)
+            .collect::<Vec<_>>()
+    };
+    let mut exact = entries(repos, &root);
+    if let Some(entry) = exact.next() {
+        return if exact.next().is_none() {
+            ResolvedLinks::Paths(paths(entry))
+        } else {
+            empty()
+        };
+    }
+    if repos.is_empty() || cancel.is_cancelled() {
+        return empty();
+    }
+    let Some(admin) = worktree::candidate(&root) else {
+        return empty();
+    };
+    let Some(common) = admin.parent().and_then(Path::parent) else {
+        return empty();
+    };
+    let mut configured = repos.iter().filter_map(|entry| {
+        let primary = Path::new(entry["path"].as_str()?).canonicalize().ok()?;
+        worktree::primary_uses(&primary, common).then_some((primary, entry))
+    });
+    let Some((primary, entry)) = configured.next() else {
+        return empty();
+    };
+    let links = paths(entry);
+    if links.is_empty() || configured.next().is_some() {
+        return empty();
+    }
+    match worktree::registered(git, &root, &primary, &admin, &|| cancel.is_cancelled()) {
+        worktree::Registration::Verified => ResolvedLinks::Paths(links),
+        worktree::Registration::Rejected => empty(),
+        worktree::Registration::Unavailable => ResolvedLinks::VerificationUnavailable,
+    }
+}
+
+pub(crate) fn skip_reason(input: &ReviewInput, trivial: bool) -> Option<LinkedSkipReason> {
+    if input.hunks.is_empty() {
+        Some(LinkedSkipReason::EmptyDiff)
+    } else if trivial {
+        Some(LinkedSkipReason::TrivialReview)
+    } else {
+        None
+    }
+}
 
 pub(crate) async fn collect(
     input: &ReviewInput,
@@ -19,9 +125,9 @@ pub(crate) async fn collect(
     trivial: bool,
     env: &ChildEnv,
     cancel: &CancellationToken,
-) -> io::Result<Option<LinkedEvidence>> {
+) -> io::Result<Option<LinkedCollection>> {
     check(cancel)?;
-    if trivial || input.hunks.is_empty() || links.is_empty() {
+    if skip_reason(input, trivial).is_some() || links.is_empty() {
         return Ok(None);
     }
     let input = input.clone();
@@ -29,7 +135,7 @@ pub(crate) async fn collect(
     let env = env.clone();
     context_worker(cancel, move |token| {
         let cancelled = || token.is_cancelled();
-        run_linked_stage(
+        run_linked_stage_with_outcomes(
             &input,
             &links,
             LinkedOptions {

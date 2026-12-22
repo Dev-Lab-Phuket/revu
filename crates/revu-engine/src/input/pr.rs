@@ -134,6 +134,19 @@ impl PreparedPrInput {
         env: &revu_core::child_env::ChildEnv,
         cancel: &tokio_util::sync::CancellationToken,
     ) -> std::io::Result<Option<crate::context::linked::LinkedEvidence>> {
+        self.collect_linked_context_with_outcomes(selected, links, trivial, env, cancel)
+            .await
+            .map(|result| result.map(|collection| collection.evidence))
+    }
+
+    pub(crate) async fn collect_linked_context_with_outcomes(
+        &self,
+        selected: &ReviewInput,
+        links: &[String],
+        trivial: bool,
+        env: &revu_core::child_env::ChildEnv,
+        cancel: &tokio_util::sync::CancellationToken,
+    ) -> std::io::Result<Option<crate::context::linked::LinkedCollection>> {
         linked::collect(&self.context_input(selected)?, links, trivial, env, cancel).await
     }
 }

@@ -1,10 +1,12 @@
 use super::{
+    PROVIDER_READ_CAP_BYTES,
     git::search_row,
     process::{Cancel, capture, check},
 };
 use crate::{
     diff::parse::safe_source_path,
     input::git::{Git, GitError, GitOptions},
+    output::suggestion_source::read_source_with_budget,
 };
 use regex::Regex;
 use revu_core::{
@@ -20,8 +22,14 @@ use std::{
     path::Path,
     process::Command,
     sync::LazyLock,
-    time::Duration,
+    time::{Duration, Instant},
 };
+
+mod discovery;
+mod status;
+
+use status::{LinkedRepoOutcome, LinkedUnavailableReason};
+pub(crate) use status::{LinkedSkipReason, render_linked_status};
 
 pub const LINKED_MAX_REPOS: usize = 8;
 pub const LINKED_MAX_SYMBOLS: usize = 25;
@@ -30,8 +38,10 @@ pub const LINKED_MAX_CONSUMERS: usize = 60;
 pub const LINKED_MAX_DIAGNOSTICS: usize = 10;
 pub const LINKED_MAX_MATCHES_PER_SYMBOL: usize = 5;
 pub const LINKED_RENDER_MAX_BYTES: usize = 8000;
+pub(crate) use discovery::MAX_HTTP_PATH_BYTES as LINKED_MAX_HTTP_PATH_BYTES;
 pub const LINKED_SEARCH_MAX_BYTES: usize = 256_000;
 pub const LINKED_TIMEOUT: Duration = Duration::from_secs(5);
+const LINKED_MAX_HTTP_SOURCE_FILES: usize = 256;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -82,6 +92,21 @@ impl LinkedEvidence {
     }
 }
 
+pub(crate) struct LinkedCollection {
+    pub(crate) evidence: LinkedEvidence,
+    // Human-only outcomes, in bounded configuration order.
+    outcomes: Vec<LinkedRepoOutcome>,
+}
+
+impl LinkedCollection {
+    pub(crate) fn without_outcomes(evidence: LinkedEvidence) -> Self {
+        Self {
+            evidence,
+            outcomes: Vec::new(),
+        }
+    }
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub struct LinkedTargets {
     pub symbols: Vec<String>,
@@ -115,6 +140,10 @@ static SCHEMA: LazyLock<Regex> =
 const STOP: &str = "data item items value values name names type types id ids key keys user users event events log logs test tests temp tmp main index config status state count total node edge meta info list table schema record records credential credentials password secret token";
 
 pub fn collect_linked_targets(input: &ReviewInput) -> LinkedTargets {
+    collect_targets(input, None).expect("uncancellable target discovery")
+}
+
+fn collect_targets(input: &ReviewInput, cancel: Cancel<'_>) -> io::Result<LinkedTargets> {
     // Each category only needs its first 26 distinct names to decide selection and truncation.
     let mut api = BTreeSet::new();
     let mut schema = BTreeSet::new();
@@ -125,13 +154,16 @@ pub fn collect_linked_targets(input: &ReviewInput) -> LinkedTargets {
         }
     };
     for hunk in &input.hunks {
+        check(cancel)?;
         let path = hunk.file.to_ascii_lowercase();
         let sql = path.ends_with(".sql")
             || path
                 .split('/')
                 .any(|part| matches!(part, "migration" | "migrations" | "migrate"));
         let graphql = path.ends_with(".gql") || path.ends_with(".graphql");
+        discovery::changed_targets(&path, &hunk.text, cancel, |target| add(&mut api, target))?;
         for row in hunk.text.lines() {
+            check(cancel)?;
             if !row.starts_with([' ', '+', '-']) {
                 continue;
             }
@@ -205,7 +237,7 @@ pub fn collect_linked_targets(input: &ReviewInput) -> LinkedTargets {
         }
         chosen.insert(value);
     }
-    LinkedTargets {
+    Ok(LinkedTargets {
         symbols: chosen.into_iter().collect(),
         diagnostics: if truncated {
             vec![format!("symbol cap reached: {LINKED_MAX_SYMBOLS}")]
@@ -213,7 +245,7 @@ pub fn collect_linked_targets(input: &ReviewInput) -> LinkedTargets {
             vec![]
         },
         truncated,
-    }
+    })
 }
 
 pub struct LinkedOptions<'a> {
@@ -230,10 +262,20 @@ pub fn linked_consumers(
     linked: &[String],
     opts: LinkedOptions<'_>,
 ) -> io::Result<LinkedEvidence> {
+    collect_with_outcomes(input, linked, opts).map(|result| result.evidence)
+}
+
+pub(crate) fn collect_with_outcomes(
+    input: &ReviewInput,
+    linked: &[String],
+    opts: LinkedOptions<'_>,
+) -> io::Result<LinkedCollection> {
     check(opts.cancelled)?;
-    let targets = collect_linked_targets(input);
+    let targets = collect_targets(input, opts.cancelled)?;
     if targets.symbols.is_empty() {
-        return Ok(LinkedEvidence::empty(LinkedStatus::Skipped));
+        let mut evidence = LinkedEvidence::empty(LinkedStatus::Skipped);
+        evidence.truncated = linked.len() > LINKED_MAX_REPOS;
+        return Ok(LinkedCollection::without_outcomes(evidence));
     }
     let mut out = LinkedEvidence {
         symbols: targets.symbols,
@@ -248,6 +290,7 @@ pub fn linked_consumers(
     }
     let env = sanitized_child_env(opts.env);
     let mut degraded = false;
+    let mut outcomes = Vec::new();
     for repo in linked.iter().take(LINKED_MAX_REPOS) {
         check(opts.cancelled)?;
         let cwd = Path::new(repo);
@@ -257,79 +300,77 @@ pub fn linked_consumers(
             out.diagnostics
                 .push(format!("{repo}: {}", provenance.unwrap_err()));
             degraded = true;
+            outcomes.push(LinkedRepoOutcome::Unavailable(
+                LinkedUnavailableReason::Checkout,
+            ));
             continue;
         };
-        let mut command = Command::new(opts.rg);
-        command
-            .current_dir(cwd)
-            .env_clear()
-            .envs(&env)
-            .env_remove("RIPGREP_CONFIG_PATH")
-            .args([
-                "--fixed-strings",
-                "--word-regexp",
-                "--with-filename",
-                "--line-number",
-                "--no-heading",
-            ]);
-        for glob in [
-            "!.git/**",
-            "!node_modules/**",
-            "!test/**",
-            "!tests/**",
-            "!spec/**",
-        ] {
-            command.args(["--glob", glob]);
-        }
-        for symbol in &out.symbols {
-            command.args(["-e", symbol]);
-        }
-        let result = capture(
-            command.args(["--", "."]),
-            LINKED_TIMEOUT,
-            LINKED_SEARCH_MAX_BYTES,
-            opts.cancelled,
-        );
+        let command = || {
+            let mut command = Command::new(opts.rg);
+            command
+                .current_dir(cwd)
+                .env_clear()
+                .envs(&env)
+                .env_remove("RIPGREP_CONFIG_PATH")
+                .args(["--with-filename", "--line-number", "--no-heading"]);
+            for glob in [
+                "!.git/**",
+                "!node_modules/**",
+                "!test/**",
+                "!tests/**",
+                "!spec/**",
+            ] {
+                command.args(["--glob", glob]);
+            }
+            command
+        };
+        let result = search_candidates(command, &out.symbols, opts.cancelled);
         check(opts.cancelled)?;
         match result {
-            Ok((status, stdout, capped)) if matches!(status.code(), Some(0 | 1)) => {
-                if provenance.dirty {
+            Ok((rows, capped)) => {
+                let dirty = provenance.dirty;
+                if dirty {
                     degraded = true;
                     out.diagnostics
                         .push(format!("{repo}: dirty worktree; lower-bound evidence"));
                 }
                 out.provenance.push(provenance);
-                let capped = capped || stdout.len() >= LINKED_SEARCH_MAX_BYTES;
                 if capped {
                     out.truncated = true;
                     out.diagnostics.push(format!(
                         "{repo}: search output truncated; lower-bound evidence"
                     ));
                 }
-                if status.code() == Some(1) {
+                let before = out.consumers.len();
+                let reduced = collect_consumers(repo, &rows, &mut out, opts.cancelled)?;
+                let retained = out.consumers.len() - before;
+                if retained == 0 && !reduced && !capped {
                     out.diagnostics.push(format!(
                         "{repo}: no textual match; lower-bound evidence, not proof of no consumer"
                     ));
-                } else {
-                    let rows = if capped && !stdout.ends_with(b"\n") {
-                        stdout
-                            .iter()
-                            .rposition(|&b| b == b'\n')
-                            .map_or(&[][..], |i| &stdout[..=i])
-                    } else {
-                        &stdout
-                    };
-                    collect_consumers(repo, &String::from_utf8_lossy(rows), &mut out);
                 }
+                let outcome = if dirty || capped || reduced || targets.truncated {
+                    degraded = true;
+                    LinkedRepoOutcome::Partial { retained }
+                } else {
+                    LinkedRepoOutcome::Searched { retained }
+                };
+                outcomes.push(outcome);
             }
             Err(error) if error.kind() == io::ErrorKind::Interrupted => return Err(error),
             Err(error) if error.kind() == io::ErrorKind::TimedOut => {
                 degraded = true;
                 out.diagnostics.push(format!("{repo}: search timed out"));
+                outcomes.push(LinkedRepoOutcome::Unavailable(
+                    LinkedUnavailableReason::SearchTimedOut,
+                ));
             }
             _ => {
                 degraded = true;
                 out.diagnostics.push(format!("{repo}: search unavailable"));
+                outcomes.push(LinkedRepoOutcome::Unavailable(
+                    LinkedUnavailableReason::Search,
+                ));
             }
         }
     }
@@ -351,7 +392,89 @@ pub fn linked_consumers(
     } else {
         LinkedStatus::Ok
     };
-    Ok(out)
+    Ok(LinkedCollection {
+        evidence: out,
+        outcomes,
+    })
+}
+
+fn search_candidates(
+    command: impl Fn() -> Command,
+    symbols: &[String],
+    cancel: Cancel<'_>,
+) -> io::Result<([String; 2], bool)> {
+    let start = Instant::now();
+    let mut rows = [String::new(), String::new()];
+    let mut remaining = LINKED_SEARCH_MAX_BYTES;
+    let has_http = symbols.iter().any(|symbol| symbol.starts_with('/'));
+    // Separate searches keep HTTP candidates out of non-script files, without
+    // narrowing export/schema search. Both share the original repo budget.
+    for http in [true, false] {
+        let mut targets = symbols
+            .iter()
+            .filter(|symbol| symbol.starts_with('/') == http)
+            .peekable();
+        if targets.peek().is_none() {
+            continue;
+        }
+        let mut command = command();
+        if http {
+            // A file type intersects the exclusion globs instead of overriding
+            // normal ignore rules with a positive glob.
+            let extensions: Vec<String> = discovery::SCRIPT_EXTENSIONS
+                .iter()
+                .map(|ext| {
+                    ext.chars()
+                        .map(|c| format!("[{c}{}]", c.to_ascii_uppercase()))
+                        .collect()
+                })
+                .collect();
+            command.args([
+                "--type-add",
+                &format!("revuapiscript:*.{{{}}}", extensions.join(",")),
+                "--type",
+                "revuapiscript",
+            ]);
+        } else if !has_http {
+            command.args(["--fixed-strings", "--word-regexp"]);
+        }
+        for symbol in targets {
+            if http {
+                let escaped = regex::escape(symbol);
+                command.args(["-e", &format!(r##"{escaped}[?'"`#]"##)]);
+            } else if has_http {
+                let escaped = regex::escape(symbol);
+                command.args([
+                    "-e",
+                    &format!(r"(^|[^A-Za-z0-9_$]){escaped}($|[^A-Za-z0-9_$])"),
+                ]);
+            } else {
+                command.args(["-e", symbol]);
+            }
+        }
+        let time = LINKED_TIMEOUT.saturating_sub(start.elapsed());
+        let (status, stdout, capped) = capture(command.args(["--", "."]), time, remaining, cancel)?;
+        if !matches!(status.code(), Some(0 | 1)) {
+            return Err(io::Error::other("linked search failed"));
+        }
+        remaining -= stdout.len();
+        let capped = capped || remaining == 0;
+        if status.code() == Some(0) {
+            let end = if capped && !stdout.ends_with(b"\n") {
+                stdout
+                    .iter()
+                    .rposition(|&b| b == b'\n')
+                    .map_or(0, |i| i + 1)
+            } else {
+                stdout.len()
+            };
+            rows[usize::from(!http)] = String::from_utf8_lossy(&stdout[..end]).into_owned();
+        }
+        if capped {
+            return Ok((rows, true));
+        }
+    }
+    Ok((rows, false))
 }
 
 fn provenance(repo: &str, opts: &LinkedOptions<'_>) -> Result<LinkedProvenance, &'static str> {
@@ -407,37 +530,104 @@ fn provenance(repo: &str, opts: &LinkedOptions<'_>) -> Result<LinkedProvenance, 
     })
 }
 
-fn collect_consumers(repo: &str, stdout: &str, out: &mut LinkedEvidence) {
-    let mut seen = BTreeSet::new();
-    let mut selected = Vec::new();
-    for (file, line, text) in stdout.lines().filter_map(search_row) {
-        // Validate the repository-relative target, but keep rg's spelling in evidence.
-        if !safe_source_path(file.strip_prefix("./").unwrap_or(file)) || text.is_empty() {
-            let warning = format!("{repo}: dropped unsafe search path");
-            if !out.diagnostics.contains(&warning) {
-                out.diagnostics.push(warning);
+fn collect_consumers(
+    repo: &str,
+    [http_rows, symbol_rows]: &[String; 2],
+    out: &mut LinkedEvidence,
+    cancel: Cancel<'_>,
+) -> io::Result<bool> {
+    let mut selected = BTreeSet::new();
+    let mut reduced = false;
+    let mut unsafe_path = false;
+    let mut http_hits = BTreeMap::<_, BTreeMap<_, _>>::new();
+    for (http, rows) in [(true, http_rows), (false, symbol_rows)] {
+        for (file, line, text) in rows.lines().filter_map(search_row) {
+            check(cancel)?;
+            let path = file.strip_prefix("./").unwrap_or(file);
+            if !safe_source_path(path) || text.is_empty() {
+                unsafe_path = true;
+                continue;
             }
-            continue;
-        }
-        for symbol in &out.symbols {
-            let part = |b: &u8| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'$');
-            if text.match_indices(symbol).any(|(start, value)| {
-                !start
-                    .checked_sub(1)
-                    .and_then(|n| text.as_bytes().get(n))
-                    .is_some_and(part)
-                    && !text.as_bytes().get(start + value.len()).is_some_and(part)
-            }) && seen.insert((symbol, file, line))
-            {
-                selected.push(LinkedConsumer {
-                    repo: repo.into(),
-                    symbol: symbol.clone(),
-                    file: file.into(),
-                    line,
-                });
+            if http {
+                if discovery::is_script(path) {
+                    http_hits.entry(file).or_default().insert(line, text);
+                }
+                continue;
+            }
+            for symbol in out.symbols.iter().filter(|s| !s.starts_with('/')) {
+                let part = |b: &u8| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'$');
+                if text.match_indices(symbol).any(|(start, value)| {
+                    !start
+                        .checked_sub(1)
+                        .and_then(|n| text.as_bytes().get(n))
+                        .is_some_and(part)
+                        && !text.as_bytes().get(start + value.len()).is_some_and(part)
+                }) {
+                    selected.insert((symbol.as_str(), file, line));
+                }
             }
         }
     }
+    if unsafe_path {
+        out.diagnostics
+            .push(format!("{repo}: dropped unsafe search path"));
+        reduced = true;
+    }
+    // The byte limit also covers failed decoding; separately bound opens of
+    // empty, missing or unsafe candidates that do not spend that budget.
+    let mut remaining = PROVIDER_READ_CAP_BYTES;
+    for (index, (file, hits)) in http_hits.into_iter().enumerate() {
+        if index == LINKED_MAX_HTTP_SOURCE_FILES || remaining == 0 {
+            reduced = true;
+            break;
+        }
+        check(cancel)?;
+        let path = file.strip_prefix("./").unwrap_or(file);
+        let Some(source) = read_source_with_budget(Path::new(repo), path, &mut remaining) else {
+            reduced = true;
+            continue;
+        };
+        // Keep only hits that still agree with the source being scanned.
+        let mut hits = hits.into_iter().peekable();
+        let mut offset = 0;
+        let mut candidate_lines = BTreeMap::new();
+        for (i, row) in source.split_inclusive('\n').enumerate() {
+            let line = i as u64 + 1;
+            if let Some((_, text)) = hits.next_if(|(n, _)| *n == line) {
+                if row.lines().next() == Some(text) {
+                    candidate_lines.insert(offset, (offset + row.len(), line));
+                } else {
+                    reduced = true;
+                }
+            }
+            offset += row.len();
+            if hits.peek().is_none() {
+                break;
+            }
+        }
+        reduced |= hits.peek().is_some();
+        if let Some((&_, &(end, _))) = candidate_lines.last_key_value() {
+            discovery::script_targets(&source[..end], cancel, false, |path, start, _| {
+                if let Some((_, &(end, line))) = candidate_lines.range(..=start).next_back()
+                    && start < end
+                    && let Ok(index) = out
+                        .symbols
+                        .binary_search_by(|symbol| symbol.as_str().cmp(path))
+                {
+                    selected.insert((out.symbols[index].as_str(), file, line));
+                }
+            })?;
+        }
+    }
+    let mut selected: Vec<_> = selected
+        .into_iter()
+        .map(|(symbol, file, line)| LinkedConsumer {
+            repo: repo.into(),
+            symbol: symbol.into(),
+            file: file.into(),
+            line,
+        })
+        .collect();
     selected.sort_by(compare);
     let mut counts = BTreeMap::new();
     let mut repo_count = out.consumers.iter().filter(|c| c.repo == repo).count();
@@ -455,11 +645,13 @@ fn collect_consumers(repo: &str, stdout: &str, out: &mut LinkedEvidence) {
             || out.consumers.len() >= LINKED_MAX_CONSUMERS
         {
             out.truncated = true;
+            reduced = true;
         } else {
             out.consumers.push(consumer);
             repo_count += 1;
         }
     }
+    Ok(reduced)
 }
 fn compare(a: &LinkedConsumer, b: &LinkedConsumer) -> std::cmp::Ordering {
     locale_cmp(&a.repo, &b.repo)

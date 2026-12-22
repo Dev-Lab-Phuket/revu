@@ -23,6 +23,7 @@ use crate::{
         local_repo::{optional_review_root, safe_repo_key},
         local_runtime::{CallbackError, CallbackInput, run_review_callback, with_prepare_context},
     },
+    context::linked::LinkedSkipReason,
     input::{
         chunk::ReviewChunk,
         git::{
@@ -36,6 +37,7 @@ use crate::{
         rerun::materialize_recorded_input,
         scan::ScanInput,
     },
+    pipeline::linked,
     state::db::transactions::{FinishRun, RunStatus},
 };
 
@@ -326,6 +328,24 @@ async fn run(
                                 if run.cancel.is_cancelled() {
                                     CallbackError::Cancelled
                                 } else {
+                                    if options.format == OutputFormat::Text
+                                        && matches!(
+                                            error,
+                                            PrepareError::NoStagedChanges
+                                                | PrepareError::NoTrackedChanges
+                                        )
+                                    {
+                                        let links = linked::resolve_paths(
+                                            &options.config["repos"],
+                                            &root,
+                                            options.git,
+                                            run.cancel,
+                                        );
+                                        human(&links.render_status(
+                                            None,
+                                            Some(LinkedSkipReason::EmptyDiff),
+                                        ));
+                                    }
                                     prepare_error(options.mode, error)
                                 }
                             })?,

@@ -226,20 +226,23 @@ pub(super) async fn review(
             })?
     };
     progress("risk", "end");
+    let links = linked_context::resolve_paths(&config["repos"], root, opts.git, run.cancel);
     let linked = linked_context::collect(
         input,
-        &strings(&runtime_value["linked"]),
+        links.paths(),
         trivial.reason.is_some(),
         opts.env,
         run.cancel,
     )
     .await
     .map_err(|_| CallbackError::Cancelled)?;
-    if let Some(linked) = &linked {
-        for note in &linked.diagnostics {
-            human(&format!("Linked: {note}"));
-        }
+    if opts.format == OutputFormat::Text {
+        human(&links.render_status(
+            linked.as_ref(),
+            linked_context::skip_reason(input, trivial.reason.is_some()),
+        ));
     }
+    let linked = linked.map(|collection| collection.evidence);
     let profile = resolve_profile(ResolveProfileInput {
         repo: runtime.as_ref(),
         cli_profile: opts.profile.or(scan.is_some().then_some("scan")),

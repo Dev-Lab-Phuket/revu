@@ -1,5 +1,7 @@
 //! Offline CLI regressions at the model dispatch and publication boundaries.
 
+mod linked_worktree;
+
 use std::{
     ffi::OsStr,
     io::{BufRead, BufReader, Read, Write},
@@ -141,6 +143,29 @@ fn launch_review<'a>(
     format: &str,
     args: &[&str],
 ) -> TestChild<'a> {
+    launch_review_from(
+        fixture,
+        listener,
+        review,
+        context,
+        command,
+        format,
+        args,
+        &fixture.ctx.repo,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn launch_review_from<'a>(
+    fixture: &'a Fixture,
+    listener: &TcpListener,
+    review: &str,
+    context: &str,
+    command: &[&str],
+    format: &str,
+    args: &[&str],
+    cwd: &Path,
+) -> TestChild<'a> {
     let root = fixture.ctx.root();
     let config = root.join("config.toml");
     fs::write(
@@ -231,7 +256,7 @@ exec "$@"
                 timeout: Duration::from_secs(25),
                 ..Default::default()
             },
-            &fixture.ctx.repo,
+            cwd,
         )
         .unwrap();
     wait_for(&mut child, "waiting-for-fixture");
@@ -265,6 +290,10 @@ fn wait_for(child: &mut TestChild<'_>, marker: &str) {
 }
 
 fn seed_previous_review(fixture: &Fixture, root: &Path) {
+    seed_review_at(fixture, root, &fixture.prior);
+}
+
+fn seed_review_at(fixture: &Fixture, root: &Path, reviewed_head: &str) {
     let mut db = StateDb::open(root.join("state.db")).unwrap();
     db.start_run(StartRun {
         id: "earlier-review",
@@ -280,7 +309,7 @@ fn seed_previous_review(fixture: &Fixture, root: &Path) {
         .git
         .text(
             &fixture.ctx.repo,
-            &["rev-parse", &format!("{}^{{tree}}", fixture.prior)],
+            &["rev-parse", &format!("{reviewed_head}^{{tree}}")],
             GitOptions::default(),
         )
         .unwrap()
@@ -288,7 +317,7 @@ fn seed_previous_review(fixture: &Fixture, root: &Path) {
     db.record_successful_post(SuccessfulPost {
         repo: REPO,
         pr: 7,
-        head_sha: &fixture.prior,
+        head_sha: reviewed_head,
         summary_comment_id: "101",
         run_id: "earlier-review",
         findings: &[],
@@ -365,6 +394,10 @@ fn pipeline_pr_cli_incremental_dispatch_includes_pinned_graph_and_linked_evidenc
     assert_eq!(records[0]["scope_reason"], "prior head available");
     assert_eq!(records[0]["head_sha"], fixture.info.head_sha);
     assert_eq!(records.last().unwrap()["type"], "run.completed");
+    for stream in [&output.stdout, &output.stderr] {
+        assert!(!String::from_utf8_lossy(stream).contains("Linked repositor"));
+        assert!(!String::from_utf8_lossy(stream).contains("repo_outcomes"));
+    }
     let prompt = messages(&request);
     assert!(prompt.contains("fixture-pr-qmd"));
     let (_, callers) = prompt.split_once("## Caller evidence (untrusted)").unwrap();

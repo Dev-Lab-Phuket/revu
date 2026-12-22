@@ -38,7 +38,7 @@ revu pr 123 --dry-run
 
 **A dry run prevents posting, not inference or charges.** Selected source context is sent to your configured providers. Obtain permission before reviewing private code, set run/cost limits, and inspect the review before enabling posting. Doctor does not perform model inference unless you explicitly request a probe.
 
-Revu uses `.revu.yaml` for writable repository rules and reads `.coderabbit.yaml` / `.coderabbit.yml` as read-only fallbacks. Optional context and memory services are not required for the basic workflow.
+Revu uses `.revu.yaml` for writable repository rules and reads `.coderabbit.yaml` / `.coderabbit.yml` as read-only fallbacks. Optional context and memory services are not required for the basic workflow. Local and PR reviews can use [linked checkout evidence](docs/linked-reviews.md) configured on the host.
 
 - [Contributing and acceptance checks](CONTRIBUTING.md)
 - [Security and sensitive data](SECURITY.md)

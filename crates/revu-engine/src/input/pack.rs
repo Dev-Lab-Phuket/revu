@@ -10,7 +10,7 @@ use super::{
 };
 use crate::{
     context::{
-        linked::{LINKED_RENDER_MAX_BYTES, LinkedEvidence},
+        linked::{LINKED_MAX_HTTP_PATH_BYTES, LINKED_RENDER_MAX_BYTES, LinkedEvidence},
         qmd::QmdEvidence,
     },
     memory::hindsight::{HindsightStatus, RecallResult},
@@ -1026,9 +1026,20 @@ fn render_linked(linked: Option<&LinkedEvidence>) -> String {
     let Some(linked) = linked else {
         return String::new();
     };
-    let mut symbols: Vec<_> = linked.symbols.iter().map(|s| clean(s, 64)).collect();
+    // Keep HTTP targets intact in both the prompt and its cache projection.
+    let target = |s: &str| {
+        clean(
+            s,
+            if s.starts_with('/') {
+                LINKED_MAX_HTTP_PATH_BYTES
+            } else {
+                64
+            },
+        )
+    };
+    let mut symbols: Vec<_> = linked.symbols.iter().map(|s| target(s)).collect();
     let mut provenance: Vec<_> = linked.provenance.iter().map(|p|json!({"repo":clean(&p.repo,500),"branch":clean(&p.branch,200),"commit":clean(&p.commit,64),"index":"git-text","dirty":p.dirty})).collect();
-    let mut consumers: Vec<_> = linked.consumers.iter().map(|c|json!({"repo":clean(&c.repo,500),"symbol":clean(&c.symbol,64),"file":clean(&c.file,500),"line":c.line})).collect();
+    let mut consumers: Vec<_> = linked.consumers.iter().map(|c|json!({"repo":clean(&c.repo,500),"symbol":target(&c.symbol),"file":clean(&c.file,500),"line":c.line})).collect();
     let mut diagnostics: Vec<_> = linked.diagnostics.iter().map(|d| clean(d, 500)).collect();
     let mut truncated = linked.truncated;
     loop {
