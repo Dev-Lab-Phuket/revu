@@ -1714,6 +1714,35 @@ fn providers_context_linked_prompt_preserves_targets() {
 }
 
 #[test]
+fn providers_context_linked_target_cap_preserves_exports() {
+    use revu_engine::context::linked::{LINKED_MAX_SYMBOLS, collect_linked_targets};
+
+    let s = Sandbox::new();
+    let mut review = input(&s.checkout(), "", "", &[]);
+    let routes: Vec<_> = (0..LINKED_MAX_SYMBOLS + 1)
+        .map(|i| format!("/api/widget-{i:02}"))
+        .collect();
+    let calls: String = routes
+        .iter()
+        .rev()
+        .map(|route| format!("+fetch('{route}');\n"))
+        .collect();
+    review.hunks.push(hunk("routes.ts", &calls, 1));
+    let route_only = collect_linked_targets(&review);
+    assert!(route_only.truncated);
+    assert_eq!(route_only.symbols, routes[..LINKED_MAX_SYMBOLS]);
+
+    review
+        .hunks
+        .push(hunk("api.ts", "+export function listWidgets() {}", 1));
+    let mixed = collect_linked_targets(&review);
+    let mut expected = routes[..LINKED_MAX_SYMBOLS - 1].to_vec();
+    expected.push("listWidgets".into());
+    assert!(mixed.truncated);
+    assert_eq!(mixed.symbols, expected);
+}
+
+#[test]
 fn providers_context_linked_script_and_subscription_edges() {
     use revu_engine::context::linked::collect_linked_targets;
     let s = Sandbox::new();
@@ -1734,6 +1763,7 @@ fn providers_context_linked_script_and_subscription_edges() {
             r#"+const expr = () => /['"`]/; fetch('/api/after-arrow');
 +const view = <div>fetch('/api/jsx-text');<span>axios.get('/api/nested-text')</span>{fetch('/api/jsx-expression')}</div>;
 +const fragment = <>fetch('/api/fragment-text'){fetch('/api/fragment-expression')}</>;
++export default <div>fetch('/api/default-text'){fetch('/api/default-expression')}</div>;
 +const id = <T extends unknown>(x: T) => x; fetch('/api/after-generic');
 +préfetch('/api/unicode-helper');
 +const filter = cached || /[fetch('/api/regex-class')]/;
@@ -1746,6 +1776,7 @@ fn providers_context_linked_script_and_subscription_edges() {
         [
             "/api/after-arrow",
             "/api/after-generic",
+            "/api/default-expression",
             "/api/fragment-expression",
             "/api/jsx-expression",
             "Embedded",

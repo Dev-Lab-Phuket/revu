@@ -370,7 +370,7 @@ pub(super) fn script_targets(
             && text == "<"
             && matches!(
                 window[5].text,
-                "" | "=" | "=>" | "(" | "[" | "{" | ":" | "?" | "," | ";" | "&" | "|" | "return"
+                "" | "=" | "=>" | "(" | "[" | "{" | ":" | "?" | "," | ";" | "&" | "|" | "return" | "default"
             )
             && let Some(tag) = JSX_TAG.find_iter(&source[start..]).next()
             && !tag.as_str().starts_with("</")

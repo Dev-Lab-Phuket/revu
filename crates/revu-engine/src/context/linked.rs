@@ -149,6 +149,7 @@ pub(crate) fn collect_targets(
 ) -> io::Result<LinkedTargets> {
     // Each category only needs its first 26 distinct names to decide selection and truncation.
     let mut api = BTreeSet::new();
+    let mut routes = BTreeSet::new();
     let mut schema = BTreeSet::new();
     let add = |set: &mut BTreeSet<String>, value: &str| {
         set.insert(value.to_owned());
@@ -172,7 +173,14 @@ pub(crate) fn collect_targets(
                 .push(hunk);
         } else if discovery::is_script(&path) {
             discovery::changed_targets(&[hunk], &path, false, cancel, |target| {
-                add(&mut api, target)
+                add(
+                    if target.starts_with('/') {
+                        &mut routes
+                    } else {
+                        &mut api
+                    },
+                    target,
+                )
             })?;
         }
         for row in hunk.text.lines() {
@@ -241,14 +249,16 @@ pub(crate) fn collect_targets(
         hunks.sort_by_key(|hunk| hunk.new_start);
         discovery::changed_targets(hunks, file, true, cancel, |target| add(&mut api, target))?;
     }
-    let truncated = api.union(&schema).count() > LINKED_MAX_SYMBOLS;
+    let truncated = api.union(&schema).count() + routes.len() > LINKED_MAX_SYMBOLS;
+    // Give API identifiers priority over routes without changing the schema share.
     let mut chosen: BTreeSet<_> = api
         .iter()
+        .chain(&routes)
         .take(13)
         .chain(schema.iter().take(12))
         .cloned()
         .collect();
-    for value in api.into_iter().chain(schema) {
+    for value in api.into_iter().chain(routes).chain(schema) {
         if chosen.len() == LINKED_MAX_SYMBOLS {
             break;
         }

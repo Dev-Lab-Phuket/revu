@@ -441,8 +441,16 @@ fn pipeline_cli_linked_worktree_reports_verification_cap_in_both_modes() {
             &["worktree", "lock", "--reason", &reason, locked],
         );
     }
-    let listing = fixture
-        .git
+    // Make the test runner's Git observably different from the CLI's Git.
+    let runner_git = fixture.ctx.root().join("runner-git");
+    fixture.script(
+        &runner_git,
+        "case \"$*\" in *'worktree list --porcelain -z') exit 99;; esac\nexec /usr/bin/git \"$@\"",
+    );
+    fixture.git = Git::new(&fixture.env).with_executable(runner_git);
+    // The CLI launcher searches fixture.bin (which has no Git shim), then /usr/bin.
+    let listing = Git::new(&fixture.env)
+        .with_executable("/usr/bin/git")
         .bytes(
             &fixture.ctx.repo,
             &["worktree", "list", "--porcelain", "-z"],
