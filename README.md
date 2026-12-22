@@ -78,6 +78,24 @@ change the syntax exclusion. Oversized hand-written configs still fail the
 check as incomplete coverage, and the secrets scan still checks added diff
 text in generated files.
 
+## GitNexus review context
+
+With `context.provider = "gitnexus"`, Revu can build an isolated graph for PRs,
+branches (merge base to pinned `HEAD`), historical commits (first parent or
+empty root), staged reviews (captured index), and `changes` or `staged --all`
+(final tracked contents, including staged additions but not untracked files).
+Linked worktrees use their own captured comparison. Scans and local recorded
+chunk reruns do not build a graph.
+
+Risk and caller evidence use the same verified comparison as reviewer impact
+and context tools. Tool access still requires the existing trusted host binding
+and reviewer permissions. For local reviews, the checkout must be listed in
+host-configured `repos` or be a linked worktree of a listed checkout, and graph
+results exclude evidence from ignored review paths. Revu never executes the
+repository's GitNexus launcher or queries its primary graph. Unavailable or
+incomplete graph coverage is not proof of low risk or no callers; caller
+evidence can fall back to the prepared Git checkout.
+
 ## Reuse a local review result
 
 - `revu runs find --mode <branch|commit> --base <object-id> --head <object-id> [--repo <repository-key>]`
@@ -96,6 +114,11 @@ text in generated files.
 
 - `revu runs inspect <run-id>` prints recorded run/task metadata and chunk file
   membership, not source chunks or prompt bodies; missing/corrupt records are labelled.
+- For GitNexus-enabled local and PR reviews, the optional `gitnexus` section
+  records snapshot status, discovered-symbol coverage, impact attempts and
+  completions, and caller coverage or prepared-Git fallback. Reviewer tool
+  availability is separate from dispatched impact and context calls; missing
+  measurements and legacy records are omitted, not reported as zero.
 - Add `--include-output` to inspect existing redacted, 16 KiB-capped final reviewer
   responses, candidate counts and truncation flags (§35).
 - `revu pr <n> --debug-artifacts` explicitly opts into private local application
