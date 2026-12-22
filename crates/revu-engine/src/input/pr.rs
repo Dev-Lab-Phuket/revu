@@ -99,8 +99,9 @@ impl PreparedPrInput {
     pub fn delta_context_input(&self, selected: &ReviewInput) -> std::io::Result<ReviewInput> {
         let mut input = self.context_input(selected)?;
         if let Some(delta) = &self.delta_hunks {
-            // The raw delta predates selection, so drop ignored files again.
-            let files: BTreeSet<_> = selected.hunks.iter().map(|h| h.file.as_str()).collect();
+            // Both diffs use current-head line numbers. Require a selected addition
+            // so upstream-only hunks in the same file do not become QMD topics.
+            let added = full_added_lines(&selected.hunks);
             input.hunks.retain(|hunk| {
                 self.delta_unverifiable_files
                     .as_ref()
@@ -109,7 +110,13 @@ impl PreparedPrInput {
             input.hunks.extend(
                 delta
                     .iter()
-                    .filter(|hunk| files.contains(hunk.file.as_str()))
+                    .filter(|hunk| {
+                        added.get(&hunk.file).is_some_and(|lines| {
+                            hunk.added_lines
+                                .iter()
+                                .any(|line| lines.binary_search(line).is_ok())
+                        })
+                    })
                     .cloned(),
             );
         }

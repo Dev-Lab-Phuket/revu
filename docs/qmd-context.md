@@ -45,15 +45,18 @@ scope. It uses topical file stems and module names, plus camelCase and snake_cas
 names from changed declarations, leading calls, and hunk headers. For example,
 `crates/revu-engine/src/context/qmd.rs` gives `qmd context`, and
 `crates/revu-engine/src/pipeline/execute.rs` gives `pipeline`. Revu does not
-send full paths, source lines, comments, literal values, author instructions,
-or obvious credential-like names as search terms.
+use full paths, full source lines, or author instructions as search terms, and
+filters obvious credential-like names. The scan examines each changed line on
+its own; a line inside a multiline comment or string can still supply a name
+if it looks like a declaration or leading call. Search terms go only to the
+local `qmd` process.
 
 Searches share one two-second budget and 16,000 captured stdout bytes. Missing
 indexes, command errors, timeouts, or incomplete responses yield no evidence;
 Revu does not create the index. Only passages in authorized collections with a
 numeric score of at least 0.20 (and at most 1.0) are eligible. QMD scores a term
 found in most documents near zero, so very small collections may return hits
-but contribute no evidence. Revu keeps the
-best passage per document URI, sorts by descending score with deterministic
-ties, and takes the best passages that fit within three passages and 8,000
-compact JSON bytes for the `hits` payload. Retrieved content remains untrusted.
+but contribute no evidence. Revu sorts passages by descending score with
+deterministic ties and keeps the best passage per document URI that fits within
+three passages and 8,000 compact JSON bytes for the `hits` payload. Retrieved
+content remains untrusted.

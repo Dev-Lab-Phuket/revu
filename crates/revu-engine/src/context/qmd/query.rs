@@ -81,7 +81,7 @@ pub(super) fn build(input: &ReviewInput) -> (Vec<String>, bool) {
     (queries, truncated)
 }
 
-pub(super) fn path_queries(paths: &[String]) -> BTreeSet<String> {
+fn path_queries(paths: &[String]) -> BTreeSet<String> {
     paths
         .iter()
         .take(MAX_FILES)
@@ -149,8 +149,8 @@ fn sensitive(value: &str) -> bool {
         || value.contains("ghp_")
 }
 
-// Read declaration names and leading calls only, not arguments, strings, assignment
-// values, comments, context lines, or arbitrary words in the diff.
+// Read declaration names and leading calls. Without cross-line state, a line
+// inside a multiline comment or string can look like code.
 fn identifier(mut line: &str) -> Option<&str> {
     line = line.trim_start();
     while let Some((first, rest)) = line.split_once(char::is_whitespace) {

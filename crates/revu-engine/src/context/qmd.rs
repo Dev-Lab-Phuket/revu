@@ -308,11 +308,6 @@ pub fn collection_health(options: &QmdOptions<'_>, collection: &str) -> QmdColle
     Available(count)
 }
 
-/// First path-only topical query; retained for callers of the PR1 helper.
-pub fn qmd_query(files: &[String]) -> String {
-    query::path_queries(files).pop_first().unwrap_or_default()
-}
-
 fn parse_rows(raw: &[u8]) -> Option<Vec<Value>> {
     let rows = match serde_json::from_slice(raw).ok()? {
         Value::Array(rows) => rows,
@@ -381,7 +376,7 @@ fn select_hits(mut ranked: Vec<RankedHit>, truncated: &mut bool) -> Option<QmdEv
         key, hit, clipped, ..
     } in ranked
     {
-        if !seen.insert(hit.uri.clone()) {
+        if seen.contains(&hit.uri) {
             continue;
         }
         let cost = key.len() + usize::from(!hits.is_empty());
@@ -394,6 +389,7 @@ fn select_hits(mut ranked: Vec<RankedHit>, truncated: &mut bool) -> Option<QmdEv
             *truncated = true;
             continue;
         }
+        seen.insert(hit.uri.clone());
         *truncated |= clipped;
         bytes += cost;
         hits.push(hit);

@@ -1173,6 +1173,54 @@ fn repo_git_pr_delta_context_excludes_reviewed_additions_and_ignored_files() {
 }
 
 #[test]
+fn repo_git_pr_delta_context_excludes_merged_base_hunks_in_selected_files() {
+    let f = Fixture::new();
+    let tail = format!("{}base end\n", "context\n".repeat(12));
+    let base_text = format!("base start\n{tail}");
+    f.write("api.ts", &base_text);
+    let base = f.commit("base");
+    f.run(&["switch", "-c", "target"]);
+    f.write(
+        "api.ts",
+        format!("base start\nfunction upstreamOnly() {{}}\n{tail}"),
+    );
+    let target = f.commit("upstream addition");
+    f.run(&["switch", "fixture"]);
+    let reviewed = format!("{base_text}function reviewedEarlier() {{}}\n");
+    f.write("api.ts", &reviewed);
+    let prior = f.commit("prior review");
+    f.write("api.ts", format!("{reviewed}function pushedNow() {{}}\n"));
+    f.commit("PR addition");
+    f.run(&["merge", "--no-edit", "target"]);
+    let head = f.run(&["rev-parse", "HEAD"]);
+    f.run(&[
+        "config",
+        "remote.origin.url",
+        "https://github.com/Owner/Repo",
+    ]);
+    let opts = PreparePrOptions {
+        incremental_from: Some(&prior),
+        reviewed_base_sha: Some(&base),
+        ..Default::default()
+    };
+    let provider = fake(&head, &target);
+    let pr = prepare_pr_input(f.ctx(), f.repo(), PrRequest::Number(7), &provider, &opts).unwrap();
+    assert_eq!(pr.scope, PrScope::Incremental);
+    let [upstream, pushed] = pr.delta_hunks.as_deref().unwrap() else {
+        panic!("expected separate upstream and PR delta hunks");
+    };
+    assert_eq!(
+        (upstream.file.as_str(), pushed.file.as_str()),
+        ("api.ts", "api.ts")
+    );
+    assert!(upstream.text.contains("+function upstreamOnly()"));
+    assert!(pushed.text.contains("+function pushedNow()"));
+    let input = pr.delta_context_input(&pr.prepared.input).unwrap();
+    assert_eq!(input.hunks.as_slice(), std::slice::from_ref(pushed));
+    f.cleanup(pr.prepared);
+}
+
+#[test]
 fn repo_git_pr_missing_prior_uses_blobs_without_dropping_failed_files() {
     let f = Fixture::new();
     f.write("good.ts", "base good\n");

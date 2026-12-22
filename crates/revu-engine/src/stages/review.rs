@@ -556,6 +556,7 @@ impl ReviewAttempt {
                             | RunError::Authority
                             | RunError::CodexAuth
                             | RunError::SubscriptionAdmission(_)
+                            | RunError::Limit(_)
                             | RunError::Transport(
                                 TransportError::Aborted
                                     | TransportError::Authentication
@@ -640,6 +641,12 @@ fn review_attempt_dispatched_excludes_refusals_before_send() {
     assert!(attempt(failed(auth()), true, 1).dispatched());
     let timeout = RunError::Transport(TransportError::Timeout);
     assert!(attempt(failed(timeout), true, 0).dispatched());
+    let limit = || failed(RunError::Limit(RunLimit::Timeout));
+    let mut timed_out = attempt(limit(), true, 0);
+    assert!(!timed_out.dispatched());
+    timed_out.meta.usage_complete = false;
+    assert!(timed_out.dispatched());
+    assert!(attempt(limit(), true, 1).dispatched());
     let mut aborted = attempt(failed(RunError::Aborted), true, 0);
     assert!(!aborted.dispatched());
     aborted.meta.usage_complete = false;
