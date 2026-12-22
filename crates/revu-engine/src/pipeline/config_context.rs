@@ -55,7 +55,6 @@ pub(crate) async fn qmd(
         };
         qmd_retrieve(
             &input,
-            None, // Neither review adapter has a pinned PR title.
             QmdOptions {
                 scope: &scope,
                 executable: OsStr::new("qmd"),

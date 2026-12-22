@@ -102,7 +102,7 @@ pub fn qmd_evidence(
     options: QmdOptions<'_>,
     warn: impl FnMut(&str),
 ) -> io::Result<Option<QmdEvidence>> {
-    Ok(evidence_only(qmd_retrieve(input, None, options)?, warn))
+    Ok(evidence_only(qmd_retrieve(input, options)?, warn))
 }
 
 #[cfg(feature = "test-support")]
@@ -114,7 +114,7 @@ pub fn qmd_evidence_observing_spawn(
 ) -> io::Result<Option<QmdEvidence>> {
     let mut spawned = Some(spawned);
     Ok(evidence_only(
-        retrieve(input, None, options, |pid| {
+        retrieve(input, options, |pid| {
             if let Some(observer) = spawned.take() {
                 observer(pid);
             }
@@ -138,26 +138,20 @@ pub struct QmdRetrieval {
     pub report: QmdReport,
 }
 
-/// Retrieve evidence for already-filtered paths and hunks. An optional PR title
-/// can prioritize existing query terms but never adds terms to a search.
-pub fn qmd_retrieve(
-    input: &ReviewInput,
-    pr_title: Option<&str>,
-    options: QmdOptions<'_>,
-) -> io::Result<QmdRetrieval> {
-    retrieve(input, pr_title, options, |_| {})
+/// Retrieve evidence for already-filtered paths and hunks.
+pub fn qmd_retrieve(input: &ReviewInput, options: QmdOptions<'_>) -> io::Result<QmdRetrieval> {
+    retrieve(input, options, |_| {})
 }
 
 fn retrieve(
     input: &ReviewInput,
-    pr_title: Option<&str>,
     options: QmdOptions<'_>,
     mut spawned: impl FnMut(u32),
 ) -> io::Result<QmdRetrieval> {
     let start = Instant::now();
     let timeout = options.timeout.min(QMD_TIMEOUT);
     check(options.cancelled)?;
-    let (queries, truncated) = query::build(input, pr_title);
+    let (queries, truncated) = query::build(input);
     let mut report = QmdReport {
         truncated,
         status: QmdStatus::NoHits,
@@ -251,7 +245,7 @@ fn host_command(executable: &OsStr, env: &ChildEnv) -> Command {
 }
 
 // Match the named index used by host_command without asking QMD to open it:
-// even a collection listing would initialize a missing database.
+// even a search or collection listing would initialize a missing database.
 fn host_index_exists(env: &ChildEnv) -> bool {
     let path = |name| env.get(OsStr::new(name)).filter(|value| !value.is_empty());
     let cache = path("XDG_CACHE_HOME")
@@ -409,10 +403,16 @@ fn authorized_uri(uri: &str, scope: &QmdScope) -> bool {
     else {
         return false;
     };
+    // QMD prints filenames literally, so `#`, `?` and `%` are ordinary characters.
+    // Still refuse escapes that a later decoder could read as path syntax.
+    let lower = path.to_ascii_lowercase();
     scope.collections().iter().any(|name| name == collection)
         && uri.encode_utf16().count() <= 1000
         && !path.chars().any(char::is_control)
-        && !path.contains(['\\', '%', '?', '#', '`', '<', '>'])
+        && !path.contains(['\\', '`', '<', '>'])
+        && !["%2e", "%2f", "%5c"]
+            .iter()
+            .any(|escape| lower.contains(escape))
         && path
             .split('/')
             .all(|part| !matches!(part.trim_matches(js_whitespace), "" | "." | ".."))

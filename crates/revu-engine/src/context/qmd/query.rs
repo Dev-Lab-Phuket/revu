@@ -6,7 +6,7 @@ const MAX_FILES: usize = 128;
 const MAX_HUNKS: usize = 128;
 const MAX_HUNK_BYTES: usize = 4096;
 
-pub(super) fn build(input: &ReviewInput, pr_title: Option<&str>) -> (Vec<String>, bool) {
+pub(super) fn build(input: &ReviewInput) -> (Vec<String>, bool) {
     let mut truncated = input.changed_files.len() > MAX_FILES || input.hunks.len() > MAX_HUNKS;
     let paths = path_queries(&input.changed_files);
     let allowed: BTreeSet<_> = input
@@ -53,22 +53,10 @@ pub(super) fn build(input: &ReviewInput, pr_title: Option<&str>) -> (Vec<String>
             }
         }
     }
-    // Title words may promote existing topics, but cannot introduce terms.
-    let title = pr_title.filter(|_| input.pr.is_some()).unwrap_or_default();
-    let title = title[..title.floor_char_boundary(256.min(title.len()))].to_ascii_lowercase();
-    let title_words: BTreeSet<_> = title.split(|c: char| !c.is_ascii_alphabetic()).collect();
+    // Prefer more specific topics; the stable sort keeps ties alphabetical.
     let sort = |topics: BTreeSet<String>| {
         let mut topics: Vec<_> = topics.into_iter().collect();
-        topics.sort_by_cached_key(|topic| {
-            let words = topic.split(' ');
-            std::cmp::Reverse((
-                words
-                    .clone()
-                    .filter(|word| title_words.contains(word))
-                    .count(),
-                words.count(),
-            ))
-        });
+        topics.sort_by_key(|topic| std::cmp::Reverse(topic.split(' ').count()));
         topics.into_iter()
     };
     symbols.retain(|topic| !paths.contains(topic));
@@ -103,12 +91,8 @@ pub(super) fn path_queries(paths: &[String]) -> BTreeSet<String> {
             let file = parts.next()?;
             let mut words = terms(file.rsplit_once('.').map_or(file, |(stem, _)| stem));
             if words.len() < 2
-                && let Some(mut module) = parts.map(terms).find(|terms| !terms.is_empty())
+                && let Some(module) = parts.map(terms).find(|terms| !terms.is_empty())
             {
-                // The execution module is documented as the review pipeline, not execute.rs.
-                if words.is_empty() && module == ["pipeline"] {
-                    module.insert(0, "review".into());
-                }
                 for term in module {
                     if !words.contains(&term) {
                         words.push(term);

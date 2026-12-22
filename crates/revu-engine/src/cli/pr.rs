@@ -1605,19 +1605,8 @@ async fn review_pinned(
                 Reviewer::Security => prompts::SECURITY,
                 Reviewer::Maintainability => prompts::MAINTAINABILITY,
             };
-            let debug_prompt = context.qmd.map(|_| {
-                crate::input::pack::assemble_input_pack(
-                    input,
-                    &rules.rules,
-                    &InputPackContext {
-                        qmd: None,
-                        ..*context
-                    },
-                )
-            });
-            let debug_prompt = debug_prompt.as_deref().unwrap_or(&prompt);
             let mut application = format!(
-                "{debug_prompt}\n\n## Role instructions: {role}\n{}",
+                "{prompt}\n\n## Role instructions: {role}\n{}",
                 instructions.trim()
             );
             if task.security_lens {

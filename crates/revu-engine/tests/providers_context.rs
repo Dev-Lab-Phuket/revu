@@ -1318,7 +1318,7 @@ fn providers_context_qmd_ranks_topical_queries_and_reports_only_counts() {
 printf '%s\n' "$query" >> "$QMD_FIXTURE/queries"
 case "$query" in
   'qmd context') /bin/cat "$QMD_FIXTURE/context" ;;
-  'review pipeline') /bin/cat "$QMD_FIXTURE/pipeline" ;;
+  'pipeline') /bin/cat "$QMD_FIXTURE/pipeline" ;;
   'rank lexical evidence') /bin/cat "$QMD_FIXTURE/symbol" ;;
   *) exit 3 ;;
 esac"#,
@@ -1356,13 +1356,7 @@ esac"#,
         &cwd,
         "",
         "",
-        &[
-            pipeline,
-            qmd,
-            "src/accounting_ledger.rs",
-            "--all",
-            "secrets/private.pem",
-        ],
+        &[pipeline, qmd, "--all", "secrets/private.pem"],
     );
     input.author_instructions = Some("never-send-author-instructions".into());
     input.hunks = vec![
@@ -1377,7 +1371,6 @@ esac"#,
     let lookup = |input: &ReviewInput| {
         qmd_retrieve(
             input,
-            Some("QMD context review pipeline https://private.invalid secret-words"),
             QmdOptions {
                 scope: &scope,
                 executable: exe.as_os_str(),
@@ -1449,7 +1442,7 @@ esac"#,
         queries.sort();
         assert_eq!(
             queries,
-            ["qmd context", "rank lexical evidence", "review pipeline"]
+            ["pipeline", "qmd context", "rank lexical evidence"]
         );
         fs::remove_file(cwd.join("queries")).unwrap();
         input.changed_files.reverse();
@@ -1462,14 +1455,17 @@ esac"#,
     .unwrap();
     fs::write(cwd.join("pipeline"), "[]").unwrap();
     fs::write(cwd.join("symbol"), "[]").unwrap();
-    input
-        .changed_files
-        .retain(|file| file != "src/accounting_ledger.rs");
     let result = lookup(&input);
     assert!(result.evidence.is_none());
     assert_eq!(result.report.status, QmdStatus::NoHits);
     assert_eq!((result.report.queries, result.report.returned_hits), (3, 1));
     assert!(!result.report.truncated);
+    // A fourth topic exceeds the query cap. The third search fails but still counts.
+    input.changed_files.push("src/zebra_ledger.rs".into());
+    let result = lookup(&input);
+    assert_eq!(result.report.queries, 3);
+    assert_eq!(result.report.status, QmdStatus::Unavailable);
+    assert!(result.report.truncated);
 }
 
 #[test]
@@ -1498,7 +1494,6 @@ fi
     let run = |env: &revu_core::child_env::ChildEnv, timeout| {
         qmd_retrieve(
             &input,
-            None,
             QmdOptions {
                 scope: &scope,
                 executable: exe.as_os_str(),
@@ -1604,10 +1599,10 @@ fn providers_context_qmd_oracle() {
         "qmd://docs.evil/a.md",
         "qmd://docs/../a.md",
         "qmd://docs/%2e%2e/a.md",
+        "qmd://docs/..%2Fa.md",
+        "qmd://docs/..%5Ca.md",
         "qmd://docs//a.md",
         "qmd://docs/",
-        "qmd://docs/a.md?query",
-        "qmd://docs/a.md#fragment",
         "qmd://docs/a\\b.md",
         "qmd://docs/a\n.md",
         " QMD://docs/a.md",
@@ -1675,6 +1670,19 @@ printf '%s\n' "$@" > "$QMD_FIXTURE/request"
     assert_eq!(actual.hits.len(), 1);
     assert_eq!(actual.hits[0].uri, "qmd://extra/only.md");
     assert_eq!(actual.hits[0].snippet, "second collection");
+    // QMD reports filenames literally rather than percent-encoding them.
+    let literal = ["100% Rollout.md", "C# API.md", "what?.md"].map(|n| format!("qmd://docs/{n}"));
+    let rows: Vec<_> = literal
+        .iter()
+        .map(|file| json!({"file": file, "score": 0.8, "snippet": "literal filename"}))
+        .collect();
+    fs::write(cwd.join("output"), json!(rows).to_string()).unwrap();
+    let actual = qmd_evidence(&input, options(), |message| panic!("{message}"))
+        .unwrap()
+        .unwrap();
+    let mut uris: Vec<_> = actual.hits.into_iter().map(|hit| hit.uri).collect();
+    uris.sort();
+    assert_eq!(uris, literal);
     fs::write(
         cwd.join("output"),
         r#"[{"file":"qmd://foreign/a.md","score":1,"snippet":"foreign canary"}]"#,

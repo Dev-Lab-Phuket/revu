@@ -324,6 +324,12 @@ fn events(output: &[u8]) -> Vec<Value> {
         .collect()
 }
 
+fn install_qmd_index(home: &Path) {
+    let dir = home.join(".cache/qmd");
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(dir.join("index.sqlite"), "").unwrap();
+}
+
 #[test]
 fn pipeline_pr_cli_incremental_dispatch_includes_pinned_graph_and_linked_evidence() {
     let fixture = Fixture::new();
@@ -359,8 +365,7 @@ printf '%s\n' '[{"file":"qmd://pr-docs/fixture.md","score":0.9,"snippet":"fixtur
     pr["headRepositoryOwner"] = json!({"login":"fork"});
     pr["isCrossRepository"] = json!(true);
     fs::write(metadata, pr.to_string()).unwrap();
-    fs::create_dir_all(root.join(".cache/qmd")).unwrap();
-    fs::write(root.join(".cache/qmd/index.sqlite"), "").unwrap();
+    install_qmd_index(&root);
     fs::write(root.join("fixture-ready"), "").unwrap();
     let request = model_turn(&listener, &mut child, |_| {
         format!("{LENSES}\n```json\n[]\n```")
@@ -856,8 +861,7 @@ fn pipeline_pr_cli_cancel_during_qmd_before_gate_dispatch() {
     )
     .unwrap();
     seed_previous_review(&fixture, &root);
-    fs::create_dir_all(root.join(".cache/qmd")).unwrap();
-    fs::write(root.join(".cache/qmd/index.sqlite"), "").unwrap();
+    install_qmd_index(&root);
     fs::write(root.join("fixture-ready"), "").unwrap();
 
     // Respond to any wrongly dispatched gate call so the old ordering reaches

@@ -643,6 +643,122 @@ fn providers_memory_docs_hindsight_oracle() {
 }
 
 #[test]
+fn providers_memory_docs_hindsight_score_ranking() {
+    use revu_engine::input::pack::render_recall;
+
+    let server = Server::bind();
+    let origin = server.origin();
+    let mut options = HindsightOptions::new(&origin, "review::example__project");
+    options.dev_bank_id = Some("opencode::private/synthetic");
+    let client = HindsightClient::new(options).unwrap();
+    let long = "x".repeat(2001);
+    let fillers: Vec<_> = (1..=12)
+        .rev()
+        .map(|i| json!({"id":format!("fill-{i:02}"), "text":long, "scores":{"final":1}}))
+        .collect();
+    let responses = [
+        json!([
+            {"id":"dup", "text":"Losing duplicate", "score":2},
+            {"id":"decoy", "text":"Aardvark decoy", "scores":{"final":-2}},
+            {"id":"tie-Z", "text":"Same tie", "scores":{"final":8}},
+            {"id":"missing-text", "text":false, "scores":{"final":99}}
+        ]),
+        json!([
+            {"id":"tie-a", "text":"Same tie", "scores":{"final":8}},
+            {"id":"zero", "text":"Zero wins", "scores":{"final":0}, "score":99},
+            {"id":"default", "text":"Default zero"}
+        ]),
+        json!([
+            {"id":"dup", "content":"Winning duplicate", "tags":["winner"], "scores":{"final":9}, "score":1},
+            {"id":"tie-text", "text":"Earlier tie", "scores":{"final":"99"}, "score":8, "relevance":99},
+            {"id":"relevance", "text":"Relevance fallback", "scores":false, "score":"99", "relevance":7},
+            {"id":"negative", "text":"Negative wins", "scores":{"final":-1}, "relevance":99},
+            {"text":"Missing ID", "scores":{"final":99}}
+        ]),
+        json!(fillers),
+    ];
+    let (recall, requests) = std::thread::scope(|scope| {
+        let captured = scope.spawn(|| {
+            responses.map(|results| {
+                server
+                    .reply(200, &json!({"results":results}).to_string())
+                    .unwrap()
+            })
+        });
+        let recall = runtime().block_on(client.recall(&["q1".into(), "q2".into()], 99));
+        (recall, captured.join().unwrap())
+    });
+    for (request, (bank, query)) in requests.into_iter().zip([
+        ("review%3A%3Aexample__project", "q1"),
+        ("review%3A%3Aexample__project", "q2"),
+        ("opencode%3A%3Aprivate%2Fsynthetic", "q1"),
+        ("opencode%3A%3Aprivate%2Fsynthetic", "q2"),
+    ]) {
+        assert_eq!(request.method, "POST");
+        assert_eq!(
+            request.target,
+            format!("/v1/default/banks/{bank}/memories/recall")
+        );
+        assert_eq!(
+            serde_json::from_slice::<Value>(&request.body).unwrap(),
+            json!({"query":query, "limit":20})
+        );
+    }
+    assert_eq!(recall.status, HindsightStatus::Partial);
+    assert_eq!(recall.notes, ["skipped malformed recall item"]);
+    let expected: Vec<_> = [
+        ("dup", 9),
+        ("tie-text", 8),
+        ("tie-a", 8),
+        ("tie-Z", 8),
+        ("relevance", 7),
+    ]
+    .map(|(id, score)| (id.to_owned(), f64::from(score)))
+    .into_iter()
+    .chain((1..=12).map(|i| (format!("fill-{i:02}"), 1.0)))
+    .chain([
+        ("default".into(), 0.0),
+        ("zero".into(), 0.0),
+        ("negative".into(), -1.0),
+    ])
+    .collect();
+    assert_eq!(
+        recall
+            .hits
+            .iter()
+            .map(|hit| (hit.id.clone(), hit.score))
+            .collect::<Vec<_>>(),
+        expected
+    );
+    assert_eq!(recall.hits[5].text, "x".repeat(2000));
+
+    let history = render_recall(Some(&recall));
+    let history = data(
+        history
+            .strip_prefix("```json\n")
+            .unwrap()
+            .strip_suffix("\n```")
+            .unwrap(),
+    );
+    let hits = history["hits"].as_array().unwrap();
+    assert_eq!(history["hits_omitted"], 6);
+    assert_eq!(
+        hits.iter()
+            .map(|hit| (hit["id"].as_str().unwrap(), hit["score"].as_f64().unwrap()))
+            .collect::<Vec<_>>(),
+        expected[..14]
+            .iter()
+            .map(|(id, score)| (id.as_str(), *score))
+            .collect::<Vec<_>>()
+    );
+    assert_eq!(
+        hits[0],
+        json!({"id":"dup", "source":"dev", "score":9, "tags":["winner"], "text":"Winning duplicate"})
+    );
+    assert!(hits[5..].iter().all(|hit| hit["text"] == "x".repeat(800)));
+}
+
+#[test]
 fn providers_memory_docs_recall_deadline_and_degradation() {
     use std::{
         io::{Read, Write},
