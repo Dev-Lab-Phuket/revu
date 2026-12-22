@@ -62,7 +62,10 @@ use crate::{
         pr_snapshot::{self, PrSnapshotOptions},
         walkthrough as walkthrough_output,
     },
-    providers::{build_memory_provider, recall_review, review_context_provider},
+    providers::{
+        RecallIdentity, build_memory_provider, recall_origin_repo, recall_review,
+        review_context_provider,
+    },
     rules::coderabbit::{MatchRulesOptions, match_rules_with_diagnostics},
     runner::{
         admission::AdmissionGuards, contracts::Runner, decision::DecisionCancellation,
@@ -79,7 +82,10 @@ use crate::{
         },
         verify::VerifyStageResult,
     },
-    state::db::transactions::{FinishRun, RunStatus},
+    state::{
+        db::transactions::{FinishRun, RunStatus},
+        memory_diagnostics::{MemoryCheckpoint, RecallCounts},
+    },
     tools::policy::{GitNexusBinding, ToolPolicy, Worktree},
 };
 
@@ -972,35 +978,70 @@ pub(super) async fn review(
     let recall = if skip.is_none() {
         progress("recall", "start");
         let state = run.state();
-        let queries = crate::stages::recall::build_recall_queries(
-            input,
-            rules.values().flatten().map(|rule| rule.rule_id.as_str()),
-        );
-        let fetch = recall_review(
-            config,
-            state.as_deref(),
-            run.repo,
-            &queries,
-            opts.env
+        let result = if config["hindsight"]["enabled"] == true {
+            let queries = crate::stages::recall::build_scoped_recall_queries(
+                input,
+                rules.values().flatten().map(|rule| rule.rule_id.as_str()),
+                // Local graph rows can describe enclosing symbols, not just changed declarations.
+                None,
+            );
+            let mut counts = RecallCounts::default();
+            counts.selected_queries.add(queries.len());
+            let cancelled = || run.cancel.is_cancelled();
+            let origin = (config["hindsight"]["recall_dev_bank"] == true)
+                .then(|| {
+                    recall_origin_repo(
+                        opts.git,
+                        root,
+                        crate::input::git::GitOptions {
+                            cancelled: Some(&cancelled),
+                            timeout: Some(Duration::from_secs(1)),
+                            ..Default::default()
+                        },
+                    )
+                })
+                .flatten();
+            let identity = RecallIdentity {
+                original_checkout: root,
+                repo: run.repo,
+                origin_repo: origin.as_deref(),
+                admitted_repo: None,
+                require_admitted: false,
+            };
+            let token = opts
+                .env
                 .get(std::ffi::OsStr::new("HINDSIGHT_API_KEY"))
-                .and_then(|v| v.to_str()),
-        );
-        let result = tokio::select! {
-            biased;
-            _ = run.cancel.cancelled() => return Err(CallbackError::Cancelled),
-            result = fetch => result,
+                .and_then(|v| v.to_str());
+            let result = tokio::select! {
+                biased;
+                _ = run.cancel.cancelled() => None,
+                result = recall_review(config, state.as_deref(), identity, &queries, token, &mut counts) => result,
+            };
+            if let Some(state) = &state
+                && state
+                    .checkpoint_memory(run.id, MemoryCheckpoint::Recall(counts))
+                    .is_err()
+            {
+                diagnostic("Warning: memory recall diagnostics not stored.");
+            }
+            result
+        } else {
+            None
         };
+        run.check_cancelled()?;
         progress("recall", "end");
         result
     } else {
         None
     };
+    let memory_submissions = std::sync::Mutex::new(Default::default());
     let qmd = qmd.map(|mut retrieval| {
         let evidence = retrieval.for_chunks(planned.tasks.iter().map(|task| task.chunk.as_ref()));
         events.qmd_sink().qmd_retrieved(retrieval.report);
         evidence
     });
     let pack = InputPackContext {
+        memory_submissions: Some(&memory_submissions),
         qmd_by_chunk: qmd.as_ref(),
         caller_evidence_by_chunk: caller_provider
             .map(|_| treated_evidence.as_ref().unwrap_or(&caller_evidence)),
@@ -1355,6 +1396,15 @@ pub(super) async fn review(
             Err(_) => None,
         };
         if let Some(observed) = observed {
+            if config["hindsight"]["enabled"] == true
+                && let Some(state) = run.state()
+                && let Ok(counts) = memory_submissions.lock()
+                && state
+                    .checkpoint_memory(run.id, MemoryCheckpoint::Reviewer(*counts))
+                    .is_err()
+            {
+                diagnostic("Warning: reviewer memory diagnostics not stored.");
+            }
             run.record_review(observed, diagnostic);
         }
         let result = match result {

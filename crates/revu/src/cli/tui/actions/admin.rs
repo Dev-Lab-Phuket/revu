@@ -258,6 +258,7 @@ pub(crate) async fn propose_rejection(
     }
     let comment = ThreadComment {
         id: id.clone(),
+        database_id: None,
         body,
         author: "local".into(),
         author_type: "User".into(),

@@ -208,8 +208,21 @@ impl StateDb {
         fingerprint: &str,
         effect: PendingEffect<'_>,
     ) -> Result<bool, TransactionError> {
+        Ok(self
+            .complete_fixcheck_revision(lease, fingerprint, effect)?
+            .is_some())
+    }
+
+    /// The exact revision committed by the guarded effect, not a later read that
+    /// may observe somebody else's disposition.
+    pub(crate) fn complete_fixcheck_revision(
+        &self,
+        lease: PullLease<'_>,
+        fingerprint: &str,
+        effect: PendingEffect<'_>,
+    ) -> Result<Option<i64>, TransactionError> {
         if !matches!(lease.kind, LeaseKind::Feedback) {
-            return Ok(false);
+            return Ok(None);
         }
         let (repo, pr, owner) = lease.key()?;
         let eligibility = EFFECT_ELIGIBILITY;
@@ -229,17 +242,22 @@ impl StateDb {
         );
         let effect = effect.encode()?;
         let fingerprint = oid(fingerprint, "fingerprint")?;
-        let changed = if effect.starts_with("fixed:") {
-            self.conn.execute(
-                &sql,
-                params![repo, pr, owner, fingerprint, effect, stamp(None)?],
-            )?
-        } else {
+        let fixed = effect.starts_with("fixed:");
+        if !fixed {
             sql.push_str(" AND fix_notified = 0");
-            self.conn
-                .execute(&sql, params![repo, pr, owner, fingerprint, effect])?
+        }
+        sql.push_str(" RETURNING outcome_revision");
+        let mut statement = self.conn.prepare(&sql)?;
+        let mut rows = if fixed {
+            statement.query(params![repo, pr, owner, fingerprint, effect, stamp(None)?])?
+        } else {
+            statement.query(params![repo, pr, owner, fingerprint, effect])?
         };
-        Ok(changed == 1)
+        let revision = rows.next()?.map(|row| row.get(0)).transpose()?;
+        // The update commits when the statement finishes, so step past the row
+        // instead of dropping the cursor and losing a commit error.
+        while rows.next()?.is_some() {}
+        Ok(revision)
     }
 }
 

@@ -164,6 +164,7 @@ fn thread(fp: Option<&str>, resolved: bool, body: Option<&str>) -> ReviewThread 
             .into_iter()
             .map(|body| ThreadComment {
                 id: "comment".into(),
+                database_id: None,
                 body: body.into(),
                 author: "revu[bot]".into(),
                 author_type: "Bot".into(),

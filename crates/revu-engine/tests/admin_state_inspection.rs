@@ -40,6 +40,116 @@ fn admin_state_inspection_corruption_does_not_leak_later_or_other_run_data() {
     assert!(inspect_run(&state, "another-run", true).unwrap().is_none());
 }
 
+// Production stores checkpoints below the public event range.
+fn checkpoint(state: &StateDb, offset: i64, stage: &str, counts: Value) {
+    let sequence = 1 - offset;
+    let event = json!({"type":"memory.checkpoint",
+        "stage":format!("memory-diagnostics:{stage}"),"counts":counts});
+    state
+        .connection()
+        .execute(
+            "INSERT INTO run_events VALUES ('run', ?, ?)",
+            (sequence, event.to_string()),
+        )
+        .unwrap();
+}
+
+#[test]
+fn admin_state_inspection_projects_observed_memory_without_inferring_from_events() {
+    let (_root, state) = review();
+    let other = state.connection();
+    other
+        .execute(
+            "INSERT INTO runs(id, repo, mode, started_at) VALUES ('other', 'o/r', 'branch', ?)",
+            [STAMP],
+        )
+        .unwrap();
+    let recall = json!({"selected_queries":2,
+        "review":{"attempted_requests":2,"returned_hits":3,"usable_hits":1},
+        "developer":{"attempted_requests":1,"returned_hits":null,"usable_hits":null}});
+    checkpoint(&state, 1, "recall", recall.clone());
+    other.execute("INSERT INTO run_events VALUES ('run', 2, ?)", [json!({
+        "type":"task.reused","ts":STAMP,"run_id":"run","reviewer":"correctness","chunk":0,"sample":1
+    }).to_string()]).unwrap();
+    let reviewer = json!({"fresh_submissions":0,"uncertain_submissions":0,
+        "rendered_hits":{"review":0,"developer":0}});
+    checkpoint(&state, 3, "reviewer", reviewer.clone());
+    other.execute("INSERT INTO run_events VALUES ('run', 4, ?)", [json!({
+        "type":"run.completed","ts":STAMP,"run_id":"run","stats":{"findings_n":0},"exit_code":0,"status":"partial"
+    }).to_string()]).unwrap();
+    other
+        .execute(
+            "INSERT INTO run_events VALUES ('other', 1, ?)",
+            [json!({
+                "type":"run.skipped","ts":STAMP,"run_id":"other","reason":"nothing in scope"
+            })
+            .to_string()],
+        )
+        .unwrap();
+
+    let result = inspect_run(&state, "run", false).unwrap().unwrap();
+    assert_eq!(result["schema"], 1);
+    assert_eq!(
+        result["memory_diagnostics"],
+        json!({
+            "recall":recall,"reviewer":reviewer,"retention":null
+        })
+    );
+    assert_eq!(
+        result["events"]["rows"],
+        json!([
+            {"sequence":2,"type":"task.reused","ts":STAMP,"reviewer":"correctness","chunk":0,"sample":1,"status":"reused"},
+            {"sequence":4,"type":"run.completed","ts":STAMP}
+        ])
+    );
+    let skipped = inspect_run(&state, "other", false).unwrap().unwrap();
+    assert_eq!(skipped["events"]["rows"][0]["type"], "run.skipped");
+    assert_eq!(
+        skipped["memory_diagnostics"],
+        json!({
+            "recall":null,"reviewer":null,"retention":null
+        })
+    );
+}
+
+#[test]
+fn admin_state_inspection_rejects_corrupt_memory_axes_and_private_metadata() {
+    let (_root, state) = review();
+    let empty = json!({"selected_queries":0,
+        "review":{"attempted_requests":0,"returned_hits":0,"usable_hits":0},"developer":null});
+    checkpoint(&state, 1, "recall", empty.clone());
+    checkpoint(
+        &state,
+        2,
+        "reviewer",
+        json!({"fresh_submissions":1_000_001,
+        "uncertain_submissions":0,"rendered_hits":{"review":1,"developer":0}}),
+    );
+    checkpoint(
+        &state,
+        3,
+        "retention",
+        json!({"attempted":1,"retained":1,"failed":0,"uncertain":0,
+        "skipped":0,"bank":"private-bank-sentinel","query":"private-query-sentinel",
+        "path":"private-path-sentinel","credential":"private-credential-sentinel",
+        "receipt":"private-id-sentinel","content":"private-content-sentinel"}),
+    );
+    let result = inspect_run(&state, "run", true).unwrap().unwrap();
+    assert_eq!(
+        result["memory_diagnostics"],
+        json!({"recall":empty,"reviewer":null,"retention":null})
+    );
+    assert_eq!(result["events"]["rows"], json!([]));
+    assert!(!result.to_string().contains("sentinel"));
+
+    checkpoint(&state, 4, "recall", empty);
+    let result = inspect_run(&state, "run", false).unwrap().unwrap();
+    assert_eq!(
+        result["memory_diagnostics"],
+        json!({"recall":null,"reviewer":null,"retention":null})
+    );
+}
+
 #[test]
 fn admin_state_inspection_caps_events_files_and_retained_responses() {
     let (_root, state) = review();
@@ -54,7 +164,10 @@ fn admin_state_inspection_caps_events_files_and_retained_responses() {
     let skip = json!({"type":"run.skipped","ts":STAMP,"run_id":"run","reason":"Bearer private"});
     db.execute("WITH RECURSIVE ids(i) AS (VALUES (2) UNION ALL SELECT i+1 FROM ids WHERE i < 1001) INSERT INTO run_events SELECT 'run', i, ? FROM ids", [skip.to_string()]).unwrap();
     db.execute("WITH RECURSIVE ids(i) AS (VALUES (1) UNION ALL SELECT i+1 FROM ids WHERE i < 1001) INSERT INTO reviewer_outputs SELECT 'run', printf('task-%04d',i), CASE WHEN i=1 THEN ? ELSE 'retained' END, 0, 0 FROM ids", [format!("Bearer sentinel {}", "å".repeat(9000))]).unwrap();
+    let retention = json!({"attempted":1,"retained":0,"failed":0,"uncertain":1,"skipped":0});
+    checkpoint(&state, 1002, "retention", retention.clone());
     let included = inspect_run(&state, "run", true).unwrap().unwrap();
+    assert_eq!(included["memory_diagnostics"]["retention"], retention);
     assert_eq!(included["events"]["capped"], true);
     assert_eq!(included["events"]["rows"].as_array().unwrap().len(), 1000);
     assert_eq!(included["failure_diagnostics"]["incomplete"], true);

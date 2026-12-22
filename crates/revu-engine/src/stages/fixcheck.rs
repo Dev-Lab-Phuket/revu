@@ -1,6 +1,8 @@
 //! Classify historical findings against pinned revisions before applying effects.
 
 mod effects;
+#[cfg(test)]
+mod retention_tests;
 pub use effects::apply_effects;
 pub(crate) use effects::apply_guarded_effects;
 
@@ -70,6 +72,10 @@ pub struct Decision {
     blob: Option<String>,
     #[serde(skip)]
     thread_id: Option<String>,
+    #[serde(skip)]
+    verified_fixed: bool,
+    #[serde(skip)]
+    retention: Option<FixedReceipt>,
 }
 
 impl Decision {
@@ -91,12 +97,57 @@ impl Decision {
             reason: None,
             blob: None,
             thread_id: None,
+            verified_fixed: false,
+            retention: None,
         }
     }
 
     fn set(&mut self, status: Status, reason: impl Into<String>) {
         self.status = status;
         self.reason = Some(reason.into());
+    }
+}
+
+/// A verifier-backed fixed decision with a committed guarded effect. Mapping
+/// deletion and replay of legacy pending effects cannot mint this receipt.
+pub(crate) struct FixedReceipt {
+    pub head: String,
+    pub run_id: String,
+    pub repo: String,
+    pub pr: i64,
+    pub fingerprint: String,
+    pub revision: i64,
+    pub file: String,
+    pub line: u64,
+    pub rule_id: Option<String>,
+    pub thread_id: String,
+    /// The thread's comments when the fix was acknowledged.
+    pub seen: Vec<ThreadComment>,
+    pub expected_bot: Option<String>,
+    pub acknowledgement: String,
+}
+
+impl FixedReceipt {
+    /// The thread is still resolved, Revu's acknowledgement is present,
+    /// and every other comment is unchanged.
+    pub(crate) fn undisputed(&self, threads: &[ReviewThread]) -> bool {
+        // Listings report each thread ID once.
+        let Some(thread) = threads.iter().find(|thread| thread.id == self.thread_id) else {
+            return false;
+        };
+        let is_acknowledgement = |comment: &ThreadComment| {
+            !comment.may_be_clipped()
+                && trusted(comment, self.expected_bot.as_deref())
+                && comment.body.trim() == self.acknowledgement.trim()
+        };
+        thread.fingerprint.as_deref() == Some(&self.fingerprint)
+            && thread.resolved
+            && thread.comments.iter().any(is_acknowledgement)
+            && thread.comments.iter().all(|comment| {
+                // An edit past the cut would not show in a clipped body.
+                is_acknowledgement(comment)
+                    || (!comment.may_be_clipped() && self.seen.contains(comment))
+            })
     }
 }
 
@@ -176,6 +227,15 @@ pub struct FixCheckResult {
     pub incomplete_threads: bool,
     pub stopped: Option<RunError>,
     pub documentation: Option<DocumentationInventoryResult>,
+}
+
+impl FixCheckResult {
+    pub(crate) fn fixed_retention_receipts(&self) -> impl Iterator<Item = &FixedReceipt> {
+        self.decisions
+            .iter()
+            .filter(|decision| decision.status == Status::Fixed)
+            .filter_map(|decision| decision.retention.as_ref())
+    }
 }
 
 pub async fn prepare(
@@ -535,6 +595,7 @@ pub async fn execute(
                     decision.line = Some(line);
                 }
                 if let Some(inventory) = &documentation {
+                    decision.verified_fixed = verdict.status == Status::Fixed;
                     finding.file = decision.file.clone().unwrap_or(finding.file);
                     finding.line = decision.line.unwrap_or(finding.line);
                     record_conclusion(&mut verified, inventory, finding, &verdict);
@@ -545,6 +606,7 @@ pub async fn execute(
                 {
                     decision.set(Status::Unsure, "documentation qualification unavailable");
                 } else {
+                    decision.verified_fixed = verdict.status == Status::Fixed;
                     decision.set(verdict.status, verdict.reason);
                 }
             } else {
@@ -563,9 +625,13 @@ pub async fn execute(
                 .findings
                 .iter()
                 .find(|f| f.id == decision.fingerprint)
-                && qualified.get(&decision.fingerprint).copied() != Some(conclusion)
             {
-                decision.set(Status::Unsure, "documentation qualification unavailable");
+                if qualified.get(&decision.fingerprint).copied() != Some(conclusion) {
+                    decision.verified_fixed = false;
+                    decision.set(Status::Unsure, "documentation qualification unavailable");
+                }
+            } else {
+                decision.verified_fixed = false;
             }
         }
     }
@@ -776,17 +842,11 @@ fn correlated(thread: &ReviewThread, finding: &FindingRecord, expected: Option<&
     let Some(root) = thread.comments.first() else {
         return false;
     };
-    // Older REST receipts use a numeric ID, while the thread API returns node IDs.
-    let legacy_node = finding.comment_id.parse::<u64>().ok().map(|id| {
-        use base64::{Engine as _, engine::general_purpose::STANDARD};
-        STANDARD.encode(format!("024:PullRequestReviewComment{id}"))
-    });
-    let root_matches = root.id == finding.comment_id || legacy_node.as_ref() == Some(&root.id);
     thread.fingerprint.as_deref() == Some(&finding.fingerprint)
         && trusted(root, expected)
         && match &finding.thread_id {
             Some(id) => thread.id == *id,
-            None => root_matches,
+            None => root.has_id(&finding.comment_id),
         }
         && root
             .body
@@ -794,10 +854,7 @@ fn correlated(thread: &ReviewThread, finding: &FindingRecord, expected: Option<&
 }
 
 fn trusted(comment: &ThreadComment, expected: Option<&str>) -> bool {
-    match expected {
-        Some(login) => !login.is_empty() && comment.author.eq_ignore_ascii_case(login),
-        None => comment.author_type == "Bot" && comment.author.eq_ignore_ascii_case("revu[bot]"),
-    }
+    comment.written_by(expected.unwrap_or("revu[bot]"))
 }
 
 fn trusted_ack(thread: &ReviewThread, head: &str, expected: Option<&str>) -> bool {

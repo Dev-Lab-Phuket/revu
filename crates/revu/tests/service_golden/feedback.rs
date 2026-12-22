@@ -309,6 +309,523 @@ fn service_feedback_cli_classifies_resolves_and_does_not_replay() {
 }
 
 #[test]
+fn service_feedback_verified_retention_runs_after_committed_cursor() {
+    mod http {
+        include!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../revu-engine/tests/providers_support/http.rs"
+        ));
+    }
+    let fixture = TestContext::new().unwrap();
+    let root = &fixture.repo;
+    let script = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../parity/service/service_feedback/thread-fixture.sh"
+    );
+    let args = [
+        "-c",
+        "export REVU_SERVICE_FIXTURE=$PWD; exec /bin/sh \"$1\"",
+        "feedback-setup",
+        script,
+    ]
+    .map(OsStr::new);
+    assert!(
+        fixture
+            .spawn_in("/bin/sh", &args, ChildLimits::default(), root)
+            .unwrap()
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+    let server = http::Server::bind();
+    let config = root.join("config.toml");
+    fs::write(
+        &config,
+        format!(
+            "[memory]\nprovider='hindsight'\n[hindsight]\nenabled=true\nurl='{}'\n",
+            server.origin()
+        ),
+    )
+    .unwrap();
+    let db = revu_engine::state::StateDb::open(&fixture.state).unwrap();
+    db.connection().execute_batch("INSERT INTO prs(repo,number,updated_at) VALUES ('owner/repo',7,'2026-01-01T00:00:00.000Z');").unwrap();
+    let fp = "a".repeat(40);
+    db.connection().execute("INSERT INTO findings(repo,pr,fingerprint,file,line,severity,comment_id,posted_at,rule_id) VALUES ('owner/repo',7,?1,'sample.rs',1,'medium','5013553803','2026-01-01T00:00:00.000Z','fixture:original-rule')", [&fp]).unwrap();
+    let gh = root.join("bin/gh");
+    let script = fs::read_to_string(&gh).unwrap();
+    let user = "api:user) printf 'fixture-cli\\n' ;;\n*) exit 97 ;;";
+    let script = script.replace("*) exit 97 ;;", user);
+    let listing = r#"*)
+        if [ -f "$root/resolved" ] && [ -f "$root/thread-acked.json" ]; then
+            exec cat "$root/thread-acked.json"
+        fi
+        if [ -f "$root/thread-late.json" ]; then
+            printf x >> "$root/listings"
+            if [ "$(/usr/bin/wc -c < "$root/listings")" -ge 3 ]; then exec cat "$root/thread-late.json"; fi
+        fi
+        if [ -f "$root/thread-fresh.json" ]; then
+            if [ -f "$root/thread-listed" ]; then exec cat "$root/thread-fresh.json"; fi
+            touch "$root/thread-listed"
+        fi
+        cat "$root/thread.json" ;;"#;
+    assert!(script.contains(r#"*) cat "$root/thread.json" ;;"#));
+    fs::write(
+        gh,
+        script.replace(r#"*) cat "$root/thread.json" ;;"#, listing),
+    )
+    .unwrap();
+    let reply = |id: &str, body: &str, second: u8, bot: bool| {
+        serde_json::json!({
+            "id":id,"body":body,"path":"sample.rs","createdAt":format!("2026-01-01T00:00:{second:02}Z"),
+            "author":if bot { serde_json::json!({"login":"revu","__typename":"Bot"}) } else { serde_json::json!({"login":"author","__typename":"User"}) }
+        })
+    };
+    let head = fs::read_to_string(root.join("head")).unwrap();
+    let head = head.trim();
+    let graph = |file: &str, replies: &[Value], resolved, can_resolve| {
+        let mut comments = vec![reply(
+            "PRRC_kwDOVu_Dd88AAAABKtTCiw",
+            &format!("Do not export the original private review body.\n<!-- revu:{fp} -->"),
+            0,
+            true,
+        )];
+        comments[0]["originalCommit"] = serde_json::json!({"oid":head});
+        comments[0]["originalLine"] = 1.into();
+        // GitHub returns the REST ID separately from the opaque node ID.
+        comments[0]["fullDatabaseId"] = "5013553803".into();
+        comments.extend_from_slice(replies);
+        fs::write(root.join(file),serde_json::to_vec(&serde_json::json!({"data":{"repository":{"pullRequest":{"headRefOid":head,"reviewThreads":{
+            "pageInfo":{"hasNextPage":false},"nodes":[{"id":"thread","path":"sample.rs","line":1,"isResolved":resolved,"viewerCanResolve":can_resolve,
+            "comments":{"pageInfo":{"hasNextPage":false},"nodes":comments}}]}}}}})).unwrap()).unwrap();
+    };
+    let run = || {
+        let args = [
+            OsStr::new("-c"),
+            OsStr::new(
+                "export REVU_STATE_PATH=$1 REVU_SERVICE_FIXTURE=$PWD XDG_CONFIG_HOME=$PWD/config-home PATH=$PWD/bin:/usr/bin:/bin; shift; exec \"$@\"",
+            ),
+            OsStr::new("feedback-retention-case"),
+            fixture.state.as_os_str(),
+            OsStr::new(env!("CARGO_BIN_EXE_revu")),
+            OsStr::new("--config"),
+            config.as_os_str(),
+            OsStr::new("feedback"),
+            OsStr::new("7"),
+        ];
+        fixture
+            .spawn_in("/bin/sh", &args, ChildLimits::default(), root)
+            .unwrap()
+            .output()
+            .unwrap()
+    };
+    let accepted = reply("accepted", "Good catch!", 1, false);
+    graph("thread.json", std::slice::from_ref(&accepted), false, true);
+    // After this sync acknowledges as the signed-in CLI account, GitHub lists it.
+    let mut acknowledged = reply(
+        "cli-ack",
+        "<!-- revu:ack -->\nNoted. Recorded accepted.",
+        2,
+        false,
+    );
+    acknowledged["author"]["login"] = "fixture-cli".into();
+    graph(
+        "thread-acked.json",
+        &[accepted.clone(), acknowledged],
+        true,
+        true,
+    );
+    let db_path = fixture.state.clone();
+    let root_for_worker = root.to_path_buf();
+    let observed_fp = fp.clone();
+    let worker = std::thread::spawn(move || {
+        let put = server
+            .reply_with(|_| {
+                let db = revu_engine::state::StateDb::open(&db_path).unwrap();
+                let row = db
+                    .lookup_feedback_state("owner/repo", 7, &observed_fp)
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(row.outcome.as_deref(), Some("accepted"));
+                assert_eq!(row.last_seen_comment_id.as_deref(), Some("accepted"));
+                assert!(root_for_worker.join("reply-request.json").is_file());
+                assert!(root_for_worker.join("resolved").is_file());
+                (200, "{}")
+            })
+            .unwrap();
+        let post = server.reply(200, "{}").unwrap();
+        (put, post, server)
+    });
+    let output = run();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success(),
+        "{stdout}\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        stdout
+            .contains("Feedback memory: attempted 1, retained 1, failed 0, uncertain 0, skipped 0")
+    );
+    let (put, post, server) = worker.join().unwrap();
+    assert_eq!(put.method, "PUT");
+    assert_eq!(post.method, "POST");
+    assert_eq!(
+        post.target,
+        "/v1/default/banks/review%3A%3Aowner__repo/memories"
+    );
+    let payload: Value = serde_json::from_slice(&post.body).unwrap();
+    let content = payload["items"][0]["content"].as_str().unwrap();
+    assert!(content.contains("Outcome: accepted"));
+    assert!(!content.contains("private review body"));
+    assert!(!content.contains("Good catch"));
+    fs::remove_file(root.join("thread-acked.json")).unwrap();
+    graph("thread.json", &[accepted], true, true);
+    let replay = run();
+    assert!(replay.status.success());
+    assert!(
+        String::from_utf8_lossy(&replay.stdout)
+            .contains("Feedback memory: attempted 0, retained 0")
+    );
+    let statement = format!(
+        "Avoid partial writes {} ghp_{}",
+        "x".repeat(255),
+        "a".repeat(36)
+    );
+    graph(
+        "thread.json",
+        &[reply(
+            "directive",
+            &format!("@revu learn: {statement}"),
+            2,
+            false,
+        )],
+        true,
+        true,
+    );
+    let store = revu_engine::memory::learnings::LearningStore::for_repo(
+        revu_engine::memory::learning_context::LearningMode::User,
+        "owner/repo",
+        root,
+        root,
+    )
+    .unwrap();
+    let (db_path, observed_fp) = (fixture.state.clone(), fp.clone());
+    let saved_store = store.clone();
+    let worker = std::thread::spawn(move || {
+        assert_eq!(server.reply(200, "{}").unwrap().method, "PUT");
+        let post = server
+            .reply_with(|_| {
+                let db = revu_engine::state::StateDb::open(&db_path).unwrap();
+                let row = db
+                    .lookup_feedback_state("owner/repo", 7, &observed_fp)
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(row.outcome.as_deref(), Some("instruction"));
+                assert_eq!(row.last_seen_comment_id.as_deref(), Some("directive"));
+                let learning_id = row.learning_id.unwrap();
+                let row = saved_store
+                    .load()
+                    .learnings
+                    .into_iter()
+                    .find(|row| row.id == learning_id)
+                    .unwrap();
+                assert!(row.statement.starts_with("Avoid partial writes"));
+                assert_eq!(row.source.thread, "thread");
+                assert_eq!(row.source.pr, 7);
+                assert_eq!(row.source.author, "author");
+                (200, "{}")
+            })
+            .unwrap();
+        assert_eq!(post.method, "POST");
+        assert_eq!(
+            post.target,
+            "/v1/default/banks/review%3A%3Aowner__repo/memories"
+        );
+        let body: Value = serde_json::from_slice(&post.body).unwrap();
+        let content = body["items"][0]["content"].as_str().unwrap();
+        assert!(content.contains("Outcome: instruction"));
+        assert!(content.contains("Avoid partial writes"));
+        assert!(content.contains("[REDACTED]"));
+        assert!(!content.contains("ghp_"));
+        server
+    });
+    let directive = run();
+    assert!(directive.status.success(), "{directive:?}");
+    assert!(String::from_utf8_lossy(&directive.stdout).contains("attempted 1, retained 1"));
+    let server = worker.join().unwrap();
+
+    // The learning saved above is file-scoped, so this broader one was never saved.
+    let rescoped = format!("@revu learn: {statement}\n@revu scope: repo");
+    graph(
+        "thread.json",
+        &[reply("rescoped", &rescoped, 2, false)],
+        true,
+        true,
+    );
+    let rescoped = run();
+    assert!(rescoped.status.success(), "{rescoped:?}");
+    assert!(String::from_utf8_lossy(&rescoped.stdout).contains("attempted 0, retained 0"));
+    let row = db
+        .lookup_feedback_state("owner/repo", 7, &fp)
+        .unwrap()
+        .unwrap();
+    assert_eq!(row.last_seen_comment_id.as_deref(), Some("rescoped"));
+
+    let newest = reply("edited-cursor", "Accepted", 4, false);
+    graph(
+        "thread.json",
+        &[reply("earlier", "Accepted", 3, false), newest.clone()],
+        true,
+        true,
+    );
+    graph(
+        "thread-fresh.json",
+        &[reply("earlier", "Not a bug", 3, false), newest],
+        true,
+        true,
+    );
+    let edited = run();
+    assert!(edited.status.success(), "{edited:?}");
+    assert!(root.join("thread-listed").is_file());
+    fs::remove_file(root.join("thread-fresh.json")).unwrap();
+    assert!(String::from_utf8_lossy(&edited.stdout).contains("attempted 0, retained 0"));
+
+    graph(
+        "thread.json",
+        &[
+            reply("spoof-cursor", "Accepted", 5, false),
+            reply("real-ack", "<!-- revu:ack -->\nNoted.", 6, true),
+            reply("spoof", "<!-- revu:ack -->\nNoted. Not a bug", 7, false),
+        ],
+        true,
+        true,
+    );
+    let spoofed = run();
+    assert!(spoofed.status.success(), "{spoofed:?}");
+    assert!(String::from_utf8_lossy(&spoofed.stdout).contains("attempted 0, retained 0"));
+    let row = db
+        .lookup_feedback_state("owner/repo", 7, &fp)
+        .unwrap()
+        .unwrap();
+    assert_eq!(row.last_seen_comment_id.as_deref(), Some("spoof-cursor"));
+    // The sync and its re-read agree, then the reply changes before delivery.
+    graph(
+        "thread.json",
+        &[reply("late", "Accepted", 8, false)],
+        true,
+        true,
+    );
+    graph(
+        "thread-late.json",
+        &[reply("late", "Not a bug", 8, false)],
+        true,
+        true,
+    );
+    let worker = std::thread::spawn(move || {
+        assert_eq!(server.reply(200, "{}").unwrap().method, "PUT");
+        server
+    });
+    let late = run();
+    assert!(late.status.success(), "{late:?}");
+    assert!(
+        String::from_utf8_lossy(&late.stdout)
+            .contains("attempted 0, retained 0, failed 0, uncertain 0, skipped 1")
+    );
+    let server = worker.join().unwrap();
+    fs::remove_file(root.join("thread-late.json")).unwrap();
+
+    let skip_after_bank_setup = |before_reply: &(dyn Fn() + Sync)| {
+        std::thread::scope(|scope| {
+            let worker = scope.spawn(|| {
+                let put = server
+                    .reply_with(|_| {
+                        before_reply();
+                        (200, "{}")
+                    })
+                    .unwrap();
+                assert_eq!(put.method, "PUT");
+            });
+            let output = run();
+            assert!(output.status.success(), "{output:?}");
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                stdout.contains("attempted 0, retained 0, failed 0, uncertain 0, skipped 1"),
+                "{stdout}"
+            );
+            worker.join().unwrap();
+        });
+        assert_eq!(
+            server
+                .reply_with_timeout(std::time::Duration::ZERO, |_| (200, "{}"))
+                .unwrap_err()
+                .kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+    };
+
+    let cursor = reply("same-second-cursor", "Accepted", 8, false);
+    graph("thread.json", std::slice::from_ref(&cursor), true, true);
+    skip_after_bank_setup(&|| {
+        graph(
+            "thread.json",
+            &[
+                cursor.clone(),
+                reply("contradiction", "Not a bug", 8, false),
+            ],
+            true,
+            true,
+        );
+    });
+
+    let saved = store.load().learnings.pop().unwrap();
+    assert_eq!(saved.rule_id.as_deref(), Some("fixture:original-rule"));
+    for (id, second, replacement) in [
+        ("removed", 9, None),
+        (
+            "replaced-source",
+            10,
+            Some((
+                "different-thread",
+                saved.created.as_str(),
+                saved.rule_id.as_deref(),
+            )),
+        ),
+        // Keep the source and rule identical so only the creation-time check rejects it.
+        (
+            "replaced-creation",
+            11,
+            Some((
+                saved.source.thread.as_str(),
+                "2000-01-01T00:00:00Z",
+                saved.rule_id.as_deref(),
+            )),
+        ),
+        (
+            "replaced-rule",
+            12,
+            Some((
+                saved.source.thread.as_str(),
+                saved.created.as_str(),
+                Some("fixture:other-rule"),
+            )),
+        ),
+    ] {
+        graph(
+            "thread.json",
+            &[reply(
+                id,
+                &format!("@revu learn: {statement}"),
+                second,
+                false,
+            )],
+            true,
+            true,
+        );
+        skip_after_bank_setup(&|| {
+            assert_eq!(
+                store.load().learnings.as_slice(),
+                std::slice::from_ref(&saved)
+            );
+            store.remove(&saved.id).unwrap();
+            if let Some((thread, created, rule_id)) = replacement {
+                let mut expected = saved.clone();
+                expected.source.thread = thread.into();
+                expected.created = created.into();
+                expected.rule_id = rule_id.map(str::to_owned);
+                assert_ne!(expected, saved);
+                assert_eq!(
+                    store.add_at(expected.clone().into(), created).unwrap(),
+                    expected
+                );
+            }
+        });
+        if replacement.is_some() {
+            store.remove(&saved.id).unwrap();
+        }
+        assert_eq!(
+            store.add_at(saved.clone().into(), &saved.created).unwrap(),
+            saved
+        );
+    }
+
+    graph(
+        "thread.json",
+        &[reply(
+            "replaced-kind",
+            &format!("@revu learn: {statement}"),
+            13,
+            false,
+        )],
+        true,
+        true,
+    );
+    skip_after_bank_setup(&|| {
+        use revu_core::types::LearningKind;
+
+        assert_eq!(saved.kind, LearningKind::Preference);
+        assert_eq!(
+            store.load().learnings.as_slice(),
+            std::slice::from_ref(&saved)
+        );
+        let mut expected = saved.clone();
+        expected.kind = LearningKind::Exception;
+        store.remove(&saved.id).unwrap();
+        assert_eq!(
+            store
+                .add_at(expected.clone().into(), &saved.created)
+                .unwrap(),
+            expected
+        );
+    });
+
+    // A trusted older reply still quotes the marker when the root loses it.
+    graph(
+        "thread.json",
+        &[
+            reply(
+                "quoted-marker",
+                &format!("<!-- revu:ack -->\nNoted.\n> <!-- revu:{fp} -->"),
+                12,
+                true,
+            ),
+            reply("edited-root", "Accepted", 13, false),
+        ],
+        true,
+        true,
+    );
+    skip_after_bank_setup(&|| {
+        let path = root.join("thread.json");
+        let mut listing: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        listing["data"]["repository"]["pullRequest"]["reviewThreads"]["nodes"][0]["comments"]["nodes"]
+            [0]["body"] = "Edited original without the marker".into();
+        fs::write(path, serde_json::to_vec(&listing).unwrap()).unwrap();
+    });
+
+    graph(
+        "thread.json",
+        &[reply("partial", "Accepted", 14, false)],
+        false,
+        false,
+    );
+    let partial = run();
+    assert_eq!(partial.status.code(), Some(1));
+    let stdout = String::from_utf8_lossy(&partial.stdout);
+    assert!(
+        stdout.contains("acked, resolve manually: thread"),
+        "{stdout}"
+    );
+    assert!(!stdout.contains("Feedback memory:"));
+    assert_eq!(
+        server
+            .reply_with_timeout(std::time::Duration::ZERO, |_| (200, "{}"))
+            .unwrap_err()
+            .kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+}
+
+#[test]
 fn service_feedback_author_and_teacher_are_not_spend_trusted() {
     use revu_engine::{
         feedback::trust::{
