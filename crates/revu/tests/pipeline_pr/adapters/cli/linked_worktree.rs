@@ -324,14 +324,9 @@ exit 1"#,
         assert!(!child.root().join("unexpected-linked-search").exists());
     }
 
-    // Copy a registration directory to simulate duplicate claims for this checkout.
     let dot_git = fs::read_to_string(checkout.join(".git")).unwrap();
     let admin = Path::new(dot_git.trim_end().strip_prefix("gitdir: ").unwrap());
     let duplicate = admin.with_file_name("duplicate-registration");
-    fs::create_dir(&duplicate).unwrap();
-    for file in ["HEAD", "commondir", "gitdir"] {
-        fs::copy(admin.join(file), duplicate.join(file)).unwrap();
-    }
     let second = fixture.ctx.root().join("second primary");
     fs::create_dir(&second).unwrap();
     symlink(fixture.ctx.repo.join(".git"), second.join(".git")).unwrap();
@@ -344,6 +339,14 @@ exit 1"#,
         ("ambiguous", &primary),
         ("stale", &primary),
     ] {
+        // The first case keeps the original valid registration.
+        if defect == "ambiguous" {
+            // Copy a registration directory to simulate duplicate claims.
+            fs::create_dir(&duplicate).unwrap();
+            for file in ["HEAD", "commondir", "gitdir"] {
+                fs::copy(admin.join(file), duplicate.join(file)).unwrap();
+            }
+        }
         if defect == "stale" {
             fs::remove_dir_all(&duplicate).unwrap();
             fs::write(

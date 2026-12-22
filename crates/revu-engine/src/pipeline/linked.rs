@@ -140,9 +140,10 @@ pub(crate) fn resolve_paths(
         return empty();
     };
     let links = paths(entry);
-    if let Some((_, other)) = configured.next() {
+    let mut others = configured.peekable();
+    if others.peek().is_some() {
         // More than one configured primary claims this Git directory.
-        return if links.is_empty() && paths(other).is_empty() {
+        return if links.is_empty() && others.all(|(_, other)| paths(other).is_empty()) {
             empty()
         } else {
             ResolvedLinks::VerificationRejected

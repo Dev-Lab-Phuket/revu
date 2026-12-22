@@ -14,7 +14,7 @@ pub(super) const SCRIPT_EXTENSIONS: &[&str] =
 // Whole comments and literals are consumed before inspecting identifiers.
 // Discovery does not evaluate escapes, expressions or interpolations.
 static JS: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r#"(?s)//[^\n]*|/\*.*?(?:\*/|\z)|"(?:\\.|[^"\\\n])*(?:"|\n|\z)|'(?:\\.|[^'\\\n])*(?:'|\n|\z)|[A-Za-z_$][A-Za-z0-9_$]*|=>|\S"#).unwrap()
+    Regex::new(r#"(?s)//[^\n]*|/\*.*?(?:\*/|\z)|"(?:\\.|[^"\\\n])*(?:"|\n|\z)|'(?:\\.|[^'\\\n])*(?:'|\n|\z)|[\p{ID_Start}_$][\p{ID_Continue}$]*|=>|\S"#).unwrap()
 });
 // Match only a complete single-line literal, allowing escaped slashes and
 // slashes or quotes inside a character class.
@@ -26,7 +26,20 @@ fn regex_literal<'a>(source: &'a str, previous: &str) -> Option<&'a str> {
     // A slash after a value can be division; do not scan ahead from there.
     if matches!(
         previous,
-        "" | "=" | "=>" | "(" | "[" | "{" | "," | ":" | ";" | "!" | "?" | "return" | "throw"
+        "" | "="
+            | "=>"
+            | "("
+            | "["
+            | "{"
+            | ","
+            | ":"
+            | ";"
+            | "!"
+            | "?"
+            | "&"
+            | "|"
+            | "return"
+            | "throw"
     ) {
         return JS_REGEX.find_iter(source).next().map(|m| m.as_str());
     }
@@ -361,6 +374,8 @@ pub(super) fn script_targets(
             )
             && let Some(tag) = JSX_TAG.find_iter(&source[start..]).next()
             && !tag.as_str().starts_with("</")
+            // `<T extends U>(` starts a TSX generic arrow, not an element.
+            && tag.as_str().split_whitespace().nth(1) != Some("extends")
         {
             offset = start + tag.end();
             window = [Token::default(); 6];
@@ -451,6 +466,7 @@ fn graphql_targets(
         let Some(token) = tokens.next() else { break };
         check(cancel)?;
         let text = token.as_str();
+        let mut completed = false;
         match text {
             "query" | "mutation" | "subscription" if groups.is_empty() => {
                 skip_ignored(&mut tokens)?;
@@ -494,6 +510,7 @@ fn graphql_targets(
                 } else if text != "}" {
                     arguments -= 1;
                 } else if groups.is_empty() {
+                    completed = selection;
                     definition = false;
                     selection = false;
                 }
@@ -511,7 +528,8 @@ fn graphql_targets(
             _ if selection && arguments == 0 && starts_name(text) => emit(token),
             _ => {}
         }
-        top = false;
+        // A shorthand query can follow a recognized, complete definition.
+        top = completed;
     }
     check(cancel)
 }

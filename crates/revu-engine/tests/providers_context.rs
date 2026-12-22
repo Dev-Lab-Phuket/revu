@@ -1725,10 +1725,18 @@ fn providers_context_linked_script_and_subscription_edges() {
             1,
         ),
         hunk(
+            "shorthand.gql",
+            " fragment Details on User { id }\n { viewer {\n+displayName\n } }",
+            1,
+        ),
+        hunk(
             "client.tsx",
             r#"+const expr = () => /['"`]/; fetch('/api/after-arrow');
 +const view = <div>fetch('/api/jsx-text');<span>axios.get('/api/nested-text')</span>{fetch('/api/jsx-expression')}</div>;
 +const fragment = <>fetch('/api/fragment-text'){fetch('/api/fragment-expression')}</>;
++const id = <T extends unknown>(x: T) => x; fetch('/api/after-generic');
++préfetch('/api/unicode-helper');
++const filter = cached || /[fetch('/api/regex-class')]/;
 +const doc = gql`subscription Embedded { embeddedWidget }`;"#,
             1,
         ),
@@ -1737,10 +1745,12 @@ fn providers_context_linked_script_and_subscription_edges() {
         collect_linked_targets(&review).symbols,
         [
             "/api/after-arrow",
+            "/api/after-generic",
             "/api/fragment-expression",
             "/api/jsx-expression",
             "Embedded",
             "Updates",
+            "displayName",
             "embeddedWidget",
             "updatedWidget",
         ]
@@ -4016,6 +4026,14 @@ fn providers_context_linked_limits_and_cancellation() {
             .any(|d| d.contains("consumer matches capped"))
     );
     fs::remove_file(&probe).unwrap();
+    // A distinct ninth checkout is searchable but past the repository cap.
+    let mut past_cap: Vec<_> = (0..8)
+        .map(|i| s.path(&format!("missing-{i}")).display().to_string())
+        .collect();
+    past_cap.push(cwd.display().to_string());
+    let result = run_linked_stage(&input, &past_cap, opts()).unwrap();
+    assert!(!probe.exists());
+    assert!(result.consumers.is_empty());
     let blocked = s.fake(
         "rg-stop",
         &format!("echo $$ >> '{}'; while :; do :; done", probe.display()),
