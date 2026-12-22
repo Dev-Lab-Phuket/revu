@@ -43,6 +43,7 @@ const TOOL_RESULT: usize = 16 * 1024;
 const RISK_TIMEOUT: Duration = Duration::from_secs(60);
 const RISK_OUTPUT: usize = 1024 * 1024;
 const MAX_LOCATED_CALLERS: usize = 20;
+const MAX_SITE_BYTES: usize = 4 * 1024;
 
 pub(crate) fn dispatch_reviewer(
     binding: &SnapshotBinding,
@@ -343,10 +344,14 @@ impl GitNexusContextProvider {
             && binding.is_usable()
             && !cancel()
         {
+            let io = match error.downcast_ref::<McpError>() {
+                Some(McpError::Transport(err)) => Some(err),
+                _ => error.downcast_ref::<std::io::Error>(),
+            };
             let reason = match error.downcast_ref::<McpError>() {
                 Some(McpError::Overflow) => AnalysisFailure::OutputLimit,
                 Some(McpError::Malformed) => AnalysisFailure::InvalidResponse,
-                Some(McpError::Transport(err)) if err.kind() == std::io::ErrorKind::TimedOut => {
+                _ if io.is_some_and(|err| err.kind() == std::io::ErrorKind::TimedOut) => {
                     AnalysisFailure::Timeout
                 }
                 _ => AnalysisFailure::QueryFailed,
@@ -627,11 +632,11 @@ fn discover(result: &Value, selected: &BTreeSet<&str>) -> Result<Discovery, Prov
         .filter(|p| !covered.contains(*p))
         .collect::<Vec<_>>();
     let mut notes = Vec::new();
-    if result["partial"] == true {
-        notes.push("GitNexus result partial".into());
-    }
-    if result["truncated"] == true {
-        notes.push("GitNexus result truncated".into());
+    // Only an absent or false flag means a whole result.
+    for flag in ["partial", "truncated"] {
+        if result.get(flag).is_some_and(|value| value != false) {
+            notes.push(format!("GitNexus result {flag}"));
+        }
     }
     let exact = notes.is_empty()
         && invalid == 0
@@ -691,6 +696,8 @@ struct SymbolImpact {
     unlocated: Vec<CallerNode>,
     /// Every direct caller has a source site.
     located: bool,
+    /// The search for source sites finished, whether or not it found them all.
+    placed: bool,
     /// An exact reply that resolved no callers. Fan-in stays unknown, but
     /// asking the same immutable graph again cannot change the answer.
     no_callers: bool,
@@ -709,7 +716,7 @@ impl SymbolImpact {
     }
 
     fn is_settled(&self) -> bool {
-        self.is_complete() || self.no_callers
+        self.no_callers || (self.is_complete() && self.placed)
     }
 
     fn unknown(candidate: &Candidate) -> Self {
@@ -726,6 +733,7 @@ impl SymbolImpact {
             callers: vec![],
             unlocated: vec![],
             located: false,
+            placed: false,
             no_callers: false,
         }
     }
@@ -757,7 +765,7 @@ fn enrich(
             impact.clone()
         } else if stopped.is_none() && session.remaining() >= Duration::from_millis(250) {
             measurements.impact(false);
-            match lookup_impact(session, candidate, fan_in) {
+            match lookup_impact(session, candidate, fan_in, measurements) {
                 Ok(impact) => {
                     if impact.is_complete() {
                         measurements.impact(true);
@@ -801,25 +809,25 @@ fn enrich(
     for (candidate, impact) in discovery.candidates.iter().zip(&mut results) {
         if stopped.is_none()
             && impact.is_complete()
-            && (!impact.located || impact.line.is_none())
+            && !impact.placed
             && let Err(error) = locate_callers(session, candidate, impact)
         {
-            if !matches!(
-                error.downcast_ref::<McpError>(),
-                Some(McpError::Overflow | McpError::Malformed | McpError::Transport(_))
-            ) {
-                return Err(error);
+            match error.downcast_ref::<McpError>() {
+                Some(McpError::Transport(_)) => {}
+                // The same request would fail again, so do not repeat it.
+                Some(McpError::Overflow | McpError::Malformed) => impact.placed = true,
+                _ => return Err(error),
             }
             break;
         }
     }
     for (candidate, impact) in discovery.candidates.iter().zip(&results) {
-        if impact.is_settled() {
+        if impact.is_complete() || impact.no_callers {
             impacts.insert(candidate.clone(), impact.clone());
         }
     }
     let completed = results.iter().filter(|impact| impact.is_complete()).count();
-    let settled = impacts.len() == discovery.candidates.iter().collect::<BTreeSet<_>>().len();
+    let settled = results.iter().all(SymbolImpact::is_settled);
     let (mut entries, sites): (Vec<_>, Vec<_>) = discovery
         .candidates
         .iter()
@@ -891,6 +899,7 @@ fn lookup_impact(
     session: &mut BoundSession<'_>,
     candidate: &Candidate,
     fan_in: i64,
+    measurements: &GraphMeasurements,
 ) -> Result<SymbolImpact, ProviderError> {
     let mut args = json!({"direction":"upstream","mode":"callgraph","relationTypes":["CALLS"],"includeTests":false,"maxDepth":3,"limit":100});
     if let Some(uid) = &candidate.uid {
@@ -908,8 +917,14 @@ fn lookup_impact(
         }
         Err(error) => return Err(error),
     };
-    let Ok(data) = unwrap_result(raw, None) else {
-        return Ok(SymbolImpact::unknown(candidate));
+    let data = match unwrap_result(raw, None) {
+        Ok(data) => data,
+        Err(error) => {
+            if matches!(error, McpError::Malformed) {
+                measurements.analysis_failed(AnalysisFailure::InvalidResponse);
+            }
+            return Ok(SymbolImpact::unknown(candidate));
+        }
     };
     Ok(map_impact(
         data.get("impact").unwrap_or(&data),
@@ -924,9 +939,6 @@ fn symbol_range(
     uid: &str,
     file: &str,
 ) -> Result<Option<(u64, u64)>, ProviderError> {
-    if session.remaining() < Duration::from_millis(250) {
-        return Ok(None);
-    }
     let raw = match session.call("context", json!({"uid": uid, "include_content": false})) {
         Ok(raw) => raw,
         Err(error) if matches!(error.downcast_ref::<McpError>(), Some(McpError::Tool)) => {
@@ -950,49 +962,62 @@ fn locate_callers(
     candidate: &Candidate,
     impact: &mut SymbolImpact,
 ) -> Result<(), ProviderError> {
+    // Leave `placed` unset at the deadline, so a later session can resume here.
+    let expired = |session: &BoundSession<'_>| session.remaining() < Duration::from_millis(250);
     if impact.line.is_none()
         && let Some(uid) = &candidate.uid
     {
+        if expired(session) {
+            return Ok(());
+        }
         impact.line = symbol_range(session, uid, &candidate.file)?.map(|(start, _)| start);
     }
-    for node in std::mem::take(&mut impact.unlocated)
-        .into_iter()
-        .take(MAX_LOCATED_CALLERS)
-    {
-        let range = if node.whole_file {
-            Some((1, u64::MAX))
-        } else {
-            symbol_range(session, &node.uid, &node.file)?
-        };
-        let Some((start, end)) = range else { continue };
-        let Some(source) = session.source(&node.file) else {
-            continue;
-        };
-        let Some(line) = call_line(&source, &candidate.name, start, end)
-            // An aliased call does not repeat the name; quote its caller.
-            .or((!node.whole_file).then_some(start))
-        else {
-            continue;
-        };
-        impact.callers.push(CallerSite {
-            export_name: candidate.name.clone(),
-            file: node.file,
-            line,
-            text: source_excerpt(&source, line, 8),
-        });
+    // One missing site sends the whole request to Git, so stop at the first.
+    if impact.line.is_some() && impact.unlocated.len() <= MAX_LOCATED_CALLERS {
+        while let Some(node) = impact.unlocated.first().cloned() {
+            if expired(session) {
+                return Ok(());
+            }
+            let range = if node.whole_file {
+                Some((1, u64::MAX))
+            } else {
+                symbol_range(session, &node.uid, &node.file)?
+            };
+            impact.unlocated.remove(0);
+            let Some(site) = range.and_then(|range| {
+                let source = session.source(&node.file)?;
+                let line = call_line(&source, &candidate.name, range, node.whole_file)?;
+                // A long neighbouring line must not crowd out the call.
+                let text = [8, 2, 0]
+                    .into_iter()
+                    .map(|radius| source_excerpt(&source, line, radius))
+                    .find(|text| text.len() <= MAX_SITE_BYTES)?;
+                Some(CallerSite {
+                    export_name: candidate.name.clone(),
+                    file: node.file,
+                    line,
+                    text,
+                })
+            }) else {
+                break;
+            };
+            impact.callers.push(site);
+        }
     }
     impact.located = i64::try_from(impact.callers.len()) == Ok(impact.entry.fan_in);
+    impact.placed = true;
     Ok(())
 }
 
-/// Prefer a call expression over other whole-word mentions, such as imports.
-fn call_line(source: &str, name: &str, start: u64, end: u64) -> Option<u64> {
+/// Find where a caller uses `name`, preferring a call to another mention. An
+/// aliased call has no such line, so the caller's evidence comes from Git.
+fn call_line(source: &str, name: &str, (start, end): (u64, u64), calls_only: bool) -> Option<u64> {
     let word = |c: char| c.is_alphanumeric() || matches!(c, '_' | '$');
     let mut mention = None;
     for (number, text) in (1..=end).zip(source.lines()).skip((start - 1) as usize) {
         for (at, _) in text.match_indices(name) {
-            let rest = &text[at + name.len()..];
-            if text[..at].ends_with(word) || rest.starts_with(word) {
+            let (before, rest) = (&text[..at], &text[at + name.len()..]);
+            if before.ends_with(word) || rest.starts_with(word) || !in_code(before) {
                 continue;
             }
             if rest.trim_start().starts_with('(') {
@@ -1001,7 +1026,17 @@ fn call_line(source: &str, name: &str, start: u64, end: u64) -> Option<u64> {
             mention.get_or_insert(number);
         }
     }
-    mention
+    mention.filter(|_| !calls_only)
+}
+
+/// Reject text inside a comment or string on the same line. This is not a
+/// parser: a use it wrongly rejects only means that Git supplies the evidence.
+fn in_code(before: &str) -> bool {
+    !before.trim_start().starts_with(['#', '*'])
+        && !["//", "/*", "# "].iter().any(|mark| before.contains(mark))
+        && ['"', '\'', '`']
+            .iter()
+            .all(|&quote| before.matches(quote).count() % 2 == 0)
 }
 
 fn map_impact(data: &Value, candidate: &Candidate, threshold: i64) -> SymbolImpact {
@@ -1111,8 +1146,10 @@ fn map_impact(data: &Value, candidate: &Candidate, threshold: i64) -> SymbolImpa
     impact.no_callers = whole
         && risk == "UNKNOWN"
         && direct == Some(0)
-        && generation.is_none_or(|n| n == 0)
-        && rows.is_none_or(Vec::is_empty);
+        && data["byDepthCounts"].get("1").is_none_or(|n| n == 0)
+        && data["byDepth"]
+            .get("1")
+            .is_none_or(|rows| rows.as_array().is_some_and(Vec::is_empty));
     if exact {
         impact.entry.fan_in = identified as i64;
         impact.located = impact.callers.len() == identified;
@@ -1187,10 +1224,12 @@ mod tests {
         assert_eq!(unknown.entry.fan_in, -1);
         assert_ne!(unknown.entry.priority, RiskPriority::Low);
         assert!(unknown.is_settled() && !unknown.is_complete());
-        // Degraded replies must be asked again.
+        // Degraded or malformed replies must be asked again.
         for (key, value) in [
             ("partial", json!(true)),
             ("epistemic", json!("lower-bound")),
+            ("byDepth", json!({"1":"none"})),
+            ("byDepthCounts", json!({"1":"0"})),
         ] {
             let mut degraded = reply(&[], "UNKNOWN");
             degraded[key] = value;
@@ -1204,9 +1243,29 @@ mod tests {
     #[test]
     fn gitnexus_call_line_prefers_calls_inside_the_caller() {
         let source = "import { target } from './api';\ntargeted();\nfunction a() {\n  return target;\n}\nfunction b() {\n  target ();\n}\n";
-        assert_eq!(call_line(source, "target", 1, u64::MAX), Some(7));
-        assert_eq!(call_line(source, "target", 3, 5), Some(4));
-        assert_eq!(call_line(source, "target", 2, 2), None);
-        assert_eq!(call_line(source, "target", 90, 95), None);
+        let find = |source, range, calls_only| call_line(source, "target", range, calls_only);
+        assert_eq!(find(source, (1, u64::MAX), true), Some(7));
+        assert_eq!(find(source, (3, 5), false), Some(4));
+        assert_eq!(find(source, (3, 5), true), None);
+        assert_eq!(find(source, (2, 2), false), None);
+        assert_eq!(find(source, (90, 95), false), None);
+        // A comment or string is not a call, even when it looks like one.
+        let quoted = "// target()\n * target()\n# target()\nx = 1 # target()\nlog(\"target()\");\nlog(\"a\", target());\n";
+        assert_eq!(find(quoted, (1, 5), false), None);
+        assert_eq!(find(quoted, (1, 6), false), Some(6));
+    }
+
+    #[test]
+    fn gitnexus_discovery_with_a_malformed_flag_is_not_exact() {
+        let selected = BTreeSet::from(["api.ts"]);
+        let mut result = json!({"changed_symbols":[{"id":"Function:api.ts:target","name":"target",
+            "type":"Function","filePath":"api.ts","change_type":"touched"}]});
+        assert!(discover(&result, &selected).unwrap().exact);
+        for flag in ["partial", "truncated"] {
+            result[flag] = json!("true");
+            assert!(!discover(&result, &selected).unwrap().exact, "{flag}");
+            result[flag] = json!(false);
+            assert!(discover(&result, &selected).unwrap().exact, "{flag}");
+        }
     }
 }

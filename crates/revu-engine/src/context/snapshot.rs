@@ -46,6 +46,7 @@ pub const SNAPSHOT_MAX_FILE_BYTES: usize = 512 * 1024;
 pub const SNAPSHOT_MAX_OUTPUT_BYTES: usize = 1024 * 1024;
 pub const SNAPSHOT_PREPARE_TIMEOUT: Duration = Duration::from_secs(240);
 const VALIDATION_TIMEOUT: Duration = Duration::from_secs(10);
+const RAW_ATTRIBUTES: &str = "* -text -ident -filter -working-tree-encoding\n";
 
 #[derive(Clone, Debug)]
 pub struct SnapshotAnalyzer {
@@ -308,7 +309,11 @@ fn prepare(
         [&source, &repo],
     )?;
     phase("resolve");
-    let tmp = absolute_canonical(options.tmp)?;
+    // The host's temporary directory may be relative.
+    let tmp = options
+        .tmp
+        .canonicalize()
+        .map_err(|_| "snapshot directory unavailable")?;
     if tmp.starts_with(&repo) || tmp.starts_with(&source) {
         return Err("snapshot directory must be outside the source checkout");
     }
@@ -382,6 +387,12 @@ fn prepare(
     // Replace rather than follow a potentially unexpected config link.
     fs::remove_file(graph.join(".git/config")).map_err(|_| "snapshot config unavailable")?;
     fs::write(graph.join(".git/config"), git_config).map_err(|_| "snapshot config unavailable")?;
+    // Check out raw blobs, whatever the reviewed tree's own attributes ask for.
+    // Converted line endings would no longer match the captured objects.
+    let info = graph.join(".git/info");
+    fs::create_dir_all(&info)
+        .and_then(|()| fs::write(info.join("attributes"), RAW_ATTRIBUTES))
+        .map_err(|_| "snapshot config unavailable")?;
     let endpoints = comparison.private_endpoints(&git, &mut budget, &source, &graph)?;
     phase("preflight");
     run(
@@ -498,7 +509,10 @@ impl SnapshotBinding {
         &self.identity
     }
     pub fn cache_identity(&self) -> Option<String> {
-        let cancelled = || !self.is_usable();
+        self.cache_identity_cancelled(None)
+    }
+    pub(crate) fn cache_identity_cancelled(&self, cancel: Cancel<'_>) -> Option<String> {
+        let cancelled = || !self.is_usable() || cancel.is_some_and(|f| f());
         self.validate_cached(Some(&cancelled)).ok()?;
         self.is_usable().then(|| {
             if self.comparison.mode == ReviewMode::Pr {

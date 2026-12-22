@@ -1303,13 +1303,17 @@ async fn review_pinned(
         },
     )
     .await?;
-    let cache = if routed.is_empty() {
+    // The graph grant may have been revoked while samples were routed.
+    let mut cache = if routed.is_empty() && graph_cache_authorized() {
         cache
     } else {
         drop(cache);
         apply_second_samples(&mut planned, routed);
         prepare_cache_for_runner(&planned, &cache_args_for_lookup(), &runner, warn)?
     };
+    if check_graph_cache && (graph_cache_invalid || !graph_cache_authorized()) {
+        cache.accounting.cache.reason = Some("GitNexus graph unverified".into());
+    }
     let runnable: Vec<_> = planned
         .tasks
         .iter()

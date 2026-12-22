@@ -146,6 +146,40 @@ impl Fixture {
 }
 
 #[test]
+fn gitnexus_snapshot_ignores_reviewed_checkout_conversions() {
+    let f = Fixture::new();
+    fs::write(
+        f.repo.join(".gitattributes"),
+        "*.js text eol=crlf ident filter=lfs working-tree-encoding=UTF-16\n",
+    )
+    .unwrap();
+    f.run(&f.repo, &["add", "--", ".gitattributes"]);
+    let source = "export function baseSymbol() {} // $Id$\n";
+    fs::create_dir_all(f.repo.join(".git/info")).unwrap();
+    fs::write(f.repo.join(".git/info/attributes"), RAW_ATTRIBUTES).unwrap();
+    let head = f.commit(source);
+    let prepared = prepare_commit_input(f.context(), &f.repo, &head).unwrap();
+    let binding = ready(
+        prepare_local_snapshot(
+            &f.local(&prepared, &f.repo),
+            SnapshotOptions {
+                analyzer: &f.analyzer(),
+                host_env: &f.env,
+                tmp: &f.tmp,
+                cancelled: None,
+            },
+        )
+        .unwrap(),
+    );
+    assert_eq!(
+        fs::read_to_string(binding.graph.join("api.js")).unwrap(),
+        source
+    );
+    binding.dispose().unwrap();
+    prepared.cleanup(&f.git).unwrap();
+}
+
+#[test]
 fn gitnexus_session_keeps_results_when_the_operation_uses_its_deadline() {
     let f = Fixture::new();
     let head = f.commit("export function baseSymbol() {}\n");

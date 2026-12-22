@@ -89,9 +89,13 @@ pub async fn run(
             () = cancel.cancelled() => return Err(ProcessError::Aborted),
             result = tokio::time::timeout(TIMEOUT, provider.call(binding, method, arguments, cancel, TIMEOUT)) => result.map_err(|_| ProcessError::Timeout)??,
         };
-        let mut result = normalize(&value)?;
+        // Bound what the reviewer receives, not the evidence removed before it.
+        let mut result = normalize(&value, if restrict { SESSION_BYTES } else { RESULT_BYTES })?;
         if restrict {
             result = restrict_result(&result, impact, |path| ctx.resolve(path).is_ok())?;
+            if result.to_string().len() > RESULT_BYTES {
+                return Err(ProcessError::Io);
+            }
         }
         result.sort_all_objects();
         Ok(json!({"ok":true,"result":result.to_string()}))
@@ -99,7 +103,7 @@ pub async fn run(
     result.unwrap_or_else(|error| json!({"ok":false,"error":if cancel.is_cancelled() || error == ProcessError::Aborted {"aborted".to_owned()} else {format!("gitnexus {method} failed")}}))
 }
 
-fn normalize(value: &Value) -> Result<Value, ProcessError> {
+fn normalize(value: &Value, limit: usize) -> Result<Value, ProcessError> {
     let content = value["content"]
         .as_array()
         .filter(|items| items.len() == 1)
@@ -109,7 +113,7 @@ fn normalize(value: &Value) -> Result<Value, ProcessError> {
     }
     let text = content[0]["text"]
         .as_str()
-        .filter(|s| s.len() <= RESULT_BYTES)
+        .filter(|s| s.len() <= limit)
         .ok_or(ProcessError::Io)?;
     let payload = if let Some((prefix, _)) = text.split_once("\n\n---") {
         static FOOTER: LazyLock<Regex> = LazyLock::new(|| {

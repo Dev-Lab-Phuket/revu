@@ -167,7 +167,10 @@ pub(crate) async fn cache_identity(
     let availability = match snapshot {
         Some(SnapshotPreparation::Ready(binding)) => {
             let owned = Arc::clone(binding);
-            let identity = context_worker(cancel, move |_| Ok(owned.cache_identity())).await;
+            let identity = context_worker(cancel, move |token| {
+                Ok(owned.cache_identity_cancelled(Some(&|| token.is_cancelled())))
+            })
+            .await;
             measurements.check_binding(binding);
             let Some(identity) = identity? else {
                 return Ok(None);

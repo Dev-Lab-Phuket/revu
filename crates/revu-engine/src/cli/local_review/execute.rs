@@ -1102,14 +1102,17 @@ pub(super) async fn review(
     )
     .await
     .map_err(|_| CallbackError::Cancelled)?;
-    let cache = if routed.is_empty() {
+    // The graph grant may have been revoked while samples were routed.
+    let mut cache = if routed.is_empty() && graph_cache_authorized() {
         cache
     } else {
         drop(cache);
         apply_second_samples(&mut planned, routed);
         evidence::prepare_cache(run, &planned, &cache_args_for_lookup(), &runner, &human)?
     };
-    let mut cache = cache;
+    if check_graph_cache && (graph_cache_invalid || !graph_cache_authorized()) {
+        cache.accounting.cache.reason = Some("GitNexus graph unverified".into());
+    }
     if scan.is_some() {
         cache.accounting.cache.reason = Some("scan mode".into());
     }
@@ -2097,19 +2100,21 @@ fn local_graph_binding(config: &Config, git: &Git, root: &Path) -> Option<GitNex
     let binding = if listed.contains(&root) {
         GitNexusBinding::from_trusted_repo(&root)?
     } else {
-        let common = git
-            .text(
-                &root,
-                &["rev-parse", "--path-format=absolute", "--git-common-dir"],
-                GitOptions::default(),
-            )
-            .ok()??;
-        let common = Path::new(common.trim_end_matches('\n'))
-            .canonicalize()
-            .ok()?;
+        let common = |cwd: &Path| {
+            let path = git
+                .text(
+                    cwd,
+                    &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+                    GitOptions::default(),
+                )
+                .ok()??;
+            Path::new(path.trim_end_matches('\n')).canonicalize().ok()
+        };
+        let shared = common(&root)?;
+        // A listed path inside some other checkout must not stand for it.
         let main = listed
             .iter()
-            .find(|path| path.join(".git").canonicalize().is_ok_and(|p| p == common))?;
+            .find(|path| path.join(".git").exists() && common(path).as_ref() == Some(&shared))?;
         GitNexusBinding::from_trusted_repo(main)?.for_linked_worktree(root)
     };
     Some(binding.with_review_ignores())

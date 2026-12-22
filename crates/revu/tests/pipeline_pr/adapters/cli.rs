@@ -895,7 +895,8 @@ fn pipeline_local_cli_gitnexus_reports_actual_tool_dispatch_and_unavailable_snap
         fs::write(
             repo.join(".gitnexus/run.cjs"),
             format!(
-                "require('node:fs').writeFileSync({}, 'unexpected');",
+                // The fixture's node is Python.
+                "open({}, 'w').write('unexpected')",
                 json!(launcher_marker)
             ),
         )
@@ -1179,7 +1180,7 @@ fn pipeline_local_cli_gitnexus_cache_separates_availability_and_tool_grant() {
             );
             // A fresh dispatch alone could just be a miss under the wrong key.
             assert_eq!(cache["status"], "off", "{cache}");
-            assert_eq!(cache["reason"], "--no-cache", "{cache}");
+            assert_eq!(cache["reason"], "GitNexus graph unverified", "{cache}");
         } else {
             assert_ne!(cache["status"].as_str().unwrap(), "off", "{cache}");
         }

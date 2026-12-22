@@ -20,8 +20,8 @@ source = (root / 'api.ts').read_text()
 local_label = next((line.split()[-1] for line in source.splitlines()
                     if line.startswith('// local-symbol ')), None)
 assert not (root / 'linked.ts').is_symlink()
+assert not (root / 'untracked.ts').exists()
 if local_label:
-    assert not (root / 'untracked.ts').exists()
     assert not (root.parent / 'launcher-ran').exists()
     assert os.environ['GITNEXUS_LBUG_EXTENSION_INSTALL'] == 'never'
     assert not os.environ.get('REVU_STATE_PATH')

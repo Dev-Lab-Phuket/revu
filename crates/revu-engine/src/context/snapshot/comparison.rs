@@ -244,22 +244,19 @@ fn tree_objects_present(
     graph: &Path,
     tree: &str,
 ) -> Result<bool, &'static str> {
-    let output = budget.git_bytes(
-        git,
-        graph,
-        &[
-            "rev-list",
-            "--objects",
-            "--no-object-names",
-            "--missing=print",
-            tree,
-        ],
-        None,
-        SNAPSHOT_MAX_OUTPUT_BYTES,
-    )?;
-    Ok(!output
-        .split(|byte| *byte == b'\n')
-        .any(|line| line.starts_with(b"?")))
+    // The exit status reports a missing object, including the tree itself,
+    // without listing every object that is present.
+    let complete = budget
+        .git_bytes(
+            git,
+            graph,
+            &["rev-list", "--objects", "--quiet", tree],
+            None,
+            SNAPSHOT_MAX_OUTPUT_BYTES,
+        )
+        .is_ok();
+    budget.check()?;
+    Ok(complete)
 }
 
 fn transfer_tree(
