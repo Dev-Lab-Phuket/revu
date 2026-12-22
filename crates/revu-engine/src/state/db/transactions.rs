@@ -623,6 +623,7 @@ fn finish_run(
     if changed == 0 {
         return Err(missing_run(id, posted));
     }
+    conn.execute("DELETE FROM run_results WHERE run_id = ?", [id])?;
     if let Some(result) = input.result {
         if !matches!(current.mode.as_str(), "branch" | "commit") {
             return Err(invalid("run results require branch or commit mode"));

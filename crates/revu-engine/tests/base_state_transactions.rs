@@ -1,6 +1,6 @@
 use revu_core::state::{FingerprintInput, finding_fingerprint};
 use revu_core::test_support::TestContext;
-use revu_engine::state::{StateDb, db::transactions::*};
+use revu_engine::state::{StateDb, db::run_results::result, db::transactions::*};
 use rusqlite::types::ValueRef;
 use serde_json::{Map, Value, json};
 
@@ -218,6 +218,61 @@ fn base_state_transactions_match_typescript_capture() {
     assert_eq!(output(&db, "partial", fp), oracle["partial"]);
     assert_eq!(db.list_open_findings(REPO, 7).unwrap().len(), 1);
     assert!(db.get_pending_static_prs(REPO).unwrap().is_empty());
+}
+
+fn finish_with_result(stdout_json: &str) -> FinishRun<'_> {
+    FinishRun {
+        status: RunStatus::Completed,
+        finished_at: Some(AT),
+        result: Some(RunResult {
+            base_sha: BASE,
+            head_sha: HEAD,
+            stdout_json,
+        }),
+        ..FinishRun::default()
+    }
+}
+
+#[test]
+fn base_state_finish_run_failure_clears_saved_result() {
+    let fixture = TestContext::new().unwrap();
+    let mut db = StateDb::open(&fixture.state).unwrap();
+    let id = "finish";
+    let stdout_json = "{\"exit_code\":0}\n";
+    start(&db, id, None, 0, None);
+    db.finish_run(id, finish_with_result(stdout_json)).unwrap();
+    assert_eq!(
+        result(&fixture.state, id).unwrap().as_deref(),
+        Some(stdout_json)
+    );
+
+    db.finish_run(
+        id,
+        FinishRun {
+            status: RunStatus::Failed,
+            finished_at: Some(AT),
+            ..FinishRun::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(db.get_run(id).unwrap().unwrap().status, "failed");
+    assert_eq!(result(&fixture.state, id).unwrap(), None);
+}
+
+#[test]
+fn base_state_finish_run_replaces_saved_result() {
+    let fixture = TestContext::new().unwrap();
+    let mut db = StateDb::open(&fixture.state).unwrap();
+    let id = "finish";
+    start(&db, id, None, 0, None);
+    db.finish_run(id, finish_with_result("{\"exit_code\":0}\n"))
+        .unwrap();
+    let replacement = "{\"exit_code\":1}\n";
+    db.finish_run(id, finish_with_result(replacement)).unwrap();
+    assert_eq!(
+        result(&fixture.state, id).unwrap().as_deref(),
+        Some(replacement)
+    );
 }
 
 #[test]
