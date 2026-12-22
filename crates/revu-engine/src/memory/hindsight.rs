@@ -545,8 +545,9 @@ fn parse_hits(
             add_note(notes, "skipped malformed recall item".into());
             continue;
         }
-        let score = row["score"]
+        let score = row["scores"]["final"]
             .as_f64()
+            .or_else(|| row["score"].as_f64())
             .or_else(|| row["relevance"].as_f64())
             .unwrap_or(0.);
         let tags = row["tags"]
