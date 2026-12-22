@@ -149,7 +149,6 @@ fn safe_content(text: &str) -> bool {
 
 fn contains_secret_marker(lower: &str) -> bool {
     [
-        "private key",
         "authorization:",
         "api_key:",
         "api key:",

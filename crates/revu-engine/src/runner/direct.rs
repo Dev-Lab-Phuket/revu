@@ -565,7 +565,7 @@ impl TurnLifecycle<'_, '_> {
                 }
                 Err(error) => error,
             };
-            if self.strict_metering && dispatched {
+            if self.strict_metering && dispatched && error != TransportError::NotConnected {
                 // An unaccounted dispatched request is never a known zero charge.
                 self.usage.mark_uncertain();
             }
@@ -575,6 +575,7 @@ impl TurnLifecycle<'_, '_> {
                     TransportError::Authentication
                         | TransportError::Endpoint
                         | TransportError::Proxy
+                        | TransportError::NotConnected
                 );
             let outcome = policy.decide(
                 &error,

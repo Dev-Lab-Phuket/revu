@@ -34,6 +34,8 @@ pub enum TransportError {
     Timeout,
     #[error("redirect refused")]
     Redirect,
+    #[error("could not connect to endpoint; request not sent")]
+    NotConnected,
     #[error("network request failed")]
     Network,
     #[error("request failed ({status})")]

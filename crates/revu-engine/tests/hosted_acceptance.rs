@@ -5,6 +5,7 @@ use std::{
     fs,
     os::unix::fs::PermissionsExt,
     sync::{Arc, Mutex},
+    time::Duration,
 };
 
 use revu_core::types::{Finding, FindingKind, FindingSource, Severity, Verdict};
@@ -21,6 +22,7 @@ use revu_engine::hosted::{
     transport::{GitHubApi, GitHubRequest},
 };
 use serde_json::{Value, json};
+use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
 const BASE: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
@@ -54,6 +56,7 @@ struct Offline {
     scenario: Scenario,
     trace: Arc<Mutex<Vec<&'static str>>>,
     cancel: CancellationToken,
+    deadline: Instant,
 }
 
 impl Offline {
@@ -62,6 +65,7 @@ impl Offline {
             scenario,
             trace: Arc::default(),
             cancel: CancellationToken::new(),
+            deadline: Instant::now() + Duration::from_secs(60),
         }
     }
 
@@ -107,6 +111,7 @@ impl Offline {
             &repo,
             identity(),
             &self.cancel,
+            self.deadline,
             async |_, run, body, _| {
                 self.step("publish");
                 assert_eq!(run.pr, 3);
@@ -365,7 +370,11 @@ fn hosted_acceptance_filters_unverified_duplicates_and_rejects_unsafe_output() {
     assert_eq!(preview.body.matches(&real.title).count(), 2);
     assert_eq!(preview.body.matches(&real.body).count(), 1);
     assert_eq!(preview.body.matches(&distinct.body).count(), 1);
-    for body in ["The metadata: field is unused.", "Hotel: rooms/beds."] {
+    for body in [
+        "The metadata: field is unused.",
+        "Hotel: rooms/beds.",
+        "Loading a private key fails when the optional field is empty.",
+    ] {
         let mut prose = real.clone();
         prose.body = body.into();
         assert!(validate(&scope, vec![prose]).is_ok(), "refused {body:?}");
@@ -388,6 +397,7 @@ fn hosted_acceptance_filters_unverified_duplicates_and_rejects_unsafe_output() {
         "xoxb-000000000000-000000000000-not-a-real-token",
         "Bearer dummy",
         "api key: dummy",
+        "-----BEGIN PRIVATE KEY-----\nc3ludGhldGlj\n-----END PRIVATE KEY-----",
         "-----BEGIN PRIVATE KEY-----",
         "__emphasis__",
     ] {
@@ -529,6 +539,31 @@ async fn hosted_acceptance_previews_with_pinned_evidence_and_accounts_actual_spe
         ]
     );
     assert_eq!(persisted_usage(&config), (Some(30), false));
+}
+
+#[tokio::test]
+async fn hosted_acceptance_expired_deadline_reconciles_without_dispatch() {
+    let (_dir, config) = fixture();
+    let mut state = HostedState::open(config.state_dir()).unwrap();
+    let offline = Offline {
+        deadline: Instant::now() - Duration::from_secs(1),
+        ..Offline::new(Scenario::Good)
+    };
+    let error = offline.run(&mut state, &config).await.err().unwrap();
+    assert_eq!(error.0, "hosted review timed out");
+    assert!(!offline.cancel.is_cancelled());
+    assert!(!offline.steps().contains(&"inference"));
+    assert_eq!(persisted_usage(&config), (Some(0), false));
+
+    let limits = config.inference();
+    state
+        .reserve(
+            &identity().new_run(),
+            limits.per_run_microusd(),
+            limits.per_run_microusd(),
+            limits.daily_microusd(),
+        )
+        .unwrap();
 }
 
 fn persisted_usage(config: &OperatorConfig) -> (Option<u64>, bool) {

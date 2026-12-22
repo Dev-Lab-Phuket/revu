@@ -275,7 +275,7 @@ pub fn validate_image(image: &str) -> HostedResult<()> {
     };
     if name.is_empty()
         || name.len() > 255
-        || !name.as_bytes()[0].is_ascii_lowercase()
+        || !matches!(name.as_bytes()[0], b'a'..=b'z' | b'0'..=b'9')
         || !name
             .bytes()
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b"-_.:/".contains(&b))
@@ -409,6 +409,17 @@ slug = "owner/repo"
         );
         put(&path, &config);
         (dir, path, config)
+    }
+
+    #[test]
+    fn accepts_digest_pinned_worker_image_names() {
+        let digest = "b".repeat(64);
+        for name in [
+            "revu-worker",
+            "123456789012.dkr.ecr.us-west-2.amazonaws.com/revu-worker",
+        ] {
+            assert!(validate_image(&format!("{name}@sha256:{digest}")).is_ok());
+        }
     }
 
     #[test]

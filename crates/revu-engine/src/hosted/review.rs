@@ -86,6 +86,7 @@ async fn run_job(
         &repo,
         identity,
         cancel,
+        deadline,
         async |state, run, body, cancel| {
             publication::publish(&api, state, run, body, cancel, deadline).await
         },
@@ -104,6 +105,7 @@ pub struct ReviewServices<'a> {
 // Offline acceptance replaces only the external services; cleanup, accounting,
 // validation and the preview-versus-post decision use the production path.
 #[doc(hidden)]
+#[allow(clippy::too_many_arguments)]
 pub async fn run_admitted(
     state: &mut HostedState,
     ReviewServices {
@@ -115,6 +117,7 @@ pub async fn run_admitted(
     repo: &AuthorizedRepo,
     identity: PrIdentity,
     cancel: &CancellationToken,
+    deadline: Instant,
     publish: impl AsyncFnOnce(
         &mut HostedState,
         &RunIdentity,
@@ -159,6 +162,10 @@ pub async fn run_admitted(
         limits.per_run_microusd(),
         limits.daily_microusd(),
     )?;
+    if Instant::now() >= deadline {
+        state.reconcile(&run, Some(0))?;
+        return Err(TIMED_OUT);
+    }
     let metered = inference.review(&evidence, cancel.clone()).await;
     state.reconcile(&run, metered.actual_microusd)?;
     check_cancel(cancel)?;

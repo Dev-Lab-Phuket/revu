@@ -245,9 +245,15 @@ async fn forged_and_incomplete_answers_never_continue() {
             }),
             None,
         ),
-        (Reply::Wire(response(&format!("{EMPTY}{KEY}"))), Some(18)),
+        (
+            Reply::Wire(response(&FINDING.replace(
+                "The result changes unexpectedly.",
+                &format!("The result contains {KEY}."),
+            ))),
+            Some(18),
+        ),
     ] {
-        let fake = Fixed::new([reply]);
+        let fake = Fixed::new([reply, Reply::Wire(response(VERIFIED))]);
         let result = inference(fake.clone())
             .review(&evidence(), CancellationToken::new())
             .await;
@@ -255,6 +261,41 @@ async fn forged_and_incomplete_answers_never_continue() {
         assert_eq!(result.actual_microusd, amount);
         assert_eq!(fake.requests.lock().unwrap().len(), 1);
     }
+}
+
+#[tokio::test]
+async fn refused_reviewer_connection_fails_with_known_zero_spend() {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let endpoint: url::Url = format!(
+        "https://{}/v1/chat/completions",
+        listener.local_addr().unwrap()
+    )
+    .parse()
+    .unwrap();
+    let mut profile = inference(Arc::new(
+        transport::MeteredChat::new(endpoint.clone(), MODEL.into(), KEY.into()).unwrap(),
+    ));
+    profile.endpoint = endpoint;
+    drop(listener);
+
+    let result = profile.review(&evidence(), CancellationToken::new()).await;
+    assert_eq!(result.result.unwrap_err().0, FAILED.0);
+    assert_eq!(result.actual_microusd, Some(0));
+}
+
+#[tokio::test]
+async fn refused_verifier_connection_preserves_the_reviewer_charge() {
+    assert!(!TransportError::NotConnected.retryable());
+    let fake = Fixed::new([
+        Reply::Wire(response(FINDING)),
+        Reply::Fault(TransportError::NotConnected),
+    ]);
+    let result = inference(fake.clone())
+        .review(&evidence(), CancellationToken::new())
+        .await;
+    assert_eq!(result.result.unwrap_err().0, FAILED.0);
+    assert_eq!(result.actual_microusd, Some(18));
+    assert_eq!(fake.requests.lock().unwrap().len(), 2);
 }
 
 #[tokio::test]
@@ -348,11 +389,26 @@ async fn duplicate_finish_reason_fails_the_review_with_known_spend() {
 }
 
 #[tokio::test]
-async fn rejected_candidate_locations_do_not_discard_confirmed_findings() {
-    for (file, line) in [("./src/lib.rs", 1), ("src/lib.rs", 0)] {
+async fn rejected_candidate_locations_and_text_do_not_discard_confirmed_findings() {
+    for (file, line, title, body) in [
+        (
+            "./src/lib.rs",
+            1,
+            "Other finding",
+            "The other result changes.",
+        ),
+        (
+            "src/lib.rs",
+            0,
+            "Other finding",
+            "The other result changes.",
+        ),
+        ("src/lib.rs", 1, "", "The other result changes."),
+        ("src/lib.rs", 1, "Other finding", ""),
+    ] {
         let candidate = json!({"kind":"bug", "severity":"high", "file":file, "line":line,
-            "title":"Other finding", "body":"The other result changes.", "confidence":0.9});
-        let decision = json!({"id":"hosted-2", "line":line, "verdict":"false", "reason":"Unsupported location."});
+            "title":title, "body":body, "confidence":0.9});
+        let decision = json!({"id":"hosted-2", "line":line, "verdict":"false", "reason":"Does not confirm the finding."});
         let review = FINDING.replace("]\n", &format!(",{candidate}]\n"));
         let verifier = VERIFIED.replace("]\n", &format!(",{decision}]\n"));
         let scope = scope();
@@ -411,23 +467,28 @@ fn reviewer_prompt_offers_exactly_the_punctuation_the_validator_accepts() {
 #[tokio::test]
 async fn unpublished_verifier_wording_does_not_discard_the_review() {
     let reason = format!("`a` != `b` {}", "x".repeat(400));
-    let answer = VERIFIED.replace("The diff confirms the changed result.", &reason);
-    let result = inference(Fixed::new([
-        Reply::Wire(response(FINDING)),
-        Reply::Wire(response(&answer)),
-    ]))
-    .review(&evidence(), CancellationToken::new())
-    .await;
-    let findings = result.result.unwrap();
-    assert_eq!(findings[0].verdict, revu_core::types::Verdict::Real);
-    assert_eq!(findings[0].verifier_reason, None);
+    let with_reason = VERIFIED.replace("The diff confirms the changed result.", &reason);
+    let without_reason =
+        VERIFIED.replace(r#","reason":"The diff confirms the changed result.""#, "");
+    for answer in [with_reason, without_reason] {
+        let result = inference(Fixed::new([
+            Reply::Wire(response(FINDING)),
+            Reply::Wire(response(&answer)),
+        ]))
+        .review(&evidence(), CancellationToken::new())
+        .await;
+        let findings = result.result.unwrap();
+        assert_eq!(findings[0].verdict, revu_core::types::Verdict::Real);
+        assert_eq!(findings[0].verifier_reason, None);
+    }
 }
 
 #[tokio::test]
 async fn verification_requires_exact_ids_and_lines() {
     let wrong_id = VERIFIED.replace("hosted-1", "hosted-2");
     let wrong_line = VERIFIED.replace("\"line\":1", "\"line\":2");
-    for answer in [EMPTY, wrong_id.as_str(), wrong_line.as_str()] {
+    let unknown_field = VERIFIED.replace("}]", ",\"extra\":true}]");
+    for answer in [EMPTY, &wrong_id, &wrong_line, &unknown_field] {
         let fake = Fixed::new([
             Reply::Wire(response(FINDING)),
             Reply::Wire(response(answer)),

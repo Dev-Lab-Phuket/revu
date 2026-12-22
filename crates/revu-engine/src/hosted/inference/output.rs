@@ -35,7 +35,7 @@ struct Decision {
     verdict: Verdict,
     // Requested to ground the verdict, but never published. Its wording must
     // not discard a review that has already been paid for.
-    #[serde(rename = "reason")]
+    #[serde(default, rename = "reason")]
     _reason: IgnoredAny,
 }
 
@@ -71,9 +71,7 @@ pub(super) fn candidates(text: &str) -> HostedResult<Vec<Finding>> {
         .enumerate()
         .map(|(index, candidate)| {
             if candidate.file.len() > MAX_PATH
-                || candidate.title.is_empty()
                 || candidate.title.len() > MAX_TITLE
-                || candidate.body.is_empty()
                 || candidate.body.len() > MAX_BODY
                 || !(0.0..=1.0).contains(&candidate.confidence)
                 || !matches!(

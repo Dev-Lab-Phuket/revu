@@ -123,7 +123,13 @@ impl Transport for MeteredChat {
                 .json(request.body)
                 .send()
                 .await
-                .map_err(network_error)?;
+                .map_err(|error| {
+                    if error.is_connect() {
+                        TransportError::NotConnected
+                    } else {
+                        network_error(error)
+                    }
+                })?;
             let status = response.status();
             if status != StatusCode::OK {
                 return Err(if status.is_redirection() {
