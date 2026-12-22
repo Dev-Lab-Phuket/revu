@@ -109,7 +109,7 @@ use crate::{
         StateDb,
         db::transactions::{FinishRun, RunMetrics, RunStatus, StartRun, parse_reviewed_blobs},
     },
-    tools::policy::{ToolPolicy, Worktree},
+    tools::policy::{GitNexusBinding, ToolPolicy, Worktree},
     vcs::{Gh, PrRef},
 };
 
@@ -355,6 +355,9 @@ async fn run_pr_inner(
             }
             selected.input = input.prepared.input.clone();
         }
+        let graph = std::sync::Arc::new(
+            crate::context::gitnexus::diagnostics::GraphMeasurements::default(),
+        );
         // Keep the pipeline future off the caller stack, including TUI action threads.
         let result = Box::pin(review_pinned(
             &options,
@@ -376,8 +379,16 @@ async fn run_pr_inner(
             intent,
             guards,
             exact,
+            &graph,
         ))
         .await;
+        if let Some(graph) = graph.read()
+            && events_state
+                .record_gitnexus_diagnostics(&id, &graph)
+                .is_err()
+        {
+            warn("Warning: GitNexus diagnostics not stored.");
+        }
         if let Err(error) = input.prepared.cleanup(&git) {
             warn(&format!("Worktree cleanup failed: {error}"));
         }
@@ -481,6 +492,7 @@ async fn review_pinned(
     intent: Option<ReviewIntent>,
     guards: CommandGuards<'_>,
     exact: Option<crate::input::chunk::ReviewChunk>,
+    graph: &std::sync::Arc<crate::context::gitnexus::diagnostics::GraphMeasurements>,
 ) -> Result<u8> {
     guards.check()?;
     let repo = &pinned.reference.repo;
@@ -498,6 +510,9 @@ async fn review_pinned(
         intent,
     )?;
     if no_op {
+        if options.config["context"]["provider"] == "gitnexus" {
+            graph.snapshot(&SnapshotPreparation::NotApplicable("no reviewable changes"));
+        }
         let plan = empty_plan();
         start(
             events,
@@ -595,66 +610,52 @@ async fn review_pinned(
     };
     let snapshot = pinned
         .prepare_context_snapshot(input, &snapshot_options)
-        .await?;
+        .await
+        .inspect_err(|_| {
+            if options.cancel.is_cancelled() && options.config["context"]["provider"] == "gitnexus"
+            {
+                graph.snapshot(&SnapshotPreparation::Unavailable(
+                    "snapshot preparation cancelled",
+                ));
+            }
+        })?;
     if let Some(SnapshotPreparation::Ready(binding)) = &snapshot {
         warn(&format!(
             "GitNexus snapshot preparation: {}",
             binding.preparation_diagnostics()
         ));
     }
-    let caller_context = (review_cfg["caller_evidence"] == true).then(|| {
-        let snapshot = snapshot.as_ref().map(|snapshot| match snapshot {
-            SnapshotPreparation::Ready(binding) => SnapshotPreparation::Ready(binding.clone()),
-            SnapshotPreparation::Unavailable(reason) => SnapshotPreparation::Unavailable(reason),
-            SnapshotPreparation::NotApplicable(reason) => {
-                SnapshotPreparation::NotApplicable(reason)
-            }
-        });
-        std::sync::Arc::<dyn crate::context::ContextProvider>::from(
-            crate::providers::build_context_provider(
-                options.config,
-                env,
-                snapshot,
-                Default::default(),
-                false,
-                None,
-            )
-            .context,
-        )
-    });
+    if let Some(snapshot) = &snapshot {
+        graph.snapshot(snapshot);
+    }
+    let _snapshot_cleanup = crate::pipeline::pr_snapshot::SnapshotCleanup(snapshot.as_ref(), warn);
+    let context = crate::providers::review_context_provider(
+        options.config,
+        env,
+        snapshot.as_ref(),
+        std::sync::Arc::clone(graph),
+    );
+    let caller_context = (review_cfg["caller_evidence"] == true).then_some(context.clone());
     let caller_input = pinned.context_input(input)?;
-    let risk = if let Some(context) = &caller_context {
-        if snapshot_options.trivial
-            || snapshot_options.admission_refused
-            || input.changed_files.is_empty()
-        {
-            None
-        } else {
-            Some(
-                config_context::risk(
-                    &caller_input,
-                    context,
-                    &selected.classifications,
-                    options.cancel,
-                )
-                .await?,
-            )
-        }
+    let risk = if snapshot_options.trivial
+        || snapshot_options.admission_refused
+        || caller_input.changed_files.is_empty()
+    {
+        None
     } else {
-        pinned
-            .context_risk(&selected, snapshot.as_ref(), &snapshot_options)
-            .await?
+        Some(
+            config_context::risk(
+                &caller_input,
+                &context,
+                &selected.classifications,
+                options.cancel,
+            )
+            .await?,
+        )
     };
-    let graph_context_identity = match &snapshot {
-        Some(SnapshotPreparation::Ready(binding)) if binding.is_usable() => {
-            Some(binding.identity().digest())
-        }
-        Some(SnapshotPreparation::Unavailable(reason)) => {
-            warn(&format!("GitNexus snapshot unavailable: {reason}"));
-            None
-        }
-        _ => None,
-    };
+    if let Some(SnapshotPreparation::Unavailable(reason)) = &snapshot {
+        warn(&format!("GitNexus snapshot unavailable: {reason}"));
+    }
     let linked = pinned
         .collect_linked_context(
             input,
@@ -848,15 +849,28 @@ async fn review_pinned(
         .get(&ModelStage::Gate)
         .unwrap_or(&models[&ModelStage::Classifier]);
     let gate_mode = decisions::gate_mode(review_cfg["gate"].as_str());
-    let host_binding = crate::tools::policy::GitNexusBinding::from_trusted_repo(options.root);
+    let host_binding = GitNexusBinding::from_trusted_repo(options.root);
     let pinned_tools = snapshot
         .as_ref()
         .zip(host_binding.as_ref())
-        .and_then(|(snapshot, host)| pinned.snapshot_reviewer_tools(snapshot, host));
+        .and_then(|(snapshot, host)| {
+            crate::pipeline::pr_snapshot::measured_reviewer_tools(
+                raw,
+                snapshot,
+                host,
+                std::sync::Arc::clone(graph),
+            )
+        });
+    let host_binding = host_binding.filter(|_| pinned_tools.is_some());
+    let graph_cache_authorized = || {
+        host_binding
+            .as_ref()
+            .is_none_or(GitNexusBinding::cache_authorized)
+    };
     let policy = ToolPolicy::from_review_sources(
         options.config,
         &strings(&repo_cfg["ignore"]),
-        host_binding.filter(|_| pinned_tools.is_some()),
+        host_binding.clone(),
     );
     let mut routes = Vec::new();
     let number = options.number as i64;
@@ -1233,6 +1247,21 @@ async fn review_pinned(
         plan = empty_plan();
     }
 
+    let check_graph_cache =
+        snapshot.is_some() && !options.no_cache && profile.verify && skipped.is_none();
+    let graph_context_identity = if check_graph_cache {
+        crate::pipeline::pr_snapshot::cache_identity(
+            &caller_input,
+            snapshot.as_ref(),
+            host_binding.as_ref(),
+            options.cancel,
+            graph,
+        )
+        .await?
+    } else {
+        None
+    };
+    let graph_cache_invalid = check_graph_cache && graph_context_identity.is_none();
     let cache_args = PrepareLocalCache {
         input,
         repo,
@@ -1244,13 +1273,17 @@ async fn review_pinned(
         verifier_effort: None,
         graph_context_identity: graph_context_identity.as_deref(),
         state: Some(state),
-        no_cache: options.no_cache,
+        no_cache: options.no_cache || graph_cache_invalid,
         fresh: options.fresh,
         signature_for: None,
         now: chrono::DateTime::<Utc>::from(std::time::SystemTime::now()),
         cancel: options.cancel,
     };
-    let cache = prepare_cache_for_runner(&planned, &cache_args, &runner, warn)?;
+    let cache_args_for_lookup = || PrepareLocalCache {
+        no_cache: cache_args.no_cache || !graph_cache_authorized(),
+        ..cache_args
+    };
+    let cache = prepare_cache_for_runner(&planned, &cache_args_for_lookup(), &runner, warn)?;
     let routed = route_admitted_samples(
         &plan_input,
         &planned,
@@ -1275,7 +1308,7 @@ async fn review_pinned(
     } else {
         drop(cache);
         apply_second_samples(&mut planned, routed);
-        prepare_cache_for_runner(&planned, &cache_args, &runner, warn)?
+        prepare_cache_for_runner(&planned, &cache_args_for_lookup(), &runner, warn)?
     };
     let runnable: Vec<_> = planned
         .tasks
@@ -1899,6 +1932,7 @@ async fn review_pinned(
         && !failed_fix_inventory
         && fix.completed == fix.successful
         && !matches!(&snapshot, Some(SnapshotPreparation::Ready(binding)) if !binding.is_usable())
+        && graph_cache_authorized()
     {
         let stamp = poll::now();
         write_review_cache(

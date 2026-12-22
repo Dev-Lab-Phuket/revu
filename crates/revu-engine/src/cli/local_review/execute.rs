@@ -1,12 +1,12 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
     path::Path,
-    sync::{Arc, atomic::AtomicBool},
+    sync::Arc,
     time::Duration,
 };
 
 use revu_core::{
-    config::resolve_repo_runtime_config,
+    config::{Config, resolve_repo_runtime_config},
     cost::{Prices, aggregate_run_costs},
     cost_guard::CostGuardInput,
     model_overrides::{model_for_reviewer, resolve_effective_models},
@@ -26,9 +26,10 @@ use crate::{
         run_completion::Stage,
         strings,
     },
+    context::{gitnexus::diagnostics::GraphMeasurements, snapshot::SnapshotPreparation},
     input::{
         chunk::{ChunkLimits, ChunkOptions, ReviewChunk, chunk_review_input},
-        git::local::PreparedInput,
+        git::{Git, GitOptions, local::PreparedInput},
         pack::InputPackContext,
         recorded_input::build_recorded_run_input,
         rerun::{recorded_rerun_manifests, rerun_manifest_digests},
@@ -58,9 +59,10 @@ use crate::{
         linked as linked_context,
         observed_cost::{self, GateCost},
         planned_cost::{ReviewPlan, estimated_followups},
+        pr_snapshot::{self, PrSnapshotOptions},
         walkthrough as walkthrough_output,
     },
-    providers::{build_context_provider, build_memory_provider, recall_review},
+    providers::{build_memory_provider, recall_review, review_context_provider},
     rules::coderabbit::{MatchRulesOptions, match_rules_with_diagnostics},
     runner::{
         admission::AdmissionGuards, contracts::Runner, decision::DecisionCancellation,
@@ -78,7 +80,7 @@ use crate::{
         verify::VerifyStageResult,
     },
     state::db::transactions::{FinishRun, RunStatus},
-    tools::policy::{ToolPolicy, Worktree},
+    tools::policy::{GitNexusBinding, ToolPolicy, Worktree},
 };
 
 use super::{
@@ -88,6 +90,7 @@ use super::{
 
 pub(super) struct PreparedScope<'a> {
     pub root: &'a Path,
+    pub graph: &'a Arc<GraphMeasurements>,
     pub exact: Option<&'a ReviewChunk>,
     pub scan: Option<(&'a [ScanFile], &'a [ScanExclusion])>,
 }
@@ -101,7 +104,12 @@ pub(super) async fn review(
     diagnostic: &dyn Fn(&str),
     after_report: impl AsyncFnOnce(&ResultReport) -> Result<(), CallbackError>,
 ) -> Result<ResultReport, CallbackError> {
-    let PreparedScope { root, scan, exact } = scope;
+    let PreparedScope {
+        root,
+        graph,
+        scan,
+        exact,
+    } = scope;
     let human = |s: &str| {
         if opts.format == OutputFormat::Text {
             diagnostic(s);
@@ -198,16 +206,58 @@ pub(super) async fn review(
         status: Status::Ok,
         notes: None,
     };
-    let context: Arc<dyn crate::context::ContextProvider> = build_context_provider(
-        config,
-        opts.env,
-        None,
-        Arc::new(AtomicBool::new(false)),
-        false,
-        None,
-    )
-    .context
-    .into();
+    let admission_refused = config["context"]["provider"] == "gitnexus"
+        && !opts.force
+        && (opts.fresh || opts.no_cache || run.state().is_none())
+        && config["review"]["gate"] == "off"
+        && config["decisions"]["gate"]["mode"] == "off"
+        && config["review"]["max_planned_runs"].as_u64() == Some(0)
+        && input.hunks.iter().any(|h| {
+            selected.classifications.get(&h.file)
+                == Some(&crate::input::selection::FileClassification::Source)
+        })
+        && (opts.profile.is_some() || config["review"]["escalate_on_risk"] != true)
+        && resolve_profile(ResolveProfileInput {
+            repo: runtime.as_ref(),
+            cli_profile: opts.profile,
+            ..ResolveProfileInput::new(config)
+        })
+        .is_ok_and(|profile| profile.reviewers.contains(&Reviewer::Correctness));
+    let snapshot = if config["context"]["provider"] != "gitnexus" {
+        None
+    } else if scan.is_some() || exact.is_some() {
+        Some(SnapshotPreparation::NotApplicable("unsupported local mode"))
+    } else {
+        pr_snapshot::prepare_local(
+            input,
+            prepared.local_comparison(input, root),
+            &PrSnapshotOptions {
+                config,
+                env: opts.env,
+                tmp: opts.tmp,
+                cancel: run.cancel,
+                trivial: trivial.reason.is_some(),
+                force: opts.force,
+                admission_refused,
+            },
+        )
+        .await
+        .map_err(|error| {
+            if run.cancel.is_cancelled() {
+                graph.snapshot(&SnapshotPreparation::Unavailable(
+                    "snapshot preparation cancelled",
+                ));
+                CallbackError::Cancelled
+            } else {
+                review_error(error)
+            }
+        })?
+    };
+    if let Some(snapshot) = &snapshot {
+        graph.snapshot(snapshot);
+    }
+    let _snapshot_cleanup = pr_snapshot::SnapshotCleanup(snapshot.as_ref(), &human);
+    let context = review_context_provider(config, opts.env, snapshot.as_ref(), Arc::clone(graph));
     progress("risk", "start");
     let risk = if trivial.reason.is_some() || input.hunks.is_empty() {
         RiskStageResult {
@@ -464,12 +514,27 @@ pub(super) async fn review(
         .get(&ModelStage::Gate)
         .unwrap_or(&models[&ModelStage::Classifier]);
     let gate_mode = decisions::gate_mode(config["review"]["gate"].as_str());
+    let host_binding = snapshot
+        .as_ref()
+        .and_then(|_| local_graph_binding(config, opts.git, root));
+    let pinned_tools = snapshot
+        .as_ref()
+        .zip(host_binding.as_ref())
+        .and_then(|(snapshot, host)| {
+            pr_snapshot::measured_reviewer_tools(input, snapshot, host, Arc::clone(graph))
+        });
+    let host_binding = host_binding.filter(|_| pinned_tools.is_some());
+    let graph_cache_authorized = || {
+        host_binding
+            .as_ref()
+            .is_none_or(GitNexusBinding::cache_authorized)
+    };
     let runner_env = opts.env.clone();
     let mut runner = create_runner(
         config,
         Worktree::bind(prepared.cwd()).map_err(review_error)?,
-        ToolPolicy::new(&ignore, None),
-        None,
+        ToolPolicy::new(&ignore, host_binding.clone()),
+        pinned_tools,
         Box::new(move |key| {
             runner_env
                 .get(std::ffi::OsStr::new(key))
@@ -966,6 +1031,36 @@ pub(super) async fn review(
             .as_ref()
             .map_or("", |s| s.digest.as_str()),
     );
+    let check_graph_cache = snapshot.is_some()
+        && !opts.no_cache
+        && scan.is_none()
+        && profile.verify
+        && run.state().is_some()
+        && skip.is_none();
+    let graph_identity = if check_graph_cache {
+        pr_snapshot::cache_identity(
+            input,
+            snapshot.as_ref(),
+            host_binding.as_ref(),
+            run.cancel,
+            graph,
+        )
+        .await
+        .map_err(|error| {
+            if run.cancel.is_cancelled() {
+                CallbackError::Cancelled
+            } else {
+                review_error(error)
+            }
+        })?
+    } else {
+        None
+    };
+    let graph_cache_invalid = check_graph_cache && graph_identity.is_none();
+    let tool_snapshot = match graph_identity {
+        Some(graph_identity) => format!("{tool_snapshot}:local-graph/v2:{graph_identity}"),
+        None => tool_snapshot,
+    };
     let cache_args = PrepareLocalCache {
         input,
         repo: run.repo,
@@ -977,13 +1072,17 @@ pub(super) async fn review(
         verifier_effort: verifier_effort.as_str(),
         graph_context_identity: Some(&tool_snapshot),
         state: None,
-        no_cache: opts.no_cache || scan.is_some(),
+        no_cache: opts.no_cache || scan.is_some() || graph_cache_invalid,
         fresh: opts.fresh,
         signature_for: None,
         now: super::wire::utc_now(),
         cancel: run.cancel,
     };
-    let cache = evidence::prepare_cache(run, &planned, &cache_args, &runner, &human)?;
+    let cache_args_for_lookup = || PrepareLocalCache {
+        no_cache: cache_args.no_cache || !graph_cache_authorized(),
+        ..cache_args
+    };
+    let cache = evidence::prepare_cache(run, &planned, &cache_args_for_lookup(), &runner, &human)?;
     let routed = route_admitted_samples(
         &plan_input,
         &planned,
@@ -1008,7 +1107,7 @@ pub(super) async fn review(
     } else {
         drop(cache);
         apply_second_samples(&mut planned, routed);
-        evidence::prepare_cache(run, &planned, &cache_args, &runner, &human)?
+        evidence::prepare_cache(run, &planned, &cache_args_for_lookup(), &runner, &human)?
     };
     let mut cache = cache;
     if scan.is_some() {
@@ -1661,7 +1760,9 @@ pub(super) async fn review(
         && review.complete
         && verified.complete
         && !has_failed_builtin(&static_results)
+        && !matches!(&snapshot, Some(SnapshotPreparation::Ready(binding)) if !binding.is_usable())
         && let Some(state) = run.state().filter(|_| scan.is_none() && cache.active)
+        && graph_cache_authorized()
     {
         let stamp = poll::now();
         cache_accounting = write_review_cache(
@@ -1984,11 +2085,117 @@ pub(super) async fn review(
     Ok(result)
 }
 
+/// Only the host's repository list grants reviewer tool access. A listed
+/// checkout also covers its linked worktrees, which share its Git directory.
+fn local_graph_binding(config: &Config, git: &Git, root: &Path) -> Option<GitNexusBinding> {
+    let root = root.canonicalize().ok()?;
+    let listed: Vec<_> = config["repos"]
+        .as_array()?
+        .iter()
+        .filter_map(|item| Path::new(item["path"].as_str()?).canonicalize().ok())
+        .collect();
+    let binding = if listed.contains(&root) {
+        GitNexusBinding::from_trusted_repo(&root)?
+    } else {
+        let common = git
+            .text(
+                &root,
+                &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+                GitOptions::default(),
+            )
+            .ok()??;
+        let common = Path::new(common.trim_end_matches('\n'))
+            .canonicalize()
+            .ok()?;
+        let main = listed
+            .iter()
+            .find(|path| path.join(".git").canonicalize().is_ok_and(|p| p == common))?;
+        GitNexusBinding::from_trusted_repo(main)?.for_linked_worktree(root)
+    };
+    Some(binding.with_review_ignores())
+}
+
 fn stage_for(reviewer: Reviewer) -> ModelStage {
     match reviewer {
         Reviewer::Correctness => ModelStage::Correctness,
         Reviewer::Guidelines => ModelStage::Guidelines,
         Reviewer::Security => ModelStage::Security,
         Reviewer::Maintainability => ModelStage::Maintainability,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use revu_core::config::parse_config;
+    use std::fs;
+
+    #[test]
+    fn gitnexus_local_tools_require_a_host_configured_repository() {
+        let dir = tempfile::tempdir().unwrap();
+        let git = Git::new(&revu_core::child_env::ChildEnv::from([
+            ("PATH".into(), std::env::var_os("PATH").unwrap()),
+            ("HOME".into(), dir.path().into()),
+        ]));
+        let run = |cwd: &Path, args: &[&str]| {
+            git.text(cwd, args, GitOptions::default()).unwrap().unwrap()
+        };
+        let launcher = |root: &Path| {
+            fs::create_dir_all(root.join(".gitnexus")).unwrap();
+            fs::write(root.join(".gitnexus/run.cjs"), "").unwrap();
+        };
+        let root = dir.path().join("checkout");
+        fs::create_dir(&root).unwrap();
+        run(&root, &["init", "-q"]);
+        run(
+            &root,
+            &[
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@example.test",
+                "commit",
+                "-q",
+                "--allow-empty",
+                "-m",
+                "root",
+            ],
+        );
+        launcher(&root);
+        let linked = dir.path().join("linked");
+        run(
+            &root,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "--detach",
+                linked.to_str().unwrap(),
+            ],
+        );
+        // A checkout cannot authorize itself with its own launcher.
+        let stranger = dir.path().join("stranger");
+        fs::create_dir(&stranger).unwrap();
+        run(&stranger, &["init", "-q"]);
+        launcher(&stranger);
+        let config = |path: &Path| {
+            parse_config(
+                &format!("[[repos]]\npath = {:?}", path.to_str().unwrap()),
+                None,
+                dir.path(),
+            )
+            .unwrap()
+        };
+        let unlisted = parse_config("", None, dir.path()).unwrap();
+        assert!(local_graph_binding(&unlisted, &git, &root).is_none());
+        assert!(local_graph_binding(&unlisted, &git, &linked).is_none());
+        assert!(local_graph_binding(&config(dir.path()), &git, &root).is_none());
+        assert!(local_graph_binding(&config(&root), &git, &stranger).is_none());
+        let main_launcher = root.canonicalize().unwrap().join(".gitnexus/run.cjs");
+        for checkout in [&root, &linked] {
+            let binding = local_graph_binding(&config(&root), &git, checkout).unwrap();
+            assert_eq!(binding.repository(), checkout.canonicalize().unwrap());
+            assert_eq!(binding.launcher(), main_launcher);
+        }
     }
 }
