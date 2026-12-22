@@ -1,7 +1,10 @@
 //! Machine output adapters. Serialization and validation finish before any I/O.
 
 mod ordered;
+mod qmd;
 mod validation;
+
+pub use qmd::qmd_stage_text;
 
 use std::{fmt::Display, io::Write};
 
@@ -255,6 +258,7 @@ pub struct JsonEventSink<'a, W, N, D> {
     lifecycle: Lifecycle,
     persistence: Persistence<'a>,
     warned_oversize: bool,
+    qmd: qmd::Diagnostics,
 }
 
 impl<'a, W: Write, N: FnMut() -> String, D: FnMut(&str)> JsonEventSink<'a, W, N, D> {
@@ -279,8 +283,25 @@ impl<'a, W: Write, N: FnMut() -> String, D: FnMut(&str)> JsonEventSink<'a, W, N,
             lifecycle: Lifecycle::Waiting,
             persistence: Persistence::Pending(Vec::new()),
             warned_oversize: false,
+            qmd: qmd::Diagnostics::Disabled,
         }
     }
+
+    pub(crate) fn enable_qmd_diagnostics(&mut self) {
+        self.qmd = qmd::Diagnostics::Skipped;
+    }
+
+    pub(crate) fn qmd_retrieved(&mut self, report: revu_core::types::QmdReport) {
+        self.qmd = qmd::Diagnostics::Retrieved(report);
+    }
+
+    pub(crate) fn qmd_included(&mut self, (passages, bytes): (usize, usize)) {
+        if let qmd::Diagnostics::Retrieved(report) = &mut self.qmd {
+            report.included_passages = passages;
+            report.included_bytes = bytes;
+        }
+    }
+
     pub fn set_persistence<E: Display + 'a>(
         &mut self,
         mut persist: impl FnMut(&OutputEvent) -> std::result::Result<(), E> + 'a,
@@ -346,6 +367,19 @@ impl<'a, W: Write, N: FnMut() -> String, D: FnMut(&str)> JsonEventSink<'a, W, N,
             (Started(_), RunCompleted | RunFailed) => Some(Terminal),
             (Started(_), _) => None,
         };
+        // Emit once, after reviewer inclusion is known and before the terminal frame.
+        if matches!(event.kind(), RunCompleted | RunFailed)
+            && let Some(mut qmd) = std::mem::take(&mut self.qmd).event()
+        {
+            // Share the terminal timestamp so sorting by time keeps the emission order.
+            qmd["ts"] = event.fields.get_str("ts").into();
+            if self.format == OutputFormat::Text
+                && let Some(line) = qmd_stage_text(&qmd)
+            {
+                (self.warn)(&line);
+            }
+            self.emit(&qmd)?;
+        }
         let size = json.len();
         if event.kind() == AskCompleted && size > MAX_OUTPUT_EVENT_BYTES {
             return Err(ProtocolError::Oversized);

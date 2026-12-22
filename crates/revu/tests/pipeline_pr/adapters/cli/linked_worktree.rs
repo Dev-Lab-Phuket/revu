@@ -184,7 +184,9 @@ fn assert_inherited_consumer_and_cache_status(fixture: &Fixture) {
                     calls += usize::from(
                         handle_request(
                             stream,
-                            &mut Some(|_: &Value| format!("{LENSES}\n```json\n[]\n```")),
+                            &mut Some(|_: &Value| {
+                                json!({"message":{"content":format!("{LENSES}\n```json\n[]\n```")},"finish_reason":"stop"})
+                            }),
                         )
                         .is_some(),
                     );

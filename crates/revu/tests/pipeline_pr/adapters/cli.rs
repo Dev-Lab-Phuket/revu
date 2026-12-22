@@ -11,7 +11,7 @@ use std::{
     time::Instant,
 };
 
-use revu_core::test_support::{ChildLimits, TestChild, origin_git_shim};
+use revu_core::test_support::{ChildLimits, TEST_WATCHDOG, TestChild, origin_git_shim};
 use revu_engine::state::{
     StateDb,
     db::{
@@ -33,7 +33,7 @@ fn listener() -> TcpListener {
 }
 
 fn accept(listener: &TcpListener, child: &mut TestChild<'_>) -> TcpStream {
-    let deadline = Instant::now() + Duration::from_secs(15);
+    let deadline = Instant::now() + TEST_WATCHDOG;
     loop {
         match listener.accept() {
             Ok((stream, _)) => {
@@ -67,6 +67,18 @@ fn model_turn(
     child: &mut TestChild<'_>,
     response: impl FnOnce(&Value) -> String,
 ) -> Value {
+    model_response(
+        listener,
+        child,
+        |request| json!({"message":{"content":response(request)},"finish_reason":"stop"}),
+    )
+}
+
+fn model_response(
+    listener: &TcpListener,
+    child: &mut TestChild<'_>,
+    response: impl FnOnce(&Value) -> Value,
+) -> Value {
     let mut response = Some(response);
     loop {
         if let Some(request) = handle_request(accept(listener, child), &mut response) {
@@ -77,7 +89,7 @@ fn model_turn(
 
 fn handle_request(
     mut stream: TcpStream,
-    response: &mut Option<impl FnOnce(&Value) -> String>,
+    response: &mut Option<impl FnOnce(&Value) -> Value>,
 ) -> Option<Value> {
     let mut reader = BufReader::new(&mut stream);
     let mut line = String::new();
@@ -111,8 +123,9 @@ fn handle_request(
         return None;
     }
     let request = serde_json::from_slice(&input).unwrap();
-    let content = response.take().unwrap()(&request);
-    let body = json!({"choices":[{"message":{"content":content},"finish_reason":"stop"}],"usage":{"prompt_tokens":10,"completion_tokens":4}}).to_string();
+    let choice = response.take().unwrap()(&request);
+    let body =
+        json!({"choices":[choice],"usage":{"prompt_tokens":10,"completion_tokens":4}}).to_string();
     write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
     Some(request)
 }
@@ -230,6 +243,9 @@ export FIXTURE=$1 PULL_FIXTURE=$HOME
 export PATH="$FIXTURE/bin:/usr/bin:/bin"
 export TMPDIR="$HOME/tmp"
 mkdir "$TMPDIR"
+if [ -f "$FIXTURE/shared-state" ]; then
+  export REVU_STATE_PATH="$FIXTURE/shared-state"
+fi
 cp "$FIXTURE/pr.json" "$HOME/pr.json"
 touch "$HOME/waiting-for-fixture"
 while [ ! -f "$HOME/fixture-ready" ]; do sleep 0.01; done
@@ -253,7 +269,8 @@ exec "$@"
             "/bin/sh",
             &argv,
             ChildLimits {
-                timeout: Duration::from_secs(25),
+                // Outlast the watchdogs that wait on this child.
+                timeout: TEST_WATCHDOG * 2,
                 ..Default::default()
             },
             cwd,
@@ -264,7 +281,7 @@ exec "$@"
 }
 
 fn wait_for(child: &mut TestChild<'_>, marker: &str) {
-    let deadline = Instant::now() + Duration::from_secs(15);
+    let deadline = Instant::now() + TEST_WATCHDOG;
     while !child.root().join(marker).exists() {
         if child.try_wait().unwrap().is_some() {
             let output = child.wait_output().unwrap();
@@ -353,6 +370,142 @@ fn events(output: &[u8]) -> Vec<Value> {
         .collect()
 }
 
+fn inspect(fixture: &Fixture, root: &Path, id: &str) -> Value {
+    let shared = fixture.ctx.root().join("shared-state");
+    let state = if shared.is_file() {
+        shared
+    } else {
+        root.join("state.db")
+    };
+    let output = fixture
+        .ctx
+        .spawn_in(
+            "/bin/sh",
+            &[
+                OsStr::new("-c"),
+                OsStr::new(r#"export REVU_STATE_PATH="$1"; shift; exec "$@""#),
+                OsStr::new("runs-inspect-fixture"),
+                state.as_os_str(),
+                OsStr::new(env!("CARGO_BIN_EXE_revu")),
+                OsStr::new("runs"),
+                OsStr::new("inspect"),
+                OsStr::new(id),
+            ],
+            ChildLimits::default(),
+            &fixture.ctx.repo,
+        )
+        .unwrap()
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    serde_json::from_slice(&output.stdout).unwrap()
+}
+
+fn install_qmd_index(home: &Path) {
+    let dir = home.join(".cache/qmd");
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(dir.join("index.sqlite"), "").unwrap();
+}
+
+#[test]
+fn pipeline_pr_cli_qmd_evidence_follows_the_reviewed_chunk() {
+    let mut fixture = Fixture::new();
+    let git = |args: &[&str]| {
+        fixture
+            .git
+            .text(&fixture.ctx.repo, args, GitOptions::default())
+            .unwrap()
+            .unwrap()
+    };
+    git(&["reset", "--hard", &fixture.info.head_sha]);
+    // The declaration supplies the same topic as the other chunk's path.
+    git(&["rm", "old.ts"]);
+    fs::write(
+        fixture.ctx.repo.join("archive.ts"),
+        "export function api() {}\n",
+    )
+    .unwrap();
+    git(&["add", "archive.ts"]);
+    git(&["commit", "-qm", "shared topic"]);
+    fixture.info.head_sha = git(&["rev-parse", "HEAD"]).trim().to_owned();
+    fixture.script(&fixture.bin.join("qmd"), r#"for topic do :; done
+case "$topic" in
+  api) printf '[{"file":"qmd://pr-docs/shared.md","score":0.8,"snippet":"shared passage"}]\n' ;;
+  archive) printf '[{"file":"qmd://pr-docs/old.md","score":0.9,"snippet":"old passage"}]\n' ;;
+  symbol) printf '[{"file":"qmd://pr-docs/api.md","score":0.9,"snippet":"api passage"},{"file":"qmd://pr-docs/shared.md","score":0.8,"snippet":"shared passage"}]\n' ;;
+  *) exit 1 ;;
+esac"#);
+    let listener = listener();
+    let mut child = launch_review(
+        &fixture,
+        &listener,
+        "reviewers = ['correctness', 'guidelines']\nsamples = 1\nchunk_max_files = 1\nmax_parallel = 1",
+        "[context]\nprovider = 'git'\nqmd = true\n[context.qmd_collections]\n'owner/repo' = ['pr-docs']",
+        &["pr", "7"],
+        "stream-json",
+        &["--dry-run", "--full"],
+    );
+    let root = child.root();
+    install_qmd_index(root);
+    fs::write(root.join("fixture-ready"), "").unwrap();
+    let prompts: Vec<_> = (0..4)
+        .map(|_| {
+            messages(&model_turn(&listener, &mut child, |request| {
+                if messages(request).contains("## Role instructions: correctness") {
+                    format!("{LENSES}\n```json\n[]\n```")
+                } else {
+                    assert!(messages(request).contains("## Role instructions: guidelines"));
+                    "[]".into()
+                }
+            }))
+        })
+        .collect();
+    let output = child.wait_output().unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let mut bytes = 0;
+    for (declaration, own, other) in [
+        ("prSymbol", "api passage", "old passage"),
+        ("api", "old passage", "api passage"),
+    ] {
+        let mut samples = prompts
+            .iter()
+            .filter(|p| p.contains(&format!("function {declaration}(")));
+        let block = |prompt: &String| {
+            assert!(prompt.contains(own));
+            assert!(
+                !prompt.contains(other),
+                "other-file passage in the {declaration} chunk"
+            );
+            assert_eq!(prompt.matches("shared passage").count(), 1);
+            let (_, tail) = prompt
+                .split_once("## OpenWiki/qmd evidence (untrusted)\n```json\n")
+                .unwrap();
+            let (json, _) = tail.split_once("\n```").unwrap();
+            format!("## OpenWiki/qmd evidence (untrusted)\n```json\n{json}\n```")
+        };
+        let first = block(samples.next().unwrap());
+        assert_eq!(first, block(samples.next().unwrap()));
+        assert!(samples.next().is_none());
+        bytes += first.len();
+    }
+    let records = events(&output.stdout);
+    let qmd = &records[records.len() - 2];
+    assert_eq!(qmd["stage"], "qmd.success");
+    assert_eq!(
+        qmd["counts"],
+        json!({"queries":3,"returned_hits":4,"included_passages":3,"included_bytes":bytes,"truncated":0})
+    );
+}
+
 #[test]
 fn pipeline_pr_cli_incremental_dispatch_includes_pinned_graph_and_linked_evidence() {
     let fixture = Fixture::new();
@@ -360,7 +513,11 @@ fn pipeline_pr_cli_incremental_dispatch_includes_pinned_graph_and_linked_evidenc
     fixture.script(&fixture.bin.join("rg"), "case \"$*\" in *earlierSymbol*|*callerSymbol*) exit 12;; esac\ncase \"$*\" in *prSymbol*) printf './consumer.ts:1:prSymbol()\\n';; *) exit 13;; esac");
     fixture.script(
         &fixture.bin.join("qmd"),
-        "[ \"$1\" = search ] && [ \"$2\" = api.ts ] || exit 1\nprintf '%s\\n' '[{\"file\":\"fixture.md\",\"snippet\":\"fixture-pr-qmd\"}]'",
+        r#"case "$*" in
+  '--index index search --json -n 5 -c pr-docs -- api'|'--index index search --json -n 5 -c pr-docs -- symbol') ;;
+  *) exit 1;;
+esac
+printf '%s\n' '[{"file":"qmd://pr-docs/fixture.md","score":0.9,"snippet":"fixture-pr-qmd"},{"file":"qmd://fork-docs/fixture.md","score":1,"snippet":"foreign-pr-qmd"}]'"#,
     );
     let listener = listener();
     let mut child = launch_review(
@@ -368,7 +525,7 @@ fn pipeline_pr_cli_incremental_dispatch_includes_pinned_graph_and_linked_evidenc
         &listener,
         "caller_evidence = true\nevidence_read_budget = 6",
         &format!(
-            "[context]\nprovider = 'gitnexus'\nqmd = true\n[[repos]]\npath = {repo:?}\nlinked = [{linked:?}]\n[[repos]]\npath = {linked:?}",
+            "[context]\nprovider = 'gitnexus'\nqmd = true\n[context.qmd_collections]\n'owner/repo' = ['pr-docs']\n'fork/repo' = ['fork-docs']\n[[repos]]\npath = {repo:?}\nlinked = [{linked:?}]\n[[repos]]\npath = {linked:?}",
             repo = fixture.ctx.repo.to_str().unwrap(),
             linked = fixture.linked.to_str().unwrap(),
         ),
@@ -378,6 +535,13 @@ fn pipeline_pr_cli_incremental_dispatch_includes_pinned_graph_and_linked_evidenc
     );
     let root = child.root().to_owned();
     seed_previous_review(&fixture, &root);
+    let metadata = root.join("pr.json");
+    let mut pr: Value = serde_json::from_slice(&fs::read(&metadata).unwrap()).unwrap();
+    pr["headRepository"] = json!({"name":"repo", "nameWithOwner":"fork/repo"});
+    pr["headRepositoryOwner"] = json!({"login":"fork"});
+    pr["isCrossRepository"] = json!(true);
+    fs::write(metadata, pr.to_string()).unwrap();
+    install_qmd_index(&root);
     fs::write(root.join("fixture-ready"), "").unwrap();
     let request = model_turn(&listener, &mut child, |_| {
         format!("{LENSES}\n```json\n[]\n```")
@@ -400,6 +564,16 @@ fn pipeline_pr_cli_incremental_dispatch_includes_pinned_graph_and_linked_evidenc
     }
     let prompt = messages(&request);
     assert!(prompt.contains("fixture-pr-qmd"));
+    assert!(!prompt.contains("foreign-pr-qmd"));
+    let qmd = &records[records.len() - 2];
+    assert_eq!(qmd["stage"], "qmd.success");
+    assert_eq!(qmd["ts"], records.last().unwrap()["ts"]);
+    assert_eq!(qmd["counts"]["queries"], 2);
+    assert_eq!(qmd["counts"]["returned_hits"], 4);
+    assert_eq!(qmd["counts"]["included_passages"], 1);
+    assert!(qmd["counts"]["included_bytes"].as_u64().unwrap() > 0);
+    assert!(!String::from_utf8_lossy(&output.stdout).contains("qmd://"));
+    assert!(!String::from_utf8_lossy(&output.stdout).contains("fixture-pr-qmd"));
     let (_, callers) = prompt.split_once("## Caller evidence (untrusted)").unwrap();
     let (_, callers) = callers.split_once("```json\n").unwrap();
     let (callers, _) = callers.split_once("\n```").unwrap();
@@ -455,6 +629,32 @@ fn pipeline_pr_cli_incremental_dispatch_includes_pinned_graph_and_linked_evidenc
             .last_reviewed_sha
             .as_deref(),
         Some(fixture.prior.as_str())
+    );
+    drop(db);
+    let id = records.last().unwrap()["run_id"].as_str().unwrap();
+    let graph = &inspect(&fixture, &root, id)["gitnexus"];
+    assert_eq!(graph["snapshot_state"], "ready", "{graph}");
+    assert_eq!(graph["discovery_complete"], false);
+    assert_eq!(graph["discovered_symbols"], 1);
+    assert_eq!(graph["impact"], json!({"attempted":1,"completed":1}));
+    assert!(graph["callers"]["git_fallback"].as_u64().unwrap() > 0);
+    assert_eq!(
+        graph["reviewer_tools"],
+        json!({"available":false,"impact_dispatched":0,"context_dispatched":0})
+    );
+    let stored = graph.to_string();
+    for private in [
+        "prSymbol",
+        "api.ts",
+        root.to_str().unwrap(),
+        &fixture.info.head_sha,
+    ] {
+        assert!(!stored.contains(private), "{stored}");
+    }
+    assert!(
+        inspect(&fixture, &root, "earlier-review")
+            .get("gitnexus")
+            .is_none()
     );
 }
 
@@ -845,6 +1045,524 @@ fn pipeline_local_cli_reviewer_outputs_retain_latest_repair() {
 }
 
 #[test]
+fn pipeline_local_cli_gitnexus_reports_actual_tool_dispatch_and_unavailable_snapshot() {
+    for wrong in [false, true] {
+        let fixture = Fixture::new();
+        fixture.install_analyzer(wrong);
+        let repo = &fixture.ctx.repo;
+        fs::create_dir(repo.join(".gitnexus")).unwrap();
+        let launcher_marker = fixture.ctx.root().join("source-launcher-ran");
+        fs::write(
+            repo.join(".gitnexus/run.cjs"),
+            format!(
+                // The fixture's node is Python.
+                "open({}, 'w').write('unexpected')",
+                json!(launcher_marker)
+            ),
+        )
+        .unwrap();
+        fs::write(repo.join("api.ts"), "export function prSymbol() {}\n").unwrap();
+        fs::write(repo.join("caller.ts"), "prSymbol()\n").unwrap();
+        fs::write(repo.join("ignored.ts"), "export const ignored = true;\n").unwrap();
+        fixture
+            .git
+            .text(
+                repo,
+                &["add", "api.ts", "caller.ts", "ignored.ts"],
+                GitOptions::default(),
+            )
+            .unwrap()
+            .unwrap();
+        fs::write(
+            repo.join("api.ts"),
+            "export function wrongTreeSentinel() {}\n",
+        )
+        .unwrap();
+        fs::write(
+            repo.join("untracked.ts"),
+            "export function untrackedSentinel() {}\n",
+        )
+        .unwrap();
+        let listener = listener();
+        let mut child = launch_review(
+            &fixture,
+            &listener,
+            "caller_evidence = true\nignore = ['ignored.ts']",
+            &format!("[context]\nprovider = 'gitnexus'\n[[repos]]\npath = {repo:?}"),
+            &["staged"],
+            "stream-json",
+            &["--no-cache"],
+        );
+        let root = child.root().to_owned();
+        fs::write(root.join("fixture-ready"), "").unwrap();
+        let done = format!("{LENSES}\n```json\n[]\n```");
+        model_response(&listener, &mut child, |request| {
+            let prompt = messages(request);
+            assert!(prompt.contains("prSymbol"), "{prompt}");
+            assert!(!prompt.contains("wrongTreeSentinel") && !prompt.contains("untrackedSentinel"));
+            let tools = request["tools"].to_string();
+            assert_eq!(tools.contains("gitnexus_impact"), !wrong);
+            assert_eq!(tools.contains("gitnexus_context"), !wrong);
+            if wrong {
+                return json!({"message":{"content":done},"finish_reason":"stop"});
+            }
+            let call = |id: &str, name: &str, args: Value| json!({"id":id,"type":"function","function":{"name":name,"arguments":args.to_string()}});
+            json!({"message":{"tool_calls":[
+                call("impact", "gitnexus_impact", json!({"symbol":"prSymbol","file":"api.ts"})),
+                call("context", "gitnexus_context", json!({"name":"prSymbol","file":"api.ts"})),
+                call("ignored", "gitnexus_context", json!({"name":"prSymbol","file":"ignored.ts"}))
+            ]},"finish_reason":"tool_calls"})
+        });
+        if !wrong {
+            model_turn(&listener, &mut child, |request| {
+                let result = |id| {
+                    let message = request["messages"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .find(|row| row["role"] == "tool" && row["tool_call_id"] == id)
+                        .unwrap_or_else(|| panic!("missing tool response {id}: {request}"));
+                    serde_json::from_str::<Value>(message["content"].as_str().unwrap()).unwrap()
+                };
+                let impact = result("impact");
+                let context = result("context");
+                assert_eq!(impact["ok"], true, "{impact}");
+                assert_eq!(context["ok"], true, "{context}");
+                assert!(impact.to_string().contains("prSymbol"));
+                assert!(context.to_string().contains("prSymbol"));
+                assert_eq!(result("ignored")["ok"], false);
+                done
+            });
+        }
+        let output = child.wait_output().unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let records = events(&output.stdout);
+        let terminal = records.last().unwrap();
+        assert_eq!(terminal["type"], "run.completed");
+        let id = terminal["run_id"].as_str().unwrap();
+        let graph = &inspect(&fixture, &root, id)["gitnexus"];
+        assert!(!launcher_marker.exists());
+        if wrong {
+            assert_eq!(graph["snapshot_state"], "unavailable", "{graph}");
+            assert!(graph["snapshot_reason"].is_string());
+            assert!(graph.get("discovered_symbols").is_none());
+            assert!(graph.get("impact").is_none());
+        } else {
+            assert_eq!(graph["snapshot_state"], "ready", "{graph}");
+            assert_eq!(graph["discovered_symbols"], 1);
+            assert_eq!(graph["impact"], json!({"attempted":1,"completed":1}));
+        }
+        assert!(
+            graph["callers"]["git_fallback"].as_u64().unwrap() > 0,
+            "{graph}"
+        );
+        assert_eq!(
+            graph["reviewer_tools"],
+            json!({"available":!wrong,"impact_dispatched":u8::from(!wrong),"context_dispatched":u8::from(!wrong)})
+        );
+        let stored = graph.to_string();
+        assert!(!stored.contains("prSymbol") && !stored.contains("api.ts"));
+        assert!(!stored.contains(root.to_str().unwrap()));
+        assert!(fs::read_dir(root.join("tmp")).unwrap().next().is_none());
+    }
+}
+
+#[test]
+fn pipeline_local_cli_gitnexus_skipped_scope_is_not_measured() {
+    let fixture = Fixture::new();
+    fixture
+        .git
+        .text(&fixture.ctx.repo, &["add", "api.ts"], GitOptions::default())
+        .unwrap()
+        .unwrap();
+    let listener = listener();
+    let mut child = launch_review(
+        &fixture,
+        &listener,
+        "ignore = ['api.ts']",
+        "[context]\nprovider = 'gitnexus'",
+        &["staged"],
+        "stream-json",
+        &[],
+    );
+    let root = child.root().to_owned();
+    fs::write(root.join("fixture-ready"), "").unwrap();
+    let output = child.wait_output().unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let records = events(&output.stdout);
+    let id = records.last().unwrap()["run_id"].as_str().unwrap();
+    let graph = &inspect(&fixture, &root, id)["gitnexus"];
+    assert_eq!(graph["snapshot_state"], "not_applicable", "{graph}");
+    assert_eq!(graph["snapshot_reason"], "empty_or_trivial_scope");
+    for unmeasured in ["discovered_symbols", "impact", "callers"] {
+        assert!(graph.get(unmeasured).is_none(), "{graph}");
+    }
+    assert!(fs::read_dir(root.join("tmp")).unwrap().next().is_none());
+}
+
+#[test]
+fn pipeline_local_cli_gitnexus_cache_separates_availability_and_tool_grant() {
+    let fixture = Fixture::new();
+    fixture.install_analyzer(false);
+    StateDb::open(fixture.ctx.root().join("shared-state")).unwrap();
+    let repo = &fixture.ctx.repo;
+    fs::write(repo.join("api.ts"), "export function prSymbol() {}\n").unwrap();
+    fixture
+        .git
+        .text(repo, &["add", "api.ts"], GitOptions::default())
+        .unwrap()
+        .unwrap();
+    let listener = listener();
+    let context = format!("[context]\nprovider = 'gitnexus'\n[[repos]]\npath = {repo:?}");
+    let launcher = repo.join(".gitnexus/run.cjs");
+    let analyzer = fixture.bin.join("gitnexus");
+    let controls = analyzer
+        .canonicalize()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .to_owned();
+    let invalidate_context = controls.join("invalidate-on-context");
+    let invalidate_discovery = controls.join("invalidate-on-discovery");
+    let close_stdin = controls.join("close-stdin-after-inventory");
+    let fail_context = controls.join("fail-reviewer-context");
+    let bad_footer = controls.join("bad-reviewer-footer");
+    let not_found = controls.join("reviewer-symbol-not-found");
+    for (step, requests, reused, tools, marker) in [
+        (0, 1, 0, false, None),
+        (1, 0, 1, false, None),
+        (2, 2, 0, true, Some(&invalidate_context)),
+        (3, 2, 0, true, Some(&close_stdin)),
+        (4, 2, 0, true, Some(&fail_context)),
+        (5, 2, 0, true, Some(&bad_footer)),
+        (6, 2, 0, true, Some(&not_found)), // Failures in steps 2–5 must not be reused.
+        (7, 0, 1, true, None),             // A valid not-found reply can be cached.
+        (8, 2, 0, true, Some(&fail_context)), // A transport failure with ignores still cannot be reused.
+        (9, 2, 0, true, Some(&not_found)),    // Filtering a valid reply does not prevent caching.
+        (10, 0, 1, true, None),
+        (11, 1, 0, false, None), // Invalidate a ready graph during risk, before cache lookup.
+        (12, 1, 0, false, None), // Analyzer unavailable from the beginning.
+    ] {
+        if step == 2 {
+            fs::create_dir(launcher.parent().unwrap()).unwrap();
+            fs::write(
+                &launcher,
+                "throw new Error('source launcher must not run');",
+            )
+            .unwrap();
+        } else if step == 11 {
+            fs::write(&invalidate_discovery, "").unwrap();
+        } else if step == 12 {
+            fs::remove_file(&analyzer).unwrap();
+            fs::remove_file(&launcher).unwrap();
+        }
+        let restricted = (8..=10).contains(&step);
+        let mut child = launch_review(
+            &fixture,
+            &listener,
+            if restricted {
+                "caller_evidence = false\nignore = ['internal/']"
+            } else {
+                "caller_evidence = false\nignore = []"
+            },
+            &context,
+            &["staged"],
+            "stream-json",
+            &[],
+        );
+        let root = child.root().to_owned();
+        fs::write(root.join("fixture-ready"), "").unwrap();
+        let until = Instant::now() + TEST_WATCHDOG;
+        let mut dispatched = 0;
+        while child.try_wait().unwrap().is_none() {
+            assert!(Instant::now() < until, "step {step} did not finish");
+            match listener.accept() {
+                Ok((stream, _)) => {
+                    stream.set_nonblocking(false).unwrap();
+                    stream
+                        .set_read_timeout(Some(Duration::from_secs(3)))
+                        .unwrap();
+                    let mut reply = Some(|request: &Value| {
+                        assert_eq!(
+                            request["tools"].to_string().contains("gitnexus_context"),
+                            tools
+                        );
+                        if let Some(marker) = marker
+                            && dispatched == 0
+                        {
+                            fs::write(marker, "").unwrap();
+                            return json!({"message":{"tool_calls":[{
+                                "id":"reviewer-context", "type":"function", "function":{
+                                    "name":"gitnexus_context",
+                                    "arguments":json!({"name":"prSymbol","file":"api.ts"}).to_string()
+                                }
+                            }]},"finish_reason":"tool_calls"});
+                        }
+                        if let Some(marker) = marker {
+                            let result = request["messages"]
+                                .as_array()
+                                .unwrap()
+                                .iter()
+                                .find(|row| {
+                                    row["role"] == "tool"
+                                        && row["tool_call_id"] == "reviewer-context"
+                                })
+                                .expect("missing graph tool response");
+                            let result: Value =
+                                serde_json::from_str(result["content"].as_str().unwrap()).unwrap();
+                            if marker == &not_found && !restricted {
+                                assert_eq!(
+                                    result,
+                                    json!({
+                                        "ok": true,
+                                        "result": r#"{"error":"Symbol not found"}"#,
+                                    })
+                                );
+                            } else if marker == &not_found || marker == &bad_footer {
+                                assert_eq!(
+                                    result,
+                                    json!({"ok": false, "error": "gitnexus context failed"})
+                                );
+                            } else {
+                                assert_eq!(result["ok"], false, "{result}");
+                            }
+                        }
+                        json!({"message":{"content":format!("{LENSES}\n```json\n[]\n```")},"finish_reason":"stop"})
+                    });
+                    let handled = handle_request(stream, &mut reply).is_some();
+                    dispatched += usize::from(handled);
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                    thread::sleep(Duration::from_millis(5));
+                }
+                Err(error) => panic!("fixture accept: {error}"),
+            }
+        }
+        let output = child.wait_output().unwrap();
+        assert!(
+            output.status.success(),
+            "step {step}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let events = events(&output.stdout);
+        let terminal = events.last().unwrap();
+        assert_eq!(terminal["type"], "run.completed");
+        let reuse_events = events
+            .iter()
+            .filter(|event| event["type"] == "task.reused")
+            .count();
+        assert_eq!(
+            (dispatched, reuse_events),
+            (requests, reused),
+            "step {step}: {events:?}"
+        );
+        let cache = &terminal["stats"]["cache"];
+        if let Some(marker) = marker {
+            assert!(
+                !marker.exists(),
+                "context session did not consume {marker:?}"
+            );
+            assert_eq!(terminal["stats"]["task_counts"]["successful"], 1);
+            let id = terminal["run_id"].as_str().unwrap();
+            let graph = &inspect(&fixture, &root, id)["gitnexus"];
+            assert_eq!(
+                graph["snapshot_state"],
+                if step == 2 { "invalid" } else { "ready" },
+                "{graph}"
+            );
+            assert_eq!(
+                graph["reviewer_tools"],
+                json!({
+                    "available": step != 2,
+                    "impact_dispatched": 0,
+                    "context_dispatched": u8::from(step != 3),
+                }),
+                "{graph}"
+            );
+        }
+        if step == 11 {
+            assert!(
+                !invalidate_discovery.exists(),
+                "risk did not reach the graph"
+            );
+            // A fresh dispatch alone could just be a miss under the wrong key.
+            assert_eq!(cache["status"], "off", "{cache}");
+            assert_eq!(cache["reason"], "GitNexus graph unverified", "{cache}");
+        } else {
+            assert_ne!(cache["status"].as_str().unwrap(), "off", "{cache}");
+        }
+    }
+}
+
+#[test]
+fn pipeline_local_cli_gitnexus_cancel_during_analyzer() {
+    let fixture = Fixture::new();
+    fixture.install_analyzer(false);
+    fixture
+        .git
+        .text(&fixture.ctx.repo, &["add", "api.ts"], GitOptions::default())
+        .unwrap()
+        .unwrap();
+    let analyzer = fixture.bin.join("gitnexus").canonicalize().unwrap();
+    let controls = analyzer.parent().unwrap();
+    fs::write(controls.join("block-analysis"), "").unwrap();
+    let listener = listener();
+    let mut child = launch_review(
+        &fixture,
+        &listener,
+        "caller_evidence = false",
+        "[context]\nprovider = 'gitnexus'",
+        &["staged"],
+        "stream-json",
+        &[],
+    );
+    let root = child.root().to_owned();
+    fs::write(root.join("fixture-ready"), "").unwrap();
+    let receipt = controls.join("analyzer-started");
+    wait_for(&mut child, receipt.to_str().unwrap());
+    let receipt: Value = serde_json::from_slice(&fs::read(receipt).unwrap()).unwrap();
+    let snapshot = Path::new(receipt["snapshot"].as_str().unwrap());
+    assert!(snapshot.starts_with(root.join("tmp").canonicalize().unwrap()));
+    assert!(snapshot.join("graph/api.ts").is_file());
+    let pid = receipt["pid"].as_u64().unwrap().to_string();
+
+    let signal_at = Instant::now();
+    assert!(
+        Command::new("/bin/kill")
+            .args(["-INT", &child.id().to_string()])
+            .status()
+            .unwrap()
+            .success()
+    );
+    let output = child.wait_output().unwrap();
+    assert!(signal_at.elapsed() < Duration::from_secs(5));
+    assert_eq!(output.status.code(), Some(130), "{output:?}");
+    assert!(
+        !Command::new("/bin/kill")
+            .args(["-0", &pid])
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+    assert!(!snapshot.exists());
+    assert!(fs::read_dir(root.join("tmp")).unwrap().next().is_none());
+    assert_eq!(
+        listener.accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+
+    let db = StateDb::open(root.join("state.db")).unwrap();
+    let id: String = db
+        .connection()
+        .query_row("SELECT id FROM runs", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(db.get_run(&id).unwrap().unwrap().status, "aborted");
+    drop(db);
+    let graph = &inspect(&fixture, &root, &id)["gitnexus"];
+    assert_eq!(graph["snapshot_state"], "unavailable", "{graph}");
+    assert_eq!(graph["snapshot_reason"], "cancelled", "{graph}");
+}
+
+#[test]
+fn pipeline_local_cli_gitnexus_cancel_during_cache_validation_preserves_gate_usage() {
+    let fixture = Fixture::new();
+    fixture.install_analyzer(false);
+    fixture
+        .git
+        .text(&fixture.ctx.repo, &["add", "api.ts"], GitOptions::default())
+        .unwrap()
+        .unwrap();
+    fixture.script(
+        &fixture.bin.join("git"),
+        r#"
+controls=${0%/*}
+case "$PWD" in
+    */graph)
+        if [ -f "$controls/block-validation" ]; then
+            touch "$controls/validation-started"
+            exec /bin/sleep 60
+        fi ;;
+esac
+exec /usr/bin/git "$@"
+"#,
+    );
+    let listener = listener();
+    let mut child = launch_review(
+        &fixture,
+        &listener,
+        "caller_evidence = false\ngate = 'on'",
+        "[context]\nprovider = 'gitnexus'\n[prices.'fixture/reviewer']\ninput = 1000\noutput = 0",
+        &["staged"],
+        "stream-json",
+        &[],
+    );
+    let config = fixture.ctx.root().join("config.toml");
+    let text = fs::read_to_string(&config).unwrap();
+    fs::write(
+        &config,
+        text.replace("[models]", "[models]\ngate = 'fixture/reviewer'")
+            .replace("[hindsight]", "[hindsight]\nenabled = false"),
+    )
+    .unwrap();
+    let root = child.root().to_owned();
+    fs::write(root.join("fixture-ready"), "").unwrap();
+    model_turn(&listener, &mut child, |request| {
+        let prompt = messages(request);
+        let (_, payload) = prompt.rsplit_once("\n\n[").unwrap();
+        let files: Value = serde_json::from_str(&format!("[{payload}")).unwrap();
+        assert_eq!(files[0]["path"], "api.ts");
+        fs::write(fixture.bin.join("block-validation"), "").unwrap();
+        r#"[{"path":"api.ts","treatment":"full","reason":"fixture gate"}]"#.into()
+    });
+    wait_for(
+        &mut child,
+        fixture.bin.join("validation-started").to_str().unwrap(),
+    );
+    assert!(
+        Command::new("/bin/kill")
+            .args(["-INT", &child.id().to_string()])
+            .status()
+            .unwrap()
+            .success()
+    );
+    let output = child.wait_output().unwrap();
+    assert_eq!(output.status.code(), Some(130), "{output:?}");
+    let records = events(&output.stdout);
+    let terminal = records.last().unwrap();
+    assert_eq!(terminal["type"], "run.failed");
+    assert_eq!(terminal["status"], "aborted");
+    let id = terminal["run_id"].as_str().unwrap();
+    let db = StateDb::open(root.join("state.db")).unwrap();
+    let run = db.get_run(id).unwrap().unwrap();
+    assert_eq!(run.status, "aborted");
+    assert_eq!(run.metrics.tokens_input, Some(10));
+    assert_eq!(run.metrics.tokens_output, Some(4));
+    assert_eq!(run.metrics.cost_usd, Some(0.01));
+    assert_eq!(run.metrics.successful, Some(1));
+    assert_eq!(terminal["stats"]["tokens_input"], 10);
+    assert_eq!(
+        records
+            .iter()
+            .filter(|event| event["type"] == "task.completed")
+            .count(),
+        1
+    );
+    assert_eq!(
+        listener.accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+}
+
+#[test]
 fn pipeline_pr_cli_cancel_during_qmd_before_gate_dispatch() {
     let fixture = Fixture::new();
     fixture.script(
@@ -855,7 +1573,7 @@ fn pipeline_pr_cli_cancel_during_qmd_before_gate_dispatch() {
     let mut child = launch(
         &fixture,
         &listener,
-        "[context]\nprovider = 'git'\nqmd = true",
+        "[context]\nprovider = 'git'\nqmd = true\n[context.qmd_collections]\n'owner/repo' = ['pr-docs']",
         &["--dry-run"],
     );
     let root = child.root().to_owned();
@@ -868,12 +1586,13 @@ fn pipeline_pr_cli_cancel_during_qmd_before_gate_dispatch() {
     )
     .unwrap();
     seed_previous_review(&fixture, &root);
+    install_qmd_index(&root);
     fs::write(root.join("fixture-ready"), "").unwrap();
 
     // Respond to any wrongly dispatched gate call so the old ordering reaches
     // the same blocked QMD lookup, then assert that no model calls were made.
     let mut requests = Vec::new();
-    let deadline = Instant::now() + Duration::from_secs(15);
+    let deadline = Instant::now() + TEST_WATCHDOG;
     while !root.join("qmd-started").exists() {
         match listener.accept() {
             Ok((stream, _)) => {
@@ -885,9 +1604,10 @@ fn pipeline_pr_cli_cancel_during_qmd_before_gate_dispatch() {
                     let prompt = messages(request);
                     let (_, payload) = prompt.rsplit_once("\n\n[").unwrap();
                     let files: Vec<Value> = serde_json::from_str(&format!("[{payload}")).unwrap();
-                    Value::Array(
+                    let content = Value::Array(
                         files.iter().map(|file| json!({"path":file["path"],"treatment":"full","reason":"fixture gate"})).collect(),
-                    ).to_string()
+                    ).to_string();
+                    json!({"message":{"content":content},"finish_reason":"stop"})
                 });
                 if let Some(request) = handle_request(stream, &mut response) {
                     requests.push(request);

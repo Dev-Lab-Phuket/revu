@@ -119,6 +119,165 @@ pub fn run(name: &str) -> Result<()> {
     super::compare_files(&expected_reports, &normalized)
 }
 
+#[test]
+fn runs_result_replays_local_review_stdout() -> Result<()> {
+    use serde_json::{Value, json};
+
+    const ID: &str = "00000000-0000-4000-8000-000000000001";
+    let context = TestContext::new()?;
+    let setup = context
+        .spawn_in(
+            "/bin/sh",
+            &[OsStr::new("-c"), OsStr::new(SETUP)],
+            ChildLimits::default(),
+            &context.repo,
+        )?
+        .output()?;
+    ensure!(
+        setup.status.success(),
+        "{}",
+        String::from_utf8_lossy(&setup.stderr)
+    );
+    let mut response: Value = serde_json::from_str(RESPONSE)?;
+    let placeholder = response["choices"][0]["message"]["content"]
+        .as_str()
+        .unwrap()
+        .strip_suffix("[]")
+        .unwrap();
+    let findings = json!([{
+        "id": ID, "file": "sample.ts", "line": 1, "kind": "bug", "source": "correctness",
+        "severity": "high", "verdict": "n/a", "confidence": 0.99,
+        "title": "Unexpected value", "body": "The value violates the expected contract."
+    }]);
+    response["choices"][0]["message"]["content"] = json!(format!(
+        "{}{}",
+        placeholder.replace(
+            "contracts: checked, none",
+            &format!("contracts: checked, {ID}")
+        ),
+        findings
+    ));
+    let fake = Fake::start_with_response(response.to_string())?;
+    let config = context.root().join("fixture.toml");
+    fs::write(
+        &config,
+        CONFIG.replace("@ENDPOINT@", &format!("http://127.0.0.1:{}/v1", fake.port)),
+    )?;
+    let cli = |args: &[&str]| -> Result<std::process::Output> {
+        let mut command = vec![
+            OsStr::new("-c"),
+            OsStr::new(
+                r#"export REVU_STATE_PATH="$1" XDG_CACHE_HOME="$HOME" XDG_STATE_HOME="$HOME" LC_ALL=C TZ=UTC; shift; exec "$@""#,
+            ),
+            OsStr::new("runs-result-local"),
+            context.state.as_os_str(),
+            OsStr::new(env!("CARGO_BIN_EXE_revu")),
+            OsStr::new("--config"),
+            config.as_os_str(),
+        ];
+        command.extend(args.iter().map(OsStr::new));
+        Ok(context
+            .spawn_in("/bin/sh", &command, ChildLimits::default(), &context.repo)?
+            .output()?)
+    };
+    let review = cli(&[
+        "branch",
+        "main",
+        "--profile",
+        "triage",
+        "--fail-on",
+        "high",
+        "--json",
+    ])?;
+    let envelope: Value = serde_json::from_slice(&review.stdout)
+        .with_context(|| String::from_utf8_lossy(&review.stderr).into_owned())?;
+    assert_eq!(review.status.code(), Some(1), "{envelope}");
+    assert_eq!(envelope["exit_code"], 1);
+    assert!(!envelope["findings"].as_array().unwrap().is_empty());
+    let run = &envelope["run"];
+    let id = run["id"].as_str().unwrap();
+    let calls = fake.calls.load(Ordering::Relaxed);
+    assert!(calls > 0);
+    let replay = cli(&["runs", "result", id])?;
+    assert_eq!(replay.status.code(), Some(0), "{:?}", replay.stderr);
+    assert!(replay.stderr.is_empty());
+    assert_eq!(replay.stdout, review.stdout);
+    let found = cli(&[
+        "runs",
+        "find",
+        "--mode",
+        "branch",
+        "--base",
+        run["base_sha"].as_str().unwrap(),
+        "--head",
+        run["head_sha"].as_str().unwrap(),
+    ])?;
+    assert_eq!(found.status.code(), Some(0), "{:?}", found.stderr);
+    let matched: Value = serde_json::from_slice(&found.stdout)?;
+    assert_eq!(matched["run"]["id"], id);
+    assert_eq!(matched["run"]["repo"], "fixture/local-review");
+    assert_eq!(matched["run"]["result_available"], true);
+    assert_eq!(fake.calls.load(Ordering::Relaxed), calls);
+
+    // A streaming commit still saves the corresponding final JSON document.
+    let review = cli(&[
+        "commit",
+        "HEAD",
+        "--profile",
+        "triage",
+        "--output-format",
+        "stream-json",
+    ])?;
+    assert_eq!(review.status.code(), Some(0), "{:?}", review.stderr);
+    let start: Value =
+        serde_json::from_slice(review.stdout.split(|byte| *byte == b'\n').next().unwrap())?;
+    let id = start["run_id"].as_str().unwrap();
+    let replay = cli(&["runs", "result", id])?;
+    assert_eq!(replay.status.code(), Some(0), "{:?}", replay.stderr);
+    let result: Value = serde_json::from_slice(&replay.stdout)?;
+    assert_eq!(result["run"]["id"], id);
+    assert_eq!(result["run"]["mode"], "commit");
+    assert_eq!(result["exit_code"], 0);
+    let found = cli(&[
+        "runs",
+        "find",
+        "--mode",
+        "commit",
+        "--base",
+        start["base_sha"].as_str().unwrap(),
+        "--head",
+        start["head_sha"].as_str().unwrap(),
+    ])?;
+    assert_eq!(found.status.code(), Some(0), "{:?}", found.stderr);
+    let matched: Value = serde_json::from_slice(&found.stdout)?;
+    assert_eq!(matched["run"]["id"], id);
+    assert_eq!(matched["run"]["result_available"], true);
+
+    // A guard refusal emits a final envelope but must not become a find hit.
+    let mut guarded = fs::read_to_string(&config)?;
+    guarded.push_str("\n[review]\nmax_planned_runs = 1\n");
+    fs::write(&config, guarded)?;
+    let calls = fake.calls.load(Ordering::Relaxed);
+    let review = cli(&[
+        "branch",
+        "main",
+        "--profile",
+        "deep",
+        "--no-cache",
+        "--json",
+    ])?;
+    assert_eq!(review.status.code(), Some(2));
+    let refused: Value = serde_json::from_slice(&review.stdout)?;
+    assert_eq!(refused["exit_code"], 2);
+    assert!(refused["stats"]["refusal"].is_object());
+    let replay = cli(&["runs", "result", refused["run"]["id"].as_str().unwrap()])?;
+    assert_eq!(replay.status.code(), Some(0), "{:?}", replay.stderr);
+    assert_eq!(replay.stdout, review.stdout);
+    assert_eq!(fake.calls.load(Ordering::Relaxed), calls);
+    fake.finish()?;
+    Ok(())
+}
+
 pub fn run_state_cache() -> Result<()> {
     use serde_json::{Value, json};
 
@@ -330,7 +489,7 @@ pub fn assert_qmd_cancellation_before_gate() -> Result<()> {
     let qmd = bin.join("qmd");
     fs::write(
         &qmd,
-        "#!/bin/sh\ntouch \"$HOME/qmd-started\"\nexec /bin/sleep 60\n",
+        "#!/bin/sh\ntouch \"$HOME/qmd-invoked\"\n[ \"$*\" = '--index index search --json -n 5 -c local-docs -- sample' ] || exit 1\ntouch \"$HOME/qmd-started\"\nexec /bin/sleep 60\n",
     )?;
     fs::set_permissions(&qmd, fs::Permissions::from_mode(0o700))?;
 
@@ -344,12 +503,17 @@ pub fn assert_qmd_cancellation_before_gate() -> Result<()> {
         &config,
         CONFIG
             .replace("@ENDPOINT@", &format!("http://127.0.0.1:{}/v1", fake.port))
-            .replace("qmd = false", "qmd = true")
+            .replace(
+                "qmd = false",
+                "qmd = true\n[context.qmd_collections]\n'fixture/local-review' = ['local-docs']",
+            )
             + "\n[review]\ngate = 'on'\nescalate_on_risk = false\n",
     )?;
     let command = [
         OsStr::new("-c"),
-        OsStr::new(r#"export PATH="$1:$PATH"; shift; exec "$@""#),
+        OsStr::new(
+            r#"export PATH="$1:$PATH"; mkdir -p "$HOME/.cache/qmd"; touch "$HOME/.cache/qmd/index.sqlite"; shift; exec "$@""#,
+        ),
         OsStr::new("local-qmd-cancel"),
         bin.as_os_str(),
         OsStr::new(env!("CARGO_BIN_EXE_revu")),
@@ -426,6 +590,31 @@ pub fn assert_qmd_cancellation_before_gate() -> Result<()> {
         .collect::<Result<Vec<_>, _>>()?;
     assert!(events.iter().all(|event| event["type"] != "task.completed"));
     assert!(!context.repo.join(".revu/reports").exists());
+
+    // The same checkout cannot enable QMD through reviewed configuration, and
+    // a different host mapping must not cause a subprocess to be dispatched.
+    let fake = Fake::start()?;
+    fs::write(
+        &config,
+        CONFIG
+            .replace("@ENDPOINT@", &format!("http://127.0.0.1:{}/v1", fake.port))
+            .replace(
+                "qmd = false",
+                "qmd = true\n[context.qmd_collections]\n'fixture/other' = ['local-docs']",
+            ),
+    )?;
+    fs::write(
+        context.repo.join(".revu.yaml"),
+        "revu:\n  context:\n    qmd: true\n    qmd_collections:\n      fixture/local-review: [local-docs]\n",
+    )?;
+    let mut unmapped =
+        context.spawn_in("/bin/sh", &command, ChildLimits::default(), &context.repo)?;
+    let output = unmapped.wait_output()?;
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    assert!(!unmapped.root().join("qmd-invoked").exists());
+    let output = std::str::from_utf8(&output.stdout)?;
+    assert!(output.contains("\"stage\":\"qmd.unmapped\""));
+    assert!(fake.finish()? > 0);
     Ok(())
 }
 
@@ -474,7 +663,8 @@ impl Fake {
         Self::start_with_response(RESPONSE)
     }
 
-    fn start_with_response(response: &'static str) -> Result<Self> {
+    fn start_with_response(response: impl Into<String>) -> Result<Self> {
+        let response = response.into();
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
         let port = listener.local_addr()?.port();
         listener.set_nonblocking(true)?;
@@ -485,7 +675,7 @@ impl Fake {
             loop {
                 match listener.accept() {
                     Ok((stream, _)) => {
-                        respond(stream, &count, response)?;
+                        respond(stream, &count, &response)?;
                     }
                     Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {}
                     Err(err) => return Err(err.into()),

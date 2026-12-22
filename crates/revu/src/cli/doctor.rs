@@ -23,6 +23,7 @@ use super::{Outcome, database_maintenance, doctor_codex, flag, runs, value};
 mod discovery;
 mod github;
 mod probe;
+mod qmd;
 mod readiness;
 mod state;
 

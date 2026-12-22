@@ -8,6 +8,7 @@ use super::{
 };
 use crate::{
     cli::local_cache_fresh::{BuildFreshCacheGroups, FreshCacheGroups, build_fresh_cache_groups},
+    context::qmd::QmdInclusion,
     runner::{
         admission::AdmittedRunner, contracts::Runner, direct::DirectRunner, routing::RouteError,
     },
@@ -57,6 +58,15 @@ pub async fn run_cached_reviews(
     runner: &AdmittedRunner<'_, DirectRunner>,
     options: &ReviewRunOptions<'_>,
 ) -> Result<ReviewStageResult, CachedReviewError> {
+    run_cached_reviews_with_qmd(cache, runner, options, None).await
+}
+
+pub(crate) async fn run_cached_reviews_with_qmd(
+    cache: &LocalCachePlan<'_, '_>,
+    runner: &AdmittedRunner<'_, DirectRunner>,
+    options: &ReviewRunOptions<'_>,
+    qmd_included: Option<&std::cell::RefCell<QmdInclusion>>,
+) -> Result<ReviewStageResult, CachedReviewError> {
     let fresh = cache
         .planned
         .tasks
@@ -83,7 +93,14 @@ pub async fn run_cached_reviews(
         reused: Some(&cache.reused_tasks),
         ..*options
     };
-    Ok(run_planned_reviews(cache.planned, &mut sessions, &options, Some(&cache.repo)).await?)
+    Ok(run_planned_reviews(
+        cache.planned,
+        &mut sessions,
+        &options,
+        Some(&cache.repo),
+        qmd_included,
+    )
+    .await?)
 }
 
 /// Verify the fresh stage output on the same frozen and admitted routes.

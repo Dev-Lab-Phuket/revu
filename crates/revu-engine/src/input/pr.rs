@@ -93,6 +93,32 @@ impl PreparedPrInput {
         Ok(input)
     }
 
+    /// QMD topic input narrowed to signed changed lines shared by the latest
+    /// push and the selected PR comparison. Unverifiable files keep their hunks.
+    pub fn delta_context_input(&self, selected: &ReviewInput) -> std::io::Result<ReviewInput> {
+        let mut input = self.context_input(selected)?;
+        if let Some(delta) = &self.delta_hunks {
+            let mut selected_lines: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
+            for hunk in &selected.hunks {
+                selected_lines.entry(&hunk.file).or_default().extend(
+                    hunk.text
+                        .split('\n')
+                        .skip(1)
+                        .filter(|line| line.starts_with(['+', '-'])),
+                );
+            }
+            input.hunks.retain(|hunk| {
+                self.delta_unverifiable_files
+                    .as_ref()
+                    .is_some_and(|files| files.contains(&hunk.file))
+            });
+            input.hunks.extend(delta.iter().filter_map(|hunk| {
+                filter_topic_hunk(hunk, selected_lines.get(hunk.file.as_str())?)
+            }));
+        }
+        Ok(input)
+    }
+
     pub async fn prepare_context_snapshot(
         &self,
         selected: &ReviewInput,
@@ -149,6 +175,41 @@ impl PreparedPrInput {
     ) -> std::io::Result<Option<crate::context::linked::LinkedCollection>> {
         linked::collect(&self.context_input(selected)?, links, trivial, env, cancel).await
     }
+}
+
+fn filter_topic_hunk(hunk: &DiffHunk, selected_lines: &BTreeSet<&str>) -> Option<DiffHunk> {
+    let mut lines = hunk.text.split('\n');
+    let mut text = lines.next()?.to_owned();
+    let mut original_additions = hunk.added_lines.iter().copied();
+    let mut added_lines = Vec::new();
+    let mut removed_additions = 0;
+    let mut has_changes = false;
+    for line in lines {
+        let is_addition = line.starts_with('+');
+        let addition = if is_addition {
+            original_additions.next()
+        } else {
+            None
+        };
+        if is_addition || line.starts_with('-') {
+            if !selected_lines.contains(line) {
+                removed_additions += u64::from(is_addition);
+                continue;
+            }
+            has_changes = true;
+            added_lines.extend(addition);
+        }
+        text.push('\n');
+        text.push_str(line);
+    }
+    // Preserve the original header and head coordinates for this topic-only view.
+    has_changes.then(|| DiffHunk {
+        file: hunk.file.clone(),
+        text,
+        new_start: hunk.new_start,
+        new_lines: hunk.new_lines - removed_additions,
+        added_lines,
+    })
 }
 
 pub enum PrRequest<'a> {

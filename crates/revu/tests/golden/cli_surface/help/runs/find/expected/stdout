@@ -1,0 +1,10 @@
+Usage: revu runs find [options]
+
+find a completed local review by repository and object IDs
+
+Options:
+  --mode <branch|commit>  review mode: branch or commit
+  --base <object-id>      full base Git object ID
+  --head <object-id>      full head Git object ID
+  --repo <repo>           repository key (default: current repository)
+  -h, --help              display help for command

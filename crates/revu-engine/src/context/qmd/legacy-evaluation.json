@@ -1,0 +1,20 @@
+[
+  {
+    "hits": [
+      {"uri":"qmd://docs/alpha.md","title":"","snippet":"Alpha ledger","context":""},
+      {"uri":"qmd://docs/shared.md","title":"","snippet":"Shared ledger","context":""},
+      {"uri":"qmd://foreign/other.md","title":"","snippet":"Outside collection","context":""}
+    ],
+    "digest": "ccf94e1b38526a7a08e120d1c2fbc72cfdfa4c396f83c9160e424bc3962905e7"
+  },
+  {
+    "hits": [
+      {"uri":"qmd://docs/alpha.md","title":"","snippet":"Alpha ledger","context":""},
+      {"uri":"qmd://docs/beta.md","title":"","snippet":"Beta ledger","context":""},
+      {"uri":"qmd://docs/gamma.md","title":"","snippet":"Gamma ledger","context":""},
+      {"uri":"qmd://docs/shared.md","title":"","snippet":"Shared ledger","context":""},
+      {"uri":"qmd://foreign/other.md","title":"","snippet":"Outside collection","context":""}
+    ],
+    "digest": "541713f67ddad807a4ac9b59b534451a77a73d0965183ef719ebb8345c9f0360"
+  }
+]

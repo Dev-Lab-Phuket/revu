@@ -38,6 +38,15 @@ fn migrate_locked(conn: &mut Connection) -> Result<(), StateError> {
     {
         tx.execute_batch(schema::FRESH)?;
     } else if version == SCHEMA_VERSION {
+        // Additive Rust history on the shared schema version.
+        if table_sql(&tx, "run_results")?.is_none() {
+            tx.execute_batch(table_ddl("run_results"))?;
+            tx.execute_batch(
+                fresh_statements()
+                    .find(|s| s.starts_with("CREATE INDEX run_results_identity_idx ON "))
+                    .expect("run results identity index"),
+            )?;
+        }
         upgrade_attempted_sha(&tx)?;
         repairs::repair_gate_verdicts(&tx)?;
         repairs::normalize_tui(&tx)?;
@@ -45,7 +54,7 @@ fn migrate_locked(conn: &mut Connection) -> Result<(), StateError> {
     } else {
         upgrade(&tx, version)?;
     }
-    schema::verify(&tx)?;
+    schema::verify(&tx, true)?;
     if version < SCHEMA_VERSION {
         tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
     }

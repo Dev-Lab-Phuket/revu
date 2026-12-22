@@ -3,7 +3,7 @@
 use crate::{
     context::{
         ContextProvider, GitContextProvider,
-        gitnexus::{GitNexusContextProvider, SnapshotToolBridge},
+        gitnexus::{GitNexusContextProvider, SnapshotToolBridge, diagnostics::GraphMeasurements},
         snapshot::SnapshotPreparation,
     },
     github_app::AppAuth,
@@ -65,6 +65,42 @@ pub fn build_context_provider(
             gitnexus_tools: None,
         };
     }
+    compose_context_provider(
+        config,
+        env,
+        snapshot.as_ref(),
+        cancelled,
+        gitnexus_tools_enabled,
+        None,
+    )
+}
+
+pub(crate) fn review_context_provider(
+    config: &Config,
+    env: &ChildEnv,
+    snapshot: Option<&SnapshotPreparation>,
+    measurements: Arc<GraphMeasurements>,
+) -> Arc<dyn ContextProvider> {
+    compose_context_provider(
+        config,
+        env,
+        snapshot,
+        Arc::default(),
+        false,
+        Some(measurements),
+    )
+    .context
+    .into()
+}
+
+fn compose_context_provider(
+    config: &Config,
+    env: &ChildEnv,
+    snapshot: Option<&SnapshotPreparation>,
+    cancelled: Arc<AtomicBool>,
+    gitnexus_tools_enabled: bool,
+    measurements: Option<Arc<GraphMeasurements>>,
+) -> ContextProviders {
     let local = GitContextProvider::new(env);
     if config["context"]["provider"] != "gitnexus" {
         return ContextProviders {
@@ -73,10 +109,10 @@ pub fn build_context_provider(
         };
     }
     let (binding, unavailable) = match snapshot {
-        Some(SnapshotPreparation::Ready(binding)) => (Some(binding), None),
+        Some(SnapshotPreparation::Ready(binding)) => (Some(Arc::clone(binding)), None),
         Some(
             SnapshotPreparation::Unavailable(reason) | SnapshotPreparation::NotApplicable(reason),
-        ) => (None, Some(reason)),
+        ) => (None, Some(*reason)),
         None => (None, None),
     };
     let context = GitNexusContextProvider::new(
@@ -86,6 +122,11 @@ pub fn build_context_provider(
         config["review"]["escalate_fan_in"].as_i64().unwrap_or(5),
         cancelled,
     );
+    let context = if let Some(measurements) = measurements {
+        context.with_measurements(measurements)
+    } else {
+        context
+    };
     let gitnexus_tools = gitnexus_tools_enabled.then(|| context.bridge());
     ContextProviders {
         context: Box::new(context),
