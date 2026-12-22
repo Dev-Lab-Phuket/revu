@@ -1305,6 +1305,12 @@ fn providers_context_git_search_no_match_failure_and_ambiguity() {
     }
 }
 
+fn install_qmd_index(sandbox: &Sandbox) {
+    let dir = sandbox.path("cache").join("qmd");
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(dir.join("index.sqlite"), "").unwrap();
+}
+
 #[test]
 fn providers_context_qmd_oracle() {
     let sandbox = Sandbox::new();
@@ -1326,10 +1332,10 @@ fn providers_context_qmd_oracle() {
         "qmd://docs.evil/a.md",
         "qmd://docs/../a.md",
         "qmd://docs/%2e%2e/a.md",
+        "qmd://docs/..%2Fa.md",
+        "qmd://docs/..%5Ca.md",
         "qmd://docs//a.md",
         "qmd://docs/",
-        "qmd://docs/a.md?query",
-        "qmd://docs/a.md#fragment",
         "qmd://docs/a\\b.md",
         "qmd://docs/a\n.md",
         " QMD://docs/a.md",
@@ -1368,6 +1374,17 @@ printf '%s\n' "$@" > "$QMD_FIXTURE/request"
         timeout: QMD_TIMEOUT,
         cancelled: None,
     };
+    // QMD would create a missing database, so a review must not launch it.
+    let mut messages = Vec::new();
+    assert!(
+        qmd_evidence(&input, options(), |message| messages
+            .push(message.to_owned()))
+        .unwrap()
+        .is_none()
+    );
+    assert_eq!(messages, ["qmd context unavailable: host index missing"]);
+    assert!(!cwd.join("request").exists());
+    install_qmd_index(&sandbox);
     let actual = qmd_evidence(&input, options(), |message| panic!("{message}"))
         .unwrap()
         .unwrap();
@@ -1407,6 +1424,19 @@ printf '%s\n' "$@" > "$QMD_FIXTURE/request"
     assert_eq!(actual.hits.len(), 1);
     assert_eq!(actual.hits[0].uri, "qmd://extra/only.md");
     assert_eq!(actual.hits[0].snippet, "second collection");
+    // QMD reports filenames literally rather than percent-encoding them.
+    let literal = ["100% Rollout.md", "C# API.md", "what?.md"].map(|n| format!("qmd://docs/{n}"));
+    let rows: Vec<_> = literal
+        .iter()
+        .map(|file| json!({"file": file, "snippet": "literal filename"}))
+        .collect();
+    fs::write(cwd.join("output"), json!(rows).to_string()).unwrap();
+    let actual = qmd_evidence(&input, options(), |message| panic!("{message}"))
+        .unwrap()
+        .unwrap();
+    let mut uris: Vec<_> = actual.hits.into_iter().map(|hit| hit.uri).collect();
+    uris.sort();
+    assert_eq!(uris, literal);
     fs::write(
         cwd.join("output"),
         r#"[{"file":"qmd://foreign/a.md","snippet":"foreign canary"}]"#,
@@ -1553,6 +1583,7 @@ fn providers_context_qmd_reaps_timeout_cancellation_and_overflow() {
             "cancel" => ": > \"$QMD_FIXTURE/ready\"",
             _ => "",
         };
+        install_qmd_index(&sandbox);
         let exe = sandbox.fake("qmd", &format!("{body}\nexec /bin/sleep 60"));
         let mut env = sandbox.env();
         env.insert("QMD_FIXTURE".into(), cwd.clone().into_os_string());

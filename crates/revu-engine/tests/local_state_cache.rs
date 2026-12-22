@@ -317,6 +317,9 @@ async fn local_config_optional_context_and_custom_agents_reach_review_tasks() {
 printf '%s\n' '[{"file":"qmd://local-docs/fixture.md","snippet":"fixture-qmd-evidence"},{"file":"qmd://foreign/fixture.md","snippet":"foreign-local-canary"}]'"#,
     )
     .unwrap();
+    let index = fixture.context.home.join(".cache/qmd/index.sqlite");
+    fs::create_dir_all(index.parent().unwrap()).unwrap();
+    fs::write(index, "").unwrap();
     fixture.env.insert(
         "PATH".into(),
         format!("{}:/usr/bin:/bin", fixture.context.root().display()).into(),

@@ -24,8 +24,8 @@ It searches an existing host QMD index; it does not create, update, or embed one
    ASCII letter or digit and containing only letters, digits, `_` and `-`.
 3. Run `revu doctor` from that checkout or worktree. It checks only mapped
    collections and reports availability and document counts when it can read
-   a complete supported listing. A missing host index is unavailable; Doctor
-   does not create it. It also skips QMD if the effective origin disagrees with
+   a complete supported listing. A missing host index is unavailable; neither
+   Doctor nor a review creates it. It also skips QMD if the effective origin disagrees with
    the shared origin. It does not issue review queries or print document names,
    content, or subprocess diagnostics.
 

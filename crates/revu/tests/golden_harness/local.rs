@@ -352,7 +352,11 @@ pub fn assert_qmd_cancellation_before_gate() -> Result<()> {
     )?;
     let command = [
         OsStr::new("-c"),
-        OsStr::new(r#"export PATH="$1:$PATH"; shift; exec "$@""#),
+        OsStr::new(
+            r#"export PATH="$1:$PATH"; shift
+mkdir -p "$HOME/.cache/qmd" && : > "$HOME/.cache/qmd/index.sqlite" || exit 1
+exec "$@""#,
+        ),
         OsStr::new("local-qmd-cancel"),
         bin.as_os_str(),
         OsStr::new(env!("CARGO_BIN_EXE_revu")),

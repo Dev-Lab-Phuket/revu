@@ -114,6 +114,10 @@ fn evidence_observing_spawn(
     if query.is_empty() {
         return Ok(None);
     }
+    if !host_index_exists(options.env) {
+        warn("qmd context unavailable: host index missing");
+        return Ok(None);
+    }
     let mut command = host_command(options.executable, options.env);
     command
         .args(["search", "--json", "-n"])
@@ -171,7 +175,7 @@ fn host_command(executable: &OsStr, env: &ChildEnv) -> Command {
 }
 
 // Match the named index used by host_command without asking QMD to open it:
-// even a collection listing would initialize a missing database.
+// even a search or collection listing would initialize a missing database.
 fn host_index_exists(env: &ChildEnv) -> bool {
     let path = |name| env.get(OsStr::new(name)).filter(|value| !value.is_empty());
     let cache = path("XDG_CACHE_HOME")
@@ -310,10 +314,16 @@ fn authorized_uri(uri: &str, scope: &QmdScope) -> bool {
     else {
         return false;
     };
+    // QMD prints filenames literally, so `#`, `?` and `%` are ordinary characters.
+    // Still refuse escapes that a later decoder could read as path syntax.
+    let lower = path.to_ascii_lowercase();
     scope.collections().iter().any(|name| name == collection)
         && uri.encode_utf16().count() <= 1000
         && !path.chars().any(char::is_control)
-        && !path.contains(['\\', '%', '?', '#', '`', '<', '>'])
+        && !path.contains(['\\', '`', '<', '>'])
+        && !["%2e", "%2f", "%5c"]
+            .iter()
+            .any(|escape| lower.contains(escape))
         && path
             .split('/')
             .all(|part| !matches!(part.trim_matches(js_whitespace), "" | "." | ".."))

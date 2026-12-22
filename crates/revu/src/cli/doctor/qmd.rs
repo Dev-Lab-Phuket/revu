@@ -30,7 +30,7 @@ fn check(output: &mut CheckOutput, context: &Value, cwd: &Path, env: &ChildEnv) 
         output.check(
             "warn",
             "qmd",
-            "no trusted repository collection binding; add one in [context.qmd_collections]",
+            "no trusted repository collection binding; check remote.origin.url and [context.qmd_collections]",
         );
         return;
     };
@@ -68,9 +68,9 @@ fn check(output: &mut CheckOutput, context: &Value, cwd: &Path, env: &ChildEnv) 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use revu_core::test_support::{ChildLimits, TestContext};
+    use revu_core::test_support::{ChildLimits, TestContext, shell_fixture};
     use serde_json::json;
-    use std::{fs, os::unix::fs::PermissionsExt};
+    use std::fs;
 
     #[test]
     fn doctor_qmd_reports_only_scoped_counts_and_health() {
@@ -94,8 +94,7 @@ mod tests {
         let bin = fixture.root().join("bin");
         fs::create_dir(&bin).unwrap();
         let qmd = bin.join("qmd");
-        fs::write(&qmd, r#"#!/bin/sh
-printf '%s\n' "$*" >> "$HOME/qmd-calls"
+        shell_fixture(&qmd, r#"printf '%s\n' "$*" >> "$HOME/qmd-calls"
 case "$*" in
   '--index index ls docs') printf '%s\n' '2 B  Jan 01 00:00  qmd://docs/private-filename-canary.md';;
   '--index index ls empty') printf '%s\n' 'No files found in collection: empty';;
@@ -104,7 +103,6 @@ case "$*" in
   *) printf '%s\n' 'private error canary' >&2; exit 1;;
 esac
 "#).unwrap();
-        fs::set_permissions(&qmd, fs::Permissions::from_mode(0o700)).unwrap();
         let env = [
             (
                 "PATH".into(),
@@ -171,7 +169,7 @@ esac
             output
                 .outcome
                 .stdout
-                .contains("no trusted repository collection binding")
+                .contains("no trusted repository collection binding; check remote.origin.url")
         );
         assert!(!calls.exists());
     }
