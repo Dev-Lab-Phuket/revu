@@ -297,6 +297,7 @@ async fn probes(
                     route: &route,
                     body: &body,
                     deadline,
+                    reserve_for_finalizer: false,
                     cancel,
                     retries: false,
                     on_retry: None,

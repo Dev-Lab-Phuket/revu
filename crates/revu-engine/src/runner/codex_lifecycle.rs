@@ -84,6 +84,7 @@ impl CodexTask {
             route,
             body,
             deadline,
+            reserve_for_finalizer,
             cancel,
             retries: allow_retries,
             on_retry,
@@ -210,8 +211,10 @@ impl CodexTask {
             if let (Some(report), Some(reason)) = (on_retry, reason) {
                 report(reason);
             }
-            match decision {
-                RetryDecision::ReturnError => return Err(error),
+            match decision.for_deadline(reserve_for_finalizer) {
+                RetryDecision::ReturnError | RetryDecision::RetryAfterExceedsDeadline => {
+                    return Err(error);
+                }
                 RetryDecision::Deadline => return Err(RunError::Limit(RunLimit::Timeout)),
                 RetryDecision::Wait(delay) => {
                     retry_wait(delay, cancel)
@@ -235,6 +238,7 @@ pub struct CodexTurn<'a> {
     pub route: &'a Route,
     pub body: &'a Value,
     pub deadline: Instant,
+    pub reserve_for_finalizer: bool,
     pub cancel: &'a CancellationToken,
     pub retries: bool,
     pub on_retry: Option<&'a (dyn Fn(RetryReason) + Sync)>,

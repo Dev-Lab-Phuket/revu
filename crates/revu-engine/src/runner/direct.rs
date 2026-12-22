@@ -220,8 +220,15 @@ impl DirectRunner {
             ]
         };
         let maximum = options.max_turns.unwrap_or(self.max_turns).min(500);
-        let main_deadline = Instant::now() + options.timeout.min(Duration::from_secs(1800));
-        let mut deadline = main_deadline;
+        let task_budget = options.timeout.min(Duration::from_secs(1800));
+        let main_deadline = Instant::now() + task_budget;
+        let reserved_finalization =
+            agent.definition.name == AgentName::Reviewer && options.finalize_on_limit;
+        let mut deadline = if reserved_finalization {
+            main_deadline - Duration::from_secs(120).min(task_budget / 5)
+        } else {
+            main_deadline
+        };
         let mut finalization = Finalization::default();
         let mut turns = TurnLifecycle {
             options,
@@ -254,9 +261,14 @@ impl DirectRunner {
                     ) {
                         break Err(error);
                     }
-                    deadline = finalizer_deadline(main_deadline, Instant::now(), limit);
+                    deadline = if reserved_finalization {
+                        main_deadline
+                    } else {
+                        finalizer_deadline(main_deadline, Instant::now(), limit)
+                    };
                 }
             }
+            let reserve_for_finalizer = reserved_finalization && finalization.may_execute_tools();
             let attempt = meta.steps + 1;
             let result = if let (Some(task), Some(model)) = (&mut codex, route.codex()) {
                 let tools = tool_definitions(agent, &offered, false)
@@ -288,6 +300,7 @@ impl DirectRunner {
                                 route,
                                 body: &body,
                                 deadline,
+                                reserve_for_finalizer,
                                 cancel: options.cancel,
                                 retries: options.transport_retries,
                                 on_retry: Some(&|reason| {
@@ -320,7 +333,14 @@ impl DirectRunner {
                 let mut body = request_body(route, agent, &offered, &messages, options, effort);
                 finalization.apply(transport.expect("API route"), &mut body);
                 turns
-                    .complete(&*self.transport, route, &body, deadline, attempt)
+                    .complete(
+                        &*self.transport,
+                        route,
+                        &body,
+                        deadline,
+                        reserve_for_finalizer,
+                        attempt,
+                    )
                     .await
             };
             let response = match result {
@@ -406,7 +426,7 @@ impl DirectRunner {
             if anthropic && !native.is_empty() {
                 messages.push(json!({"role":"user","content":native}));
             }
-            if budget.exhausted() {
+            if budget.exhausted() && (!reserve_for_finalizer || Instant::now() < deadline) {
                 meta.limit = Some(RunLimit::Cap);
             }
         };
@@ -465,6 +485,7 @@ impl TurnLifecycle<'_, '_> {
         route: &Route,
         body: &Value,
         deadline: Instant,
+        reserve_for_finalizer: bool,
         attempt: usize,
     ) -> Result<TurnResponse, RunError> {
         let timeout = Duration::from_millis(
@@ -533,8 +554,10 @@ impl TurnLifecycle<'_, '_> {
             if let Some(reason) = outcome.reason {
                 self.telemetry.retry(self.options.agent, attempt, reason);
             }
-            match outcome.decision {
-                RetryDecision::ReturnError => return Err(error.into()),
+            match outcome.decision.for_deadline(reserve_for_finalizer) {
+                RetryDecision::ReturnError | RetryDecision::RetryAfterExceedsDeadline => {
+                    return Err(error.into());
+                }
                 RetryDecision::Deadline => return Err(RunError::Limit(RunLimit::Timeout)),
                 RetryDecision::Wait(delay) => {
                     retry_wait(delay, self.options.cancel)

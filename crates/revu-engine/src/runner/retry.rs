@@ -30,8 +30,18 @@ impl std::fmt::Display for RetryReason {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RetryDecision {
     ReturnError,
+    RetryAfterExceedsDeadline,
     Deadline,
     Wait(Duration),
+}
+
+impl RetryDecision {
+    pub(super) fn for_deadline(self, reserve_for_finalizer: bool) -> Self {
+        match self {
+            Self::RetryAfterExceedsDeadline if reserve_for_finalizer => Self::Deadline,
+            decision => decision,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -143,7 +153,7 @@ fn retry_decision(
         return if delay < remaining {
             RetryDecision::Wait(delay)
         } else {
-            RetryDecision::ReturnError
+            RetryDecision::RetryAfterExceedsDeadline
         };
     }
     let sample = random();

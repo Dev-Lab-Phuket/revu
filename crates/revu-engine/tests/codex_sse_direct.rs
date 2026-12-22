@@ -257,9 +257,9 @@ async fn codex_sse_task_timeout_finalizes_with_stable_tools_but_never_dispatches
     );
     runner.freeze_routes(&[MODEL]).unwrap();
     let cancel = CancellationToken::new();
-    let task_timeout = Duration::from_millis(350);
+    let task_timeout = Duration::from_secs(20);
     // Hold the paused clock through admission and socket I/O so the regular
-    // request reaches the server before the task deadline can expire.
+    // request reaches the server before the exploration cutoff.
     let (release_clock, hold_clock) = std::sync::mpsc::channel();
     let clock_guard =
         tokio::task::spawn_blocking(move || hold_clock.recv_timeout(Duration::from_secs(10)));
@@ -267,15 +267,10 @@ async fn codex_sse_task_timeout_finalizes_with_stable_tools_but_never_dispatches
         let (_stalled, first) = accept(&world).await;
         let first: Value = serde_json::from_slice(&first.body).unwrap();
         assert_eq!(first["tool_choice"], "auto");
-        tokio::time::advance(task_timeout).await;
-        tokio::time::resume();
-        release_clock.send(()).unwrap();
-        clock_guard.await.unwrap().unwrap();
-        // The finalizer must follow task expiry promptly, independently of fixture readiness.
-        let (mut finalizer, final_request) =
-            tokio::time::timeout(Duration::from_secs(3), world.accept())
-                .await
-                .expect("no finalizer within three seconds of task expiry");
+        let cutoff = tokio::time::Instant::now() + task_timeout * 4 / 5;
+        tokio::time::advance(task_timeout * 4 / 5).await;
+        let (mut finalizer, final_request) = accept(&world).await;
+        assert_eq!(tokio::time::Instant::now(), cutoff);
         let final_request: Value = serde_json::from_slice(&final_request.body).unwrap();
         assert_eq!(final_request["tools"], first["tools"]);
         assert!(
@@ -303,6 +298,8 @@ async fn codex_sse_task_timeout_finalizes_with_stable_tools_but_never_dispatches
         serve
     )
     .unwrap();
+    release_clock.send(()).unwrap();
+    clock_guard.await.unwrap().unwrap();
     assert_eq!(result.text, "final answer");
     assert_eq!(result.meta.limit, Some(RunLimit::Timeout));
     assert_eq!(result.meta.steps, 1);
