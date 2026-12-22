@@ -813,17 +813,11 @@ fn correlated(thread: &ReviewThread, finding: &FindingRecord, expected: Option<&
     let Some(root) = thread.comments.first() else {
         return false;
     };
-    // Older REST receipts use a numeric ID, while the thread API returns node IDs.
-    let legacy_node = finding.comment_id.parse::<u64>().ok().map(|id| {
-        use base64::{Engine as _, engine::general_purpose::STANDARD};
-        STANDARD.encode(format!("024:PullRequestReviewComment{id}"))
-    });
-    let root_matches = root.id == finding.comment_id || legacy_node.as_ref() == Some(&root.id);
     thread.fingerprint.as_deref() == Some(&finding.fingerprint)
         && trusted(root, expected)
         && match &finding.thread_id {
             Some(id) => thread.id == *id,
-            None => root_matches,
+            None => root.has_id(&finding.comment_id),
         }
         && root
             .body
@@ -831,10 +825,7 @@ fn correlated(thread: &ReviewThread, finding: &FindingRecord, expected: Option<&
 }
 
 fn trusted(comment: &ThreadComment, expected: Option<&str>) -> bool {
-    match expected {
-        Some(login) => !login.is_empty() && comment.author.eq_ignore_ascii_case(login),
-        None => comment.author_type == "Bot" && comment.author.eq_ignore_ascii_case("revu[bot]"),
-    }
+    comment.written_by(expected.unwrap_or("revu[bot]"))
 }
 
 fn trusted_ack(thread: &ReviewThread, head: &str, expected: Option<&str>) -> bool {

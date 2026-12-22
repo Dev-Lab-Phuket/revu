@@ -354,7 +354,12 @@ fn service_feedback_verified_retention_runs_after_committed_cursor() {
     db.connection().execute("INSERT INTO findings(repo,pr,fingerprint,file,line,severity,comment_id,posted_at) VALUES ('owner/repo',7,?1,'sample.rs',1,'medium','5013553803','2026-01-01T00:00:00.000Z')", [&fp]).unwrap();
     let gh = root.join("bin/gh");
     let script = fs::read_to_string(&gh).unwrap();
+    let user = "api:user) printf 'fixture-cli\\n' ;;\n*) exit 97 ;;";
+    let script = script.replace("*) exit 97 ;;", user);
     let listing = r#"*)
+        if [ -f "$root/resolved" ] && [ -f "$root/thread-acked.json" ]; then
+            exec cat "$root/thread-acked.json"
+        fi
         if [ -f "$root/thread-late.json" ]; then
             printf x >> "$root/listings"
             if [ "$(/usr/bin/wc -c < "$root/listings")" -ge 3 ]; then exec cat "$root/thread-late.json"; fi
@@ -416,6 +421,20 @@ fn service_feedback_verified_retention_runs_after_committed_cursor() {
     };
     let accepted = reply("accepted", "Good catch!", 1, false);
     graph("thread.json", std::slice::from_ref(&accepted), false, true);
+    // After this sync acknowledges as the signed-in CLI account, GitHub lists it.
+    let mut acknowledged = reply(
+        "cli-ack",
+        "<!-- revu:ack -->\nNoted. Recorded accepted.",
+        2,
+        false,
+    );
+    acknowledged["author"]["login"] = "fixture-cli".into();
+    graph(
+        "thread-acked.json",
+        &[accepted.clone(), acknowledged],
+        true,
+        true,
+    );
     let db_path = fixture.state.clone();
     let root_for_worker = root.to_path_buf();
     let observed_fp = fp.clone();
@@ -460,6 +479,7 @@ fn service_feedback_verified_retention_runs_after_committed_cursor() {
     assert!(content.contains("Outcome: accepted"));
     assert!(!content.contains("private review body"));
     assert!(!content.contains("Good catch"));
+    fs::remove_file(root.join("thread-acked.json")).unwrap();
     graph("thread.json", &[accepted], true, true);
     let replay = run();
     assert!(replay.status.success());

@@ -181,6 +181,10 @@ impl<'a> Delivery<'a> {
         }
     }
 
+    pub(crate) fn available(&self) -> bool {
+        self.client.is_some() && !self.expired()
+    }
+
     fn expired(&self) -> bool {
         self.cancel.is_cancelled() || Instant::now() >= self.deadline
     }
@@ -306,6 +310,8 @@ pub(crate) async fn drain_pr_retention(
             || receipt.run_id != run_id
             || normalized.as_deref() != Some(&receipt.repo)
             || u64::try_from(receipt.pr).ok() != Some(reference.number)
+            // Ownership checks can wait on SQLite, so never start one out of time.
+            || !delivery.available()
             || guards.check().is_err()
         {
             delivery.counts.skipped.add(1);

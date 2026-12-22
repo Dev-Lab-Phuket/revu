@@ -261,7 +261,9 @@ pub(super) fn retention_disposition(body: &str) -> Option<(Outcome, Option<Strin
         }
     {
         let statement = captures[1].trim_matches(js_whitespace);
-        return (!statement.is_empty()).then_some((Instruction, Some(statement.to_owned())));
+        // A second directive on the same line would be stored as part of this one.
+        let exact = !statement.is_empty() && !statement.to_ascii_lowercase().contains("@revu");
+        return exact.then(|| (Instruction, Some(statement.to_owned())));
     }
     if exact.to_ascii_lowercase().starts_with("@revu ignore:") && exact.lines().count() == 1 {
         return Some((Rejected, None));
@@ -302,6 +304,7 @@ fn verified_retention_disposition_rejects_ambiguous_legacy_matches() {
         "@revu learn:",
         "@revu learn: one\n@revu learn: two",
         "@revu learn: one\n@revu scope: repo\n@revu scope: file",
+        "@revu learn: Prefer X @revu learn: Avoid X",
     ] {
         assert_eq!(retention_disposition(body), None, "{body}");
     }

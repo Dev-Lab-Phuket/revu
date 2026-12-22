@@ -42,6 +42,33 @@ pub struct ThreadComment {
     pub original_start_line: Option<u64>,
     pub original_commit_id: Option<String>,
 }
+
+impl ThreadComment {
+    /// Whether this is the comment a finding stored when it was posted. REST
+    /// returns a numeric ID, while thread listings key comments by node ID.
+    pub(crate) fn has_id(&self, stored: &str) -> bool {
+        use base64::{Engine as _, engine::general_purpose::STANDARD};
+        self.id == stored
+            || self.database_id.as_deref() == Some(stored)
+            || stored.parse::<u64>().is_ok_and(|id| {
+                // Node ID format used by older listings.
+                self.id == STANDARD.encode(format!("024:PullRequestReviewComment{id}"))
+            })
+    }
+
+    /// Whether `login` wrote this. GraphQL names an app by its bare slug where
+    /// REST adds `[bot]`, so those logins also require a bot author.
+    pub(crate) fn written_by(&self, login: &str) -> bool {
+        let same = |name: &str| !name.is_empty() && self.author.eq_ignore_ascii_case(name);
+        match login.strip_suffix("[bot]") {
+            Some(slug) => {
+                self.author_type.eq_ignore_ascii_case("bot") && (same(slug) || same(login))
+            }
+            None => same(login),
+        }
+    }
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub struct ReviewThread {
     pub id: String,

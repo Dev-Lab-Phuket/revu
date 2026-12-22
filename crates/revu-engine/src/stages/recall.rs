@@ -247,7 +247,7 @@ fn changed_declarations<'a>(
             r"^[\t ]*(?:(?:pub(?:\([A-Za-z_:]+\))?|export|default|declare|",
             r"async|abstract|public|private|protected|static|unsafe|final)[\t ]+)*",
             r"(?:function|class|interface|type|enum|const|let|var|fn|struct|trait|def|func)",
-            r"[\t ]+([A-Za-z_$][A-Za-z0-9_$]*)(?:[^A-Za-z0-9_$]|$)"
+            r"[\t ]+([A-Za-z_$][A-Za-z0-9_$]*)(?:[^\w$]|$)"
         ))
         .expect("valid declaration pattern")
     });

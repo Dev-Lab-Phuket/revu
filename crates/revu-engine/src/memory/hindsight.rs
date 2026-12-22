@@ -460,15 +460,16 @@ impl HindsightClient {
             }
             let mut response = request.send().await.map_err(network)?;
             let code = response.status();
+            // The status is definitive even if an error body stalls or is oversized.
+            if !code.is_success() {
+                return Err(HindsightError::Http(code.as_u16()));
+            }
             let mut bytes = Vec::new();
             while let Some(chunk) = response.chunk().await.map_err(network)? {
                 if bytes.len() + chunk.len() > MAX_BYTES {
                     return Err(HindsightError::Oversized);
                 }
                 bytes.extend_from_slice(&chunk);
-            }
-            if !code.is_success() {
-                return Err(HindsightError::Http(code.as_u16()));
             }
             if bytes.is_empty() {
                 Ok(Value::Null)

@@ -28,10 +28,11 @@ const BANK: &str = "/v1/default/banks/review%3A%3Aowner__repo";
 
 #[test]
 fn service_pr_verified_retention_requires_nonpartial_publication() -> Result<()> {
-    for (mode, partial, code) in [
-        ("--post", false, 0),
-        ("--dry-run", false, 0),
-        ("--post", true, 2),
+    for (mode, partial, rejected, code) in [
+        ("--post", false, false, 0),
+        ("--dry-run", false, false, 0),
+        ("--post", true, false, 2),
+        ("--post", false, true, 1),
     ] {
         let context = TestContext::new()?;
         let server = http::Server::bind();
@@ -80,12 +81,25 @@ fn service_pr_verified_retention_requires_nonpartial_publication() -> Result<()>
         assert!(text.contains("provider = \"hindsight\""));
         fs::write(config, text)?;
         fs::copy(parity.join("pull/pr_fixcheck/gh"), root.join("fixcheck-gh"))?;
+        if rejected {
+            fs::write(root.join("fail-sticky"), "")?;
+        }
+        // GitHub returns the REST ID beside the opaque node ID, and bare app slugs.
+        let threads = root.join("threads.json");
+        let text = fs::read_to_string(&threads)?
+            .replace(
+                r#""id":"comment-1""#,
+                r#""id":"PRRC_kwDOVu_Dd88AAAABKtTCiw","fullDatabaseId":"5013553803""#,
+            )
+            .replace("revu[bot]", "revu");
+        assert!(text.contains("fullDatabaseId"));
+        fs::write(&threads, text)?;
         if mode == "--post" {
             fs::write(root.join("allow-post"), "")?;
             fs::write(root.join("allow-effects"), "")?;
             // Posting resolves Revu's own login, and only its threads may be checked.
-            let threads = root.join("threads.json");
-            let text = fs::read_to_string(&threads)?.replace("revu[bot]", "fixture-reviewer");
+            let text = fs::read_to_string(&threads)?
+                .replace(r#""login":"revu""#, r#""login":"fixture-reviewer""#);
             fs::write(threads, text)?;
         }
         // Keep the listener until the CLI exits, including when no mutation is expected.
@@ -190,17 +204,24 @@ fn service_pr_verified_retention_requires_nonpartial_publication() -> Result<()>
             assert!(writes.lines().any(|op| op == "resolve"));
             assert!(writes.lines().any(|op| op == "sticky"));
             let pr = db.get_pr_state("owner/repo", 7)?.unwrap();
-            // A partial review must not advance the reviewed pin.
-            let reviewed = if partial { &old } else { &head };
+            // Neither a partial nor a rejected review may advance the reviewed pin.
+            let reviewed = if partial || rejected { &old } else { &head };
             assert_eq!(pr.last_reviewed_sha.as_ref(), Some(reviewed));
             let status: String = db.connection().query_row(
                 "SELECT status FROM runs WHERE id <> 'seed'",
                 [],
                 |row| row.get(0),
             )?;
-            assert_eq!(status, if partial { "partial" } else { "completed" });
+            assert_eq!(
+                status,
+                match (partial, rejected) {
+                    (true, _) => "partial",
+                    (_, true) => "failed",
+                    _ => "completed",
+                }
+            );
         }
-        if mode == "--post" && !partial {
+        if mode == "--post" && !partial && !rejected {
             assert_eq!(effects, ["create bank", "retain fixed"]);
         } else {
             assert!(effects.is_empty());
@@ -236,8 +257,9 @@ fn seed(db: &mut StateDb, old: &str) -> Result<()> {
             line: 1,
             rule_id: None,
             severity: "medium",
-            comment_id: "comment-1",
-            thread_id: Some("thread-1"),
+            comment_id: "5013553803",
+            // Publication does not learn the thread ID.
+            thread_id: None,
             last_seen_comment_id: None,
             current_sha: Some(old),
             current_blob: None,

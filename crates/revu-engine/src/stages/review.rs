@@ -575,7 +575,6 @@ impl crate::state::memory_diagnostics::ReviewerMemoryCounts {
         if failure.is_none()
             || meta.steps > 0
             || meta.first_step_usage.is_some()
-            || meta.usage_complete_before_abort.is_some()
             || matches!(
                 failure,
                 // These protocol errors are produced while decoding a received response.
@@ -586,6 +585,7 @@ impl crate::state::memory_diagnostics::ReviewerMemoryCounts {
                             "malformed chat completion response"
                                 | "malformed Anthropic message response"
                                 | "incomplete Anthropic message response"
+                                | "response body exceeds 8 MiB"
                         )
                 ))
             )

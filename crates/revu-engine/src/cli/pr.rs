@@ -2499,7 +2499,6 @@ async fn review_pinned(
         && !partial
         && !static_pending
         && !options.cancel.is_cancelled()
-        && guards.check().is_ok()
         && options.config["hindsight"]["enabled"] == true
         && options.config["memory"]["provider"] == "hindsight"
     {

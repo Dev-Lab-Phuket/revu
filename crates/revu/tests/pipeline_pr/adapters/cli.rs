@@ -215,9 +215,11 @@ case "$1:$2" in
     fi
     if [ -f "$FIXTURE/viewer" ]; then exec /bin/cat "$FIXTURE/viewer"; fi ;;
   api:graphql)
-    if [ -f "$FIXTURE/open-pulls.json" ]; then
-      case "$(/bin/cat) $*" in *pullRequests*) exec /bin/cat "$FIXTURE/open-pulls.json" ;; esac
-      set -- "$@" reviewThreads
+    if [ -z "${{FORWARDED:-}}" ] && [ -f "$FIXTURE/open-pulls.json" ]; then
+      payload=$(/bin/cat)
+      case "$payload" in *pullRequests*) exec /bin/cat "$FIXTURE/open-pulls.json" ;; esac
+      printf '%s' "$payload" | FORWARDED=1 "$0" "$@"
+      exit
     fi ;;
 esac
 {gh}"#

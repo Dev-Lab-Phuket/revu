@@ -646,6 +646,16 @@ fn providers_memory_docs_incremental_hints_require_selected_delta_evidence() {
         build_incremental_recall_queries(&input, [], Some(&risk), &[]),
         baseline
     );
+    // An unsupported name is skipped, never truncated into a different one.
+    let unicode = [DiffHunk {
+        text: "@@ -1 +1,2 @@\n export function Earlier() {}\n+export function Selectedé() {}"
+            .into(),
+        ..delta[0].clone()
+    }];
+    assert_eq!(
+        build_incremental_recall_queries(&input, [], Some(&risk), &unicode),
+        baseline
+    );
     // Two methods with one bare name cannot lend each other their flows.
     risk.entries.push(risk.entries[1].clone());
     assert_eq!(

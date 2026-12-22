@@ -256,32 +256,33 @@ impl Context<'_> {
             Delivery::new(self.opts.config, self.lease.repo, token, self.opts.cancel);
         delivery.counts.skipped.add(receipts.omitted);
         let receipts = &receipts.kept;
-        if receipts.is_empty() {
+        if receipts.is_empty() || !delivery.available() {
+            delivery.counts.skipped.add(receipts.len());
             return delivery.counts;
         }
         if !delivery.prepare().await {
             delivery.counts.failed.add(receipts.len());
             return delivery.counts;
         }
-        // Replies can be edited or contradicted while the rest of the sync runs.
-        let threads = delivery
-            .within(self.opts.provider.list_threads(self.opts.reference))
-            .await
-            .and_then(Result::ok)
-            .filter(|listing| listing.status == "ok")
-            .map(|listing| listing.threads)
-            .unwrap_or_default();
         for (index, receipt) in receipts.iter().enumerate() {
-            if !receipt.evidence.holds(&threads, &receipt.fingerprint) {
-                delivery.counts.skipped.add(1);
-                continue;
-            }
-            if !delivery
-                .pin_is_live(self.opts.provider, self.opts.reference, head)
-                .await
-            {
+            // Replies can be edited or contradicted at any point before this
+            // send, including while an earlier outcome was being delivered.
+            let (live, listing) = tokio::join!(
+                delivery.pin_is_live(self.opts.provider, self.opts.reference, head),
+                delivery.within(self.opts.provider.list_threads(self.opts.reference)),
+            );
+            if !live {
                 delivery.counts.skipped.add(receipts.len() - index);
                 break;
+            }
+            if !listing.and_then(Result::ok).is_some_and(|listing| {
+                listing.status == "ok"
+                    && receipt
+                        .evidence
+                        .holds(&listing.threads, &receipt.fingerprint)
+            }) {
+                delivery.counts.skipped.add(1);
+                continue;
             }
             delivery
                 .deliver(
@@ -415,16 +416,12 @@ impl Context<'_> {
             warn: &warn,
         };
         let retention = retention_enabled(self.opts.config);
+        // The CLI's own account can author both roots and acknowledgements,
+        // including the ones this sync is about to post.
         let current_user = if retention
             && self.opts.expected_bot.is_none()
-            && listing.threads.iter().any(|thread| {
-                thread
-                    .comments
-                    .first()
-                    .is_some_and(|root| !feedback_retention_author(root, None))
-                    // An earlier acknowledgement may come from the CLI's own account.
-                    || has_ack(thread)
-            }) {
+            && !listing.threads.is_empty()
+        {
             tokio::select! {
                 biased;
                 _ = self.opts.cancel.cancelled() => return Ok(None),
@@ -1085,24 +1082,13 @@ fn feedback_retention_target(
         && root
             .body
             .contains(&format!("<!-- revu:{} -->", row.fingerprint))
-        // Publication stores the REST ID; thread listings key comments by node ID.
-        && (root.id == row.comment_id || root.database_id.as_ref() == Some(&row.comment_id))
+        && root.has_id(&row.comment_id)
         && row.thread_id.as_ref().is_none_or(|id| id == &thread.id)
         && feedback_retention_author(root, expected)
 }
 
 fn feedback_retention_author(comment: &ThreadComment, expected: Option<&str>) -> bool {
-    let same = |login: &str| match login.strip_suffix("[bot]") {
-        // GraphQL reports an app by its bare slug, so also require a bot author.
-        Some(slug) => {
-            comment.author_type.eq_ignore_ascii_case("bot")
-                && [slug, login]
-                    .iter()
-                    .any(|name| comment.author.eq_ignore_ascii_case(name))
-        }
-        None => !login.is_empty() && comment.author.eq_ignore_ascii_case(login),
-    };
-    expected.is_some_and(same) || same("revu[bot]")
+    expected.is_some_and(|login| comment.written_by(login)) || comment.written_by("revu[bot]")
 }
 
 fn trusted_feedback_ack(thread: &ReviewThread, expected: Option<&str>) -> bool {
