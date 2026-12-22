@@ -26,7 +26,12 @@ struct Column {
     pk: i64,
 }
 
-pub(super) fn verify(conn: &Connection) -> Result<(), StateError> {
+pub(super) fn verify(conn: &Connection, require_run_results: bool) -> Result<(), StateError> {
+    // Detached previews also read v32 databases that have not been reopened for writing.
+    let verify_run_results = require_run_results
+        || conn
+            .prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='run_results'")?
+            .exists([])?;
     static EXPECTED: OnceLock<BTreeMap<String, Vec<Column>>> = OnceLock::new();
     let expected = EXPECTED.get_or_init(|| {
         serde_json::from_str(include_str!("schema/columns.json"))
@@ -35,6 +40,9 @@ pub(super) fn verify(conn: &Connection) -> Result<(), StateError> {
     let mut columns =
         conn.prepare("SELECT name, type, [notnull], dflt_value, pk FROM pragma_table_info(?)")?;
     for (table, required) in expected {
+        if table == "run_results" && !verify_run_results {
+            continue;
+        }
         let present = columns
             .query_map([table], |row| {
                 Ok(Column {
@@ -72,7 +80,7 @@ pub(super) fn verify(conn: &Connection) -> Result<(), StateError> {
             }
         }
     }
-    verify_special_objects(conn)
+    verify_special_objects(conn, verify_run_results)
 }
 
 fn canonical_sql(sql: &str) -> String {
@@ -92,7 +100,7 @@ fn canonical_sql(sql: &str) -> String {
     out
 }
 
-fn verify_special_objects(conn: &Connection) -> Result<(), StateError> {
+fn verify_special_objects(conn: &Connection, verify_run_results: bool) -> Result<(), StateError> {
     use rusqlite::OptionalExtension;
     let mut has_index =
         conn.prepare("SELECT 1 FROM sqlite_schema WHERE type='index' AND name=? AND tbl_name=?")?;
@@ -104,7 +112,11 @@ fn verify_special_objects(conn: &Connection) -> Result<(), StateError> {
         {
             let (name, target) = index.split_once(" ON ").expect("index target");
             let (table, _) = target.split_once('(').expect("indexed table");
-            if !has_index.exists([name, table.trim()])? {
+            let table = table.trim();
+            if table == "run_results" && !verify_run_results {
+                continue;
+            }
+            if !has_index.exists([name, table])? {
                 return Err(StateError::Schema(format!("missing {name} index")));
             }
         } else if statement.starts_with("CREATE TABLE chunk_results (") {

@@ -160,6 +160,13 @@ pub struct FinishRun<'a> {
     pub status: RunStatus,
     pub finished_at: Option<&'a str>,
     pub metrics: RunMetrics,
+    pub result: Option<RunResult<'a>>,
+}
+
+pub struct RunResult<'a> {
+    pub base_sha: &'a str,
+    pub head_sha: &'a str,
+    pub stdout_json: &'a str,
 }
 
 #[derive(Serialize)]
@@ -615,6 +622,15 @@ fn finish_run(
     )?;
     if changed == 0 {
         return Err(missing_run(id, posted));
+    }
+    if let Some(result) = input.result {
+        if !matches!(current.mode.as_str(), "branch" | "commit") {
+            return Err(invalid("run results require branch or commit mode"));
+        }
+        conn.execute(
+            "INSERT INTO run_results(run_id, repo, mode, base_sha, head_sha, stdout_json) VALUES (?, ?, ?, ?, ?, ?)",
+            params![id, current.repo, current.mode, result.base_sha, result.head_sha, result.stdout_json],
+        )?;
     }
     Ok(())
 }

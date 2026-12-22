@@ -156,6 +156,7 @@ fn base_state_transactions_match_typescript_capture() {
                 tokens_est: Some(34),
                 ..RunMetrics::default()
             },
+            ..Default::default()
         },
     )
     .unwrap();

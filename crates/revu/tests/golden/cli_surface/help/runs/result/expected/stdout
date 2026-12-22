@@ -1,0 +1,6 @@
+Usage: revu runs result [options] <run-id>
+
+print a saved local review JSON result
+
+Options:
+  -h, --help  display help for command

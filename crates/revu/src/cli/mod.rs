@@ -25,6 +25,7 @@ mod rules;
 mod rules_migrate;
 mod runs;
 mod runs_inspect;
+mod runs_result;
 mod scan;
 mod setup;
 mod skills;

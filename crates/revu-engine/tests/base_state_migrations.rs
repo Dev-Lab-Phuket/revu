@@ -32,7 +32,7 @@ fn base_state_typescript_history_and_reopen() {
             let run=c.query_row("SELECT id,tokens_est,status,updated_at,cached_input_tokens FROM runs",[],|r|Ok(json!({"id":r.get::<_,String>(0)?,"tokens_est":r.get::<_,i64>(1)?,"status":r.get::<_,String>(2)?,"updated_at":r.get::<_,Option<String>>(3)?,"cached_input_tokens":r.get::<_,i64>(4)?}))).unwrap();
             let pr=c.query_row("SELECT repo,number,summary_comment_id,static_pending FROM prs",[],|r|Ok(json!({"repo":r.get::<_,String>(0)?,"number":r.get::<_,i64>(1)?,"summary_comment_id":r.get::<_,String>(2)?,"static_pending":r.get::<_,i64>(3)?}))).unwrap();
             let finding=c.query_row("SELECT fingerprint,comment_id,last_seen_at,outcome_revision FROM findings",[],|r|Ok(json!({"fingerprint":r.get::<_,String>(0)?,"comment_id":r.get::<_,String>(1)?,"last_seen_at":r.get::<_,Option<String>>(2)?,"outcome_revision":r.get::<_,i64>(3)?}))).unwrap();
-            let indexes=c.prepare("SELECT name FROM sqlite_schema WHERE type='index' AND sql IS NOT NULL ORDER BY name").unwrap().query_map([],|r|r.get::<_,String>(0)).unwrap().collect::<Result<Vec<_>,_>>().unwrap();
+            let indexes=c.prepare("SELECT name FROM sqlite_schema WHERE type='index' AND sql IS NOT NULL AND tbl_name <> 'run_results' ORDER BY name").unwrap().query_map([],|r|r.get::<_,String>(0)).unwrap().collect::<Result<Vec<_>,_>>().unwrap();
             for (field, actual) in [
                 ("run", run),
                 ("pr", pr),
@@ -43,6 +43,63 @@ fn base_state_typescript_history_and_reopen() {
             }
         }
     }
+}
+
+#[test]
+fn base_state_run_results_migrate_existing_v32_and_finish_atomically() {
+    use revu_engine::state::db::transactions::{FinishRun, RunResult};
+
+    let fixture = TestContext::new().unwrap();
+    let db = StateDb::open(&fixture.state).unwrap();
+    db.connection().execute_batch(
+        "DROP TABLE run_results;
+         INSERT INTO runs(id, repo, mode, started_at) VALUES ('legacy', 'owner/repo', 'branch', '2020-01-01');",
+    ).unwrap();
+    drop(db);
+    let pre_upgrade = StateDb::open_read_only(&fixture.state).unwrap();
+    assert!(pre_upgrade.state().get_run("legacy").unwrap().is_some());
+    drop(pre_upgrade);
+
+    let mut db = StateDb::open(&fixture.state).unwrap();
+    assert_eq!(
+        db.connection()
+            .query_row("SELECT count(*) FROM run_results", [], |row| row
+                .get::<_, u32>(0))
+            .unwrap(),
+        0
+    );
+    let finish = || FinishRun {
+        result: Some(RunResult {
+            base_sha: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            head_sha: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            stdout_json: "{\"exit_code\":1}\n",
+        }),
+        ..Default::default()
+    };
+    db.connection()
+        .execute_batch(
+            "CREATE TRIGGER reject_result BEFORE INSERT ON run_results
+         BEGIN SELECT RAISE(ABORT, 'fixture rejected result'); END;",
+        )
+        .unwrap();
+    let error = db.finish_run("legacy", finish()).unwrap_err();
+    assert!(error.to_string().contains("fixture rejected result"));
+    let run = db.get_run("legacy").unwrap().unwrap();
+    assert_eq!(run.status, "running");
+    assert!(run.finished_at.is_none());
+    db.connection()
+        .execute_batch("DROP TRIGGER reject_result")
+        .unwrap();
+    db.finish_run("legacy", finish()).unwrap();
+    drop(db);
+    let db = StateDb::open(&fixture.state).unwrap();
+    assert_eq!(db.get_run("legacy").unwrap().unwrap().status, "completed");
+    assert_eq!(
+        revu_engine::state::db::run_results::result(&fixture.state, "legacy")
+            .unwrap()
+            .as_deref(),
+        Some("{\"exit_code\":1}\n")
+    );
 }
 
 #[test]

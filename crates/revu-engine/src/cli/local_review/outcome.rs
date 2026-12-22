@@ -16,14 +16,15 @@ use crate::{
     },
     input::selection::PathExclusion,
     output::{
-        cost_cache::render_cache_diagnostic, documentation::DocumentationOutput,
-        protocol::OutputPlan,
+        cost_cache::render_cache_diagnostic,
+        documentation::DocumentationOutput,
+        protocol::{OutputPlan, ProtocolError, serialize_final_json},
     },
     stages::{
         review::{PlannedReviews, ReviewStageResult},
         verify::VerifyStageResult,
     },
-    state::db::transactions::{FinishRun, RunMetrics, RunStatus},
+    state::db::transactions::{FinishRun, RunMetrics, RunResult, RunStatus},
 };
 
 use revu_core::output::wire::OutputFormat;
@@ -283,7 +284,7 @@ pub(super) struct OutputContext<'a, 'run> {
 }
 
 impl OutputContext<'_, '_> {
-    pub(super) fn final_result(&self, stats: &Value, result: &ResultReport) -> Value {
+    fn final_result(&self, stats: &Value, result: &ResultReport) -> Value {
         let Self {
             mode,
             run,
@@ -304,6 +305,39 @@ impl OutputContext<'_, '_> {
         }
         output["documentation"] = json!(documentation);
         output
+    }
+
+    fn records_result(&self) -> bool {
+        matches!(self.mode, Mode::Branch(_) | Mode::Commit(_)) && self.run.state().is_some()
+    }
+
+    pub(super) fn result_document(
+        &self,
+        format: OutputFormat,
+        stats: &Value,
+        result: &ResultReport,
+    ) -> Result<String, ProtocolError> {
+        if format != OutputFormat::Json && !self.records_result() {
+            return Ok(String::new());
+        }
+        let mut document = serialize_final_json(&self.final_result(stats, result))?;
+        document.push('\n');
+        Ok(document)
+    }
+
+    pub(super) fn recorded_result<'a>(
+        &self,
+        document: &'a Result<String, ProtocolError>,
+    ) -> Option<RunResult<'a>>
+    where
+        Self: 'a,
+    {
+        // If validation failed, there are no JSON stdout bytes to record.
+        self.records_result().then_some(RunResult {
+            base_sha: &self.input.base_sha,
+            head_sha: &self.input.head_sha,
+            stdout_json: document.as_ref().ok()?,
+        })
     }
 
     pub(super) fn write_refusal(
@@ -328,15 +362,6 @@ impl OutputContext<'_, '_> {
         stats["refusal"] = json!({ "planned": chargeable, "max": maximum, "reason": guard.reason });
         let mut metrics = metrics(&stats, self.profile, self.plan);
         metrics.set_cache_accounting(cache)?;
-        events.finalize_run(
-            self.run,
-            FinishRun {
-                status: RunStatus::Refused,
-                metrics,
-                ..Default::default()
-            },
-            &[],
-        )?;
         let result = ResultReport {
             exit_code: 2,
             report_path: None,
@@ -344,7 +369,18 @@ impl OutputContext<'_, '_> {
             status: RunStatus::Refused,
             scan_scope: None,
         };
-        events.result(format, &self.final_result(&stats, &result), "")?;
+        let document = self.result_document(format, &stats, &result);
+        events.finalize_run(
+            self.run,
+            FinishRun {
+                status: RunStatus::Refused,
+                metrics,
+                result: self.recorded_result(&document),
+                ..Default::default()
+            },
+            &[],
+        )?;
+        events.result(format, document, "")?;
         events.finish(&stats, 2, false)?;
         Ok(result)
     }
