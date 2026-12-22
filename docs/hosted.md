@@ -83,17 +83,23 @@ allow_post = false
 
 Use only an operator-controlled, metered API route with trusted usage reporting.
 There is no subscription, fallback, ambient credentials or proxy, redirect, or
-URL supplied by the PR. Use the exact completion URL and model. Set the positive
-integer rates conservatively, including any applicable reasoning and cache
-charges; one dollar is 1,000,000 microusd. The illustrative caps and rates above
-are not pricing advice. If the conservative worst-case reservation cannot fit,
-the controller refuses inference. A preview sends the verified diff to the
-configured endpoint and can incur charges; approve this use of private code.
+URL supplied by the PR. Use the exact completion URL and model. Set `model` to
+the exact name the endpoint returns, not an alias that resolves to a dated
+snapshot. The controller rejects a reply with a different name and treats it as
+missing usage, so the ledger blocks further spend until you reconcile with the
+provider out of band.
+
+Set the positive integer rates conservatively, including any applicable
+reasoning and cache charges; one dollar is 1,000,000 microusd. The illustrative
+caps and rates above are not pricing advice. If the conservative worst-case
+reservation cannot fit, the controller refuses inference. A preview sends the
+verified diff to the configured endpoint and can incur charges; approve this
+use of private code.
 
 ## Run and interpret
 
 ```sh
-revu-hosted --config /srv/revu-hosted/hosted.toml \
+./target/release/revu-hosted --config /srv/revu-hosted/hosted.toml \
   --installation-id 123 --repo-id 456 --repo owner/repo --pr 42
 ```
 
