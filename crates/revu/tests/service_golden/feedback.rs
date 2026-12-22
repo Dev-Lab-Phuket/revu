@@ -735,6 +735,36 @@ fn service_feedback_verified_retention_runs_after_committed_cursor() {
         );
     }
 
+    graph(
+        "thread.json",
+        &[reply(
+            "replaced-kind",
+            &format!("@revu learn: {statement}"),
+            13,
+            false,
+        )],
+        true,
+        true,
+    );
+    skip_after_bank_setup(&|| {
+        use revu_core::types::LearningKind;
+
+        assert_eq!(saved.kind, LearningKind::Preference);
+        assert_eq!(
+            store.load().learnings.as_slice(),
+            std::slice::from_ref(&saved)
+        );
+        let mut expected = saved.clone();
+        expected.kind = LearningKind::Exception;
+        store.remove(&saved.id).unwrap();
+        assert_eq!(
+            store
+                .add_at(expected.clone().into(), &saved.created)
+                .unwrap(),
+            expected
+        );
+    });
+
     // A trusted older reply still quotes the marker when the root loses it.
     graph(
         "thread.json",

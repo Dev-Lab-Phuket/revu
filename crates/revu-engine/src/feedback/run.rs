@@ -313,15 +313,10 @@ impl Context<'_> {
     }
 
     fn still_learned(&self, saved: &Learning) -> bool {
-        self.opts.store.load().learnings.iter().any(|row| {
-            row.id == saved.id
-                && row.statement == saved.statement
-                && row.scope == saved.scope
-                && row.pattern == saved.pattern
-                && row.rule_id == saved.rule_id
-                && row.aliases == saved.aliases
-                && row.source == saved.source
-                && row.created == saved.created
+        self.opts.store.load().learnings.into_iter().any(|mut row| {
+            row.hits = saved.hits;
+            row.last_hit.clone_from(&saved.last_hit);
+            &row == saved
         })
     }
 
