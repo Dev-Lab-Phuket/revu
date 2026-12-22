@@ -1,7 +1,7 @@
 use revu_core::types::{CacheSummary, Finding};
 use revu_engine::output::{
     cost_cache::render_cache_diagnostic,
-    protocol::{EventKind, OutputEvent},
+    protocol::{EventKind, OutputEvent, qmd_stage_text},
 };
 use revu_tui::viewer::{
     Outcome, Progress, ProgressState, Refusal, RunStart, Stage, Task, TerminalEvent,
@@ -21,6 +21,7 @@ pub(super) fn reduce(state: &mut ProgressState, event: &OutputEvent) -> Result<(
 pub(super) enum Update {
     Start(RunStart),
     Stage(String, Stage),
+    Qmd(String),
     Task(Task),
     Finding(Finding, Option<String>),
     Retry(String, Option<String>, String),
@@ -38,6 +39,7 @@ impl Update {
             Self::Start(run) if state.run.is_none() => state.start(run),
             Self::Start(_) => (),
             Self::Stage(name, stage) => state.stage(name, stage),
+            Self::Qmd(text) => state.qmd = Some(text),
             Self::Task(task) => state.task(task),
             Self::Finding(finding, rule) => state.finding(finding, rule),
             Self::Retry(reviewer, id, identity) => state.retry(&reviewer, id.as_deref(), identity),
@@ -66,6 +68,7 @@ impl Update {
                 planned: number(&v["plan"]["review_runs"]).unwrap_or(0),
             }),
             StageStarted => Self::Stage(text("stage"), Stage::default()),
+            StageCompleted if let Some(text) = qmd_stage_text(&v) => Self::Qmd(text),
             StageCompleted => Self::Stage(
                 text("stage"),
                 Stage {

@@ -57,6 +57,15 @@ pub async fn run_cached_reviews(
     runner: &AdmittedRunner<'_, DirectRunner>,
     options: &ReviewRunOptions<'_>,
 ) -> Result<ReviewStageResult, CachedReviewError> {
+    run_cached_reviews_with_qmd(cache, runner, options, None).await
+}
+
+pub(crate) async fn run_cached_reviews_with_qmd(
+    cache: &LocalCachePlan<'_, '_>,
+    runner: &AdmittedRunner<'_, DirectRunner>,
+    options: &ReviewRunOptions<'_>,
+    qmd_included: Option<&std::cell::Cell<(usize, usize)>>,
+) -> Result<ReviewStageResult, CachedReviewError> {
     let fresh = cache
         .planned
         .tasks
@@ -83,7 +92,14 @@ pub async fn run_cached_reviews(
         reused: Some(&cache.reused_tasks),
         ..*options
     };
-    Ok(run_planned_reviews(cache.planned, &mut sessions, &options, Some(&cache.repo)).await?)
+    Ok(run_planned_reviews(
+        cache.planned,
+        &mut sessions,
+        &options,
+        Some(&cache.repo),
+        qmd_included,
+    )
+    .await?)
 }
 
 /// Verify the fresh stage output on the same frozen and admitted routes.

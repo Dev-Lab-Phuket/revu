@@ -541,6 +541,32 @@ pub struct ReviewExecutionResult {
 }
 
 impl ReviewAttempt {
+    /// Whether the prompt was sent. Budget, admission and local credential
+    /// refusals are recorded as attempts but never reach a model.
+    fn dispatched(&self) -> bool {
+        // Usage turns uncertain once a request is in flight, which separates it
+        // from a cancellation while still waiting for credentials or a lease.
+        self.meta.application_prompt.is_some()
+            && (self.meta.steps > 0
+                || !self.meta.usage_complete
+                || !matches!(
+                    self.outcome,
+                    ReviewAttemptOutcome::Failed(
+                        RunError::Aborted
+                            | RunError::Authority
+                            | RunError::CodexAuth
+                            | RunError::SubscriptionAdmission(_)
+                            | RunError::Limit(_)
+                            | RunError::Transport(
+                                TransportError::Aborted
+                                    | TransportError::Authentication
+                                    | TransportError::Endpoint
+                                    | TransportError::Proxy
+                            )
+                    )
+                ))
+    }
+
     pub fn provenance(&self) -> ReviewerAttemptProvenance {
         let meta = &self.meta;
         let outcome = match self.outcome {
@@ -590,6 +616,42 @@ impl ReviewAttempt {
             variant_downgraded: None,
         }
     }
+}
+
+#[cfg(test)]
+#[test]
+fn review_attempt_dispatched_excludes_refusals_before_send() {
+    let attempt = |outcome, prompt: bool, steps| ReviewAttempt {
+        ordinal: 1,
+        outcome,
+        meta: RunMeta {
+            steps,
+            application_prompt: prompt.then(|| revu_core::runner::RunInputDigest {
+                bytes: 1,
+                sha256: String::new(),
+            }),
+            ..RunMeta::default()
+        },
+    };
+    let failed = ReviewAttemptOutcome::Failed;
+    // An admission guard refuses before the runner records a prompt.
+    assert!(!attempt(failed(RunError::Authority), false, 0).dispatched());
+    let auth = || RunError::Transport(TransportError::Authentication);
+    assert!(!attempt(failed(auth()), true, 0).dispatched());
+    assert!(attempt(failed(auth()), true, 1).dispatched());
+    let timeout = RunError::Transport(TransportError::Timeout);
+    assert!(attempt(failed(timeout), true, 0).dispatched());
+    let limit = || failed(RunError::Limit(RunLimit::Timeout));
+    let mut timed_out = attempt(limit(), true, 0);
+    assert!(!timed_out.dispatched());
+    timed_out.meta.usage_complete = false;
+    assert!(timed_out.dispatched());
+    assert!(attempt(limit(), true, 1).dispatched());
+    let mut aborted = attempt(failed(RunError::Aborted), true, 0);
+    assert!(!aborted.dispatched());
+    aborted.meta.usage_complete = false;
+    assert!(aborted.dispatched());
+    assert!(attempt(ReviewAttemptOutcome::Accepted, true, 1).dispatched());
 }
 
 fn role_instructions(source: FindingSource) -> (&'static str, &'static str) {
@@ -1222,7 +1284,7 @@ pub async fn run_configured_reviews(
     runners: &mut [&mut dyn Runner],
     options: &ReviewRunOptions<'_>,
 ) -> Result<ReviewStageResult, ReviewStopped> {
-    run_planned_reviews(&plan, runners, options, None).await
+    run_planned_reviews(&plan, runners, options, None, None).await
 }
 
 /// Borrow the routing plan so cache completion uses the same task identities.
@@ -1231,6 +1293,7 @@ pub(crate) async fn run_planned_reviews(
     runners: &mut [&mut dyn Runner],
     options: &ReviewRunOptions<'_>,
     resolved_repo: Option<&str>,
+    qmd_included: Option<&std::cell::Cell<(usize, usize)>>,
 ) -> Result<ReviewStageResult, ReviewStopped> {
     let tasks = plan.tasks.as_slice();
     let mut stage = ReviewStageResult {
@@ -1321,7 +1384,7 @@ pub(crate) async fn run_planned_reviews(
                     let runner = slot.take().expect("idle reviewer session");
                     let task = group.pop_front().expect("active reviewer group");
                     *job = Some(Box::pin(async move {
-                        let result = execute_planned(task, &mut *runner, options, prepared, cancel).await;
+                        let result = execute_planned(task, &mut *runner, options, prepared, cancel, qmd_included).await;
                         (runner, group, key, task.task_index, result)
                     }));
                     break;
@@ -1548,6 +1611,7 @@ async fn execute_planned(
     options: &ReviewRunOptions<'_>,
     prepared: &pack::PreparedInputPack<'_>,
     cancel: &CancellationToken,
+    qmd_included: Option<&std::cell::Cell<(usize, usize)>>,
 ) -> ReviewExecutionResult {
     if cancel.is_cancelled() {
         return ReviewExecutionResult {
@@ -1635,6 +1699,12 @@ async fn execute_planned(
         &pack,
     )
     .await;
+    // A single run-wide bundle may appear in several prompts; count it once.
+    if result.attempts.iter().any(ReviewAttempt::dispatched)
+        && let Some(included) = qmd_included.filter(|cell| cell.get() == (0, 0))
+    {
+        included.set(pack::qmd_inclusion(&context, &pack));
+    }
     result.findings.retain_mut(|finding| {
         finding.custom_agent_name = task.custom_agent.map(|a| a.name.clone());
         contract.is_none_or(|contract| contract_owns_finding(contract, finding))

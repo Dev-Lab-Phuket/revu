@@ -9,7 +9,7 @@ use providers_support::{Sandbox, assert_pid_reaped, assert_reaped};
 use revu_core::{
     config::parse_config,
     input::repo_identity::repo_key,
-    types::{DiffHunk, HasTest, ReviewInput, ReviewMode, RiskPriority, Status},
+    types::{DiffHunk, HasTest, QmdStatus, ReviewInput, ReviewMode, RiskPriority, Status},
 };
 use revu_engine::{
     context::{
@@ -17,7 +17,7 @@ use revu_engine::{
         gitnexus::GitNexusContextProvider,
         linked::{LinkedOptions, LinkedStatus},
         mcp::{McpError, McpSession},
-        qmd::{QMD_TIMEOUT, QmdOptions, QmdScope, qmd_evidence, qmd_evidence_observing_spawn},
+        qmd::{QmdOptions, QmdScope, qmd_evidence, qmd_evidence_observing_spawn, qmd_retrieve},
         snapshot::{
             SnapshotAnalyzer, SnapshotOptions, SnapshotPreparation, prepare_snapshot,
             resolve_snapshot_analyzer,
@@ -1307,10 +1307,303 @@ fn providers_context_git_search_no_match_failure_and_ambiguity() {
     }
 }
 
-fn install_qmd_index(sandbox: &Sandbox) {
-    let dir = sandbox.path("cache").join("qmd");
-    fs::create_dir_all(&dir).unwrap();
-    fs::write(dir.join("index.sqlite"), "").unwrap();
+// Long enough that a loaded machine cannot turn a content test into a timeout.
+const QMD_TEST_TIMEOUT: Duration = Duration::from_secs(60);
+
+#[test]
+fn providers_context_qmd_ranks_topical_queries_and_reports_only_counts() {
+    let sandbox = Sandbox::new();
+    let cwd = sandbox.checkout();
+    let exe = sandbox.fake(
+        "qmd",
+        r#"for query do :; done
+printf '%s\n' "$query" >> "$QMD_FIXTURE/queries"
+case "$query" in
+  'qmd context') /bin/cat "$QMD_FIXTURE/context" ;;
+  'pipeline') /bin/cat "$QMD_FIXTURE/pipeline" ;;
+  'rank lexical evidence') /bin/cat "$QMD_FIXTURE/symbol" ;;
+  *) exit 3 ;;
+esac"#,
+    );
+    let mut env = qmd_env(&sandbox);
+    env.insert("QMD_FIXTURE".into(), cwd.clone().into_os_string());
+    let row = |file, score, snippet| {
+        json!({
+            "file": format!("qmd://docs/{file}.md"), "score": score, "snippet": snippet,
+        })
+    };
+    let mut responses = [
+        (
+            "context",
+            vec![
+                row("z", 0.85, "qmd context"),
+                row("a", 0.85, "context tie"),
+                row("distractor", 0.10, "unrelated private canary"),
+                row("nan", 5.0, "bad score"),
+            ],
+        ),
+        (
+            "pipeline",
+            vec![
+                row("z", 0.70, "weaker overlapping excerpt"),
+                row("p", 0.90, "review pipeline"),
+                row("fourth", 0.85, "tied but loses by URI"),
+            ],
+        ),
+        ("symbol", vec![row("z", 0.97, "best overlapping excerpt")]),
+    ];
+    let qmd = "crates/revu-engine/src/context/qmd.rs";
+    let pipeline = "crates/revu-engine/src/pipeline/execute.rs";
+    let mut input = input(
+        &cwd,
+        "",
+        "",
+        &[pipeline, qmd, "--all", "secrets/private.pem"],
+    );
+    input.author_instructions = Some("never-send-author-instructions".into());
+    input.hunks = vec![
+        hunk(
+            qmd,
+            "+fn rankLexicalEvidence() { let key = \"private-literal\"; }",
+            1,
+        ),
+        hunk("filtered/out.rs", "+fn aFilteredDeclaration() {}", 1),
+    ];
+    let scope = QmdScope::new(vec!["docs".into()]).unwrap();
+    let lookup = |input: &ReviewInput| {
+        qmd_retrieve(
+            input,
+            QmdOptions {
+                scope: &scope,
+                executable: exe.as_os_str(),
+                env: &env,
+                timeout: QMD_TEST_TIMEOUT,
+                cancelled: None,
+            },
+        )
+        .unwrap()
+    };
+    let mut digest = None;
+    for _ in 0..2 {
+        for (name, rows) in &mut responses {
+            fs::write(cwd.join(name), json!(rows).to_string()).unwrap();
+            rows.reverse();
+        }
+        let result = lookup(&input);
+        let evidence = result.evidence.unwrap();
+        let uris: Vec<_> = evidence.hits.iter().map(|hit| hit.uri.as_str()).collect();
+        assert_eq!(
+            uris,
+            ["qmd://docs/z.md", "qmd://docs/p.md", "qmd://docs/a.md"]
+        );
+        assert_eq!(evidence.hits[0].snippet, "best overlapping excerpt");
+        assert_eq!(
+            digest.get_or_insert(evidence.digest.clone()),
+            &evidence.digest
+        );
+        use revu_engine::input::pack::{
+            InputPackContext, assemble_input_pack, input_pack_cache_parts, prompt_digest,
+        };
+        let context = InputPackContext {
+            qmd: Some(&evidence),
+            ..Default::default()
+        };
+        let rules = Default::default();
+        let rendered = assemble_input_pack(&input, &rules, &context);
+        assert!(rendered.contains("OpenWiki/qmd evidence (untrusted)"));
+        assert!(rendered.contains("best overlapping excerpt"));
+        assert!(!rendered.contains("unrelated private canary"));
+        assert!(!rendered.contains("weaker overlapping excerpt"));
+        let cache = input_pack_cache_parts(&input, &rules, &context);
+        assert_eq!(
+            cache.policy_parts["qmd"],
+            prompt_digest([json!({"digest": evidence.digest}).to_string().as_str()])
+        );
+        for key in [
+            "returned_hits",
+            "elapsed_ms",
+            "included_passages",
+            "included_bytes",
+        ] {
+            assert!(!rendered.contains(key));
+        }
+        let report = serde_json::to_value(&result.report).unwrap();
+        assert_eq!(
+            report,
+            json!({
+                "status": "success", "queries": 3, "returned_hits": 8,
+                "elapsed_ms": result.report.elapsed_ms, "truncated": true,
+                "included_passages": 0, "included_bytes": 0,
+            })
+        );
+        let mut queries: Vec<_> = fs::read_to_string(cwd.join("queries"))
+            .unwrap()
+            .lines()
+            .map(str::to_owned)
+            .collect();
+        queries.sort();
+        assert_eq!(
+            queries,
+            ["pipeline", "qmd context", "rank lexical evidence"]
+        );
+        fs::remove_file(cwd.join("queries")).unwrap();
+        input.changed_files.reverse();
+        input.hunks.reverse();
+    }
+    fs::write(
+        cwd.join("context"),
+        json!([row("distractor", 0.10, "private canary")]).to_string(),
+    )
+    .unwrap();
+    fs::write(cwd.join("pipeline"), "[]").unwrap();
+    fs::write(cwd.join("symbol"), "[]").unwrap();
+    let result = lookup(&input);
+    assert!(result.evidence.is_none());
+    assert_eq!(result.report.status, QmdStatus::NoHits);
+    assert_eq!((result.report.queries, result.report.returned_hits), (3, 1));
+    assert!(!result.report.truncated);
+    // A fourth topic exceeds the query cap. The third search fails but still counts.
+    input.changed_files.push("src/zebra_ledger.rs".into());
+    let result = lookup(&input);
+    assert_eq!(result.report.queries, 3);
+    assert_eq!(result.report.status, QmdStatus::Unavailable);
+    assert!(result.report.truncated);
+}
+
+#[test]
+fn providers_context_qmd_shares_deadline_and_byte_budgets() {
+    let sandbox = Sandbox::new();
+    let cwd = sandbox.checkout();
+    let exe = sandbox.fake(
+        "qmd",
+        r#"for query do :; done
+if [ "$QMD_MODE" = timeout ]; then
+    # Each search fits the budget alone, but not both together.
+    /bin/sleep 1.2
+fi
+/bin/cat "$QMD_FIXTURE/$query""#,
+    );
+    let mut env = qmd_env(&sandbox);
+    env.insert("QMD_FIXTURE".into(), cwd.clone().into_os_string());
+    let mut input = input(&cwd, "", "", &["modules/alpha.rs"]);
+    let mut diff = hunk(
+        "modules/alpha.rs",
+        "+let password = \"never-send-literal\";",
+        1,
+    );
+    diff.text = diff.text.replacen("@@\n", "@@ fn compact_event_log()\n", 1);
+    input.hunks = vec![diff];
+    let scope = QmdScope::new(vec!["docs".into()]).unwrap();
+    let run = |env: &revu_core::child_env::ChildEnv, timeout| {
+        qmd_retrieve(
+            &input,
+            QmdOptions {
+                scope: &scope,
+                executable: exe.as_os_str(),
+                env,
+                timeout,
+                cancelled: None,
+            },
+        )
+        .unwrap()
+    };
+    let fixture = |uri: &str, score, snippet: &str, context: String| {
+        json!([{
+            "file": uri, "score": score, "snippet": snippet, "context": context,
+        }])
+    };
+    let top = "qmd://docs/alpha.md";
+    let other = "qmd://docs/two.md";
+    for (query, row) in [
+        ("alpha modules", fixture(top, 0.9, "passage", String::new())),
+        (
+            "compact event log",
+            fixture(other, 0.8, "passage", String::new()),
+        ),
+    ] {
+        fs::write(cwd.join(query), row.to_string()).unwrap();
+    }
+    env.insert("QMD_MODE".into(), "timeout".into());
+    let timeout = run(&env, Duration::from_secs(2));
+    // Separate deadlines would let both searches succeed. How many start
+    // depends on scheduling, so do not assert the count.
+    assert_eq!(timeout.report.status, QmdStatus::Timeout);
+    assert!(timeout.evidence.is_none());
+    env.insert("QMD_MODE".into(), "bytes".into());
+    for (query, uri) in [("alpha modules", top), ("compact event log", other)] {
+        fs::write(
+            cwd.join(query),
+            fixture(uri, 0.9, "passage", "x".repeat(8_500)).to_string(),
+        )
+        .unwrap();
+    }
+    let overflow = run(&env, QMD_TEST_TIMEOUT);
+    assert_eq!(overflow.report.status, QmdStatus::Unavailable);
+    assert_eq!(
+        (overflow.report.queries, overflow.report.returned_hits),
+        (2, 1)
+    );
+    assert!(overflow.report.truncated && overflow.evidence.is_none());
+    for (query, uri, score) in [
+        ("alpha modules", top, 0.9),
+        ("compact event log", other, 0.8),
+    ] {
+        fs::write(
+            cwd.join(query),
+            fixture(uri, score, &"界".repeat(2_000), String::new()).to_string(),
+        )
+        .unwrap();
+    }
+    let bounded = run(&env, QMD_TEST_TIMEOUT);
+    assert_eq!(bounded.report.status, QmdStatus::Success);
+    assert_eq!(bounded.report.returned_hits, 2);
+    assert!(bounded.report.truncated);
+    let evidence = bounded.evidence.unwrap();
+    assert_eq!(evidence.hits.len(), 1);
+    assert_eq!(evidence.hits[0].uri, top);
+    assert_eq!(evidence.hits[0].snippet.len(), 6_000);
+    // A top passage that cannot fit does not hide smaller passages, even for
+    // the same document returned by a different search.
+    let oversized = format!("qmd://docs/{}.md", "界".repeat(900));
+    let snippet = "界".repeat(2_000);
+    fs::write(
+        cwd.join("alpha modules"),
+        fixture(&oversized, 0.9, &snippet, String::new()).to_string(),
+    )
+    .unwrap();
+    fs::write(
+        cwd.join("compact event log"),
+        json!([
+            {"file": oversized, "score": 0.85, "snippet": "shorter excerpt"},
+            {"file": other, "score": 0.8, "snippet": "passage"},
+        ])
+        .to_string(),
+    )
+    .unwrap();
+    let smaller = run(&env, QMD_TEST_TIMEOUT);
+    assert!(smaller.report.truncated);
+    let hits = smaller.evidence.unwrap().hits;
+    assert_eq!(hits.len(), 2);
+    assert_eq!(hits[0].uri, oversized);
+    assert_eq!(hits[0].snippet, "shorter excerpt");
+    assert_eq!(hits[1].uri, other);
+    // Malformed rows are a failed search, not an empty result.
+    fs::write(cwd.join("compact event log"), "[null]").unwrap();
+    let malformed = run(&env, QMD_TEST_TIMEOUT);
+    assert_eq!(malformed.report.status, QmdStatus::Unavailable);
+    assert!(malformed.evidence.is_none());
+    fs::remove_file(sandbox.path("cache/qmd/index.sqlite")).unwrap();
+    let missing = run(&env, QMD_TEST_TIMEOUT);
+    assert_eq!(missing.report.status, QmdStatus::Unavailable);
+    assert_eq!(missing.report.queries, 0);
+    assert!(missing.evidence.is_none());
+}
+
+fn qmd_env(sandbox: &Sandbox) -> revu_core::child_env::ChildEnv {
+    let index_dir = sandbox.path("cache/qmd");
+    fs::create_dir_all(&index_dir).unwrap();
+    fs::write(index_dir.join("index.sqlite"), "fixture").unwrap();
+    sandbox.env()
 }
 
 #[test]
@@ -1325,6 +1618,9 @@ fn providers_context_qmd_oracle() {
     // Only canonical scoped rows count, and index-wide context is never evidence.
     result["results"][0]["file"] = json!("qmd://docs/z.md");
     result["results"][0]["context"] = json!("private context canary");
+    for row in result["results"].as_array_mut().unwrap() {
+        row["score"] = json!(0.8);
+    }
     for file in [
         "qmd://foreign/a.md",
         "docs/a.md",
@@ -1345,64 +1641,43 @@ fn providers_context_qmd_oracle() {
         result["results"]
             .as_array_mut()
             .unwrap()
-            .push(json!({"file": file, "snippet": "foreign canary"}));
+            .push(json!({"file": file, "score": 1.0, "snippet": "foreign canary"}));
     }
     fs::write(cwd.join("output"), result.to_string()).unwrap();
     let exe = sandbox.fake(
         "qmd",
         r#"[ "$PWD" = / ] || exit 1
 [ "${INDEX_PATH+x}" != x ] || exit 1
+[ "$PATH" = "$QMD_BIN:/bin" ] || exit 1
 printf '%s\n' "$@" > "$QMD_FIXTURE/request"
 /bin/cat "$QMD_FIXTURE/output""#,
     );
-    let mut env = sandbox.env();
+    let mut env = qmd_env(&sandbox);
+    let bin = exe.parent().unwrap();
+    env.insert("QMD_BIN".into(), bin.as_os_str().to_owned());
+    env.insert(
+        "PATH".into(),
+        format!(":relative:{}:./other:/bin:", bin.display()).into(),
+    );
     env.insert("QMD_FIXTURE".into(), cwd.clone().into_os_string());
     env.insert(
         "INDEX_PATH".into(),
         cwd.join("alternate.sqlite").into_os_string(),
     );
-    let files = oracle["changedFiles"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|f| f.as_str().unwrap())
-        .collect::<Vec<_>>();
-    let mut input = input(&cwd, "", "", &files);
+    let mut input = input(&cwd, "", "", &["src/qmd.rs"]);
     let scope = QmdScope::new(vec!["docs".into(), "extra".into()]).unwrap();
     let options = || QmdOptions {
         scope: &scope,
-        executable: exe.as_os_str(),
+        executable: std::ffi::OsStr::new("qmd"),
         env: &env,
-        timeout: QMD_TIMEOUT,
+        timeout: QMD_TEST_TIMEOUT,
         cancelled: None,
     };
-    // QMD would create a missing database, so a review must not launch it.
-    let mut messages = Vec::new();
-    assert!(
-        qmd_evidence(&input, options(), |message| messages
-            .push(message.to_owned()))
-        .unwrap()
-        .is_none()
-    );
-    assert_eq!(messages, ["qmd context unavailable: host index missing"]);
-    assert!(!cwd.join("request").exists());
-    install_qmd_index(&sandbox);
     let actual = qmd_evidence(&input, options(), |message| panic!("{message}"))
         .unwrap()
         .unwrap();
     let expected = [
-        "--index",
-        "index",
-        "search",
-        "--json",
-        "-n",
-        "5",
-        "-c",
-        "docs",
-        "-c",
-        "extra",
-        "--",
-        "src/a.ts src/z.ts",
+        "--index", "index", "search", "--json", "-n", "5", "-c", "docs", "-c", "extra", "--", "qmd",
     ];
     assert_eq!(
         fs::read_to_string(cwd.join("request"))
@@ -1417,7 +1692,7 @@ printf '%s\n' "$@" > "$QMD_FIXTURE/request"
     assert_eq!(serde_json::to_value(actual).unwrap(), expected);
     fs::write(
         cwd.join("output"),
-        r#"[{"file":"qmd://extra/only.md","snippet":"second collection"}]"#,
+        r#"[{"file":"qmd://extra/only.md","score":0.8,"snippet":"second collection"}]"#,
     )
     .unwrap();
     let actual = qmd_evidence(&input, options(), |message| panic!("{message}"))
@@ -1430,7 +1705,7 @@ printf '%s\n' "$@" > "$QMD_FIXTURE/request"
     let literal = ["100% Rollout.md", "C# API.md", "what?.md"].map(|n| format!("qmd://docs/{n}"));
     let rows: Vec<_> = literal
         .iter()
-        .map(|file| json!({"file": file, "snippet": "literal filename"}))
+        .map(|file| json!({"file": file, "score": 0.8, "snippet": "literal filename"}))
         .collect();
     fs::write(cwd.join("output"), json!(rows).to_string()).unwrap();
     let actual = qmd_evidence(&input, options(), |message| panic!("{message}"))
@@ -1441,19 +1716,13 @@ printf '%s\n' "$@" > "$QMD_FIXTURE/request"
     assert_eq!(uris, literal);
     fs::write(
         cwd.join("output"),
-        r#"[{"file":"qmd://foreign/a.md","snippet":"foreign canary"}]"#,
+        r#"[{"file":"qmd://foreign/a.md","score":1,"snippet":"foreign canary"}]"#,
     )
     .unwrap();
-    input.changed_files = vec!["--all".into()];
     assert!(
         qmd_evidence(&input, options(), |message| panic!("{message}"))
             .unwrap()
             .is_none()
-    );
-    assert!(
-        fs::read_to_string(cwd.join("request"))
-            .unwrap()
-            .ends_with("\n--\n--all\n")
     );
     fs::write(cwd.join("output"), "[]").unwrap();
     assert!(
@@ -1474,7 +1743,16 @@ printf '%s\n' "$@" > "$QMD_FIXTURE/request"
         ["qmd context unavailable: unavailable or malformed"]
     );
     fs::remove_file(cwd.join("request")).unwrap();
-    input.changed_files = vec!["\r\n".into()];
+    input.changed_files = [
+        "\r\n",
+        "--all",
+        "README.md",
+        ".env",
+        "secrets/private.pem",
+        "api-key-name.ts",
+    ]
+    .map(str::to_owned)
+    .into();
     assert!(
         qmd_evidence(&input, options(), |message| panic!("{message}"))
             .unwrap()
@@ -1585,9 +1863,8 @@ fn providers_context_qmd_reaps_timeout_cancellation_and_overflow() {
             "cancel" => ": > \"$QMD_FIXTURE/ready\"",
             _ => "",
         };
-        install_qmd_index(&sandbox);
         let exe = sandbox.fake("qmd", &format!("{body}\nexec /bin/sleep 60"));
-        let mut env = sandbox.env();
+        let mut env = qmd_env(&sandbox);
         env.insert("QMD_FIXTURE".into(), cwd.clone().into_os_string());
         let mut pid = None;
         let ready = cwd.join("ready");
