@@ -112,7 +112,26 @@ pub fn parse_findings(
 ) -> Result<Vec<Finding>, ReviewFormatError> {
     let parse = |value| parse_review_array(value, source, allow_missing_ids, security_lens);
     if source != FindingSource::Correctness {
-        return parse(extract_json(text)?);
+        let payload = extract_json(text);
+        // Recover only an entire empty array after a standalone opening fence.
+        if matches!(payload, Err(JsonFenceError::Unclosed))
+            && matches!(
+                source,
+                FindingSource::Guidelines
+                    | FindingSource::Security
+                    | FindingSource::Maintainability
+            )
+            && let Some((opening, body)) = text.split_once('\n')
+            && opening.trim_end_matches([' ', '\t', '\r']) == "```json"
+            && body
+                .trim_matches(js_whitespace)
+                .strip_prefix('[')
+                .and_then(|body| body.strip_suffix(']'))
+                .is_some_and(|items| items.trim_matches([' ', '\t', '\r', '\n']).is_empty())
+        {
+            return Ok(Vec::new());
+        }
+        return parse(payload?);
     }
     let wrapped = (|| {
         let (payload, ids) = correctness_payload(text, security_lens)?;

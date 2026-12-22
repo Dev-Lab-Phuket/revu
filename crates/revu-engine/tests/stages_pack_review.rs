@@ -1714,6 +1714,99 @@ fn stages_pack_review_specific_mode_and_framing_diagnostics() {
     }
 }
 
+// Exact retained Guidelines response: no closing fence or final newline.
+const UNCLOSED_EMPTY_RESPONSE: &str = "```json\n[]";
+
+#[tokio::test]
+async fn stages_pack_review_accepts_retained_unclosed_empty_response_without_repair() {
+    let (_, input, _) = fixture();
+    let mut runner = FakeRunner::new([UNCLOSED_EMPTY_RESPONSE; 2].map(FakeRunner::text));
+    let result = run_review_task(
+        &mut runner,
+        ReviewExecution {
+            chunk: &chunk(input),
+            source: FindingSource::Guidelines,
+            model: "fixture/reviewer",
+            variant: None,
+            timeout: Duration::from_secs(1),
+            max_turns: None,
+            tool_budget: None,
+            cache_key: None,
+            allow_missing_ids: false,
+            security_lens: false,
+            cancel: &CancellationToken::new(),
+            on_output: None,
+        },
+        "review pack",
+    )
+    .await;
+    assert!(result.complete, "{:?}", result.diagnostic);
+    assert!(result.findings.is_empty());
+    assert_eq!(runner.calls.len(), 1);
+    assert!(matches!(
+        result.attempts.as_slice(),
+        [attempt] if matches!(attempt.outcome, ReviewAttemptOutcome::Accepted)
+    ));
+}
+
+#[test]
+fn stages_pack_review_limits_unclosed_empty_response_to_plain_array_reviewers() {
+    use FindingSource::*;
+    for source in [Guidelines, Security, Maintainability] {
+        for text in [UNCLOSED_EMPTY_RESPONSE, "```json\r\n[ \t\r\n]\n \t"] {
+            assert!(
+                parse_findings(text, source, false, false)
+                    .unwrap()
+                    .is_empty()
+            );
+        }
+    }
+
+    let nonempty = row("src/example.ts", "guidelines", "bug");
+    assert_eq!(
+        parse_findings(&nonempty, Guidelines, false, false)
+            .unwrap()
+            .len(),
+        1
+    );
+    for text in [
+        format!("```json\n{nonempty}"),
+        "```json\n[".into(),
+        "```json\n[\u{a0}]".into(),
+        "```json\n{}".into(),
+        "```json\n\"[]\"".into(),
+        "```json\n[] []".into(),
+        "```json\n[]\ntrailing text".into(),
+        "```json\n[]\n```json".into(),
+        "```json []".into(),
+        "before\n```json\n[]".into(),
+    ] {
+        assert!(
+            parse_findings(&text, Guidelines, false, false).is_err(),
+            "{text:?}"
+        );
+    }
+
+    for security_lens in [false, true] {
+        let lens = if security_lens {
+            "security: checked, none\n"
+        } else {
+            ""
+        };
+        let wrapped = format!("{}{UNCLOSED_EMPTY_RESPONSE}", wrapper(lens));
+        for text in [
+            UNCLOSED_EMPTY_RESPONSE,
+            &wrapped,
+            "<!-- lenses -->\n```json\n[]",
+        ] {
+            assert!(
+                parse_findings(text, Correctness, false, security_lens).is_err(),
+                "{text:?}"
+            );
+        }
+    }
+}
+
 #[tokio::test]
 async fn stages_pack_review_specific_repair_and_failure_accounting() {
     use revu_core::types::{AttemptOutcome, AttemptPurpose, EffectiveProfile, Reviewer};
