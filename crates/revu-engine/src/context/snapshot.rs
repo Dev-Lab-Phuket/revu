@@ -6,7 +6,10 @@ use crate::{
     diff::parse::safe_source_path,
     input::{
         chunk::sha256,
-        git::{Git, GitOptions, is_git_object_id, matches_git_blob_id},
+        git::{
+            Git, GitError, GitOptions, is_git_object_id, local::LocalComparison,
+            matches_git_blob_id,
+        },
         pr_provider::ProviderError,
     },
     output::suggestion_source::read_suggestion_source,
@@ -32,11 +35,18 @@ use std::{
     time::{Duration, Instant},
 };
 
+mod comparison;
+#[cfg(test)]
+mod local_tests;
+use comparison::{Comparison, PrivateEndpoints};
+
 pub const SNAPSHOT_MAX_LEAVES: usize = 10_000;
 pub const SNAPSHOT_MAX_BLOB_BYTES: usize = 128 * 1024 * 1024;
 pub const SNAPSHOT_MAX_FILE_BYTES: usize = 512 * 1024;
 pub const SNAPSHOT_MAX_OUTPUT_BYTES: usize = 1024 * 1024;
 pub const SNAPSHOT_PREPARE_TIMEOUT: Duration = Duration::from_secs(240);
+const VALIDATION_TIMEOUT: Duration = Duration::from_secs(10);
+const RAW_ATTRIBUTES: &str = "* -text -ident -filter -working-tree-encoding\n";
 
 #[derive(Clone, Debug)]
 pub struct SnapshotAnalyzer {
@@ -51,8 +61,27 @@ pub fn resolve_snapshot_analyzer(
     input: &ReviewInput,
     env: &ChildEnv,
 ) -> Result<SnapshotAnalyzer, &'static str> {
-    let repo = absolute_canonical(Path::new(&input.repo))?;
-    let source = absolute_canonical(Path::new(&input.cwd))?;
+    resolve_analyzer(Path::new(&input.repo), Path::new(&input.cwd), env)
+}
+
+pub fn resolve_local_snapshot_analyzer(
+    comparison: &LocalComparison,
+    env: &ChildEnv,
+) -> Result<SnapshotAnalyzer, &'static str> {
+    resolve_analyzer(
+        comparison.repository(),
+        Path::new(&comparison.input().cwd),
+        env,
+    )
+}
+
+fn resolve_analyzer(
+    repository: &Path,
+    checkout: &Path,
+    env: &ChildEnv,
+) -> Result<SnapshotAnalyzer, &'static str> {
+    let repo = absolute_canonical(repository)?;
+    let source = absolute_canonical(checkout)?;
     let path = trusted_path(
         env.get(OsStr::new("PATH"))
             .ok_or("trusted PATH unavailable")?,
@@ -174,7 +203,10 @@ struct Leaf {
 /// affirmative provenance failures. A disposed binding can never launch again.
 pub struct SnapshotBinding {
     identity: SnapshotIdentity,
-    base: String,
+    comparison: Comparison,
+    endpoints: PrivateEndpoints,
+    git_config: &'static str,
+    no_lazy_fetch: bool,
     source: PathBuf,
     graph: PathBuf,
     root: PathBuf,
@@ -192,6 +224,8 @@ pub struct SnapshotBinding {
 
 const CONFIG: &str = "[core]\nrepositoryformatversion = 0\nfilemode = true\nbare = false\nlogallrefupdates = false\n";
 
+const CONFIG_SHA256: &str = "[core]\nrepositoryformatversion = 1\nfilemode = true\nbare = false\nlogallrefupdates = false\n[extensions]\nobjectFormat = sha256\n";
+
 pub fn prepare_snapshot(
     input: &ReviewInput,
     options: SnapshotOptions<'_>,
@@ -202,12 +236,36 @@ pub fn prepare_snapshot(
             "isolated graph applies to PR mode only",
         ));
     }
+    prepare_comparison(input, Path::new(&input.repo), None, options)
+}
+
+/// Prepare a private graph from the captured local comparison. Configuration,
+/// admission and reviewer tool authorization remain the caller's responsibility.
+pub fn prepare_local_snapshot(
+    comparison: &LocalComparison,
+    options: SnapshotOptions<'_>,
+) -> io::Result<SnapshotPreparation> {
+    prepare_comparison(
+        comparison.input(),
+        comparison.repository(),
+        Some(&comparison.reviewed_tree),
+        options,
+    )
+}
+
+fn prepare_comparison(
+    input: &ReviewInput,
+    repository: &Path,
+    reviewed_tree: Option<&str>,
+    options: SnapshotOptions<'_>,
+) -> io::Result<SnapshotPreparation> {
+    check(options.cancelled)?;
     if input.changed_files.iter().all(|path| outside_graph(path)) {
         return Ok(SnapshotPreparation::NotApplicable(
             "no graph-applicable files",
         ));
     }
-    let prepared = prepare(input, &options);
+    let prepared = prepare(input, repository, reviewed_tree, &options);
     check(options.cancelled)?;
     Ok(match prepared {
         Ok(binding) => SnapshotPreparation::Ready(std::sync::Arc::new(binding)),
@@ -217,6 +275,8 @@ pub fn prepare_snapshot(
 
 fn prepare(
     input: &ReviewInput,
+    repository: &Path,
+    reviewed_tree: Option<&str>,
     options: &SnapshotOptions<'_>,
 ) -> Result<SnapshotBinding, &'static str> {
     let start = Instant::now();
@@ -231,7 +291,7 @@ fn prepare(
         return Err("invalid pinned object identity");
     }
     let source = absolute_canonical(Path::new(&input.cwd))?;
-    let repo = absolute_canonical(Path::new(&input.repo))?;
+    let repo = absolute_canonical(repository)?;
     let node = absolute_canonical(&options.analyzer.node)?;
     let cli = absolute_canonical(&options.analyzer.cli)?;
     if [&node, &cli]
@@ -249,9 +309,17 @@ fn prepare(
         [&source, &repo],
     )?;
     phase("resolve");
+    // The host's temporary directory may be relative.
+    let tmp = options
+        .tmp
+        .canonicalize()
+        .map_err(|_| "snapshot directory unavailable")?;
+    if tmp.starts_with(&repo) || tmp.starts_with(&source) {
+        return Err("snapshot directory must be outside the source checkout");
+    }
     let owned = tempfile::Builder::new()
         .prefix("revu-gitnexus-snapshot-")
-        .tempdir_in(options.tmp)
+        .tempdir_in(tmp)
         .map_err(|_| "snapshot directory unavailable")?;
     let root = owned
         .path()
@@ -259,10 +327,13 @@ fn prepare(
         .map_err(|_| "snapshot directory unavailable")?;
     let stamp = dir_stamp(&root).ok_or("snapshot directory unavailable")?;
     let env = environment(&root, path)?;
-    let git = Git::new(&env);
-    // Git::new removes inherited GIT_* values. Pass security-critical options
-    // explicitly below and use the clean isolated HOME in all commands.
+    let git = Git::new(&env).with_snapshot_transport(false);
     let mut budget = Budget::new(options.cancelled);
+    budget.no_lazy_fetch = budget.probe_no_lazy_fetch(&git, &root)?;
+    budget.reject_legacy_promisor(&git, &source)?;
+    if repo != source {
+        budget.reject_legacy_promisor(&git, &repo)?;
+    }
     let run =
         |budget: &mut Budget<'_>, cwd: &Path, args: &[&str]| budget.git(&git, cwd, args, None);
     phase("setup");
@@ -270,46 +341,24 @@ fn prepare(
     if Path::new(source_type.trim()) != source {
         return Err("snapshot source worktree mismatch");
     }
-    let git_common = run(
-        &mut budget,
-        &source,
-        &["rev-parse", "--path-format=absolute", "--git-common-dir"],
-    )?;
-    let repo_common = run(
-        &mut budget,
-        &repo,
-        &["rev-parse", "--path-format=absolute", "--git-common-dir"],
-    )?;
-    if fs::canonicalize(git_common.trim()).ok() != fs::canonicalize(repo_common.trim()).ok()
-        || git_common.trim().is_empty()
-    {
-        return Err("snapshot source repository mismatch");
-    }
-    if !missing(&Path::new(repo_common.trim()).join("objects/info/alternates")) {
-        return Err("snapshot object alternates rejected");
-    }
-    if run(&mut budget, &source, &["rev-parse", "HEAD"])?.trim() != input.head_sha {
-        return Err("snapshot source worktree/head/tree mismatch");
-    }
-    let tree = run(&mut budget, &source, &["rev-parse", "HEAD^{tree}"])?
-        .trim()
-        .to_owned();
-    if !is_git_object_id(&tree) {
-        return Err("snapshot tree unavailable");
-    }
+    let object_format = run(&mut budget, &source, &["rev-parse", "--show-object-format"])?;
+    let git_config = match object_format.trim() {
+        "sha1" => CONFIG,
+        "sha256" => CONFIG_SHA256,
+        _ => return Err("snapshot Git object format unsupported"),
+    };
+    let comparison = Comparison::resolve(&git, &mut budget, input, &repo, &source, reviewed_tree)?;
     let leaves = parse_leaves(&run(
         &mut budget,
         &source,
-        &["ls-tree", "-rlz", "--full-tree", &input.head_sha],
+        &["ls-tree", "-rlz", "--full-tree", &comparison.tree],
     )?)?;
     let graph = root.join("graph");
     let template = format!("--template={}", path_text(&root.join("template"))?);
-    run(
-        &mut budget,
+    budget.git(
+        &git.with_snapshot_transport(true),
         &root,
         &[
-            "-c",
-            "protocol.file.allow=always",
             "clone",
             "--local",
             "--no-hardlinks",
@@ -319,6 +368,7 @@ fn prepare(
             path_text(&repo)?,
             path_text(&graph)?,
         ],
+        None,
     )?;
     phase("clone");
     for dir in [
@@ -336,30 +386,21 @@ fn prepare(
     }
     // Replace rather than follow a potentially unexpected config link.
     fs::remove_file(graph.join(".git/config")).map_err(|_| "snapshot config unavailable")?;
-    fs::write(graph.join(".git/config"), CONFIG).map_err(|_| "snapshot config unavailable")?;
-    for (label, revision) in [
-        ("snapshot missing base commit", &input.base_sha),
-        ("snapshot missing head commit", &input.head_sha),
-    ] {
-        if run(
-            &mut budget,
-            &graph,
-            &["rev-parse", "--verify", &format!("{revision}^{{commit}}")],
-        )
-        .map_err(|_| label)?
-        .trim()
-            != revision
-        {
-            return Err(label);
-        }
-    }
+    fs::write(graph.join(".git/config"), git_config).map_err(|_| "snapshot config unavailable")?;
+    // Check out raw blobs, whatever the reviewed tree's own attributes ask for.
+    // Converted line endings would no longer match the captured objects.
+    let info = graph.join(".git/info");
+    fs::create_dir_all(&info)
+        .and_then(|()| fs::write(info.join("attributes"), RAW_ATTRIBUTES))
+        .map_err(|_| "snapshot config unavailable")?;
+    let endpoints = comparison.private_endpoints(&git, &mut budget, &source, &graph)?;
     phase("preflight");
     run(
         &mut budget,
         &graph,
-        &["update-ref", "--no-deref", "HEAD", &input.head_sha],
+        &["update-ref", "--no-deref", "HEAD", &endpoints.head],
     )?;
-    run(&mut budget, &graph, &["read-tree", &input.head_sha])?;
+    run(&mut budget, &graph, &["read-tree", &endpoints.head])?;
     let skipped: String = leaves
         .iter()
         .filter(|l| !l.materialized)
@@ -380,11 +421,14 @@ fn prepare(
             version: 1,
             source_repo: repo,
             head_sha: input.head_sha.clone(),
-            tree_oid: tree,
+            tree_oid: comparison.tree.clone(),
             analyzer_identity: String::new(),
         },
+        comparison,
+        endpoints,
+        git_config,
+        no_lazy_fetch: budget.no_lazy_fetch,
         source,
-        base: input.base_sha.clone(),
         graph,
         root,
         stamp,
@@ -440,7 +484,7 @@ fn prepare(
     phase("post_validation");
     let metadata = binding.read_metadata()?;
     binding.identity.analyzer_identity =
-        compatibility(&binding.analyzer, &metadata, &input.head_sha)?;
+        compatibility(&binding.analyzer, &metadata, &binding.endpoints.head)?;
     binding.ingestion = ingestion(&metadata["fileHashes"]);
     binding.metadata = metadata;
     phase("metadata");
@@ -465,13 +509,33 @@ impl SnapshotBinding {
         &self.identity
     }
     pub fn cache_identity(&self) -> Option<String> {
-        let cancelled = || !self.is_usable();
+        self.cache_identity_cancelled(None)
+    }
+    pub(crate) fn cache_identity_cancelled(&self, cancel: Cancel<'_>) -> Option<String> {
+        let cancelled = || !self.is_usable() || cancel.is_some_and(|f| f());
         self.validate_cached(Some(&cancelled)).ok()?;
-        self.is_usable().then(|| self.identity.digest())
+        self.is_usable().then(|| {
+            if self.comparison.mode == ReviewMode::Pr {
+                self.identity.digest()
+            } else {
+                sha256(
+                    json!([
+                        "local-gitnexus-snapshot-v1",
+                        self.comparison.repo_key,
+                        self.comparison.mode,
+                        self.endpoints.base,
+                        self.endpoints.head,
+                        self.identity.tree_oid,
+                        self.identity.analyzer_identity,
+                    ])
+                    .to_string(),
+                )
+            }
+        })
     }
 
     pub(super) fn validate_cached(&self, cancel: Cancel<'_>) -> Result<(), ProviderError> {
-        let deadline = Instant::now() + Duration::from_secs(10);
+        let deadline = Instant::now() + VALIDATION_TIMEOUT;
         let _guard = self.session_lock(deadline, cancel)?;
         if !self.is_usable() {
             return Err("snapshot graph unavailable".into());
@@ -480,8 +544,12 @@ impl SnapshotBinding {
             deadline,
             output: SNAPSHOT_MAX_OUTPUT_BYTES,
             cancelled: cancel,
+            no_lazy_fetch: self.no_lazy_fetch,
         };
-        self.validate(&Git::new(&self.env), &mut budget)
+        self.validate(
+            &Git::new(&self.env).with_snapshot_transport(false),
+            &mut budget,
+        )
     }
     pub fn is_usable(&self) -> bool {
         self.live.load(Ordering::Acquire)
@@ -496,9 +564,7 @@ impl SnapshotBinding {
     }
     pub(crate) fn matches(&self, input: &ReviewInput) -> bool {
         self.is_usable()
-            && input.head_sha == self.identity.head_sha
-            && input.base_sha == self.base
-            && fs::canonicalize(&input.repo).ok().as_ref() == Some(&self.identity.source_repo)
+            && self.comparison.matches(input, &self.identity.source_repo)
             && fs::canonicalize(&input.cwd).ok().as_ref() == Some(&self.source)
     }
     pub fn dispose(&self) -> io::Result<()> {
@@ -554,11 +620,12 @@ impl SnapshotBinding {
         let cancel = Some(&cancelled as &dyn Fn() -> bool);
         let deadline = Instant::now() + timeout;
         let _guard = self.session_lock(deadline, cancel)?;
-        let git = Git::new(&self.env);
+        let git = Git::new(&self.env).with_snapshot_transport(false);
         let mut budget = Budget {
             deadline,
             output: SNAPSHOT_MAX_OUTPUT_BYTES,
             cancelled: cancel,
+            no_lazy_fetch: self.no_lazy_fetch,
         };
         self.validate(&git, &mut budget)?;
         let operation = (|| {
@@ -569,12 +636,15 @@ impl SnapshotBinding {
                 cancel,
             )?;
             let inventory = mcp.call("list_repos", json!({}))?;
-            if !inventory_matches(inventory, &self.graph, &self.identity.head_sha) {
+            if !inventory_matches(inventory, &self.graph, &self.endpoints.head) {
                 self.live.store(false, Ordering::Release);
                 return Err("snapshot MCP inventory path/SHA mismatch".into());
             }
             work(&mut BoundSession { mcp, binding: self })
         })();
+        // Post-validation has its own bound, so an operation that used the whole
+        // session can still return the results it completed.
+        budget.deadline = budget.deadline.max(Instant::now() + VALIDATION_TIMEOUT);
         // Post-validation cannot replace a primary operation failure.
         let validation = if self.is_usable() {
             self.validate(&git, &mut budget)
@@ -644,7 +714,7 @@ impl SnapshotBinding {
         map.insert("repo".into(), json!(self.graph));
         if name == "detect_changes" {
             map.insert("scope".into(), json!("compare"));
-            map.insert("base_ref".into(), json!(self.base));
+            map.insert("base_ref".into(), json!(self.endpoints.base));
         }
         Ok(args)
     }
@@ -658,39 +728,25 @@ impl SnapshotBinding {
             return Err("snapshot ownership uncertain");
         }
         if !missing(&self.graph.join(".git/objects/info/alternates"))
-            || read_suggestion_source(&self.graph, ".git/config", None).as_deref() != Some(CONFIG)
+            || read_suggestion_source(&self.graph, ".git/config", None).as_deref()
+                != Some(self.git_config)
         {
             return Err("snapshot Git configuration changed");
         }
-        for (cwd, args, expected) in [
+        budget.reject_legacy_promisor(git, &self.source)?;
+        self.comparison.verify_source(git, budget, &self.source)?;
+        self.comparison
+            .verify_endpoints(git, budget, &self.graph, &self.endpoints)?;
+        for (args, expected) in [
+            (vec!["rev-parse", "HEAD"], self.endpoints.head.as_str()),
+            (vec!["write-tree"], self.identity.tree_oid.as_str()),
             (
-                &self.source,
-                vec!["rev-parse", "HEAD"],
-                self.identity.head_sha.as_str(),
-            ),
-            (
-                &self.source,
-                vec!["rev-parse", "HEAD^{tree}"],
-                self.identity.tree_oid.as_str(),
-            ),
-            (
-                &self.graph,
-                vec!["rev-parse", "HEAD"],
-                self.identity.head_sha.as_str(),
-            ),
-            (
-                &self.graph,
-                vec!["write-tree"],
-                self.identity.tree_oid.as_str(),
-            ),
-            (
-                &self.graph,
                 vec!["diff-files", "--raw", "--no-ext-diff", "--no-textconv"],
                 "",
             ),
-            (&self.graph, vec!["ls-files", "-d", "-z"], ""),
+            (vec!["ls-files", "-d", "-z"], ""),
         ] {
-            if budget.git(git, cwd, &args, None)?.trim() != expected {
+            if budget.git(git, &self.graph, &args, None)?.trim() != expected {
                 return Err("snapshot source or index changed");
             }
         }
@@ -747,6 +803,13 @@ pub(super) struct BoundSession<'a> {
 impl BoundSession<'_> {
     pub fn remaining(&self) -> Duration {
         self.mcp.remaining()
+    }
+    pub fn sent(&self) -> u64 {
+        self.mcp.sent()
+    }
+    /// Read reviewed bytes from the graph checkout this session validates.
+    pub fn source(&self, path: &str) -> Option<String> {
+        read_suggestion_source(&self.binding.graph, path, None)
     }
     pub fn call(&mut self, name: &str, args: Value) -> Result<Value, ProviderError> {
         Ok(self
@@ -936,6 +999,7 @@ struct Budget<'a> {
     deadline: Instant,
     output: usize,
     cancelled: Cancel<'a>,
+    no_lazy_fetch: bool,
 }
 impl<'a> Budget<'a> {
     fn new(cancelled: Cancel<'a>) -> Self {
@@ -943,6 +1007,7 @@ impl<'a> Budget<'a> {
             deadline: Instant::now() + SNAPSHOT_PREPARE_TIMEOUT,
             output: SNAPSHOT_MAX_OUTPUT_BYTES,
             cancelled,
+            no_lazy_fetch: true,
         }
     }
     fn check(&self) -> Result<(), &'static str> {
@@ -952,6 +1017,44 @@ impl<'a> Budget<'a> {
         }
         Ok(())
     }
+    fn probe_no_lazy_fetch(&self, git: &Git, cwd: &Path) -> Result<bool, &'static str> {
+        self.check()?;
+        match git.bytes(
+            cwd,
+            &["--no-lazy-fetch", "--version"],
+            self.git_options(None, self.output),
+        ) {
+            Ok(Some(version)) if version.starts_with(b"git version ") => Ok(true),
+            Err(GitError::Exit {
+                code: 129, stderr, ..
+            }) if stderr.lines().next() == Some("unknown option: --no-lazy-fetch") => Ok(false),
+            _ => Err("snapshot Git capability check failed"),
+        }
+    }
+
+    fn reject_legacy_promisor(&mut self, git: &Git, cwd: &Path) -> Result<(), &'static str> {
+        if self.no_lazy_fetch {
+            return Ok(());
+        }
+        // Include repository, worktree and included config before reading objects.
+        // Object commands also deny transport if the source config changes later.
+        let keys = self
+            .git(
+                git,
+                cwd,
+                &["config", "--includes", "--null", "--name-only", "--list"],
+                None,
+            )
+            .map_err(|_| "snapshot cannot verify legacy Git source configuration")?;
+        if keys.split('\0').any(|key| {
+            key == "extensions.partialclone"
+                || key.starts_with("remote.") && key.ends_with(".promisor")
+        }) {
+            return Err("snapshot legacy Git cannot disable lazy fetching for promisor sources");
+        }
+        Ok(())
+    }
+
     fn git(
         &mut self,
         git: &Git,
@@ -959,6 +1062,19 @@ impl<'a> Budget<'a> {
         args: &[&str],
         stdin: Option<&[u8]>,
     ) -> Result<String, &'static str> {
+        let bytes = self.git_bytes(git, cwd, args, stdin, self.output)?;
+        self.output -= bytes.len();
+        String::from_utf8(bytes).map_err(|_| "snapshot Git response malformed")
+    }
+
+    fn git_bytes(
+        &self,
+        git: &Git,
+        cwd: &Path,
+        args: &[&str],
+        stdin: Option<&[u8]>,
+        stdout_limit: usize,
+    ) -> Result<Vec<u8>, &'static str> {
         self.check()?;
         let mut secure = vec![
             "--no-optional-locks",
@@ -974,23 +1090,23 @@ impl<'a> Budget<'a> {
             "-c",
             "credential.helper=",
         ];
+        if self.no_lazy_fetch {
+            secure.push("--no-lazy-fetch");
+        }
         secure.extend_from_slice(args);
-        let bytes = git
-            .bytes(
-                cwd,
-                &secure,
-                GitOptions {
-                    stdin,
-                    stdout_limit: Some(self.output),
-                    stderr_limit: Some(self.output),
-                    timeout: Some(self.deadline.saturating_duration_since(Instant::now())),
-                    cancelled: self.cancelled,
-                },
-            )
+        git.bytes(cwd, &secure, self.git_options(stdin, stdout_limit))
             .map_err(|_| "snapshot Git command failed")?
-            .ok_or("snapshot output exceeded limit")?;
-        self.output -= bytes.len();
-        String::from_utf8(bytes).map_err(|_| "snapshot Git response malformed")
+            .ok_or("snapshot output exceeded limit")
+    }
+
+    fn git_options<'b>(&'b self, stdin: Option<&'b [u8]>, stdout_limit: usize) -> GitOptions<'b> {
+        GitOptions {
+            stdin,
+            stdout_limit: Some(stdout_limit),
+            stderr_limit: Some(self.output),
+            timeout: Some(self.deadline.saturating_duration_since(Instant::now())),
+            cancelled: self.cancelled,
+        }
     }
 }
 

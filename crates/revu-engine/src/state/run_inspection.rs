@@ -4,7 +4,10 @@ mod chunks;
 mod events;
 mod redact;
 
+use rusqlite::{OptionalExtension, params};
 use serde_json::{Map, Value, json};
+
+use crate::context::gitnexus::diagnostics::GraphDiagnostics;
 
 use super::{
     StateDb,
@@ -97,8 +100,46 @@ fn project(
         "prompt_artifacts": {"note": "Only explicit PR --debug-artifacts captures private prompts; see the capture path printed by that run. Legacy prompt bodies are unavailable."},
         "limitations": "Recorded metadata only, not proof of model coverage or recall. No source chunks or prompts included.",
     });
+    if let Some(graph) = state.gitnexus_diagnostics(id) {
+        result["gitnexus"] = json!(graph);
+    }
     redact::projection(&mut result);
     Ok(result)
+}
+
+impl StateDb {
+    // The reserved object lives with private run metadata, not in the public
+    // event stream, input receipts or per-stage accounting.
+    pub(crate) fn record_gitnexus_diagnostics(
+        &self,
+        id: &str,
+        graph: &GraphDiagnostics,
+    ) -> Result<(), rusqlite::Error> {
+        self.connection().execute(
+            "UPDATE runs SET model_stats_json = json_set(
+                model_stats_json, '$.gitnexus', json(?2)) WHERE id = ?1",
+            params![id, json!(graph).to_string()],
+        )?;
+        Ok(())
+    }
+
+    fn gitnexus_diagnostics(&self, id: &str) -> Option<GraphDiagnostics> {
+        let stored: Option<String> = self
+            .connection()
+            .query_row(
+                "SELECT CASE WHEN json_valid(model_stats_json)
+                THEN json_extract(model_stats_json, '$.gitnexus') END FROM runs WHERE id = ?",
+                [id],
+                |row| row.get(0),
+            )
+            .optional()
+            .ok()
+            .flatten()?;
+        let stored = stored.filter(|value| value.len() <= 2048)?;
+        serde_json::from_str::<GraphDiagnostics>(&stored)
+            .ok()
+            .filter(GraphDiagnostics::is_measured)
+    }
 }
 
 fn fields(value: &Value, keys: &[&str]) -> Map<String, Value> {

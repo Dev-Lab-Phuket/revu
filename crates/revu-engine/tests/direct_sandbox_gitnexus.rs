@@ -286,6 +286,17 @@ async fn direct_sandbox_gitnexus_refuses_unoffered_or_stale_bindings() {
     .await
     .unwrap();
     assert!(log.outputs.lock().unwrap().is_empty());
+    fixture::run(
+        &ctx,
+        ToolPolicy::new(&[], Some(binding.clone())),
+        Box::new(Capture(log.clone())),
+        "verifier",
+        None,
+        &calls,
+    )
+    .await
+    .unwrap();
+    assert!(log.outputs.lock().unwrap().is_empty());
     fs::remove_file(binding.launcher()).unwrap();
     fixture::run(
         &ctx,

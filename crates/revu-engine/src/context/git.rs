@@ -748,7 +748,7 @@ fn has_named_test(file: &str, tests: &[String]) -> bool {
         })
 }
 
-fn source_excerpt(source: &str, line: u64, radius: u64) -> String {
+pub(super) fn source_excerpt(source: &str, line: u64, radius: u64) -> String {
     let start = line.saturating_sub(radius).max(1);
     let end = line.saturating_add(radius);
     let mut out = String::new();

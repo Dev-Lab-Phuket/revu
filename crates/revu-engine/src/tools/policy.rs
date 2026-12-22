@@ -4,6 +4,10 @@ use std::{
     collections::BTreeMap,
     fs::{Metadata, Permissions},
     path::{Path, PathBuf},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 
 use globset::{GlobBuilder, GlobMatcher};
@@ -29,6 +33,8 @@ pub struct ToolPolicy {
 pub struct GitNexusBinding {
     launcher: PathBuf,
     repository: PathBuf,
+    restrict_results: bool,
+    dispatch_failed: Arc<AtomicBool>,
 }
 
 impl GitNexusBinding {
@@ -39,7 +45,53 @@ impl GitNexusBinding {
         (canonical == launcher && launcher.symlink_metadata().ok()?.is_file()).then_some(Self {
             launcher,
             repository,
+            restrict_results: false,
+            dispatch_failed: Arc::default(),
         })
+    }
+
+    /// Extend a listed repository's grant to one of its linked worktrees. The
+    /// launcher still belongs to the listed checkout, never to the worktree.
+    pub(crate) fn for_linked_worktree(mut self, worktree: PathBuf) -> Self {
+        self.repository = worktree;
+        self
+    }
+
+    pub(crate) fn with_review_ignores(mut self) -> Self {
+        self.restrict_results = true;
+        self
+    }
+
+    pub(super) fn restrict_results(&self) -> bool {
+        self.restrict_results
+    }
+
+    fn is_current(&self) -> bool {
+        self.launcher
+            .canonicalize()
+            .is_ok_and(|path| path == self.launcher)
+            && self
+                .launcher
+                .symlink_metadata()
+                .is_ok_and(|metadata| metadata.is_file())
+    }
+
+    pub(super) fn authorize_dispatch(&self, worktree: &Path) -> bool {
+        let authorized = self.is_current()
+            && !self.launcher.starts_with(worktree)
+            && !self.repository.starts_with(worktree);
+        if !authorized {
+            self.mark_dispatch_failed();
+        }
+        authorized
+    }
+
+    pub(super) fn mark_dispatch_failed(&self) {
+        self.dispatch_failed.store(true, Ordering::Release);
+    }
+
+    pub(crate) fn cache_authorized(&self) -> bool {
+        !self.dispatch_failed.load(Ordering::Acquire) && self.is_current()
     }
 
     pub fn launcher(&self) -> &Path {
@@ -307,4 +359,34 @@ pub trait ToolHandler: Send + Sync {
         input: &'a Value,
         context: &'a ToolContext<'a>,
     ) -> BoxFuture<'a, Value>;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    #[test]
+    fn gitnexus_dispatch_denial_survives_launcher_restoration_for_cache() {
+        let checkout = tempfile::tempdir().unwrap();
+        let review = tempfile::tempdir().unwrap();
+        let launcher = checkout.path().join(".gitnexus/run.cjs");
+        fs::create_dir(launcher.parent().unwrap()).unwrap();
+        fs::write(&launcher, "").unwrap();
+        let original = GitNexusBinding::from_trusted_repo(checkout.path()).unwrap();
+        let dispatch = original.clone();
+        assert!(original.cache_authorized());
+        assert!(dispatch.authorize_dispatch(review.path()));
+        fs::remove_file(&launcher).unwrap();
+        assert!(!original.cache_authorized());
+        assert!(!dispatch.authorize_dispatch(review.path()));
+        fs::write(&launcher, "").unwrap();
+        assert!(dispatch.authorize_dispatch(review.path()));
+        assert!(!original.cache_authorized());
+        assert!(
+            GitNexusBinding::from_trusted_repo(checkout.path())
+                .unwrap()
+                .cache_authorized()
+        );
+    }
 }

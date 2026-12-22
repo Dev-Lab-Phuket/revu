@@ -1,5 +1,11 @@
+#[path = "diagnostics.rs"]
+pub(crate) mod diagnostics;
+
+use diagnostics::{AnalysisFailure, GraphMeasurements};
+
 use super::{
     Availability, ContextProvider, GitContextProvider, LEAN_CTX_HINTS, bound_provider_text,
+    git::source_excerpt,
     mcp::{McpError, unwrap_result},
     process::check,
     snapshot::{BoundSession, SnapshotBinding, outside_graph},
@@ -36,6 +42,33 @@ pub(super) const TOOL_OUTPUT: usize = 128 * 1024;
 const TOOL_RESULT: usize = 16 * 1024;
 const RISK_TIMEOUT: Duration = Duration::from_secs(60);
 const RISK_OUTPUT: usize = 1024 * 1024;
+const MAX_LOCATED_CALLERS: usize = 20;
+const MAX_SITE_BYTES: usize = 4 * 1024;
+
+pub(crate) fn dispatch_reviewer(
+    binding: &SnapshotBinding,
+    method: &str,
+    arguments: Value,
+    timeout: Duration,
+    cancel: &CancellationToken,
+    measurements: &GraphMeasurements,
+) -> Result<Value, ProviderError> {
+    let cancelled = || cancel.is_cancelled();
+    let result = binding.with_session(timeout, TOOL_OUTPUT, Some(&cancelled), |session| {
+        check(Some(&cancelled))?;
+        let before = session.sent();
+        let result = session.call(method, arguments);
+        // A request can fail before it reaches the analyzer.
+        if session.sent() > before {
+            measurements.tool_dispatched(method);
+        }
+        result
+    });
+    if !cancelled() {
+        measurements.check_binding(binding);
+    }
+    result
+}
 
 #[derive(Clone)]
 pub struct SnapshotToolBridge {
@@ -52,9 +85,9 @@ impl SnapshotToolBridge {
             return Ok(json!({"ok": false,"error":"invalid input"}));
         };
         let cancel = || self.cancelled.load(Ordering::Acquire);
-        let value = binding.with_session(TOOL_TIMEOUT, TOOL_OUTPUT, Some(&cancel), |session| {
-            Ok(unwrap_result(session.call(name, args)?, Some(TOOL_RESULT))?)
-        });
+        let value = binding
+            .call_reviewer(name, args, TOOL_TIMEOUT, &cancel)
+            .and_then(|raw| Ok(unwrap_result(raw, Some(TOOL_RESULT))?));
         check(Some(&cancel))?;
         match value {
             Ok(mut value) => {
@@ -151,6 +184,7 @@ pub struct GitNexusContextProvider {
     escalate_fan_in: i64,
     cancelled: Arc<AtomicBool>,
     run_cancel: Option<CancellationToken>,
+    measurements: Arc<GraphMeasurements>,
     // One reviewed input per run-scoped provider. Cache graph work before
     // applying chunk limits, so a small chunk cannot narrow later requests.
     analysis: Mutex<Option<AnalysisCache>>,
@@ -171,12 +205,18 @@ impl GitNexusContextProvider {
             escalate_fan_in,
             cancelled,
             run_cancel: None,
+            measurements: Arc::default(),
             analysis: Mutex::new(None),
         }
     }
 
     pub(crate) fn with_cancellation(mut self, cancel: CancellationToken) -> Self {
         self.run_cancel = Some(cancel);
+        self
+    }
+
+    pub(crate) fn with_measurements(mut self, measurements: Arc<GraphMeasurements>) -> Self {
+        self.measurements = measurements;
         self
     }
 
@@ -243,7 +283,9 @@ impl GitNexusContextProvider {
             match cache.as_ref().map(|cached| &cached.work) {
                 Some(CachedGraph::Complete(analysis)) => {
                     // Recheck provenance without opening a new MCP session.
-                    binding.validate_cached(Some(&cancel))?;
+                    let validation = binding.validate_cached(Some(&cancel));
+                    self.measurements.check_binding(binding);
+                    validation?;
                     let analysis = analysis.clone();
                     check(Some(&cancel))?;
                     if !binding.is_usable() {
@@ -269,7 +311,7 @@ impl GitNexusContextProvider {
             .copied()
             .filter(|file| !binding.ingested(file))
             .collect::<Vec<_>>();
-        let (discovery, enriched) =
+        let session_result =
             binding.with_session(RISK_TIMEOUT, RISK_OUTPUT, Some(&cancel), |session| {
                 let discovery = if let Some(discovery) = cached_discovery {
                     discovery.clone()
@@ -283,6 +325,8 @@ impl GitNexusContextProvider {
                             listed(missing.into_iter())
                         ));
                     }
+                    self.measurements
+                        .discovery(discovery.discovered, discovery.exact);
                     discovery
                 };
                 let enriched = enrich(
@@ -291,10 +335,30 @@ impl GitNexusContextProvider {
                     self.escalate_fan_in,
                     cached_impacts,
                     retry_first,
+                    &self.measurements,
                 )?;
                 Ok((discovery, enriched))
-            })?;
-        let (analysis, impacts, retry_first) = enriched;
+            });
+        self.measurements.check_binding(binding);
+        if let Err(error) = &session_result
+            && binding.is_usable()
+            && !cancel()
+        {
+            let io = match error.downcast_ref::<McpError>() {
+                Some(McpError::Transport(err)) => Some(err),
+                _ => error.downcast_ref::<std::io::Error>(),
+            };
+            let reason = match error.downcast_ref::<McpError>() {
+                Some(McpError::Overflow) => AnalysisFailure::OutputLimit,
+                Some(McpError::Malformed) => AnalysisFailure::InvalidResponse,
+                _ if io.is_some_and(|err| err.kind() == std::io::ErrorKind::TimedOut) => {
+                    AnalysisFailure::Timeout
+                }
+                _ => AnalysisFailure::QueryFailed,
+            };
+            self.measurements.analysis_failed(reason);
+        }
+        let (discovery, (analysis, impacts, retry_first)) = session_result?;
         check(Some(&cancel))?;
         if !binding.is_usable() {
             return Err("snapshot graph unavailable".into());
@@ -353,11 +417,14 @@ impl ContextProvider for GitNexusContextProvider {
         };
         let fallback = || {
             check(request.cancelled)?;
-            // Omissions belong to the selected source, just like caller sites.
-            self.local.caller_evidence(EvidenceRequest {
+            let evidence = self.local.caller_evidence(EvidenceRequest {
                 risk_report: None,
                 ..request
-            })
+            })?;
+            if evidence.status != CallerStatus::Unavailable {
+                self.measurements.callers(None);
+            }
+            Ok(evidence)
         };
         if !request.symbols_complete || (request.chunk.is_some() && request.symbols.is_empty()) {
             return fallback();
@@ -455,6 +522,7 @@ impl ContextProvider for GitNexusContextProvider {
         }
         .bound(request.limits);
         check(request.cancelled)?;
+        self.measurements.callers(Some(evidence.graph_verified));
         Ok(evidence)
     }
     fn excerpt(
@@ -503,6 +571,7 @@ struct Analysis {
 #[derive(Clone)]
 struct Discovery {
     candidates: Vec<Candidate>,
+    discovered: usize,
     exact: bool,
     notes: Vec<String>,
 }
@@ -565,11 +634,11 @@ fn discover(result: &Value, selected: &BTreeSet<&str>) -> Result<Discovery, Prov
         .filter(|p| !covered.contains(*p))
         .collect::<Vec<_>>();
     let mut notes = Vec::new();
-    if result["partial"] == true {
-        notes.push("GitNexus result partial".into());
-    }
-    if result["truncated"] == true {
-        notes.push("GitNexus result truncated".into());
+    // Only an absent or false flag means a whole result.
+    for flag in ["partial", "truncated"] {
+        if result.get(flag).is_some_and(|value| value != false) {
+            notes.push(format!("GitNexus result {flag}"));
+        }
     }
     let exact = notes.is_empty()
         && invalid == 0
@@ -587,6 +656,7 @@ fn discover(result: &Value, selected: &BTreeSet<&str>) -> Result<Discovery, Prov
         listed(uncovered.into_iter())
     ));
     Ok(Discovery {
+        discovered: discovered - deduplicated,
         candidates,
         exact,
         notes,
@@ -621,12 +691,34 @@ fn normalize(row: &Value) -> Option<Candidate> {
 #[derive(Clone)]
 struct SymbolImpact {
     entry: RiskEntry,
+    /// Declaration line of the changed symbol, once known.
+    line: Option<u64>,
     callers: Vec<CallerSite>,
+    /// Direct callers the reply names by UID and file but does not locate.
+    unlocated: Vec<CallerNode>,
+    /// Every direct caller has a source site.
+    located: bool,
+    /// The search for source sites finished, whether or not it found them all.
+    placed: bool,
+    /// An exact reply that resolved no callers. Fan-in stays unknown, but
+    /// asking the same immutable graph again cannot change the answer.
+    no_callers: bool,
+}
+
+#[derive(Clone)]
+struct CallerNode {
+    uid: String,
+    file: String,
+    whole_file: bool,
 }
 
 impl SymbolImpact {
     fn is_complete(&self) -> bool {
         self.entry.fan_in >= 0
+    }
+
+    fn is_settled(&self) -> bool {
+        self.no_callers || (self.is_complete() && self.placed)
     }
 
     fn unknown(candidate: &Candidate) -> Self {
@@ -639,7 +731,12 @@ impl SymbolImpact {
                 has_test: HasTest::Unknown,
                 priority: RiskPriority::Medium,
             },
+            line: candidate.line,
             callers: vec![],
+            unlocated: vec![],
+            located: false,
+            placed: false,
+            no_callers: false,
         }
     }
 }
@@ -652,6 +749,7 @@ fn enrich(
     fan_in: i64,
     previous: Option<&BTreeMap<Candidate, SymbolImpact>>,
     retry_first: Option<usize>,
+    measurements: &GraphMeasurements,
 ) -> Result<ImpactBatch, ProviderError> {
     let mut notes = discovery.notes.clone();
     let mut skipped = 0;
@@ -661,62 +759,117 @@ fn enrich(
     // session must not starve the symbols after it.
     let start = retry_first.filter(|&index| index < len).unwrap_or(0);
     let mut results = Vec::with_capacity(len);
-    let mut overflow_at = None;
+    let mut stopped = None;
     let mut retry_first = None;
     for index in (start..len).chain(0..start) {
         let candidate = &discovery.candidates[index];
         let impact = if let Some(impact) = previous.and_then(|cache| cache.get(candidate)) {
             impact.clone()
-        } else if overflow_at.is_none() && session.remaining() >= Duration::from_millis(250) {
-            match lookup_impact(session, candidate, fan_in) {
-                Ok(impact) => impact,
-                Err(error)
-                    if matches!(error.downcast_ref::<McpError>(), Some(McpError::Overflow)) =>
-                {
-                    // The session cannot consume more replies, but completed
-                    // symbols can still pass provenance checks and be reused.
-                    overflow_at = Some(index);
+        } else if stopped.is_none() && session.remaining() >= Duration::from_millis(250) {
+            measurements.impact(false);
+            match lookup_impact(session, candidate, fan_in, measurements) {
+                Ok(impact) => {
+                    if impact.is_complete() {
+                        measurements.impact(true);
+                    }
+                    impact
+                }
+                Err(error) => {
+                    let Some((reason, label)) = (match error.downcast_ref::<McpError>() {
+                        Some(McpError::Overflow) => {
+                            Some((AnalysisFailure::OutputLimit, "session output limit"))
+                        }
+                        Some(McpError::Malformed) => {
+                            Some((AnalysisFailure::InvalidResponse, "invalid response"))
+                        }
+                        Some(McpError::Transport(err))
+                            if err.kind() == std::io::ErrorKind::TimedOut =>
+                        {
+                            Some((AnalysisFailure::Timeout, "session deadline"))
+                        }
+                        _ => None,
+                    }) else {
+                        return Err(error);
+                    };
+                    // Stop consuming this session; keep the results that can
+                    // still pass post-validation and resume later symbols next time.
+                    stopped = Some((index, label));
+                    measurements.analysis_failed(reason);
                     SymbolImpact::unknown(candidate)
                 }
-                Err(error) => return Err(error),
             }
         } else {
             skipped += 1;
-            if overflow_at.is_some() {
-                retry_first.get_or_insert(index);
-            }
+            retry_first.get_or_insert(index);
             SymbolImpact::unknown(candidate)
         };
-        if impact.is_complete() {
-            impacts.insert(candidate.clone(), impact.clone());
-        }
         results.push(impact);
     }
     results.rotate_right(start);
-    let (entries, sites): (Vec<_>, Vec<_>) = discovery
+    // Fan-in for every symbol comes first; caller sites use what is left of
+    // the session. A failure here never discards an established count.
+    for (candidate, impact) in discovery.candidates.iter().zip(&mut results) {
+        if stopped.is_none()
+            && impact.is_complete()
+            && !impact.placed
+            && let Err(error) = locate_callers(session, candidate, impact)
+        {
+            // A fresh session has a new deadline and output budget.
+            measurements.analysis_failed(match error.downcast_ref::<McpError>() {
+                Some(McpError::Overflow) => AnalysisFailure::OutputLimit,
+                Some(McpError::Transport(err)) if err.kind() == std::io::ErrorKind::TimedOut => {
+                    AnalysisFailure::Timeout
+                }
+                Some(McpError::Transport(_)) => AnalysisFailure::QueryFailed,
+                Some(McpError::Malformed) => {
+                    impact.placed = true;
+                    AnalysisFailure::InvalidResponse
+                }
+                _ => return Err(error),
+            });
+            break;
+        }
+    }
+    for (candidate, impact) in discovery.candidates.iter().zip(&results) {
+        if impact.is_complete() || impact.no_callers {
+            impacts.insert(candidate.clone(), impact.clone());
+        }
+    }
+    let completed = results.iter().filter(|impact| impact.is_complete()).count();
+    let settled = results.iter().all(SymbolImpact::is_settled);
+    let (mut entries, sites): (Vec<_>, Vec<_>) = discovery
         .candidates
         .iter()
         .zip(results)
         .map(|(candidate, impact)| {
-            let complete = impact.is_complete();
-            (impact.entry, (candidate.clone(), impact.callers, complete))
+            let complete = impact.is_complete() && impact.located;
+            let candidate = Candidate {
+                line: impact.line,
+                ..candidate.clone()
+            };
+            (impact.entry, (candidate, impact.callers, complete))
         })
         .unzip();
     let attempted = entries.len() - skipped;
-    let completed = impacts.len();
     let degraded = entries.len() - completed;
     notes.push(format!(
         "GitNexus impact: attempted={attempted} completed={completed} degraded={degraded}"
     ));
-    if overflow_at.is_some() {
-        notes.push("GitNexus impact: session output limit exceeded".into());
+    if let Some((_, reason)) = stopped {
+        notes.push(if reason == "session output limit" {
+            "GitNexus impact: session output limit exceeded".into()
+        } else {
+            format!("GitNexus impact: session stopped ({reason})")
+        });
     }
     if skipped > 0 {
-        let reason = if overflow_at.is_some() {
-            "session output limit"
-        } else {
-            "session deadline"
-        };
+        let reason = stopped.map_or_else(
+            || {
+                measurements.analysis_failed(AnalysisFailure::Timeout);
+                "session deadline"
+            },
+            |(_, reason)| reason,
+        );
         notes.push(format!("GitNexus impact: skipped={skipped} ({reason})"));
     }
     let status = if discovery.exact && degraded == 0 {
@@ -724,10 +877,20 @@ fn enrich(
     } else {
         Status::Partial
     };
+    if status == Status::Partial {
+        for entry in &mut entries {
+            if entry.fan_in == 0 {
+                entry.fan_in = -1;
+            }
+            if entry.priority == RiskPriority::Low {
+                entry.priority = RiskPriority::Medium;
+            }
+        }
+    }
     Ok((
         Analysis {
             discovery_exact: discovery.exact,
-            completed: status == Status::Ok,
+            completed: discovery.exact && settled,
             report: RiskReport {
                 status,
                 summary: format!("{} changed symbols", entries.len()),
@@ -737,7 +900,7 @@ fn enrich(
             sites,
         },
         impacts,
-        retry_first.or(overflow_at),
+        retry_first.or(stopped.map(|(index, _)| index)),
     ))
 }
 
@@ -745,6 +908,7 @@ fn lookup_impact(
     session: &mut BoundSession<'_>,
     candidate: &Candidate,
     fan_in: i64,
+    measurements: &GraphMeasurements,
 ) -> Result<SymbolImpact, ProviderError> {
     let mut args = json!({"direction":"upstream","mode":"callgraph","relationTypes":["CALLS"],"includeTests":false,"maxDepth":3,"limit":100});
     if let Some(uid) = &candidate.uid {
@@ -762,14 +926,169 @@ fn lookup_impact(
         }
         Err(error) => return Err(error),
     };
-    let Ok(data) = unwrap_result(raw, None) else {
-        return Ok(SymbolImpact::unknown(candidate));
+    let data = match unwrap_result(raw, None) {
+        Ok(data) => data,
+        Err(error) => {
+            if matches!(error, McpError::Malformed) {
+                measurements.analysis_failed(AnalysisFailure::InvalidResponse);
+            }
+            return Ok(SymbolImpact::unknown(candidate));
+        }
     };
     Ok(map_impact(
         data.get("impact").unwrap_or(&data),
         candidate,
         fan_in,
     ))
+}
+
+/// Resolve a symbol's one-based declaration range by its exact UID.
+fn symbol_range(
+    session: &mut BoundSession<'_>,
+    uid: &str,
+    file: &str,
+) -> Result<Option<(u64, u64)>, ProviderError> {
+    let raw = match session.call("context", json!({"uid": uid, "include_content": false})) {
+        Ok(raw) => raw,
+        Err(error) if matches!(error.downcast_ref::<McpError>(), Some(McpError::Tool)) => {
+            return Ok(None);
+        }
+        Err(error) => return Err(error),
+    };
+    Ok(unwrap_result(raw, None).ok().and_then(|data| {
+        let symbol = &data["symbol"];
+        (symbol["uid"] == uid && symbol["filePath"] == file)
+            .then(|| symbol["startLine"].as_u64().zip(symbol["endLine"].as_u64()))?
+            .filter(|&(start, end)| start >= 1 && start <= end && end <= MAX_SAFE_INTEGER)
+    }))
+}
+
+/// The analyzer's change and impact rows carry identity but no source position.
+/// Resolve the declaration and each caller, then quote the call from the
+/// graph's own checkout, which the session validates before and after this work.
+fn locate_callers(
+    session: &mut BoundSession<'_>,
+    candidate: &Candidate,
+    impact: &mut SymbolImpact,
+) -> Result<(), ProviderError> {
+    // Leave `placed` unset at the deadline, so a later session can resume here.
+    let expired = |session: &BoundSession<'_>| session.remaining() < Duration::from_millis(250);
+    if impact.line.is_none()
+        && let Some(uid) = &candidate.uid
+    {
+        if expired(session) {
+            return Ok(());
+        }
+        impact.line = symbol_range(session, uid, &candidate.file)?.map(|(start, _)| start);
+    }
+    // One missing site sends the whole request to Git, so stop at the first.
+    if impact.line.is_some() && impact.unlocated.len() <= MAX_LOCATED_CALLERS {
+        while let Some(node) = impact.unlocated.first().cloned() {
+            if expired(session) {
+                return Ok(());
+            }
+            let range = if node.whole_file {
+                Some((1, u64::MAX))
+            } else {
+                symbol_range(session, &node.uid, &node.file)?
+            };
+            impact.unlocated.remove(0);
+            let Some(site) = range.and_then(|range| {
+                let source = session.source(&node.file)?;
+                let line = call_line(
+                    &source,
+                    &candidate.name,
+                    range,
+                    node.whole_file,
+                    candidate.kind == "Method",
+                )?;
+                // A long neighbouring line must not crowd out the call.
+                let text = [8, 2, 0]
+                    .into_iter()
+                    .map(|radius| source_excerpt(&source, line, radius))
+                    .find(|text| text.len() <= MAX_SITE_BYTES)?;
+                Some(CallerSite {
+                    export_name: candidate.name.clone(),
+                    file: node.file,
+                    line,
+                    text,
+                })
+            }) else {
+                break;
+            };
+            impact.callers.push(site);
+        }
+    }
+    impact.located = i64::try_from(impact.callers.len()) == Ok(impact.entry.fan_in);
+    impact.placed = true;
+    Ok(())
+}
+
+/// Find where a caller uses `name`, preferring a call to another mention. An
+/// aliased call has no such line, so the caller's evidence comes from Git.
+fn call_line(
+    source: &str,
+    name: &str,
+    (start, end): (u64, u64),
+    calls_only: bool,
+    method: bool,
+) -> Option<u64> {
+    let word = |c: char| c.is_alphanumeric() || matches!(c, '_' | '$');
+    let start_offset = source
+        .split_inclusive('\n')
+        .take((start - 1) as usize)
+        .map(str::len)
+        .sum::<usize>();
+    let comment_open = |text: &str, previous| {
+        let open = text.rfind("/*");
+        let close = text.rfind("*/");
+        if open.is_none() && close.is_none() {
+            previous
+        } else {
+            open > close
+        }
+    };
+    let trailing_dot = |text: &str, previous| {
+        let text = text.trim_end();
+        if text.is_empty() {
+            previous
+        } else {
+            text.ends_with('.')
+        }
+    };
+    let mut open_comment = false;
+    let mut after_dot = false;
+    let mut mention = None;
+    for (number, line) in (start..=end).zip(source[start_offset..].lines()) {
+        for (at, _) in line.match_indices(name) {
+            let (before, rest) = (&line[..at], &line[at + name.len()..]);
+            if before.ends_with(word)
+                || rest.starts_with(word)
+                || !in_code(before)
+                || (!method && trailing_dot(before, after_dot))
+                || comment_open(before, open_comment)
+            {
+                continue;
+            }
+            if rest.trim_start().starts_with('(') {
+                return Some(number);
+            }
+            mention.get_or_insert(number);
+        }
+        open_comment = comment_open(line, open_comment);
+        after_dot = trailing_dot(line, after_dot);
+    }
+    mention.filter(|_| !calls_only)
+}
+
+/// Reject text inside a comment or string on the same line. This is not a
+/// parser: a use it wrongly rejects only means that Git supplies the evidence.
+fn in_code(before: &str) -> bool {
+    !before.trim_start().starts_with(['#', '*'])
+        && !["//", "/*", "# "].iter().any(|mark| before.contains(mark))
+        && ['"', '\'', '`']
+            .iter()
+            .all(|&quote| before.matches(quote).count() % 2 == 0)
 }
 
 fn map_impact(data: &Value, candidate: &Candidate, threshold: i64) -> SymbolImpact {
@@ -825,6 +1144,19 @@ fn map_impact(data: &Value, candidate: &Candidate, threshold: i64) -> SymbolImpa
                 line,
                 text: text.into(),
             });
+        } else if let Some((uid, file)) = id
+            .zip(
+                row["filePath"]
+                    .as_str()
+                    .filter(|path| safe_source_path(path)),
+            )
+            .filter(|_| row.get("excerpt").is_none())
+        {
+            impact.unlocated.push(CallerNode {
+                uid: uid.into(),
+                file: file.into(),
+                whole_file: row["type"] == "File",
+            });
         }
     }
     // Different sites can share one UID, and UID-less sites can overlap the
@@ -852,18 +1184,30 @@ fn map_impact(data: &Value, candidate: &Candidate, threshold: i64) -> SymbolImpa
             true
         })
     });
-    let exact = data["epistemic"] == "exact"
+    let whole = data["epistemic"] == "exact"
         && ["partial", "truncated"]
             .into_iter()
             .all(|flag| data.get(flag).is_none_or(|v| v == false))
+        && flows_exact;
+    let exact = whole
         && matches!(risk, "LOW" | "MEDIUM" | "HIGH" | "CRITICAL")
         && direct == generation
         && direct == Some(identified as u64)
-        && rows.is_some_and(|rows| rows.len() == identified)
-        && impact.callers.len() == identified
-        && flows_exact;
+        && rows.is_some_and(|rows| rows.len() == identified);
+    // The analyzer reports an unreferenced symbol as UNKNOWN, not as zero.
+    impact.no_callers = whole
+        && data["risk"] == "UNKNOWN"
+        && direct == Some(0)
+        && [("byDepthCounts", json!(0)), ("byDepth", json!([]))]
+            .into_iter()
+            .all(|(key, none)| match data.get(key) {
+                None => true,
+                Some(Value::Object(depths)) => depths.get("1").is_none_or(|value| *value == none),
+                Some(_) => false,
+            });
     if exact {
         impact.entry.fan_in = identified as i64;
+        impact.located = impact.callers.len() == identified;
     }
     impact.entry.priority = if (identified as i64 >= threshold && (identified > 0 || exact))
         || (exact && (matches!(risk, "HIGH" | "CRITICAL") || impact.entry.flows.len() >= 3))
@@ -885,4 +1229,116 @@ fn listed<'a>(items: impl Iterator<Item = &'a str>) -> String {
     items.sort_unstable();
     items.truncate(32);
     bound_provider_text(items.join(","), 300)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn candidate() -> Candidate {
+        Candidate {
+            file: "api.ts".into(),
+            name: "target".into(),
+            kind: "Function".into(),
+            uid: Some("Function:api.ts:target".into()),
+            line: Some(1),
+        }
+    }
+
+    // Replies as GitNexus 1.6.12 sends them: no caller line or excerpt.
+    fn reply(callers: &[&str], risk: &str) -> Value {
+        let rows: Vec<_> = callers
+            .iter()
+            .map(|name| {
+                json!({"depth":1,"id":format!("Function:caller.ts:{name}"),"name":name,"type":"Function",
+                    "filePath":"caller.ts","relationType":"CALLS","confidence":0.9,"processes":[]})
+            })
+            .collect();
+        let (counts, depths) = if rows.is_empty() {
+            (json!({}), json!({}))
+        } else {
+            (json!({"1":rows.len()}), json!({"1":rows}))
+        };
+        json!({"target":{"id":"Function:api.ts:target","name":"target","type":"Function","filePath":"api.ts"},
+            "risk":risk,"epistemic":"exact","summary":{"direct":callers.len()},
+            "byDepthCounts":counts,"affected_processes":[],"byDepth":depths})
+    }
+
+    #[test]
+    fn gitnexus_impact_counts_callers_without_source_positions() {
+        let impact = map_impact(&reply(&["one", "two"], "LOW"), &candidate(), 5);
+        assert_eq!(impact.entry.fan_in, 2);
+        assert!(impact.is_complete() && !impact.located);
+        assert_eq!(impact.unlocated.len(), 2);
+        assert!(impact.callers.is_empty());
+    }
+
+    #[test]
+    fn gitnexus_impact_without_callers_is_settled_but_unknown() {
+        let unknown = map_impact(&reply(&[], "UNKNOWN"), &candidate(), 5);
+        assert_eq!(unknown.entry.fan_in, -1);
+        assert_ne!(unknown.entry.priority, RiskPriority::Low);
+        assert!(unknown.is_settled() && !unknown.is_complete());
+        // Degraded or malformed replies must be asked again.
+        for (key, value) in [
+            ("partial", json!(true)),
+            ("epistemic", json!("lower-bound")),
+            ("risk", json!(null)),
+            ("byDepth", json!({"1":"none"})),
+            ("byDepth", json!([])),
+            ("byDepthCounts", json!(null)),
+            ("byDepthCounts", json!({"1":"0"})),
+        ] {
+            let mut degraded = reply(&[], "UNKNOWN");
+            degraded[key] = value;
+            assert!(
+                !map_impact(&degraded, &candidate(), 5).is_settled(),
+                "{key}"
+            );
+        }
+    }
+
+    #[test]
+    fn gitnexus_call_line_prefers_calls_inside_the_caller() {
+        let source = "import { target } from './api';\ntargeted();\nfunction a() {\n  return target;\n}\nfunction b() {\n  target ();\n}\n";
+        let find =
+            |source, range, calls_only| call_line(source, "target", range, calls_only, false);
+        assert_eq!(find(source, (1, u64::MAX), true), Some(7));
+        assert_eq!(find(source, (3, 5), false), Some(4));
+        assert_eq!(find(source, (3, 5), true), None);
+        assert_eq!(find(source, (2, 2), false), None);
+        assert_eq!(find(source, (90, 95), false), None);
+        // A comment or string is not a call, even when it looks like one.
+        let quoted = "// target()\n * target()\n# target()\nx = 1 # target()\nlog(\"target()\");\nlog(\"a\", target());\n";
+        assert_eq!(find(quoted, (1, 5), false), None);
+        assert_eq!(find(quoted, (1, 6), false), Some(6));
+
+        let aliased = "import { target as invoke } from './api';\nfunction caller() { logger.target(); return invoke(); }\n";
+        assert_eq!(find(aliased, (2, 2), false), None);
+        assert_eq!(find(aliased, (2, 2), true), None);
+        assert_eq!(call_line(aliased, "target", (2, 2), true, true), Some(2));
+        assert_eq!(find("let fn = logger. target;", (1, 1), false), None);
+        assert_eq!(find("logger.\n  target();", (1, 2), true), None);
+        assert_eq!(find("api::target();", (1, 1), true), Some(1));
+
+        let commented = "function caller() {\n /*\n target();\n */\n return target();\n}\n";
+        assert_eq!(find(commented, (1, 4), false), None);
+        assert_eq!(find(commented, (1, 6), true), Some(5));
+        assert_eq!(find("/*\n target\n */", (1, 3), false), None);
+        assert_eq!(find("target();\ntarget();", (1, 2), true), Some(1));
+    }
+
+    #[test]
+    fn gitnexus_discovery_with_a_malformed_flag_is_not_exact() {
+        let selected = BTreeSet::from(["api.ts"]);
+        let mut result = json!({"changed_symbols":[{"id":"Function:api.ts:target","name":"target",
+            "type":"Function","filePath":"api.ts","change_type":"touched"}]});
+        assert!(discover(&result, &selected).unwrap().exact);
+        for flag in ["partial", "truncated"] {
+            result[flag] = json!("true");
+            assert!(!discover(&result, &selected).unwrap().exact, "{flag}");
+            result[flag] = json!(false);
+            assert!(discover(&result, &selected).unwrap().exact, "{flag}");
+        }
+    }
 }

@@ -3,7 +3,11 @@ use std::{
     io::{self, Read, Write},
     os::unix::process::CommandExt,
     process::{Child, Command, ExitStatus, Stdio},
-    sync::mpsc::{self, Receiver, SyncSender},
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+        mpsc::{self, Receiver, SyncSender},
+    },
     time::{Duration, Instant},
 };
 
@@ -20,7 +24,8 @@ pub(super) fn check(cancel: Cancel<'_>) -> io::Result<()> {
 
 pub(super) struct Process {
     child: Child,
-    pub input: Option<SyncSender<Vec<u8>>>,
+    pub input: Option<SyncSender<(Vec<u8>, Option<u64>)>>,
+    pub written: Arc<AtomicU64>,
     events: Receiver<io::Result<Output>>,
     pub deadline: Instant,
 }
@@ -62,13 +67,18 @@ impl Process {
             spawn_reader(stderr, tx.clone(), true);
         }
         let writer = tx;
+        let written = Arc::new(AtomicU64::new(0));
         let input = child.stdin.take().map(|mut pipe| {
-            let (tx, rx) = mpsc::sync_channel::<Vec<u8>>(2);
+            let (tx, rx) = mpsc::sync_channel::<(Vec<u8>, Option<u64>)>(2);
+            let written = Arc::clone(&written);
             std::thread::spawn(move || {
-                while let Ok(data) = rx.recv() {
+                while let Ok((data, id)) = rx.recv() {
                     if let Err(err) = pipe.write_all(&data) {
                         let _ = writer.send(Err(err));
                         break;
+                    }
+                    if let Some(id) = id {
+                        written.store(id, Ordering::Relaxed);
                     }
                 }
             });
@@ -77,6 +87,7 @@ impl Process {
         Ok(Self {
             child,
             input,
+            written,
             events,
             deadline,
         })
