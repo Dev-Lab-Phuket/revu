@@ -317,7 +317,7 @@ fn tui_qmd_renders_status_and_only_sanitized_metrics() {
         assert_eq!(
             row.text,
             format!(
-                "QMD: {label} — {returned} returned, {included} included ({} B), 2 queries, 12 ms{suffix}",
+                "QMD: {label}{suffix} — {returned} returned, {included} included ({} B), 2 queries, 12 ms",
                 included * 123
             )
         );

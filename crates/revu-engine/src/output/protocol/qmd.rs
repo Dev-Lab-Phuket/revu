@@ -56,7 +56,7 @@ pub fn qmd_stage_text(event: &Value) -> Option<String> {
         ""
     };
     Some(format!(
-        "QMD: {status} — {} returned, {} included ({} B), {} queries, {} ms{truncated}",
+        "QMD: {status}{truncated} — {} returned, {} included ({} B), {} queries, {} ms",
         count("returned_hits"),
         count("included_passages"),
         count("included_bytes"),

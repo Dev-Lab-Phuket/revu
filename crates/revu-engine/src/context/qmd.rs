@@ -149,7 +149,6 @@ fn retrieve(
     mut spawned: impl FnMut(u32),
 ) -> io::Result<QmdRetrieval> {
     let start = Instant::now();
-    let timeout = options.timeout.min(QMD_TIMEOUT);
     check(options.cancelled)?;
     let (queries, truncated) = query::build(input);
     let mut report = QmdReport {
@@ -164,7 +163,7 @@ fn retrieve(
         let mut raw_left = QMD_RAW_STDOUT_MAX_BYTES;
         for query in queries {
             check(options.cancelled)?;
-            let remaining = timeout.saturating_sub(start.elapsed());
+            let remaining = options.timeout.saturating_sub(start.elapsed());
             if remaining.is_zero() {
                 report.status = QmdStatus::Timeout;
                 break;
@@ -324,8 +323,13 @@ fn parse_rows(raw: &[u8]) -> Option<Vec<Value>> {
         _ => return None,
     };
     // A malformed row makes the response unusable, unlike a row rejected on merit.
+    // QMD may omit the snippet; such a row is only skipped.
     rows.iter()
-        .all(|row| row["file"].is_string() && row["score"].is_number())
+        .all(|row| {
+            row["file"].is_string()
+                && row["score"].is_number()
+                && row.get("snippet").is_none_or(Value::is_string)
+        })
         .then_some(rows)
 }
 

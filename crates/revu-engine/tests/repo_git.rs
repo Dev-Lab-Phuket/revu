@@ -1133,6 +1133,46 @@ fn repo_git_pr_incremental_noops_and_profile_restoration() {
 }
 
 #[test]
+fn repo_git_pr_delta_context_excludes_reviewed_additions_and_ignored_files() {
+    let f = Fixture::new();
+    f.write("api.ts", "base\n");
+    let base = f.commit("base");
+    f.write("api.ts", "base\nfunction reviewedEarlier() {}\n");
+    let prior = f.commit("prior review");
+    f.write(
+        "api.ts",
+        "base\nfunction reviewedEarlier() {}\nfunction pushedNow() {}\n",
+    );
+    f.write("ignore.txt", "ignored\n");
+    let head = f.commit("delta");
+    f.run(&[
+        "config",
+        "remote.origin.url",
+        "https://github.com/Owner/Repo",
+    ]);
+    let opts = PreparePrOptions {
+        incremental_from: Some(&prior),
+        reviewed_base_sha: Some(&base),
+        ..Default::default()
+    };
+    let provider = fake(&head, &base);
+    let pr = prepare_pr_input(f.ctx(), f.repo(), PrRequest::Number(7), &provider, &opts).unwrap();
+    assert_eq!(pr.scope, PrScope::Incremental);
+    let mut selected = pr.prepared.input.clone();
+    selected.hunks.retain(|hunk| hunk.file == "api.ts");
+    let added = |input: &revu_core::types::ReviewInput| {
+        let [hunk] = input.hunks.as_slice() else {
+            panic!("expected one hunk")
+        };
+        assert_eq!(hunk.file, "api.ts");
+        hunk.added_lines.clone()
+    };
+    assert_eq!(added(&selected), [2, 3]);
+    assert_eq!(added(&pr.delta_context_input(&selected).unwrap()), [3]);
+    f.cleanup(pr.prepared);
+}
+
+#[test]
 fn repo_git_pr_missing_prior_uses_blobs_without_dropping_failed_files() {
     let f = Fixture::new();
     f.write("good.ts", "base good\n");
@@ -1194,6 +1234,10 @@ fn repo_git_pr_missing_prior_uses_blobs_without_dropping_failed_files() {
             assert_eq!(hunks.len(), 1);
             assert_eq!(hunks[0].file, "good.ts");
             assert_eq!(hunks[0].added_lines, [1]);
+            // A file without a verified delta keeps its full hunk.
+            let input = pr.delta_context_input(&pr.prepared.input).unwrap();
+            let files: Vec<_> = input.hunks.iter().map(|h| h.file.as_str()).collect();
+            assert_eq!(files, ["bad.ts", "good.ts"]);
         } else {
             assert_eq!(pr.scope, PrScope::Full);
         }

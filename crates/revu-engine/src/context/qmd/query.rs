@@ -154,13 +154,16 @@ fn sensitive(value: &str) -> bool {
 fn identifier(mut line: &str) -> Option<&str> {
     line = line.trim_start();
     while let Some((first, rest)) = line.split_once(char::is_whitespace) {
+        let rest = rest.trim_start();
         match first {
-            "pub" | "pub(crate)" | "pub(super)" | "export" | "async" | "unsafe" => {
-                line = rest.trim_start()
-            }
+            "pub" | "pub(crate)" | "pub(super)" | "export" | "async" | "unsafe" => line = rest,
+            // In `const fn name` and `const unsafe fn name`, `const` is only a modifier.
+            "const" if rest.starts_with("fn ") || rest.starts_with("unsafe fn ") => line = rest,
             "fn" | "def" | "function" | "class" | "struct" | "enum" | "trait" | "interface"
             | "type" | "const" | "let" => {
                 return rest
+                    .strip_prefix("mut ")
+                    .unwrap_or(rest)
                     .trim_start()
                     .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
                     .next();
@@ -173,6 +176,20 @@ fn identifier(mut line: &str) -> Option<&str> {
     name.bytes()
         .all(|c| c.is_ascii_alphanumeric() || c == b'_')
         .then_some(name)
+}
+
+#[cfg(test)]
+#[test]
+fn qmd_query_identifier_skips_rust_modifiers() {
+    for (line, name) in [
+        ("let mut pending_events = vec![];", "pending_events"),
+        ("let mutable_events = 1;", "mutable_events"),
+        ("pub const fn pending_events() -> u8 {", "pending_events"),
+        ("const unsafe fn pending_events() {", "pending_events"),
+        ("pub const PENDING_EVENTS: u8 = 1;", "PENDING_EVENTS"),
+    ] {
+        assert_eq!(identifier(line), Some(name), "{line}");
+    }
 }
 
 fn terms(name: &str) -> Vec<String> {

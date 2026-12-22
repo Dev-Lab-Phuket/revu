@@ -93,6 +93,29 @@ impl PreparedPrInput {
         Ok(input)
     }
 
+    /// Context input narrowed to the hunks that changed since the prior review.
+    /// Selected hunks span the whole comparison, so they can also contain
+    /// already reviewed additions. Files without a verified delta keep theirs.
+    pub fn delta_context_input(&self, selected: &ReviewInput) -> std::io::Result<ReviewInput> {
+        let mut input = self.context_input(selected)?;
+        if let Some(delta) = &self.delta_hunks {
+            // The raw delta predates selection, so drop ignored files again.
+            let files: BTreeSet<_> = selected.hunks.iter().map(|h| h.file.as_str()).collect();
+            input.hunks.retain(|hunk| {
+                self.delta_unverifiable_files
+                    .as_ref()
+                    .is_some_and(|files| files.contains(&hunk.file))
+            });
+            input.hunks.extend(
+                delta
+                    .iter()
+                    .filter(|hunk| files.contains(hunk.file.as_str()))
+                    .cloned(),
+            );
+        }
+        Ok(input)
+    }
+
     pub async fn prepare_context_snapshot(
         &self,
         selected: &ReviewInput,

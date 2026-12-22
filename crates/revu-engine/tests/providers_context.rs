@@ -15,10 +15,7 @@ use revu_engine::{
         gitnexus::GitNexusContextProvider,
         linked::{LinkedOptions, LinkedStatus},
         mcp::{McpError, McpSession},
-        qmd::{
-            QMD_TIMEOUT, QmdOptions, QmdScope, qmd_evidence, qmd_evidence_observing_spawn,
-            qmd_retrieve,
-        },
+        qmd::{QmdOptions, QmdScope, qmd_evidence, qmd_evidence_observing_spawn, qmd_retrieve},
         snapshot::{
             SnapshotAnalyzer, SnapshotOptions, SnapshotPreparation, prepare_snapshot,
             resolve_snapshot_analyzer,
@@ -1308,6 +1305,9 @@ fn providers_context_git_search_no_match_failure_and_ambiguity() {
     }
 }
 
+// Long enough that a loaded machine cannot turn a content test into a timeout.
+const QMD_TEST_TIMEOUT: Duration = Duration::from_secs(60);
+
 #[test]
 fn providers_context_qmd_ranks_topical_queries_and_reports_only_counts() {
     let sandbox = Sandbox::new();
@@ -1375,7 +1375,7 @@ esac"#,
                 scope: &scope,
                 executable: exe.as_os_str(),
                 env: &env,
-                timeout: QMD_TIMEOUT,
+                timeout: QMD_TEST_TIMEOUT,
                 cancelled: None,
             },
         )
@@ -1522,12 +1522,10 @@ fi
         fs::write(cwd.join(query), row.to_string()).unwrap();
     }
     env.insert("QMD_MODE".into(), "timeout".into());
-    let timeout = run(&env, QMD_TIMEOUT);
+    let timeout = run(&env, Duration::from_secs(2));
+    // Separate deadlines would let both searches succeed. How many start
+    // depends on scheduling, so do not assert the count.
     assert_eq!(timeout.report.status, QmdStatus::Timeout);
-    assert_eq!(
-        (timeout.report.queries, timeout.report.returned_hits),
-        (2, 1)
-    );
     assert!(timeout.evidence.is_none());
     env.insert("QMD_MODE".into(), "bytes".into());
     for (query, uri) in [("alpha modules", top), ("compact event log", other)] {
@@ -1537,7 +1535,7 @@ fi
         )
         .unwrap();
     }
-    let overflow = run(&env, QMD_TIMEOUT);
+    let overflow = run(&env, QMD_TEST_TIMEOUT);
     assert_eq!(overflow.report.status, QmdStatus::Unavailable);
     assert_eq!(
         (overflow.report.queries, overflow.report.returned_hits),
@@ -1554,7 +1552,7 @@ fi
         )
         .unwrap();
     }
-    let bounded = run(&env, QMD_TIMEOUT);
+    let bounded = run(&env, QMD_TEST_TIMEOUT);
     assert_eq!(bounded.report.status, QmdStatus::Success);
     assert_eq!(bounded.report.returned_hits, 2);
     assert!(bounded.report.truncated);
@@ -1577,18 +1575,18 @@ fi
     ] {
         fs::write(cwd.join(query), row.to_string()).unwrap();
     }
-    let smaller = run(&env, QMD_TIMEOUT);
+    let smaller = run(&env, QMD_TEST_TIMEOUT);
     assert!(smaller.report.truncated);
     let hits = smaller.evidence.unwrap().hits;
     assert_eq!(hits.len(), 1);
     assert_eq!(hits[0].uri, other);
     // Malformed rows are a failed search, not an empty result.
     fs::write(cwd.join("compact event log"), "[null]").unwrap();
-    let malformed = run(&env, QMD_TIMEOUT);
+    let malformed = run(&env, QMD_TEST_TIMEOUT);
     assert_eq!(malformed.report.status, QmdStatus::Unavailable);
     assert!(malformed.evidence.is_none());
     fs::remove_file(sandbox.path("cache/qmd/index.sqlite")).unwrap();
-    let missing = run(&env, QMD_TIMEOUT);
+    let missing = run(&env, QMD_TEST_TIMEOUT);
     assert_eq!(missing.report.status, QmdStatus::Unavailable);
     assert_eq!(missing.report.queries, 0);
     assert!(missing.evidence.is_none());
@@ -1665,7 +1663,7 @@ printf '%s\n' "$@" > "$QMD_FIXTURE/request"
         scope: &scope,
         executable: std::ffi::OsStr::new("qmd"),
         env: &env,
-        timeout: QMD_TIMEOUT,
+        timeout: QMD_TEST_TIMEOUT,
         cancelled: None,
     };
     let actual = qmd_evidence(&input, options(), |message| panic!("{message}"))

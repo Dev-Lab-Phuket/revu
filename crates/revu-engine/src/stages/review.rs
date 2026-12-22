@@ -544,16 +544,21 @@ impl ReviewAttempt {
     /// Whether the prompt was sent. Budget, admission and local credential
     /// refusals are recorded as attempts but never reach a model.
     fn dispatched(&self) -> bool {
+        // Usage turns uncertain once a request is in flight, which separates it
+        // from a cancellation while still waiting for credentials or a lease.
         self.meta.application_prompt.is_some()
             && (self.meta.steps > 0
+                || !self.meta.usage_complete
                 || !matches!(
                     self.outcome,
                     ReviewAttemptOutcome::Failed(
-                        RunError::Authority
+                        RunError::Aborted
+                            | RunError::Authority
                             | RunError::CodexAuth
                             | RunError::SubscriptionAdmission(_)
                             | RunError::Transport(
-                                TransportError::Authentication
+                                TransportError::Aborted
+                                    | TransportError::Authentication
                                     | TransportError::Endpoint
                                     | TransportError::Proxy
                             )
@@ -635,6 +640,10 @@ fn review_attempt_dispatched_excludes_refusals_before_send() {
     assert!(attempt(failed(auth()), true, 1).dispatched());
     let timeout = RunError::Transport(TransportError::Timeout);
     assert!(attempt(failed(timeout), true, 0).dispatched());
+    let mut aborted = attempt(failed(RunError::Aborted), true, 0);
+    assert!(!aborted.dispatched());
+    aborted.meta.usage_complete = false;
+    assert!(aborted.dispatched());
     assert!(attempt(ReviewAttemptOutcome::Accepted, true, 1).dispatched());
 }
 

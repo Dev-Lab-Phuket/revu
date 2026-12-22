@@ -1047,7 +1047,7 @@ async fn review_pinned(
         let retrieval = config_context::qmd(
             &options.config["context"],
             (git, options.root, repo),
-            &caller_input,
+            &pinned.delta_context_input(input)?,
             env,
             options.cancel,
         )
