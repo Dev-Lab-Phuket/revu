@@ -186,7 +186,7 @@ fn parse_endpoint<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<u
 }
 
 impl InferenceConfig {
-    fn validate(&self) -> HostedResult<()> {
+    pub(super) fn validate(&self) -> HostedResult<()> {
         let endpoint = &self.endpoint;
         if endpoint.scheme() != "https"
             || endpoint.host_str().is_none()

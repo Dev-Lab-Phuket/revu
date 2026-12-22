@@ -118,11 +118,11 @@ impl HostedState {
             writer
                 .write_all(b"hosted-state-v1\n")
                 .map_err(|_| state_error())?;
-            lock.sync_all().map_err(|_| state_error())?;
-            File::open(dir)
-                .and_then(|file| file.sync_all())
-                .map_err(|_| state_error())?;
         }
+        lock.sync_all().map_err(|_| state_error())?;
+        File::open(dir)
+            .and_then(|file| file.sync_all())
+            .map_err(|_| state_error())?;
         Ok(Self { db, _lock: guard })
     }
 

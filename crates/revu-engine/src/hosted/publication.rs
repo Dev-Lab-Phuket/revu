@@ -4,10 +4,12 @@ use super::{
     contracts::{
         BoxFuture, HostedError, HostedResult, PrIdentity, PublicationReceipt, RunIdentity,
     },
+    review::TIMED_OUT,
     state::HostedState,
     transport::{GitHubApi, GitHubClient, GitHubRequest, MAX_COMMENT_BYTES},
 };
 use serde_json::Value;
+use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
 const CANCELLED: HostedError = HostedError("hosted publication cancelled before dispatch");
@@ -21,8 +23,9 @@ pub async fn publish(
     run: &RunIdentity,
     body: &str,
     cancel: &CancellationToken,
+    deadline: Instant,
 ) -> HostedResult<PublicationReceipt> {
-    publish_once(api, state, run, body, cancel).await
+    publish_once(api, state, run, body, cancel, deadline).await
 }
 
 trait PublicationApi: GitHubApi {
@@ -56,6 +59,7 @@ async fn publish_once(
     run: &RunIdentity,
     body: &str,
     cancel: &CancellationToken,
+    deadline: Instant,
 ) -> HostedResult<PublicationReceipt> {
     if !api.authorized() || !run.is_valid() {
         return Err(HostedError("hosted publication is not authorized"));
@@ -86,14 +90,22 @@ async fn publish_once(
         return Err(CANCELLED);
     }
 
-    // Reload local policy after the remote checks, without an intervening await
-    // before persisting intent and dispatching. A refusal records no intent.
-    api.reauthorize()?;
-
-    // This durable, exclusive intent precedes dispatch. Once dispatch starts, a
-    // cancellation or any non-confirming response leaves the intent unresolved,
-    // including on restart.
+    // Once dispatch starts, a cancellation or any non-confirming response
+    // leaves this durable intent unresolved, including on restart.
     state.begin_publication(run)?;
+    // Reload policy after committing intent. A synchronous commit or reload
+    // can outlast the deadline without giving the coordinator's timer a poll.
+    let ready = api.reauthorize().and_then(|()| {
+        if Instant::now() >= deadline {
+            Err(TIMED_OUT)
+        } else {
+            Ok(())
+        }
+    });
+    if let Err(error) = ready {
+        state.withdraw_publication(run).map_err(|_| UNCERTAIN)?;
+        return Err(error);
+    }
     let mut dispatched = false;
     let response = tokio::select! {
         biased;

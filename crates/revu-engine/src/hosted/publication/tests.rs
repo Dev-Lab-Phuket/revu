@@ -38,6 +38,17 @@ fn account(state: &mut HostedState, run: &RunIdentity) {
 
 const BODY: &str = "Hosted Revu review\n\nNo verified findings.\n";
 
+async fn publish_with_time_remaining(
+    api: &Fake<'_>,
+    state: &mut HostedState,
+    run: &RunIdentity,
+    body: &str,
+    cancel: &CancellationToken,
+) -> HostedResult<PublicationReceipt> {
+    let deadline = Instant::now() + std::time::Duration::from_secs(60);
+    publish_once(api, state, run, body, cancel, deadline).await
+}
+
 struct Fake<'a> {
     state_dir: &'a Path,
     run: &'a RunIdentity,
@@ -72,6 +83,30 @@ impl<'a> Fake<'a> {
     fn assert_history(&self, expected: &[&str]) {
         assert_eq!(&*self.history.lock().unwrap(), expected);
     }
+
+    fn assert_committed_intent(&self) {
+        // Observe the intent from a separate connection to the ledger.
+        let db = Connection::open_with_flags(
+            self.state_dir.join("hosted.sqlite3"),
+            OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )
+        .unwrap();
+        let pending: bool = db
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM publication \
+                 WHERE repository_id = ?1 AND pr = ?2 AND head = ?3 \
+                 AND run_id = ?4 AND review_id IS NULL)",
+                params![
+                    self.run.repository_id,
+                    self.run.pr,
+                    self.run.head,
+                    self.run.run_id
+                ],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(pending, "matching unconfirmed intent must be committed");
+    }
 }
 
 impl GitHubApi for Fake<'_> {
@@ -83,26 +118,7 @@ impl GitHubApi for Fake<'_> {
             assert_eq!(number, self.snapshot.pr);
             assert_eq!(head, self.snapshot.head);
             assert_eq!(body, BODY);
-
-            // Observe the committed intent from outside the writer before dispatch.
-            let db = Connection::open_with_flags(
-                self.state_dir.join("hosted.sqlite3"),
-                OpenFlags::SQLITE_OPEN_READ_ONLY,
-            )
-            .unwrap();
-            let pending: bool = db
-                .query_row(
-                    "SELECT EXISTS(SELECT 1 FROM publication \
-                     WHERE repository_id = ?1 AND pr = ?2 AND head = ?3 \
-                     AND run_id = ?4 AND review_id IS NULL)",
-                    params![self.snapshot.repository_id, number, head, self.run.run_id],
-                    |row| row.get(0),
-                )
-                .unwrap();
-            assert!(
-                pending,
-                "matching unconfirmed intent must be committed before dispatch"
-            );
+            self.assert_committed_intent();
 
             self.history.lock().unwrap().push("write");
             if let Some(cancel) = &self.cancel_on_dispatch {
@@ -123,6 +139,8 @@ impl PublicationApi for Fake<'_> {
     }
 
     fn reauthorize(&self) -> HostedResult<()> {
+        self.assert_committed_intent();
+        self.history.lock().unwrap().push("reauthorize");
         if let Some(cancel) = &self.cancel_on_reauthorize {
             cancel.cancel();
         }
@@ -161,7 +179,7 @@ async fn refreshes_then_posts_once_and_persists_matching_receipt() {
     let api = Fake::new(&path, &run);
     let cancel = CancellationToken::new();
     account(&mut state, &run);
-    let receipt = publish_once(&api, &mut state, &run, BODY, &cancel)
+    let receipt = publish_with_time_remaining(&api, &mut state, &run, BODY, &cancel)
         .await
         .unwrap();
     assert_eq!(
@@ -171,12 +189,12 @@ async fn refreshes_then_posts_once_and_persists_matching_receipt() {
             head: run.head.clone()
         }
     );
-    api.assert_history(&["installation", "snapshot", "write"]);
+    api.assert_history(&["installation", "snapshot", "reauthorize", "write"]);
     drop(state);
     let mut state = HostedState::open(&path).unwrap();
     let replay = Fake::new(&path, &run);
     assert!(
-        publish_once(&replay, &mut state, &run, BODY, &cancel)
+        publish_with_time_remaining(&replay, &mut state, &run, BODY, &cancel)
             .await
             .is_err()
     );
@@ -195,7 +213,7 @@ async fn refreshes_then_posts_once_and_persists_matching_receipt() {
     };
     account(&mut state, &next_run);
     assert_eq!(
-        publish_once(&next, &mut state, &next_run, BODY, &cancel)
+        publish_with_time_remaining(&next, &mut state, &next_run, BODY, &cancel)
             .await
             .unwrap()
             .review_id,
@@ -211,7 +229,7 @@ async fn no_write_without_authorization_fresh_identity_accounting_or_on_precance
     let cancel = CancellationToken::new();
     let api = Fake::new(&path, &run);
     assert!(
-        publish_once(&api, &mut state, &run, BODY, &cancel)
+        publish_with_time_remaining(&api, &mut state, &run, BODY, &cancel)
             .await
             .is_err()
     );
@@ -274,7 +292,7 @@ async fn no_write_without_authorization_fresh_identity_accounting_or_on_precance
         ),
     ] {
         assert!(
-            publish_once(&api, &mut state, &run, BODY, &cancel)
+            publish_with_time_remaining(&api, &mut state, &run, BODY, &cancel)
                 .await
                 .is_err()
         );
@@ -283,28 +301,28 @@ async fn no_write_without_authorization_fresh_identity_accounting_or_on_precance
     let api = Fake::new(&path, &run);
     for body in ["", "bad\r\n", &"x".repeat(MAX_COMMENT_BYTES + 1)] {
         assert!(
-            publish_once(&api, &mut state, &run, body, &cancel)
+            publish_with_time_remaining(&api, &mut state, &run, body, &cancel)
                 .await
                 .is_err()
         );
     }
     cancel.cancel();
     assert!(
-        publish_once(&api, &mut state, &run, BODY, &cancel)
+        publish_with_time_remaining(&api, &mut state, &run, BODY, &cancel)
             .await
             .is_err()
     );
     api.assert_history(&[]);
     // None of these pre-dispatch refusals minted an intent.
     assert!(
-        publish_once(&api, &mut state, &run, BODY, &CancellationToken::new())
+        publish_with_time_remaining(&api, &mut state, &run, BODY, &CancellationToken::new())
             .await
             .is_ok()
     );
 }
 
 #[tokio::test]
-async fn operator_changes_during_final_refresh_refuse_without_intent_or_write() {
+async fn policy_refusal_after_intent_commit_withdraws_without_dispatch() {
     let (_config_dir, config_path, settings) = config_fixture();
     let settings = format!("{settings}allow_post = true\n");
     std::fs::write(&config_path, &settings).unwrap();
@@ -377,13 +395,13 @@ async fn operator_changes_during_final_refresh_refuse_without_intent_or_write() 
             ..Fake::new(path, &run)
         };
         assert_eq!(
-            publish_once(&api, &mut state, &run, BODY, &CancellationToken::new())
+            publish_with_time_remaining(&api, &mut state, &run, BODY, &CancellationToken::new())
                 .await
                 .unwrap_err()
                 .0,
             expected
         );
-        api.assert_history(&["installation", "snapshot"]);
+        api.assert_history(&["installation", "snapshot", "reauthorize"]);
         state.check_publication(&run).unwrap();
     }
 
@@ -397,10 +415,10 @@ async fn operator_changes_during_final_refresh_refuse_without_intent_or_write() 
         policy: Some((&config, &repo)),
         ..Fake::new(path, &run)
     };
-    publish_once(&api, &mut state, &run, BODY, &CancellationToken::new())
+    publish_with_time_remaining(&api, &mut state, &run, BODY, &CancellationToken::new())
         .await
         .unwrap();
-    api.assert_history(&["installation", "snapshot", "write"]);
+    api.assert_history(&["installation", "snapshot", "reauthorize", "write"]);
 }
 
 #[tokio::test]
@@ -421,13 +439,13 @@ async fn uncertain_write_cannot_replay_after_restart_even_at_a_new_head() {
         };
         let cancel = CancellationToken::new();
         assert_eq!(
-            publish_once(&api, &mut state, &run, BODY, &cancel)
+            publish_with_time_remaining(&api, &mut state, &run, BODY, &cancel)
                 .await
                 .unwrap_err()
                 .0,
             UNCERTAIN.0
         );
-        api.assert_history(&["installation", "snapshot", "write"]);
+        api.assert_history(&["installation", "snapshot", "reauthorize", "write"]);
         drop(state);
         let mut state = HostedState::open(&path).unwrap();
         let snapshot = PrIdentity {
@@ -441,7 +459,7 @@ async fn uncertain_write_cannot_replay_after_restart_even_at_a_new_head() {
         };
         account(&mut state, &next_run);
         assert!(
-            publish_once(&next, &mut state, &next_run, BODY, &cancel)
+            publish_with_time_remaining(&next, &mut state, &next_run, BODY, &cancel)
                 .await
                 .is_err()
         );
@@ -465,13 +483,13 @@ async fn confirmed_write_with_failed_receipt_save_stays_blocked() {
     let api = Fake::new(&path, &run);
     let cancel = CancellationToken::new();
     assert_eq!(
-        publish_once(&api, &mut state, &run, BODY, &cancel)
+        publish_with_time_remaining(&api, &mut state, &run, BODY, &cancel)
             .await
             .unwrap_err()
             .0,
         "hosted review was published but its receipt could not be saved; do not retry"
     );
-    api.assert_history(&["installation", "snapshot", "write"]);
+    api.assert_history(&["installation", "snapshot", "reauthorize", "write"]);
     drop(state);
 
     let mut state = HostedState::open(&path).unwrap();
@@ -486,7 +504,7 @@ async fn confirmed_write_with_failed_receipt_save_stays_blocked() {
         ..Fake::new(&path, &next_run)
     };
     assert!(
-        publish_once(&next, &mut state, &next_run, BODY, &cancel)
+        publish_with_time_remaining(&next, &mut state, &next_run, BODY, &cancel)
             .await
             .is_err()
     );
@@ -505,17 +523,41 @@ async fn cancellation_that_prevents_dispatch_leaves_no_intent() {
         ..Fake::new(&path, &run)
     };
     assert_eq!(
-        publish_once(&api, &mut state, &run, BODY, &cancel)
+        publish_with_time_remaining(&api, &mut state, &run, BODY, &cancel)
             .await
             .unwrap_err()
             .0,
         CANCELLED.0
     );
-    api.assert_history(&["installation", "snapshot"]);
+    api.assert_history(&["installation", "snapshot", "reauthorize"]);
     let retry = Fake::new(&path, &run);
-    publish_once(&retry, &mut state, &run, BODY, &CancellationToken::new())
+    publish_with_time_remaining(&retry, &mut state, &run, BODY, &CancellationToken::new())
         .await
         .unwrap();
+}
+
+#[tokio::test]
+async fn expired_deadline_with_live_token_withdraws_without_dispatch() {
+    let (_dir, path) = fixture();
+    let mut state = HostedState::open(&path).unwrap();
+    let run = identity().new_run();
+    account(&mut state, &run);
+    let cancel = CancellationToken::new();
+    let api = Fake::new(&path, &run);
+    let expired = Instant::now() - std::time::Duration::from_secs(1);
+    assert_eq!(
+        publish_once(&api, &mut state, &run, BODY, &cancel, expired)
+            .await
+            .unwrap_err()
+            .0,
+        "hosted review timed out"
+    );
+    api.assert_history(&["installation", "snapshot", "reauthorize"]);
+    let retry = Fake::new(&path, &run);
+    publish_with_time_remaining(&retry, &mut state, &run, BODY, &cancel)
+        .await
+        .unwrap();
+    retry.assert_history(&["installation", "snapshot", "reauthorize", "write"]);
 }
 
 #[tokio::test]
@@ -530,16 +572,16 @@ async fn cancellation_after_dispatch_keeps_replay_blocked() {
         ..Fake::new(&path, &run)
     };
     assert_eq!(
-        publish_once(&api, &mut state, &run, BODY, &cancel)
+        publish_with_time_remaining(&api, &mut state, &run, BODY, &cancel)
             .await
             .unwrap_err()
             .0,
         UNCERTAIN.0
     );
-    api.assert_history(&["installation", "snapshot", "write"]);
+    api.assert_history(&["installation", "snapshot", "reauthorize", "write"]);
     let replay = Fake::new(&path, &run);
     assert!(
-        publish_once(&replay, &mut state, &run, BODY, &CancellationToken::new())
+        publish_with_time_remaining(&replay, &mut state, &run, BODY, &CancellationToken::new())
             .await
             .is_err()
     );

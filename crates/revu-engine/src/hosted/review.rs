@@ -2,6 +2,7 @@
 
 use std::{future::Future, time::Duration};
 
+use tokio::time::{Instant, sleep_until};
 use tokio_util::sync::CancellationToken;
 
 use super::{
@@ -18,7 +19,7 @@ use super::{
 };
 
 const CANCELLED: HostedError = HostedError("hosted review cancelled");
-const TIMED_OUT: HostedError = HostedError("hosted review timed out");
+pub(super) const TIMED_OUT: HostedError = HostedError("hosted review timed out");
 
 pub async fn run(
     config: &OperatorConfig,
@@ -26,19 +27,24 @@ pub async fn run(
     cancel: CancellationToken,
 ) -> HostedResult<ReviewOutcome> {
     let cancel = cancel.child_token();
-    let limit = Duration::from_secs(MAX_JOB_SECONDS);
-    with_deadline(limit, &cancel, run_job(config, request, &cancel)).await
+    let deadline = Instant::now() + Duration::from_secs(MAX_JOB_SECONDS);
+    with_deadline(
+        deadline,
+        &cancel,
+        run_job(config, request, &cancel, deadline),
+    )
+    .await
 }
 
 async fn with_deadline<T>(
-    limit: Duration,
+    deadline: Instant,
     cancel: &CancellationToken,
     job: impl Future<Output = HostedResult<T>>,
 ) -> HostedResult<T> {
     tokio::pin!(job);
     tokio::select! {
         biased;
-        () = tokio::time::sleep(limit) => {
+        () = sleep_until(deadline) => {
             let requested = cancel.is_cancelled();
             // Do not drop an in-flight worker lifecycle, accounting, or write.
             cancel.cancel();
@@ -57,6 +63,7 @@ async fn run_job(
     config: &OperatorConfig,
     request: ReviewRequest,
     cancel: &CancellationToken,
+    deadline: Instant,
 ) -> HostedResult<ReviewOutcome> {
     check_cancel(cancel)?;
     let repo = config.authorize(&request)?;
@@ -79,7 +86,9 @@ async fn run_job(
         &repo,
         identity,
         cancel,
-        async |state, run, body, cancel| publication::publish(&api, state, run, body, cancel).await,
+        async |state, run, body, cancel| {
+            publication::publish(&api, state, run, body, cancel, deadline).await
+        },
     )
     .await?;
     Ok(outcome)
@@ -207,7 +216,7 @@ mod tests {
             (Ok(42), Ok(42)),
         ] {
             let cancel = CancellationToken::new();
-            let result = with_deadline(LIMIT, &cancel, async {
+            let result = with_deadline(Instant::now() + LIMIT, &cancel, async {
                 cancel.cancelled().await;
                 settled
             })
@@ -218,7 +227,7 @@ mod tests {
         // An operator's earlier cancellation is not reported as a deadline.
         let cancel = CancellationToken::new();
         cancel.cancel();
-        let result: HostedResult<()> = with_deadline(LIMIT, &cancel, async {
+        let result: HostedResult<()> = with_deadline(Instant::now() + LIMIT, &cancel, async {
             tokio::time::sleep(LIMIT * 2).await;
             Err(CANCELLED)
         })

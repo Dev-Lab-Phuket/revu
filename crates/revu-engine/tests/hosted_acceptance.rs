@@ -168,7 +168,9 @@ impl GitHubApi for Offline {
                 }
                 GitHubRequest::Tree { sha } if sha == OLD_TREE => {
                     self.step("base tree");
-                    json!({"sha": OLD_TREE, "truncated": false, "tree": []})
+                    json!({"sha": OLD_TREE, "truncated": false, "tree": [
+                        {"path": "unrelated.txt", "sha": BASE, "mode": "100644", "type": "blob", "size": 13}
+                    ]})
                 }
                 GitHubRequest::Tree { sha } if sha == NEW_TREE => {
                     self.step("head tree");
@@ -346,14 +348,23 @@ fn hosted_acceptance_filters_unverified_duplicates_and_rejects_unsafe_output() {
     off_scope.verdict = Verdict::False;
     off_scope.line = 2;
     off_scope.body = "`unsafe`".into();
+    let mut distinct = real.clone();
+    distinct.body = "The fallback branch also ignores the locale.".into();
     let preview = validate(
         &scope,
-        vec![unverified, off_scope, real.clone(), real.clone()],
+        vec![
+            unverified,
+            off_scope,
+            real.clone(),
+            real.clone(),
+            distinct.clone(),
+        ],
     )
     .unwrap();
-    assert_eq!(preview.findings, vec![real.clone()]);
-    assert_eq!(preview.body.matches(&real.title).count(), 1);
-    assert!(preview.body.contains(&real.body));
+    assert_eq!(preview.findings, vec![real.clone(), distinct.clone()]);
+    assert_eq!(preview.body.matches(&real.title).count(), 2);
+    assert_eq!(preview.body.matches(&real.body).count(), 1);
+    assert_eq!(preview.body.matches(&distinct.body).count(), 1);
     for body in ["The metadata: field is unused.", "Hotel: rooms/beds."] {
         let mut prose = real.clone();
         prose.body = body.into();
@@ -402,6 +413,37 @@ fn hosted_acceptance_filters_unverified_duplicates_and_rejects_unsafe_output() {
     assert!(validate(&scope, vec![real.clone(); 13]).is_err());
     scope.run.head = "not-a-commit".into();
     assert!(validate(&scope, vec![real]).is_err());
+}
+
+#[test]
+fn hosted_acceptance_allows_www_in_scoped_paths_but_not_prose() {
+    let path = "www.example/handler.rs";
+    let scope = SourceScope {
+        run: identity().new_run(),
+        expected_diff: DIFF.replace("a.txt", path),
+        head_lines: [(path.into(), [1].into())].into(),
+    };
+    let mut confirmed = finding();
+    confirmed.file = path.into();
+    let preview = validate(&scope, vec![confirmed.clone()]).unwrap();
+    assert_eq!(preview.findings, vec![confirmed.clone()]);
+    assert!(preview.body.contains("```text\nwww.example/handler.rs:1"));
+
+    confirmed.body = "See www.example for details.".into();
+    assert!(validate(&scope, vec![confirmed]).is_err());
+}
+
+#[test]
+fn hosted_acceptance_rejects_credential_markers_in_scoped_paths() {
+    let path = "glpat-abcdefghijklmnopqrst/handler.rs";
+    let scope = SourceScope {
+        run: identity().new_run(),
+        expected_diff: DIFF.replace("a.txt", path),
+        head_lines: [(path.into(), [1].into())].into(),
+    };
+    let mut confirmed = finding();
+    confirmed.file = path.into();
+    assert!(validate(&scope, vec![confirmed]).is_err());
 }
 
 fn fixture() -> (tempfile::TempDir, OperatorConfig) {

@@ -437,6 +437,7 @@ async fn hosted_real_containment() {
         .cleanup()
         .await
         .expect("verified container removal");
+    docker.verify_no_owned().await.expect("no leftover workers");
     let result = result.expect("bounded dummy evidence");
     assert_eq!(result.run, id);
     assert_eq!(
@@ -460,6 +461,7 @@ async fn hosted_real_containment() {
         .cleanup()
         .await
         .expect("verified cancellation cleanup");
+    docker.verify_no_owned().await.expect("no leftover workers");
     assert_eq!(result.unwrap_err().0, CANCELLED.0);
 
     let startup_cancel = DockerLauncher {

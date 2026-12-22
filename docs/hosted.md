@@ -102,7 +102,10 @@ matching repository's `allow_post`, and `--post` on the invocation. In that mode
 the controller posts at most one `COMMENT` on the exact reviewed head, after
 successful worker cleanup, complete accounting and verification, a fresh
 installation and open same-repo base/head check, and a reload of operator
-publication policy. There are no inline comments, suggestions or approvals.
+publication policy after the intent is committed. A policy refusal or an expired
+job deadline before dispatch withdraws the intent; if withdrawal cannot be
+confirmed, treat publication as uncertain and do not retry. There are no inline
+comments, suggestions or approvals.
 The preview prints only controller-rendered verified findings on independently
 scoped changed head lines, or states that there were none in scope. An error is
 not a clean review.

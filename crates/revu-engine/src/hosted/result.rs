@@ -32,7 +32,12 @@ pub fn validate(scope: &SourceScope, findings: Vec<Finding>) -> HostedResult<Rev
         .filter(|finding| finding.verdict == Verdict::Real)
     {
         validate_finding(scope, &finding)?;
-        if seen.insert((finding.file.clone(), finding.line, finding.title.clone())) {
+        if seen.insert((
+            finding.file.clone(),
+            finding.line,
+            finding.title.clone(),
+            finding.body.clone(),
+        )) {
             retained.push(finding);
         }
     }
@@ -72,7 +77,7 @@ pub fn validate(scope: &SourceScope, findings: Vec<Finding>) -> HostedResult<Rev
 
 fn validate_finding(scope: &SourceScope, finding: &Finding) -> HostedResult<()> {
     if !valid_source_path(&finding.file)
-        || !safe_content(&finding.file)
+        || contains_secret_marker(&finding.file.to_ascii_lowercase())
         || !safe_text(&finding.id, MAX_METADATA)
         || !safe_text(&finding.title, MAX_TITLE)
         || !safe_text(&finding.body, MAX_BODY)
@@ -129,11 +134,21 @@ fn safe_text(text: &str, cap: usize) -> bool {
 
 fn safe_content(text: &str) -> bool {
     let lower = text.to_ascii_lowercase();
-    ![
-        "://",
-        "www.",
-        "mailto:",
-        "javascript:",
+    !["://", "www.", "mailto:", "javascript:"]
+        .iter()
+        .any(|marker| lower.contains(marker))
+        // Refuse these as URI schemes, not inside words such as "metadata:".
+        && !["data:", "tel:"].iter().any(|scheme| {
+            lower
+                .match_indices(scheme)
+                .any(|(i, _)| !lower[..i].ends_with(|c: char| c.is_ascii_alphanumeric()))
+        })
+        && !contains_secret_marker(&lower)
+        && redact_secrets(text) == text
+}
+
+fn contains_secret_marker(lower: &str) -> bool {
+    [
         "private key",
         "authorization:",
         "api_key:",
@@ -153,13 +168,6 @@ fn safe_content(text: &str) -> bool {
     ]
     .iter()
     .any(|marker| lower.contains(marker))
-        // Refuse these as URI schemes, not inside words such as "metadata:".
-        && !["data:", "tel:"].iter().any(|scheme| {
-            lower
-                .match_indices(scheme)
-                .any(|(i, _)| !lower[..i].ends_with(|c: char| c.is_ascii_alphanumeric()))
-        })
-        && redact_secrets(text) == text
 }
 
 fn severity(value: Severity) -> &'static str {

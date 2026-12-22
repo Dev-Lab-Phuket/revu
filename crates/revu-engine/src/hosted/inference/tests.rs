@@ -151,6 +151,23 @@ fn evidence() -> WorkerEvidence {
     }
 }
 
+#[test]
+fn constructor_rejects_directly_deserialized_zero_output_rate() {
+    let (_dir, _, settings) = super::super::admission::tests::config_fixture();
+    let (_, inference) = settings.split_once("[inference]\n").unwrap();
+    let (inference, _) = inference.split_once("[[repositories]]").unwrap();
+    let config: InferenceConfig = toml::from_str(&inference.replace(
+        "output_microusd_per_million_tokens = 40",
+        "output_microusd_per_million_tokens = 0",
+    ))
+    .unwrap();
+    assert_eq!(config.output_microusd_per_million_tokens(), 0);
+    assert_eq!(
+        DirectHostedInference::new(&config).err().unwrap().0,
+        "invalid hosted metered inference configuration"
+    );
+}
+
 #[tokio::test]
 async fn tool_free_bundled_review_and_verification_charge_all_measured_buckets() {
     let mut review = response(FINDING);

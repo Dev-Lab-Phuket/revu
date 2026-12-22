@@ -67,6 +67,7 @@ impl Rates {
 
 impl DirectHostedInference {
     pub fn new(config: &InferenceConfig) -> HostedResult<Self> {
+        config.validate()?;
         let endpoint = config.endpoint().clone();
         let model = config.model().to_owned();
         let transport =

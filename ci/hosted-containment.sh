@@ -35,11 +35,11 @@ printf '%s\n' 'revu hosted containment dummy marker' > "$marker"
 chmod 644 "$marker"
 
 # Probe only the same local daemon, with no CLI config, credentials, or pulls.
-env -i "$docker" --config "$work/docker" --host unix:///var/run/docker.sock \
+timeout -k 5 15 env -i "$docker" --config "$work/docker" --host unix:///var/run/docker.sock \
     info --format '{{.OSType}}' > "$work/os" 2>/dev/null || unavailable 'local daemon unreachable'
 IFS= read -r os < "$work/os" || unavailable 'daemon operating system unknown'
 [ "$os" = linux ] || unavailable 'daemon is not Linux'
-env -i "$docker" --config "$work/docker" --host unix:///var/run/docker.sock \
+timeout -k 5 15 env -i "$docker" --config "$work/docker" --host unix:///var/run/docker.sock \
     image inspect -- "$image" >/dev/null 2>&1 || unavailable 'pinned image not preloaded'
 
 cd "$root"
