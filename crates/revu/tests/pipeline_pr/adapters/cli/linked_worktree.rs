@@ -420,6 +420,60 @@ fn pipeline_cli_linked_worktree_reports_verification_cap_in_both_modes() {
         "export function prSymbol() { return 1; }\n",
     )
     .unwrap();
+    // The runner's Git cannot list worktrees; only the CLI's Git shim can.
+    let runner_git = fixture.ctx.root().join("runner-git");
+    fixture.script(
+        &runner_git,
+        "case \"$*\" in *'worktree list --porcelain -z') exit 99;; esac\nexec /usr/bin/git \"$@\"",
+    );
+    fixture.git = Git::new(&fixture.env).with_executable(runner_git);
+    // Verification lists from the primary; cleanup can also list worktrees.
+    fs::write(fixture.ctx.repo.join(".git/revu-listing-fixture"), "").unwrap();
+    fixture.script(
+        &fixture.bin.join("git"),
+        r#"case "$*" in
+  *'worktree list --porcelain -z')
+    if [ -f .git/revu-listing-fixture ]; then
+      /usr/bin/git "$@" > "$HOME/worktree-listing"
+      exec /bin/cat "$HOME/worktree-listing"
+    fi ;;
+esac
+exec /usr/bin/git "$@""#,
+    );
+    mark_linked_search(&fixture);
+    let config = configured(&fixture, &[]);
+    let verify = |fixture: &Fixture, over_limit: bool| {
+        for command in [&["changes"][..], &["pr", "7"][..]] {
+            let endpoint = listener();
+            let mut child = run(fixture, &endpoint, &config, command, &subdir, None);
+            let listing = child.root().join("worktree-listing");
+            let request = model_turn(&endpoint, &mut child, |_| {
+                // Check before review finishes so cleanup cannot supply the listing.
+                let len = fs::metadata(&listing).unwrap().len();
+                assert!(len > 0);
+                assert_eq!(len > 256 * 1024, over_limit, "{command:?}");
+                format!("{LENSES}\n```json\n[]\n```")
+            });
+            let prompt = messages(&request);
+            let status = if over_limit {
+                "Linked repositories: unavailable (worktree verification unavailable)"
+            } else {
+                "Linked repository #1 (linked): searched (0 retained)"
+            };
+            let stderr = assert_text(&mut child, &[status]);
+            assert_eq!(
+                prompt.contains("## Linked repository evidence"),
+                !over_limit
+            );
+            assert!(!stderr.contains("private-lock-reason"), "{stderr}");
+            assert_eq!(
+                child.root().join("unexpected-linked-search").exists(),
+                !over_limit
+            );
+        }
+    };
+    verify(&fixture, false);
+
     let reason = "private-lock-reason".repeat(5_500);
     for i in 0..3 {
         let locked = fixture.ctx.root().join(format!("locked-{i}"));
@@ -441,37 +495,7 @@ fn pipeline_cli_linked_worktree_reports_verification_cap_in_both_modes() {
             &["worktree", "lock", "--reason", &reason, locked],
         );
     }
-    // Make the test runner's Git observably different from the CLI's Git.
-    let runner_git = fixture.ctx.root().join("runner-git");
-    fixture.script(
-        &runner_git,
-        "case \"$*\" in *'worktree list --porcelain -z') exit 99;; esac\nexec /usr/bin/git \"$@\"",
-    );
-    fixture.git = Git::new(&fixture.env).with_executable(runner_git);
-    // The CLI launcher searches fixture.bin (which has no Git shim), then /usr/bin.
-    let listing = Git::new(&fixture.env)
-        .with_executable("/usr/bin/git")
-        .bytes(
-            &fixture.ctx.repo,
-            &["worktree", "list", "--porcelain", "-z"],
-            GitOptions::default(),
-        )
-        .unwrap()
-        .unwrap();
-    assert!(listing.len() > 256 * 1024);
-    mark_linked_search(&fixture);
-    let config = configured(&fixture, &[]);
-    for command in [&["changes"][..], &["pr", "7"][..]] {
-        let endpoint = listener();
-        let mut child = run(&fixture, &endpoint, &config, command, &subdir, None);
-        assert!(!reviewer(&endpoint, &mut child).contains("## Linked repository evidence"));
-        let stderr = assert_text(
-            &mut child,
-            &["Linked repositories: unavailable (worktree verification unavailable)"],
-        );
-        assert!(!stderr.contains("private-lock-reason"), "{stderr}");
-        assert!(!child.root().join("unexpected-linked-search").exists());
-    }
+    verify(&fixture, true);
 
     // Keep verification over its cap, but give both modes a nontrivial diff with no targets.
     fixture.info.base_sha = fixture.info.head_sha.clone();

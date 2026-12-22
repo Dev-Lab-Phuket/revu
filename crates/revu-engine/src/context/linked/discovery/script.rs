@@ -118,12 +118,7 @@ fn template_end(source: &str, mut at: usize, cancel: Cancel<'_>) -> io::Result<O
     Ok(None)
 }
 
-// Two lookbehind tokens for a receiver and three lookahead tokens for a call.
-fn http_path<'a>(window: [Token<'a>; 6]) -> Option<(&'a str, Range<usize>, usize)> {
-    let [receiver, dot, name, open, arg, next] = window;
-    if open.text != "(" || !matches!(next.text, "," | ")") {
-        return None;
-    }
+fn http_callee(receiver: Token<'_>, dot: Token<'_>, name: Token<'_>) -> bool {
     let method = dot.text == ".";
     let receiver_name = method.then_some(receiver.text);
     let fetch =
@@ -133,13 +128,65 @@ fn http_path<'a>(window: [Token<'a>; 6]) -> Option<(&'a str, Range<usize>, usize
         "get" | "post" | "put" | "patch" | "delete" | "head" | "options"
     ) && matches!(
         receiver_name,
-        Some("axios" | "app" | "router" | "server" | "fastify")
+        Some("api" | "axios" | "app" | "router" | "server" | "fastify")
     );
-    if !fetch && !verb {
+    fetch || verb
+}
+
+// Two lookbehind tokens for a receiver and three lookahead tokens for a call.
+fn http_path<'a>(window: [Token<'a>; 6]) -> Option<(&'a str, Range<usize>, usize)> {
+    let [receiver, dot, name, open, arg, next] = window;
+    if open.text != "(" || !matches!(next.text, "," | ")") || !http_callee(receiver, dot, name) {
         return None;
     }
-    let start = if method { receiver.start } else { name.start };
+    let start = if dot.text == "." {
+        receiver.start
+    } else {
+        name.start
+    };
     Some((path(arg.text)?, start..next.end(), arg.start))
+}
+
+// Skip simple TypeScript type arguments only when the balanced list is
+// followed by a call. Bound lookahead even when '<' starts a comparison.
+fn type_arguments_end(source: &str) -> Option<usize> {
+    const MAX_TYPE_ARGUMENT_BYTES: usize = 1024;
+    let source = &source[..source.floor_char_boundary(MAX_TYPE_ARGUMENT_BYTES)];
+    let mut tokens = JS
+        .find_iter(source)
+        .filter(|m| !m.as_str().starts_with("//") && !m.as_str().starts_with("/*"))
+        .peekable();
+    tokens.next()?; // '<'
+    if tokens.peek()?.as_str() == ">" {
+        return None;
+    }
+    let mut delimiters = vec![">"];
+    let mut after_name = false;
+    for m in tokens.by_ref() {
+        let text = m.as_str();
+        let name = text.starts_with(|c: char| c.is_alphabetic() || matches!(c, '_' | '$'));
+        match text {
+            "<" if after_name => delimiters.push(">"),
+            "[" => delimiters.push("]"),
+            "{" => delimiters.push("}"),
+            ">" | "]" | "}" => {
+                if delimiters.pop() != Some(text) {
+                    return None;
+                }
+                if delimiters.is_empty() {
+                    return (tokens.next()?.as_str() == "(").then_some(m.end());
+                }
+            }
+            ";" | ":" | "?" if delimiters.contains(&"}") => {}
+            "&" | "|" if source.as_bytes().get(m.end()) != text.as_bytes().first() => {}
+            "," | "." => {}
+            _ if name
+                || text.starts_with(|c: char| c.is_ascii_digit() || matches!(c, '\'' | '"')) => {}
+            _ => return None,
+        }
+        after_name = name;
+    }
+    None
 }
 
 // JSX text is not JavaScript. Recognize simple tags/fragments only in JSX
@@ -148,17 +195,21 @@ static JSX_TAG: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r#"\A<(?:/?[A-Za-z_$][\w$.:\-]*(?:\s+[A-Za-z_$][\w$:\-]*(?:\s*=\s*(?:"[^"]*"|'[^']*'))?)*\s*/?|/?)>"#).unwrap()
 });
 
+// Return the end of the last orphan comment closer in a hunk (zero if none).
 pub(in super::super) fn script_targets(
     source: &str,
     file: &str,
     cancel: Cancel<'_>,
-    discover_graphql: bool,
+    hunk: bool,
     mut found: impl FnMut(&str, Range<usize>, usize),
-) -> io::Result<()> {
-    let jsx = file
-        .rsplit_once('.')
-        .is_some_and(|(_, ext)| ext.eq_ignore_ascii_case("jsx") || ext.eq_ignore_ascii_case("tsx"));
+) -> io::Result<usize> {
+    let ext = file.rsplit_once('.').map_or("", |(_, ext)| ext);
+    let jsx = ext.eq_ignore_ascii_case("jsx") || ext.eq_ignore_ascii_case("tsx");
+    let typescript = ["ts", "tsx", "mts", "cts"]
+        .iter()
+        .any(|candidate| ext.eq_ignore_ascii_case(candidate));
     let mut offset = 0;
+    let mut comment_end = 0;
     let mut tokens = JS.find_iter(source);
     let mut window = [Token::default(); 6];
     let mut jsx_depth = 0usize;
@@ -201,6 +252,25 @@ pub(in super::super) fn script_targets(
         let start = offset + m.start();
         let mut text = m.as_str();
         if text.starts_with("//") || text.starts_with("/*") {
+            continue;
+        }
+        if hunk && text == "*" && source.as_bytes().get(start + 1) == Some(&b'/') {
+            // The hunk started inside a block comment whose opener is absent.
+            comment_end = start + 2;
+            offset = comment_end;
+            tokens = JS.find_iter(&source[offset..]);
+            window = [Token::default(); 6];
+            jsx_expressions.clear();
+            continue;
+        }
+        if typescript
+            && text == "<"
+            && window[5].end() == start
+            && http_callee(window[3], window[4], window[5])
+            && let Some(end) = type_arguments_end(&source[start..])
+        {
+            offset = start + end;
+            tokens = JS.find_iter(&source[offset..]);
             continue;
         }
         if jsx
@@ -251,7 +321,7 @@ pub(in super::super) fn script_targets(
             text = &source[start..end];
             offset = end;
             tokens = JS.find_iter(&source[offset..]);
-            if discover_graphql && window[5].text == "gql" && !text.contains("${") {
+            if hunk && window[5].text == "gql" && !text.contains("${") {
                 graphql_targets(
                     &text[1..text.len() - 1],
                     start + 1,
@@ -267,5 +337,6 @@ pub(in super::super) fn script_targets(
             found(path, range, argument);
         }
     }
-    check(cancel)
+    check(cancel)?;
+    Ok(comment_end)
 }

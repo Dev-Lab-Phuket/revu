@@ -1447,7 +1447,7 @@ fn providers_context_linked_graphql_and_http() {
         "mutation UpdateWidget { updateWidget { scheduleTime } }".to_owned(),
         format!("router.post('{route}#private-fragment', reserve);"),
         "fetch('https://other.invalid/api/widgets.v2?token=private-consumer');".to_owned(),
-        "axios.get('/api/metadata');".to_owned(),
+        "axios.get<User[]>('/api/metadata');".to_owned(),
         "fetch('/api/widgets.v2/extra'); fetch('/prefix/api/widgets.v2');".to_owned(),
         "const example = '/api/widgets.v2'; // fetch('/api/widgets.v2')".to_owned(),
         "fetch('https://owner:password@other.invalid/api/widgets.v2');".to_owned(),
@@ -1765,6 +1765,13 @@ fn providers_context_linked_script_and_subscription_edges() {
 +const fragment = <>fetch('/api/fragment-text'){fetch('/api/fragment-expression')}</>;
 +export default <div>fetch('/api/default-text'){fetch('/api/default-expression')}</div>;
 +const id = <T extends unknown>(x: T) => x; fetch('/api/after-generic');
++axios.get<User>('/api/typed');
++axios.get<User[]>('/api/typed-array');
++api.post<Page<User>>('/api/typed-nested');
++api.post<{ id: string }>('/api/typed-object');
++const comparison = axios.get < limit > ('/api/comparison');
++const conjunction = axios.get<limit && limit>('/api/conjunction');
++const unbalanced = axios.get<Page<User>('/api/unbalanced');
 +préfetch('/api/unicode-helper');
 +const filter = cached || /[fetch('/api/regex-class')]/;
 +const doc = gql`subscription Embedded { embeddedWidget }`;"#,
@@ -1779,6 +1786,10 @@ fn providers_context_linked_script_and_subscription_edges() {
             "/api/default-expression",
             "/api/fragment-expression",
             "/api/jsx-expression",
+            "/api/typed",
+            "/api/typed-array",
+            "/api/typed-nested",
+            "/api/typed-object",
             "Embedded",
             "Updates",
             "displayName",
@@ -1835,6 +1846,16 @@ fn providers_context_linked_discovery_hunks() {
  );"#,
             1,
         ),
+        hunk(
+            "client.ts",
+            r#"-fetch('/api/old-comment-example');
++fetch('/api/new-comment-example');
+ */
+-fetch('/api/old-after-comment');
++fetch('/api/new-after-comment');
+ const marker = "*/";"#,
+            20,
+        ),
     ];
     assert_eq!(
         collect_linked_targets(&review).symbols,
@@ -1843,7 +1864,9 @@ fn providers_context_linked_discovery_hunks() {
             "/api/after-regex",
             "/api/after-template",
             "/api/division",
+            "/api/new-after-comment",
             "/api/new-delimiter",
+            "/api/old-after-comment",
             "/api/old-delimiter",
             "RecoveredWidget",
             "newField",

@@ -54,7 +54,9 @@ context across adjacent visible hunks of the same file,
 separately for the old and new versions. Missing lines can change that context,
 so a disconnected hunk may miss fields unless it shows a new definition. Script
 calls and tagged templates split across hunks may also be missed. JavaScript
-regex literals are recognized in common expression positions. In `.jsx` and
+regex literals are recognized in common expression positions. Regex literals
+immediately after unbraced `if` or `while` headers and absolute URLs with
+bracketed IPv6 hosts or uppercase schemes are not recognized. In `.jsx` and
 `.tsx`, discovery skips text in simple tags and fragments but still scans their
 braced children; complex tag attributes and incomplete markup are heuristic
 limits. This is not a full script parser.

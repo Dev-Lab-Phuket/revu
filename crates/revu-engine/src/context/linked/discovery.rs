@@ -27,18 +27,30 @@ pub(super) fn changed_targets(
                 if changed.is_empty() {
                     return Ok(());
                 }
-                let mut found = |name: &str, start: usize, end: usize| {
+                let touches_change = |start, end| {
                     let index = changed.partition_point(|range| range.end <= start);
-                    if changed.get(index).is_some_and(|range| range.start < end) {
-                        add(name);
-                    }
+                    changed.get(index).is_some_and(|range| range.start < end)
                 };
                 if graphql {
-                    graphql_targets(source, 0, at_file_start, cancel, found)
-                } else {
-                    script_targets(source, file, cancel, true, |name, range, _| {
-                        found(name, range.start, range.end);
+                    graphql_targets(source, 0, at_file_start, cancel, |name, start, end| {
+                        if touches_change(start, end) {
+                            add(name);
+                        }
                     })
+                } else {
+                    let mut candidates = Vec::new();
+                    let comment_end =
+                        script_targets(source, file, cancel, true, |name, range, _| {
+                            if touches_change(range.start, range.end) {
+                                candidates.push((name.to_owned(), range.start));
+                            }
+                        })?;
+                    for (name, start) in candidates {
+                        if start >= comment_end {
+                            add(&name);
+                        }
+                    }
+                    Ok(())
                 }
             };
         let mut source = String::new();
