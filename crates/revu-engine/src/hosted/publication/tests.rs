@@ -450,6 +450,50 @@ async fn uncertain_write_cannot_replay_after_restart_even_at_a_new_head() {
 }
 
 #[tokio::test]
+async fn confirmed_write_with_failed_receipt_save_stays_blocked() {
+    let (_dir, path) = fixture();
+    let mut state = HostedState::open(&path).unwrap();
+    let run = identity().new_run();
+    account(&mut state, &run);
+    Connection::open(path.join("hosted.sqlite3"))
+        .unwrap()
+        .execute_batch(
+            "CREATE TRIGGER fail_receipt BEFORE UPDATE ON publication \
+             BEGIN SELECT RAISE(ABORT, 'fixture receipt failure'); END;",
+        )
+        .unwrap();
+    let api = Fake::new(&path, &run);
+    let cancel = CancellationToken::new();
+    assert_eq!(
+        publish_once(&api, &mut state, &run, BODY, &cancel)
+            .await
+            .unwrap_err()
+            .0,
+        "hosted review was published but its receipt could not be saved; do not retry"
+    );
+    api.assert_history(&["installation", "snapshot", "write"]);
+    drop(state);
+
+    let mut state = HostedState::open(&path).unwrap();
+    let snapshot = PrIdentity {
+        head: "c".repeat(40),
+        ..identity()
+    };
+    let next_run = snapshot.new_run();
+    account(&mut state, &next_run);
+    let next = Fake {
+        snapshot,
+        ..Fake::new(&path, &next_run)
+    };
+    assert!(
+        publish_once(&next, &mut state, &next_run, BODY, &cancel)
+            .await
+            .is_err()
+    );
+    next.assert_history(&["installation", "snapshot"]);
+}
+
+#[tokio::test]
 async fn cancellation_that_prevents_dispatch_leaves_no_intent() {
     let (_dir, path) = fixture();
     let mut state = HostedState::open(&path).unwrap();

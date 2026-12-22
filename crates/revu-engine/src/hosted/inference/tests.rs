@@ -5,7 +5,10 @@ use tokio::sync::Notify;
 
 use super::*;
 use crate::{
-    hosted::contracts::PrIdentity,
+    hosted::{
+        contracts::{PrIdentity, SourceScope},
+        result,
+    },
     runner::{
         contracts::{BoxFuture as TurnFuture, RunUsage, ToolCall, TurnRequest, TurnResponse},
         http::TransportError,
@@ -27,6 +30,7 @@ const EMPTY: &str = "```json\n[]\n```";
 
 enum Reply {
     Wire(Value),
+    Raw(String),
     Fault(TransportError),
     ToolCall,
     Pending,
@@ -78,6 +82,9 @@ impl Transport for Fixed {
                     KEY,
                     20_000,
                 ),
+                Reply::Raw(response) => {
+                    transport::decode(request.route, response.as_bytes(), KEY, 20_000)
+                }
                 Reply::Pending => std::future::pending().await,
                 Reply::ToolCall => Ok(TurnResponse::new(
                     EMPTY.into(),
@@ -118,6 +125,14 @@ fn inference(transport: Arc<dyn Transport>) -> DirectHostedInference {
         },
         per_run: 1_000_000,
         transport,
+    }
+}
+
+fn scope() -> SourceScope {
+    SourceScope {
+        run: evidence().run,
+        expected_diff: DIFF.into(),
+        head_lines: [("src/lib.rs".into(), [1].into())].into(),
     }
 }
 
@@ -227,20 +242,49 @@ async fn forged_and_incomplete_answers_never_continue() {
 
 #[tokio::test]
 async fn optional_usage_details_never_make_a_measured_charge_unknown() {
-    for (pointer, value) in [
-        ("/usage/prompt_tokens_details", Value::Null),
-        ("/usage/completion_tokens_details", Value::Null),
-        ("/usage/prompt_tokens_details/cached_tokens", Value::Null),
-        ("/usage/prompt_tokens_details/cached_tokens", json!(99)),
+    for (field, count, total) in [
+        ("prompt_tokens_details", "cached_tokens", 10),
+        ("completion_tokens_details", "reasoning_tokens", 4),
     ] {
-        let mut reply = response(EMPTY);
-        *reply.pointer_mut(pointer).unwrap() = value;
-        reply["provider"] = Value::Null;
-        let result = inference(Fixed::new([Reply::Wire(reply)]))
-            .review(&evidence(), CancellationToken::new())
-            .await;
-        assert!(result.result.unwrap().is_empty(), "{pointer}");
-        assert_eq!(result.actual_microusd, Some(18), "{pointer}");
+        for details in [
+            None,
+            Some(Value::Null),
+            Some(json!({})),
+            Some(json!({count: null})),
+            Some(json!({count: total})),
+        ] {
+            let mut reply = response(EMPTY);
+            let usage = reply["usage"].as_object_mut().unwrap();
+            if let Some(details) = details {
+                usage.insert(field.into(), details);
+            } else {
+                usage.remove(field);
+            }
+            reply["provider"] = Value::Null;
+            let result = inference(Fixed::new([Reply::Wire(reply)]))
+                .review(&evidence(), CancellationToken::new())
+                .await;
+            assert!(result.result.unwrap().is_empty(), "{field}");
+            assert_eq!(result.actual_microusd, Some(18), "{field}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn invalid_usage_details_make_spend_unknown() {
+    for (field, count, overrun) in [
+        ("prompt_tokens_details", "cached_tokens", 99),
+        ("completion_tokens_details", "reasoning_tokens", 5),
+    ] {
+        for value in [json!(-1), json!(1.5), json!("1"), json!(overrun)] {
+            let mut reply = response(EMPTY);
+            reply["usage"][field][count] = value.clone();
+            let result = inference(Fixed::new([Reply::Wire(reply)]))
+                .review(&evidence(), CancellationToken::new())
+                .await;
+            assert!(result.result.is_err(), "{count}: {value}");
+            assert_eq!(result.actual_microusd, None, "{count}: {value}");
+        }
     }
 }
 
@@ -264,13 +308,87 @@ async fn malformed_choices_fail_the_review_with_known_spend() {
         assert!(result.result.is_err(), "{choices}");
         assert_eq!(result.actual_microusd, Some(18), "{choices}");
     }
+    let mut reply = response(EMPTY);
+    reply.as_object_mut().unwrap().remove("choices");
+    let result = inference(Fixed::new([Reply::Wire(reply)]))
+        .review(&evidence(), CancellationToken::new())
+        .await;
+    assert!(result.result.is_err());
+    assert_eq!(result.actual_microusd, Some(18));
+}
+
+#[tokio::test]
+async fn duplicate_finish_reason_fails_the_review_with_known_spend() {
+    let raw = response(EMPTY).to_string().replace(
+        r#""finish_reason":"stop""#,
+        r#""finish_reason":"length","finish_reason":"stop""#,
+    );
+    let result = inference(Fixed::new([Reply::Raw(raw)]))
+        .review(&evidence(), CancellationToken::new())
+        .await;
+    assert!(result.result.is_err());
+    assert_eq!(result.actual_microusd, Some(18));
+}
+
+#[tokio::test]
+async fn rejected_candidate_locations_do_not_discard_confirmed_findings() {
+    for (file, line) in [("./src/lib.rs", 1), ("src/lib.rs", 0)] {
+        let candidate = json!({"kind":"bug", "severity":"high", "file":file, "line":line,
+            "title":"Other finding", "body":"The other result changes.", "confidence":0.9});
+        let decision = json!({"id":"hosted-2", "line":line, "verdict":"false", "reason":"Unsupported location."});
+        let review = FINDING.replace("]\n", &format!(",{candidate}]\n"));
+        let verifier = VERIFIED.replace("]\n", &format!(",{decision}]\n"));
+        let scope = scope();
+        let evidence = WorkerEvidence {
+            run: scope.run.clone(),
+            diff: DIFF.into(),
+        };
+        let metered = inference(Fixed::new([
+            Reply::Wire(response(&review)),
+            Reply::Wire(response(&verifier)),
+        ]))
+        .review(&evidence, CancellationToken::new())
+        .await;
+        assert_eq!(metered.actual_microusd, Some(36));
+        let findings = metered.result.unwrap();
+        let preview = result::validate(&scope, findings).unwrap();
+        assert_eq!(preview.findings.len(), 1);
+        assert_eq!(preview.findings[0].id, "hosted-1");
+    }
+}
+
+#[test]
+fn verifier_bound_covers_maximally_escaped_candidate_fields() {
+    let mut candidate = json!({"kind":"test-gap", "severity":"critical", "file":"\0".repeat(512),
+        "line":u32::MAX, "title":"\0".repeat(160), "body":"\0".repeat(800), "confidence":0.9});
+    let review = format!("```json\n{}\n```", json!(vec![candidate.clone(); 12]));
+    let findings = output::candidates(&review).unwrap();
+    let empty =
+        hosted_request_token_bound(MODEL, VERIFIER, &output::verifier_prompt(DIFF, &[])).unwrap();
+    let full =
+        hosted_request_token_bound(MODEL, VERIFIER, &output::verifier_prompt(DIFF, &findings))
+            .unwrap();
+    assert!(full - empty <= VERIFIER_CANDIDATE_TOKENS);
+
+    candidate["file"] = json!("é".repeat(256) + "x");
+    assert!(output::candidates(&format!("```json\n[{candidate}]\n```")).is_err());
 }
 
 #[test]
 fn reviewer_prompt_offers_exactly_the_punctuation_the_validator_accepts() {
     let prompt = include_str!("../../runner/direct/hosted-review.md");
-    let offered = format!("`{}`", crate::hosted::result::TEXT_PUNCTUATION);
+    let offered = format!("`{}`", result::TEXT_PUNCTUATION);
     assert!(prompt.contains(&offered));
+
+    let mut findings = output::candidates(FINDING).unwrap();
+    output::verify(VERIFIED, &mut findings).unwrap();
+    findings[0].body = format!(
+        "The parser accepts these marks: {} in input.",
+        result::TEXT_PUNCTUATION
+    );
+    let preview = result::validate(&scope(), findings).unwrap();
+    assert_eq!(preview.findings.len(), 1);
+    assert!(preview.body.contains(result::TEXT_PUNCTUATION));
 }
 
 #[tokio::test]

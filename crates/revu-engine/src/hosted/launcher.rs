@@ -6,6 +6,7 @@ mod wire;
 use super::{admission::validate_image, contracts::*};
 use std::{path::Path, process::Stdio, time::Duration};
 use tokio::{
+    io::AsyncRead,
     process::{Child, ChildStdout},
     task::JoinHandle,
     time::Instant,
@@ -13,7 +14,6 @@ use tokio::{
 use tokio_util::sync::CancellationToken;
 
 const START_TIMEOUT: Duration = Duration::from_secs(60);
-const REFUSAL_WAIT: Duration = Duration::from_secs(10);
 const MAX_STDERR: usize = 16 * 1024;
 const UNAVAILABLE: HostedError =
     HostedError("hosted Docker worker unavailable or isolation not verified");
@@ -130,10 +130,11 @@ impl DockerLauncher {
                 stderr,
                 used: false,
             }),
-            Err(error) => {
-                owner.remove().await?;
-                Err(error)
-            }
+            Err(error) => Err(if owner.remove().await? {
+                error
+            } else {
+                CLEANUP
+            }),
         }
     }
 }
@@ -188,34 +189,35 @@ impl Drop for Owner {
 async fn await_ready(child: &mut Child) -> HostedResult<(ChildStdout, Option<Stderr>)> {
     let mut stdout = child.stdout.take().ok_or(PROTOCOL)?;
     let stderr = child.stderr.take().ok_or(PROTOCOL)?;
-    let mut stderr = Stderr(tokio::spawn(async move {
+    let stderr = Stderr(tokio::spawn(async move {
         docker::read_bounded(stderr, MAX_STDERR)
             .await
             .map(|_| ())
             .map_err(|_| PROTOCOL)
     }));
-    let mut stderr_open = true;
-    let ready = {
-        // Keep polling the same read: it may already hold part of the frame.
-        let ready = wire::ready(&mut stdout);
-        tokio::pin!(ready);
-        tokio::select! {
-            result = &mut ready => result,
-            // A closed stderr before Ready is not itself a boundary failure.
-            result = &mut stderr.0 => {
-                result.map_err(|_| PROTOCOL)??;
-                stderr_open = false;
-                ready.await
-            }
+    let stderr = wait_for_ready(&mut stdout, stderr).await?;
+    Ok((stdout, stderr))
+}
+
+async fn wait_for_ready(
+    stdout: &mut (impl AsyncRead + Unpin),
+    mut stderr: Stderr,
+) -> HostedResult<Option<Stderr>> {
+    // Keep polling the same read: it may already hold part of the frame.
+    let ready = wire::ready(stdout);
+    tokio::pin!(ready);
+    tokio::select! {
+        result = &mut ready => {
+            result?;
+            Ok(Some(stderr))
         }
-    };
-    if let Err(error) = ready {
-        let status = tokio::time::timeout(REFUSAL_WAIT, child.wait()).await;
-        let refused = matches!(status, Ok(Ok(status))
-            if status.code() == Some(i32::from(CONTAINMENT_REFUSED_EXIT)));
-        return Err(if refused { UNAVAILABLE } else { error });
+        // A closed stderr before Ready is not itself a boundary failure.
+        result = &mut stderr.0 => {
+            result.map_err(|_| PROTOCOL)??;
+            ready.await?;
+            Ok(None)
+        }
     }
-    Ok((stdout, stderr_open.then_some(stderr)))
 }
 
 struct Stderr(JoinHandle<HostedResult<()>>);

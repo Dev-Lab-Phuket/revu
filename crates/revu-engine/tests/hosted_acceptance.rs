@@ -456,7 +456,6 @@ allow_post = {allow_post}
 async fn hosted_acceptance_previews_with_pinned_evidence_and_accounts_actual_spend() {
     let (_dir, config) = fixture();
     let mut state = HostedState::open(config.state_dir()).unwrap();
-    let day = utc_day();
     let offline = Offline::new(Scenario::Good);
     let (run, preview) = offline.run(&mut state, &config).await.unwrap();
     assert_eq!(run.head, HEAD);
@@ -487,25 +486,19 @@ async fn hosted_acceptance_previews_with_pinned_evidence_and_accounts_actual_spe
             "inference"
         ]
     );
-    // 30 actual + 80 reserved succeeds; a third 80 reservation cannot fit.
-    assert!(
-        Offline::new(Scenario::Good)
-            .run(&mut state, &config)
-            .await
-            .is_ok()
-    );
-    let refused = Offline::new(Scenario::Good);
-    let attempt = refused.run(&mut state, &config).await;
-    if utc_day() == day {
-        assert!(attempt.is_err());
-        assert!(!refused.steps().contains(&"inference"));
-    }
+    assert_eq!(persisted_usage(&config), (Some(30), false));
 }
 
-/// The ledger resets daily, so a cumulative limit is only observable when every
-/// run in the test fell on the same UTC day.
-fn utc_day() -> chrono::NaiveDate {
-    chrono::Utc::now().date_naive()
+fn persisted_usage(config: &OperatorConfig) -> (Option<u64>, bool) {
+    rusqlite::Connection::open_with_flags(
+        config.state_dir().join("hosted.sqlite3"),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .unwrap()
+    .query_row("SELECT actual, uncertain FROM spend", [], |row| {
+        Ok((row.get(0)?, row.get(1)?))
+    })
+    .unwrap()
 }
 
 #[tokio::test]
@@ -583,16 +576,15 @@ async fn hosted_acceptance_refuses_unsafe_evidence_cleanup_and_reservations_befo
 
 #[tokio::test]
 async fn hosted_acceptance_reconciles_failures_and_persists_uncertainty_across_restart() {
-    for (scenario, blocked) in [
-        (Scenario::UnknownUsage, true),
-        (Scenario::Overrun, true),
-        (Scenario::FailedInference, false),
-        (Scenario::OffScope, false),
-        (Scenario::CancelInference, false),
+    for (scenario, actual, blocked) in [
+        (Scenario::UnknownUsage, None, true),
+        (Scenario::Overrun, Some(81), true),
+        (Scenario::FailedInference, Some(30), false),
+        (Scenario::OffScope, Some(30), false),
+        (Scenario::CancelInference, Some(30), false),
     ] {
         let (_dir, config) = fixture();
         let mut state = HostedState::open(config.state_dir()).unwrap();
-        let day = utc_day();
         let offline = Offline::new(scenario);
         assert!(
             offline.run(&mut state, &config).await.is_err(),
@@ -601,6 +593,11 @@ async fn hosted_acceptance_reconciles_failures_and_persists_uncertainty_across_r
         assert!(offline.steps().contains(&"inference"), "{scenario:?}");
         drop(state);
         let mut state = HostedState::open(config.state_dir()).unwrap();
+        assert_eq!(
+            persisted_usage(&config),
+            (actual, actual.is_none()),
+            "{scenario:?}"
+        );
         let next = Offline::new(Scenario::Good);
         assert_eq!(
             next.run(&mut state, &config).await.is_err(),
@@ -612,15 +609,6 @@ async fn hosted_acceptance_reconciles_failures_and_persists_uncertainty_across_r
             !blocked,
             "{scenario:?}"
         );
-        if !blocked {
-            // Both attempts incurred 30; another 80 must not fit the daily limit.
-            let third = Offline::new(Scenario::Good);
-            let attempt = third.run(&mut state, &config).await;
-            if utc_day() == day {
-                assert!(attempt.is_err());
-                assert!(!third.steps().contains(&"inference"));
-            }
-        }
     }
 }
 

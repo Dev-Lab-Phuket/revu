@@ -2,7 +2,7 @@
 
 use reqwest::{StatusCode, header};
 use serde::Deserialize;
-use serde_json::{Value, json};
+use serde_json::{Value, json, value::RawValue};
 
 use super::REQUEST_TIMEOUT;
 use crate::{
@@ -162,11 +162,11 @@ fn network_error(error: reqwest::Error) -> TransportError {
 }
 
 #[derive(Deserialize)]
-struct Completion {
+struct Completion<'a> {
     model: String,
-    // Checked separately: a malformed answer must not hide its measured cost.
-    #[serde(default)]
-    choices: Value,
+    // Decode separately, without normalizing duplicate fields in the answer.
+    #[serde(borrow)]
+    choices: Option<&'a RawValue>,
     usage: Usage,
     error: Option<Value>,
 }
@@ -192,6 +192,18 @@ struct Usage {
     prompt_tokens: u64,
     completion_tokens: u64,
     total_tokens: u64,
+    prompt_tokens_details: Option<PromptDetails>,
+    completion_tokens_details: Option<CompletionDetails>,
+}
+
+#[derive(Deserialize)]
+struct PromptDetails {
+    cached_tokens: Option<u64>,
+}
+
+#[derive(Deserialize)]
+struct CompletionDetails {
+    reasoning_tokens: Option<u64>,
 }
 
 pub(super) fn decode(
@@ -200,29 +212,41 @@ pub(super) fn decode(
     key: &str,
     input_cap: u64,
 ) -> Result<TurnResponse, TransportError> {
-    let response: Completion = serde_json::from_slice(bytes).map_err(|_| BAD_RESPONSE)?;
+    let response: Completion<'_> = serde_json::from_slice(bytes).map_err(|_| BAD_RESPONSE)?;
     let usage = response.usage;
+    let cached = usage
+        .prompt_tokens_details
+        .and_then(|details| details.cached_tokens)
+        .unwrap_or(0);
+    let reasoning = usage
+        .completion_tokens_details
+        .and_then(|details| details.reasoning_tokens)
+        .unwrap_or(0);
     if response.model != route.model()
         || response.error.is_some()
         || usage.prompt_tokens == 0
         || usage.prompt_tokens > input_cap
         || usage.completion_tokens > HOSTED_COMPLETION_TOKENS
+        || cached > usage.prompt_tokens
+        || reasoning > usage.completion_tokens
         || usage.prompt_tokens.checked_add(usage.completion_tokens) != Some(usage.total_tokens)
     {
         return Err(BAD_RESPONSE);
     }
     // A complete accounting envelope can accompany a failed answer (truncation,
     // refusal, forbidden tool call); retain measured usage, not the answer.
-    let text = serde_json::from_value::<[Choice; 1]>(response.choices)
-        .ok()
+    let text = response
+        .choices
+        .and_then(|raw| serde_json::from_str::<[Choice; 1]>(raw.get()).ok())
         .filter(|_| usage.completion_tokens != 0)
         .and_then(|[choice]| answer(choice, key))
         .unwrap_or_default();
-    // Totals alone set the charge: every cache and reasoning bucket is billed at
-    // the full rate, so optional details are neither needed nor trusted.
+    // Keep the measured buckets; hosted rates charge their full parent totals.
     let counts = RunUsage {
-        input: usage.prompt_tokens,
-        output: usage.completion_tokens,
+        input: usage.prompt_tokens - cached,
+        cache_read: cached,
+        output: usage.completion_tokens - reasoning,
+        reasoning,
         turns: 1,
         ..RunUsage::default()
     };

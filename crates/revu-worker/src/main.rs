@@ -4,8 +4,8 @@ mod containment;
 mod materialize;
 
 use revu_hosted_protocol::{
-    CONTAINMENT_REFUSED_EXIT, ControllerMessage, MAX_INPUT_FRAME, MAX_JOB_SECONDS,
-    MAX_OUTPUT_FRAME, VERSION, WorkerMessage, read_frame, write_frame,
+    ControllerMessage, MAX_INPUT_FRAME, MAX_JOB_SECONDS, MAX_OUTPUT_FRAME, VERSION, WorkerMessage,
+    read_frame, write_frame,
 };
 use std::{
     io::{self, Read, Write},
@@ -23,7 +23,7 @@ fn main() -> ExitCode {
         .is_err()
         || containment::verify().is_err()
     {
-        return ExitCode::from(CONTAINMENT_REFUSED_EXIT);
+        return ExitCode::FAILURE;
     }
     if exchange(io::stdin().lock(), io::stdout().lock()).is_ok() {
         ExitCode::SUCCESS

@@ -5,12 +5,13 @@ use serde::{Deserialize, de::IgnoredAny};
 use serde_json::json;
 
 use crate::{
-    hosted::contracts::{HostedError, HostedResult, valid_source_path},
+    hosted::contracts::{HostedError, HostedResult},
     runner::json_fence::extract_fenced_json,
 };
 
 const INVALID: HostedError = HostedError("invalid hosted model output");
 const MAX_FINDINGS: usize = 12;
+const MAX_PATH: usize = 512;
 const MAX_TITLE: usize = 160;
 const MAX_BODY: usize = 800;
 
@@ -69,8 +70,7 @@ pub(super) fn candidates(text: &str) -> HostedResult<Vec<Finding>> {
         .into_iter()
         .enumerate()
         .map(|(index, candidate)| {
-            if !valid_source_path(&candidate.file)
-                || candidate.line == 0
+            if candidate.file.len() > MAX_PATH
                 || candidate.title.is_empty()
                 || candidate.title.len() > MAX_TITLE
                 || candidate.body.is_empty()

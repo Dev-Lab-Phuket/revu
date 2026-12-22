@@ -185,7 +185,12 @@ fn comparison_scope(
             format!("b/{path}")
         };
         let header = format!("diff --git a/{path} b/{path}\n--- {old}\n+++ {new}\n");
-        if scope.expected_diff.len() + header.len() + file.patch.len() + 1 > MAX_DIFF_BYTES {
+        if scope.expected_diff.len()
+            + header.len()
+            + file.patch.len()
+            + usize::from(!file.patch.is_empty())
+            > MAX_DIFF_BYTES
+        {
             return Err(BAD_COMPARE);
         }
         let lines = patch::added_head_lines(&file.patch, file.kind, metadata)?;

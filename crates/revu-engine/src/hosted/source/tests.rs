@@ -216,6 +216,23 @@ async fn empty_files_need_no_patch_but_other_missing_patches_refuse() {
     api.drained();
 }
 
+#[test]
+fn max_size_diff_can_end_with_an_empty_addition() {
+    let first = "diff --git a/a.txt b/a.txt\n--- /dev/null\n+++ b/a.txt\n";
+    let hunk = "@@ -0,0 +1 @@\n+";
+    let last = "diff --git a/z.txt b/z.txt\n--- /dev/null\n+++ b/z.txt\n";
+    let text = "x".repeat(MAX_DIFF_BYTES - first.len() - hunk.len() - last.len() - 1);
+    let patch = format!("{hunk}{text}");
+    let mut comparison = comparison();
+    comparison["files"] = json!([
+        {"filename": "z.txt", "sha": EMPTY, "status": "added", "additions": 0, "deletions": 0, "changes": 0},
+        {"filename": "a.txt", "status": "added", "patch": patch, "additions": 1, "deletions": 0, "changes": 1}
+    ]);
+    let (_, _, scope) = comparison_scope(&comparison, &run(), 2).unwrap();
+    assert_eq!(scope.expected_diff.len(), MAX_DIFF_BYTES);
+    assert_eq!(scope.expected_diff, format!("{first}{patch}\n{last}"));
+}
+
 #[tokio::test]
 async fn text_edit_may_also_change_the_executable_bit() {
     let change = json!({"filename": "a.txt", "sha": ADDED, "status": "modified", "patch": "@@ -1 +1 @@\n-old\n+hello", "additions": 1, "deletions": 1, "changes": 2});

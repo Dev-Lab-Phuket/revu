@@ -112,9 +112,9 @@ async fn publish_once(
         }
     };
     let receipt = receipt(&response, run)?;
-    state
-        .finish_publication(run, &receipt)
-        .map_err(|_| UNCERTAIN)?;
+    state.finish_publication(run, &receipt).map_err(|_| {
+        HostedError("hosted review was published but its receipt could not be saved; do not retry")
+    })?;
     Ok(receipt)
 }
 

@@ -110,13 +110,15 @@ not a clean review.
 GitHub does not atomically compare and write the review. The PR can change after
 the final check; `commit_id` keeps the comment tied to the reviewed head. Never
 blindly rerun a timed-out, interrupted, or otherwise unconfirmed write. Check
-GitHub from a trusted operator channel against the persisted intent. An attempted
-head or an unresolved write to the same PR blocks posting before the worker starts,
-even after restart; preview is still available subject to the spend ledger. A
-failed stdout write is not proof that GitHub did not receive the comment; when
-the write was confirmed, the error on stderr names the published review. On missing usage, overrun or
-interrupted accounting, stop and reconcile with the provider out of band; the
-ledger blocks further spend even at UTC midnight. Do not delete, move, replace
+GitHub from a trusted operator channel against the persisted intent. If GitHub
+confirmed publication but the local receipt could not be saved, do not retry.
+An attempted head or an unresolved write to the same PR blocks posting before
+the worker starts, even after restart; preview is still available subject to the
+spend ledger. A failed stdout write is not proof that GitHub did not receive the
+comment; when the write was confirmed, the error on stderr names the published
+review. On missing usage, overrun or interrupted accounting, stop and reconcile
+with the provider out of band; the ledger blocks further spend even at UTC
+midnight. Do not delete, move, replace
 or reset the state directory to bypass a refusal. There is no automatic replay
 or built-in repair command. If cleanup fails or the controller crashes, stop
 and reconcile the dedicated daemon before retrying. Startup recovery can remove

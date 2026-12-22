@@ -10,9 +10,6 @@ pub const MAX_DIFF_BYTES: usize = 512 * 1024;
 pub const MAX_INPUT_FRAME: usize = 64 * 1024 * 1024;
 pub const MAX_OUTPUT_FRAME: usize = 2 * 1024 * 1024;
 pub const MAX_JOB_SECONDS: u64 = 15 * 60;
-/// Worker exit status when runtime containment could not be verified. No frame
-/// is written, so the status alone tells a refusal from a broken protocol.
-pub const CONTAINMENT_REFUSED_EXIT: u8 = 78;
 pub const MAX_GITHUB_ID: u64 = (1 << 53) - 1;
 
 pub fn valid_id(id: u64) -> bool {

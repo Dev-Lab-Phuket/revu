@@ -65,7 +65,7 @@ pub fn materialize(mut input: SourceInput) -> Result<WorkerEvidence> {
             .len()
             .saturating_add(header.len())
             .saturating_add(hunks.len())
-            .saturating_add(1)
+            .saturating_add(usize::from(!hunks.is_empty()))
             > MAX_DIFF_BYTES
         {
             return Err(LimitExceeded);
@@ -216,6 +216,42 @@ pub(super) mod tests {
         let mut hidden = input();
         hidden.files[0].patch.clear();
         assert_eq!(materialize(hidden), Err(InvalidSource));
+    }
+
+    #[test]
+    fn max_size_diff_can_end_with_an_empty_addition() {
+        let first = "diff --git a/x.txt b/x.txt\n--- /dev/null\n+++ b/x.txt\n";
+        let hunk = "@@ -0,0 +1 @@\n+";
+        let last = "diff --git a/z.txt b/z.txt\n--- /dev/null\n+++ b/z.txt\n";
+        let text = "x".repeat(MAX_DIFF_BYTES - first.len() - hunk.len() - last.len() - 1);
+        let contents = format!("{text}\n");
+        let mut digest = Sha1::new();
+        digest.update(format!("blob {}\0", contents.len()));
+        digest.update(&contents);
+
+        let mut source = input();
+        source.files[0].patch = format!("{hunk}{text}");
+        source.files[0].after = Some(Blob {
+            sha: digest
+                .finalize()
+                .iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect(),
+            content_base64: STANDARD.encode(&contents),
+        });
+        source.files.push(SourceFile {
+            path: "z.txt".into(),
+            kind: ChangeKind::Added,
+            before: None,
+            after: Some(Blob {
+                sha: "e69de29bb2d1d6434b8b29ae775ad8c2e48c5391".into(),
+                content_base64: String::new(),
+            }),
+            patch: String::new(),
+        });
+        let evidence = materialize(source).unwrap();
+        assert_eq!(evidence.diff.len(), MAX_DIFF_BYTES);
+        assert_eq!(evidence.diff, format!("{first}{hunk}{contents}{last}"));
     }
 
     #[test]

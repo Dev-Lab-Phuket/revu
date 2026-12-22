@@ -29,9 +29,20 @@ fn dummy(run: RunIdentity) -> SourceInput {
 }
 
 #[tokio::test]
-async fn wire_rejects_oversize_wrong_order_wrong_run_and_trailing_bytes() {
-    let bad = (MAX_OUTPUT_FRAME as u32 + 1).to_be_bytes();
-    assert!(wire::ready(&mut bad.as_slice()).await.is_err());
+async fn wire_rejects_oversized_header_without_waiting_for_payload() {
+    use tokio::io::AsyncWriteExt;
+
+    let (mut reader, mut writer) = tokio::io::duplex(4);
+    let header = (MAX_OUTPUT_FRAME as u32 + 1).to_be_bytes();
+    writer.write_all(&header).await.unwrap();
+    let result = tokio::time::timeout(Duration::from_secs(5), wire::ready(&mut reader))
+        .await
+        .expect("oversized frames must be rejected from their header alone");
+    assert_eq!(result.unwrap_err().0, PROTOCOL.0);
+}
+
+#[tokio::test]
+async fn wire_rejects_wrong_order_wrong_run_and_trailing_bytes() {
     let run = run();
     let mut evidence = WorkerEvidence {
         run: run.clone(),
@@ -59,6 +70,22 @@ async fn wire_rejects_oversize_wrong_order_wrong_run_and_trailing_bytes() {
     let mut trailing = valid;
     trailing.push(0);
     assert!(exchange(trailing).await.is_err());
+
+    let mut failed = encode_frame(
+        &WorkerMessage::Failed {
+            version: VERSION,
+            run: run.clone(),
+            code: WorkerFailure::InvalidSource,
+        },
+        MAX_OUTPUT_FRAME,
+    )
+    .unwrap();
+    assert_eq!(
+        exchange(failed.clone()).await.unwrap_err().0,
+        "hosted worker refused inconsistent source"
+    );
+    failed.push(0);
+    assert_eq!(exchange(failed).await.unwrap_err().0, PROTOCOL.0);
 }
 
 #[cfg(unix)]
@@ -77,31 +104,75 @@ fn shell(script: &str, file: &Path) -> Child {
 
 #[cfg(unix)]
 #[tokio::test]
-async fn startup_distinguishes_containment_refusal_from_a_broken_protocol() {
-    for (script, expected) in [
-        (format!("exit {CONTAINMENT_REFUSED_EXIT}"), UNAVAILABLE),
-        ("exit 1".into(), PROTOCOL),
-        ("exit 0".into(), PROTOCOL),
-    ] {
-        let mut child = shell(&script, Path::new("unused"));
+async fn startup_distinguishes_empty_exit_from_a_broken_protocol() {
+    for script in ["exit 0", "exit 1"] {
+        let mut child = shell(script, Path::new("unused"));
         let error = await_ready(&mut child).await.err().unwrap();
-        assert_eq!(error.0, expected.0, "{script}");
+        assert_eq!(error.0, UNAVAILABLE.0, "{script}");
     }
-}
 
-#[cfg(unix)]
-#[tokio::test]
-async fn startup_keeps_a_partly_read_ready_frame_when_stderr_closes() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("ready");
-    let frame = encode_frame(&WorkerMessage::Ready { version: VERSION }, MAX_OUTPUT_FRAME).unwrap();
+    let frame = encode_frame(
+        &WorkerMessage::Ready {
+            version: VERSION + 1,
+        },
+        MAX_OUTPUT_FRAME,
+    )
+    .unwrap();
     std::fs::write(&path, frame).unwrap();
-    let mut child = shell(
-        "head -c 6 \"$0\"; sleep 0.2; exec 2>&-; sleep 0.2; tail -c +7 \"$0\"",
-        &path,
-    );
-    let (_, stderr) = await_ready(&mut child).await.unwrap();
-    assert!(stderr.is_none());
+    let mut child = shell("/bin/cat \"$0\"; exec /bin/cat", &path);
+    let result = tokio::time::timeout(Duration::from_secs(5), await_ready(&mut child))
+        .await
+        .expect("invalid Ready must not wait for worker exit");
+    assert_eq!(result.err().unwrap().0, PROTOCOL.0);
+    assert!(child.try_wait().unwrap().is_none());
+}
+
+#[tokio::test]
+async fn startup_keeps_a_partly_read_ready_frame_when_stderr_closes() {
+    use std::task::{Context, Waker};
+    use tokio::io::AsyncWriteExt;
+
+    let frame = encode_frame(&WorkerMessage::Ready { version: VERSION }, MAX_OUTPUT_FRAME).unwrap();
+    let (mut reader, mut writer) = tokio::io::duplex(1);
+    let (close, closing) = tokio::sync::oneshot::channel();
+    let (done, finished) = tokio::sync::oneshot::channel();
+    let stderr = Stderr(tokio::spawn(async move {
+        closing.await.unwrap();
+        done.send(()).unwrap();
+        Ok(())
+    }));
+    let ready = wait_for_ready(&mut reader, stderr);
+    tokio::pin!(ready);
+
+    let result = tokio::time::timeout(Duration::from_secs(5), async {
+        writer.write_all(&frame[..1]).await.unwrap();
+        assert!(
+            ready
+                .as_mut()
+                .poll(&mut Context::from_waker(Waker::noop()))
+                .is_pending()
+        );
+        // The one-byte buffer can accept another byte only if Ready consumed the first.
+        writer.write_all(&frame[1..2]).await.unwrap();
+        close.send(()).unwrap();
+        finished.await.unwrap();
+        assert!(
+            ready
+                .as_mut()
+                .poll(&mut Context::from_waker(Waker::noop()))
+                .is_pending()
+        );
+
+        let (result, ()) = tokio::join!(ready, async {
+            writer.write_all(&frame[2..]).await.unwrap();
+        });
+        result
+    })
+    .await
+    .expect("Ready must complete after the rest of the frame arrives");
+    assert!(result.unwrap().is_none());
 }
 
 #[cfg(unix)]
@@ -212,7 +283,7 @@ case "$1 $2" in
             : > creating
             while [ ! -f release ]; do /bin/sleep 0.01; done
         fi
-        printf '%064d %s\n' 2 "$5" > owned
+        if [ ! -f unlisted ]; then printf '%064d %s\n' 2 "$5" > owned; fi
         printf '%064d\n' 2
         ;;
     'container rm')
@@ -280,6 +351,27 @@ async fn timed_out_create_remains_uncertain_until_late_registration_can_be_reape
         ),
     );
     assert!(!path.join("owned").exists());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn failed_launch_requires_observing_a_confirmed_create_during_cleanup() {
+    use std::fs;
+
+    let (dir, docker) = fake_docker();
+    fs::write(dir.path().join("unlisted"), "").unwrap();
+    let launcher = DockerLauncher {
+        after_create: Some(|_, cancel| cancel.cancel()),
+        ..DockerLauncher::new(&format!("revu-worker@sha256:{}", "a".repeat(64))).unwrap()
+    };
+    let result = launcher
+        .start_on(docker, run(), CancellationToken::new(), None)
+        .await;
+    assert_eq!(result.err().unwrap().0, CLEANUP.0);
+    assert_eq!(
+        fs::read_to_string(dir.path().join("calls")).unwrap(),
+        "ls\ncreate\nls\nls\n"
+    );
 }
 
 #[cfg(unix)]
