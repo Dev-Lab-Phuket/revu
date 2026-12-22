@@ -75,6 +75,7 @@ fn post<'a>(
                 profile: Some("deep".into()),
                 ..RunMetrics::default()
             },
+            ..Default::default()
         },
     }
 }
