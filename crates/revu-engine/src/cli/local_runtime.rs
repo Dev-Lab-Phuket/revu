@@ -203,16 +203,6 @@ pub async fn run_review_callback<T>(
     input: CallbackInput<'_>,
     repo: &str,
     stored_mode: &str,
-    warn: impl Fn(&str),
-    review: impl AsyncFnOnce(&LocalRun<'_>) -> Result<T, CallbackError>,
-) -> Result<T, CallbackError> {
-    run_review_callback_with_retention(input, repo, stored_mode, true, &warn, &warn, review).await
-}
-
-pub(super) async fn run_review_callback_with_retention<T>(
-    input: CallbackInput<'_>,
-    repo: &str,
-    stored_mode: &str,
     retention_enabled: bool,
     warn: &dyn Fn(&str),
     diagnostic: &dyn Fn(&str),
@@ -348,7 +338,7 @@ mod tests {
                 db.connection().execute_batch("CREATE TEMP TRIGGER recovery_fails BEFORE UPDATE ON runs WHEN OLD.id = 'old' BEGIN SELECT RAISE(ABORT, 'fixture failure'); END").unwrap();
             }
             let diagnostics = RefCell::new(Vec::new());
-            run_review_callback_with_retention(
+            run_review_callback(
                 CallbackInput {
                     run_id: "new-review",
                     state: Some(&mut db),

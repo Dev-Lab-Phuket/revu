@@ -16,7 +16,7 @@ async fn callback_uses_caller_run_id_and_state_and_returns_outcome() {
     let id = "caller-owned-run";
     let result = run_review_callback(
         CallbackInput { run_id: id, state: Some(&mut state), cancel: &cancel },
-        "owner/repo", "branch", |warn| panic!("{warn}"),
+        "owner/repo", "branch", true, &|warn| panic!("{warn}"), &|warn| panic!("{warn}"),
         async |run| {
             assert_eq!(run.id, id);
             assert!(std::ptr::eq(run.cancel, &cancel));
@@ -78,7 +78,9 @@ async fn callback_propagates_cancellation_and_finalizes_started_row() {
         },
         "owner/repo",
         "branch",
-        |warn| panic!("{warn}"),
+        true,
+        &|warn| panic!("{warn}"),
+        &|warn| panic!("{warn}"),
         async |run| {
             run.cancel.cancel();
             run.check_cancelled()
@@ -98,7 +100,9 @@ async fn callback_propagates_cancellation_and_finalizes_started_row() {
         },
         "owner/repo",
         "branch",
-        |warn| panic!("{warn}"),
+        true,
+        &|warn| panic!("{warn}"),
+        &|warn| panic!("{warn}"),
         async |_| -> Result<(), CallbackError> {
             panic!("pre-cancelled caller must not start work")
         },

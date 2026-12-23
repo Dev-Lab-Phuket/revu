@@ -374,7 +374,9 @@ mod tests {
             },
             "owner/repo",
             "branch",
-            warn,
+            true,
+            &warn,
+            &warn,
             async |run| {
                 run.state().unwrap().connection().execute_batch(
                     "CREATE TEMP TRIGGER fail_instance_insert BEFORE INSERT ON reviewer_instances
