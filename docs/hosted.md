@@ -10,6 +10,11 @@ Docker host and preloaded worker image before enabling real reviews. Offline
 fixtures are not evidence of containment, live provider compatibility, review
 recall, or publication acceptance.
 
+CI runs the qualification on a GitHub-hosted Ubuntu VM when the launcher, the
+worker or their build inputs change. This is regression evidence, not
+qualification of an operator's own host. Nested or restricted hosts where runc
+cannot create device nodes, such as OrbStack Linux machines, are refused.
+
 ## Build and qualify
 
 1. On Linux, build the controller with
