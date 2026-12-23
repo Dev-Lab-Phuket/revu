@@ -29,6 +29,20 @@ pub fn classify_failure(
     retry_after: Option<&str>,
     now: i64,
 ) -> ProviderFailure {
+    classify_failure_with_delay(
+        status,
+        body,
+        retry_after.and_then(|raw| super::retry::codex_retry_after(raw, now)),
+        now,
+    )
+}
+
+pub(super) fn classify_failure_with_delay(
+    status: Option<u16>,
+    body: &Value,
+    retry_after: Option<Duration>,
+    now: i64,
+) -> ProviderFailure {
     let root = body.as_object();
     let nested = root.and_then(|object| object.get("error"));
     let detail = match nested {
@@ -62,12 +76,10 @@ pub fn classify_failure(
     } else if has(&["insufficient_quota", "quota_exceeded"]) {
         exhausted(Classification::Uncertain)
     } else if status == Some(429) || has(&["rate_limit_exceeded"]) {
-        retry_after
-            .and_then(|raw| super::retry::codex_retry_after(raw, now))
-            .map_or_else(
-                || exhausted(Classification::Uncertain),
-                ProviderFailure::RateLimited,
-            )
+        retry_after.map_or_else(
+            || exhausted(Classification::Uncertain),
+            ProviderFailure::RateLimited,
+        )
     } else if let Some(status) = status {
         ProviderFailure::Http(status)
     } else if let (Some(detail), Some(root)) = (detail, root)

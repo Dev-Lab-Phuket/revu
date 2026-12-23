@@ -1,11 +1,14 @@
 //! Assemble a native response privately until framing, output policy and EOF are verified.
 
-use std::collections::{HashMap, HashSet};
+use std::{
+    collections::{HashMap, HashSet},
+    time::Duration,
+};
 
 use serde_json::{Value, json};
 
 use super::{
-    codex_admission::{ProviderFailure, classify_failure},
+    codex_admission::{ProviderFailure, classify_failure_with_delay},
     codex_secrets::CodexSecrets,
     codex_sse::{Frame, Framing, StreamError, rejected_event_label},
     codex_usage::{NativeUsage, count},
@@ -63,10 +66,20 @@ impl<'a> ResponseReader<'a> {
     }
 
     pub fn push(&mut self, chunk: &[u8], retry_after: Option<&str>) -> Result<(), ResponseError> {
+        let delay = retry_after
+            .and_then(|value| super::retry::codex_retry_after(value, self.response.now_ms));
+        self.push_with_delay(chunk, delay)
+    }
+
+    pub(super) fn push_with_delay(
+        &mut self,
+        chunk: &[u8],
+        delay: Option<Duration>,
+    ) -> Result<(), ResponseError> {
         if let Some(error) = self.failure {
             return Err(error);
         }
-        self.response.retry_after = retry_after.map(str::to_owned);
+        self.response.retry_after = delay;
         let result = self
             .framing
             .push(chunk, |frame| self.response.accept(frame));
@@ -109,7 +122,7 @@ struct Call {
 struct Assembly<'a> {
     offered: &'a [&'a str],
     now_ms: i64,
-    retry_after: Option<String>,
+    retry_after: Option<Duration>,
     usage: NativeUsage,
     terminal: Option<(bool, Option<Vec<Value>>)>,
     sentinel: bool,
@@ -311,10 +324,10 @@ impl Assembly<'_> {
     }
 
     fn provider_error(&mut self, response: &Value) -> StreamError {
-        self.provider_failure = Some(classify_failure(
+        self.provider_failure = Some(classify_failure_with_delay(
             None,
             response,
-            self.retry_after.as_deref(),
+            self.retry_after,
             self.now_ms,
         ));
         StreamError::Protocol("sse-provider-error")

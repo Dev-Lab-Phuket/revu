@@ -19,6 +19,7 @@ use url::Url;
 pub struct CodexFixture {
     pub context: TestContext,
     pub auth_file: PathBuf,
+    pub clock_epoch: Option<(i64, tokio::time::Instant)>,
 }
 
 impl CodexFixture {
@@ -27,7 +28,11 @@ impl CodexFixture {
         let dir = context.home.join("auth-owner");
         DirBuilder::new().mode(0o700).create(&dir)?;
         let auth_file = dir.join("openai-codex.json");
-        Ok(Self { context, auth_file })
+        Ok(Self {
+            context,
+            auth_file,
+            clock_epoch: None,
+        })
     }
 
     pub fn seed_credentials(&self, json: &[u8]) -> io::Result<()> {
@@ -90,6 +95,10 @@ base_url = "{}/v1"
         Some(cwd),
         CodexExecutionContext::OwnerLocal,
     );
+    let mut http = HttpClient::with_codex_fixture_origin(&server.url()).unwrap();
+    if let Some((epoch_ms, start)) = fixture.clock_epoch {
+        http = http.with_codex_fixture_clock(move || epoch_ms + start.elapsed().as_millis() as i64);
+    }
     create_runner(
         &config,
         Worktree::bind(cwd).unwrap(),
@@ -98,10 +107,7 @@ base_url = "{}/v1"
         Box::new(|_| None),
     )
     .unwrap()
-    .with_codex(
-        host,
-        std::sync::Arc::new(HttpClient::with_codex_fixture_origin(&server.url()).unwrap()),
-    )
+    .with_codex(host, std::sync::Arc::new(http))
 }
 
 pub fn seed_runner_credentials(fixture: &CodexFixture) {

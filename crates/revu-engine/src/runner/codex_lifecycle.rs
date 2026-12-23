@@ -84,19 +84,24 @@ impl CodexTask {
             route,
             body,
             deadline,
+            reserved_deadline,
             cancel,
             retries: allow_retries,
             on_retry,
             on_protocol,
         } = turn;
+        // Credentials are task-scoped, including the reserved final answer. A
+        // refresh started during exploration must not poison that answer just
+        // because the earlier exploration deadline passes during rotation.
+        let auth_deadline = reserved_deadline.unwrap_or(deadline);
         let mut retries = 0;
         check(deadline, cancel)?;
         self.remember_current()?;
         let mut current = self
             .auth
-            .acquire(deadline, cancel)
+            .acquire(auth_deadline, cancel)
             .await
-            .map_err(|_| auth_or_interrupt(deadline, cancel))?;
+            .map_err(|_| auth_or_interrupt(auth_deadline, cancel))?;
         self.remember(&current);
         loop {
             check(deadline, cancel)?;
@@ -175,16 +180,16 @@ impl CodexTask {
             };
             if allow_retries && failure == Some(ProviderFailure::Auth) {
                 if self.auth.reactive_refresh_used() {
-                    let _ = self.auth.rejected(&current, deadline, cancel).await;
+                    let _ = self.auth.rejected(&current, auth_deadline, cancel).await;
                     return Err(auth_failure());
                 }
                 check(deadline, cancel)?;
                 self.remember_current()?;
                 current = self
                     .auth
-                    .rejected(&current, deadline, cancel)
+                    .rejected(&current, auth_deadline, cancel)
                     .await
-                    .map_err(|_| auth_or_interrupt(deadline, cancel))?;
+                    .map_err(|_| auth_or_interrupt(auth_deadline, cancel))?;
                 self.remember(&current);
                 if let Some(report) = on_retry {
                     report(RetryReason::AuthenticationRefresh);
@@ -198,32 +203,43 @@ impl CodexTask {
             if cancel.is_cancelled() {
                 return Err(RunError::Aborted);
             }
+            let now = Instant::now();
             let (decision, reason) = RetryPolicy::decide_codex(
                 allow_retries,
                 transport_error,
                 failure,
                 retries,
-                deadline.saturating_duration_since(Instant::now()),
+                deadline.saturating_duration_since(now),
                 result.retry_after,
                 fastrand::f64,
             );
             if let (Some(report), Some(reason)) = (on_retry, reason) {
                 report(reason);
             }
-            match decision {
-                RetryDecision::ReturnError => return Err(error),
+            match decision
+                .for_deadline(now, reserved_deadline, cancel)
+                .await?
+            {
+                RetryDecision::ReturnError | RetryDecision::RetryAfterExceedsDeadline(_) => {
+                    return Err(error);
+                }
                 RetryDecision::Deadline => return Err(RunError::Limit(RunLimit::Timeout)),
                 RetryDecision::Wait(delay) => {
                     retry_wait(delay, cancel)
                         .await
                         .map_err(|_| RunError::Aborted)?;
+                    // Do not begin another exploration retry after its cutoff,
+                    // even though credential acquisition has a later deadline.
+                    if reserved_deadline.is_some() {
+                        check(deadline, cancel)?;
+                    }
                     retries += 1;
                     self.remember_current()?;
                     current = self
                         .auth
-                        .acquire(deadline, cancel)
+                        .acquire(auth_deadline, cancel)
                         .await
-                        .map_err(|_| auth_or_interrupt(deadline, cancel))?;
+                        .map_err(|_| auth_or_interrupt(auth_deadline, cancel))?;
                     self.remember(&current);
                 }
             }
@@ -235,6 +251,7 @@ pub struct CodexTurn<'a> {
     pub route: &'a Route,
     pub body: &'a Value,
     pub deadline: Instant,
+    pub reserved_deadline: Option<Instant>,
     pub cancel: &'a CancellationToken,
     pub retries: bool,
     pub on_retry: Option<&'a (dyn Fn(RetryReason) + Sync)>,

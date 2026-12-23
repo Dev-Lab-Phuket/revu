@@ -930,7 +930,13 @@ async fn stages_pack_review_optional_pack_failure_and_required_fresh_failure_kee
             Err("pack unavailable".into())
         }
     };
-    let mut runner = FakeRunner::new([FakeRunner::text("```json\n[]\n```")]);
+    let mut runner = FakeRunner::new([Ok(RunResult {
+        text: "```json\n[]\n```".into(),
+        meta: RunMeta {
+            limit: Some(RunLimit::Timeout),
+            ..RunMeta::default()
+        },
+    })]);
     let result = run_configured_reviews(
         make(&[("required", required), ("optional", optional)]),
         &mut [&mut runner],
@@ -947,6 +953,7 @@ async fn stages_pack_review_optional_pack_failure_and_required_fresh_failure_kee
     assert_eq!(result.task_counts.completed, 2);
     assert_eq!(result.task_counts.successful, 1);
     assert_eq!(result.task_counts.failed, 1);
+    assert_eq!(result.reviewer_instances[0].timed_out, Some(true));
     assert!(!result.observations[1].attempted);
     assert_eq!(
         result.observations[1].diagnostic.as_deref(),
@@ -957,6 +964,7 @@ async fn stages_pack_review_optional_pack_failure_and_required_fresh_failure_kee
         Ok(RunResult {
             text: "invalid".into(),
             meta: RunMeta {
+                limit: Some(RunLimit::Timeout),
                 cost_reported: Some(0.125),
                 ..RunMeta::default()
             },
@@ -988,6 +996,7 @@ async fn stages_pack_review_optional_pack_failure_and_required_fresh_failure_kee
         "ordinary exhausted attempts are recoverable"
     );
     let result = result.partial;
+    assert!(!result.complete);
     assert_eq!(result.attempts, 2);
     assert_eq!(result.reviewer_instances.len(), 1);
     assert!(result.observations.iter().all(|row| row.task_id == "fresh"));
@@ -1001,6 +1010,10 @@ async fn stages_pack_review_optional_pack_failure_and_required_fresh_failure_kee
         .attempts
         .as_ref()
         .unwrap();
+    assert_eq!(
+        attempts[0].outcome,
+        revu_core::types::AttemptOutcome::InvalidResponse
+    );
     assert_eq!(
         attempts[1].outcome,
         revu_core::types::AttemptOutcome::Timeout

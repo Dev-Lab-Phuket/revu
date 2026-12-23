@@ -141,8 +141,14 @@ fn direct_lifecycle_retry_after_honors_deadline_and_preserves_http_rejection() {
         let two_seconds = Duration::from_secs(2);
         for (remaining, expected) in [
             (ROOM, RetryDecision::Wait(two_seconds)),
-            (two_seconds, RetryDecision::ReturnError),
-            (Duration::from_secs(1), RetryDecision::ReturnError),
+            (
+                two_seconds,
+                RetryDecision::RetryAfterExceedsDeadline(two_seconds),
+            ),
+            (
+                Duration::from_secs(1),
+                RetryDecision::RetryAfterExceedsDeadline(two_seconds),
+            ),
         ] {
             let result =
                 POLICY.decide(&error, 0, remaining, NOW_MS, true, || panic!("header wins"));

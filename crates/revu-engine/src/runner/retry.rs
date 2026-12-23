@@ -2,7 +2,14 @@
 
 use std::time::Duration;
 
-use super::http::{ApiTransport, TransportError};
+use tokio::time::Instant;
+use tokio_util::sync::CancellationToken;
+
+use super::{
+    contracts::RunError,
+    deadline::retry_wait,
+    http::{ApiTransport, TransportError},
+};
 
 const MAX_RETRIES: u32 = 3;
 
@@ -30,8 +37,29 @@ impl std::fmt::Display for RetryReason {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RetryDecision {
     ReturnError,
+    RetryAfterExceedsDeadline(Duration),
     Deadline,
     Wait(Duration),
+}
+
+impl RetryDecision {
+    pub(super) async fn for_deadline(
+        self,
+        now: Instant,
+        finalizer_deadline: Option<Instant>,
+        cancel: &CancellationToken,
+    ) -> Result<Self, RunError> {
+        if let (Self::RetryAfterExceedsDeadline(delay), Some(deadline)) = (self, finalizer_deadline)
+            && delay < deadline.saturating_duration_since(now)
+        {
+            let not_before = now + delay;
+            retry_wait(not_before.saturating_duration_since(Instant::now()), cancel)
+                .await
+                .map_err(|_| RunError::Aborted)?;
+            return Ok(Self::Deadline);
+        }
+        Ok(self)
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -121,14 +149,8 @@ impl RetryPolicy {
             return outcome;
         }
         outcome.reason = Some(reason);
-        let delay = match error {
-            TransportError::Http {
-                retry_after: Some(value),
-                ..
-            } => retry_after(value, unix_ms),
-            _ => None,
-        };
-        outcome.decision = retry_decision(delay, retries, remaining, random);
+        outcome.decision =
+            retry_decision(http_retry_after(error, unix_ms), retries, remaining, random);
         outcome
     }
 }
@@ -143,7 +165,7 @@ fn retry_decision(
         return if delay < remaining {
             RetryDecision::Wait(delay)
         } else {
-            RetryDecision::ReturnError
+            RetryDecision::RetryAfterExceedsDeadline(delay)
         };
     }
     let sample = random();
@@ -202,7 +224,14 @@ pub(super) fn codex_retry_after(value: &str, unix_ms: i64) -> Option<Duration> {
         .then(|| Duration::from_secs_f64(millis / 1000.0))
 }
 
-fn retry_after(value: &str, unix_ms: i64) -> Option<Duration> {
+pub(super) fn http_retry_after(error: &TransportError, unix_ms: i64) -> Option<Duration> {
+    let TransportError::Http {
+        retry_after: Some(value),
+        ..
+    } = error
+    else {
+        return None;
+    };
     if !value.is_empty() && value.bytes().all(|b| b.is_ascii_digit()) {
         let seconds = value.trim_start_matches('0');
         return (!seconds.is_empty())

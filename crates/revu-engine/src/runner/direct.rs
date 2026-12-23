@@ -18,7 +18,7 @@ use super::{
     http::{ANTHROPIC_VERSION, ApiTransport, HttpClient, HttpRequest, TransportError},
     openai_compatible,
     registry::{Agent, AgentName, Registry, framed_digest},
-    retry::{RetryDecision, RetryPolicy},
+    retry::{RetryDecision, RetryPolicy, http_retry_after},
     routing::{Route, RouteError, TrustedRoutes},
     telemetry::TurnTelemetry,
     usage::{TurnAccounting, UsageAccumulator},
@@ -220,8 +220,15 @@ impl DirectRunner {
             ]
         };
         let maximum = options.max_turns.unwrap_or(self.max_turns).min(500);
-        let main_deadline = Instant::now() + options.timeout.min(Duration::from_secs(1800));
-        let mut deadline = main_deadline;
+        let task_budget = options.timeout.min(Duration::from_secs(1800));
+        let main_deadline = Instant::now() + task_budget;
+        let reserved_finalization =
+            agent.definition.name == AgentName::Reviewer && options.finalize_on_limit;
+        let mut deadline = if reserved_finalization {
+            main_deadline - Duration::from_secs(120).min(task_budget / 5)
+        } else {
+            main_deadline
+        };
         let mut finalization = Finalization::default();
         let mut turns = TurnLifecycle {
             options,
@@ -254,9 +261,15 @@ impl DirectRunner {
                     ) {
                         break Err(error);
                     }
-                    deadline = finalizer_deadline(main_deadline, Instant::now(), limit);
+                    deadline = if reserved_finalization {
+                        main_deadline
+                    } else {
+                        finalizer_deadline(main_deadline, Instant::now(), limit)
+                    };
                 }
             }
+            let reserved_deadline = (reserved_finalization && finalization.may_execute_tools())
+                .then_some(main_deadline);
             let attempt = meta.steps + 1;
             let result = if let (Some(task), Some(model)) = (&mut codex, route.codex()) {
                 let tools = tool_definitions(agent, &offered, false)
@@ -288,6 +301,7 @@ impl DirectRunner {
                                 route,
                                 body: &body,
                                 deadline,
+                                reserved_deadline,
                                 cancel: options.cancel,
                                 retries: options.transport_retries,
                                 on_retry: Some(&|reason| {
@@ -320,7 +334,14 @@ impl DirectRunner {
                 let mut body = request_body(route, agent, &offered, &messages, options, effort);
                 finalization.apply(transport.expect("API route"), &mut body);
                 turns
-                    .complete(&*self.transport, route, &body, deadline, attempt)
+                    .complete(
+                        &*self.transport,
+                        route,
+                        &body,
+                        deadline,
+                        reserved_deadline,
+                        attempt,
+                    )
                     .await
             };
             let response = match result {
@@ -406,7 +427,7 @@ impl DirectRunner {
             if anthropic && !native.is_empty() {
                 messages.push(json!({"role":"user","content":native}));
             }
-            if budget.exhausted() {
+            if budget.exhausted() && (reserved_deadline.is_none() || Instant::now() < deadline) {
                 meta.limit = Some(RunLimit::Cap);
             }
         };
@@ -465,6 +486,7 @@ impl TurnLifecycle<'_, '_> {
         route: &Route,
         body: &Value,
         deadline: Instant,
+        reserved_deadline: Option<Instant>,
         attempt: usize,
     ) -> Result<TurnResponse, RunError> {
         let timeout = Duration::from_millis(
@@ -516,12 +538,15 @@ impl TurnLifecycle<'_, '_> {
                         | TransportError::Endpoint
                         | TransportError::Proxy
                 );
+            let now = Instant::now();
+            let remaining = bounds.overall_remaining(now);
+            let unix_ms = chrono::DateTime::<chrono::Utc>::from(std::time::SystemTime::now())
+                .timestamp_millis();
             let outcome = policy.decide(
                 &error,
                 retries,
-                bounds.overall_remaining(Instant::now()),
-                chrono::DateTime::<chrono::Utc>::from(std::time::SystemTime::now())
-                    .timestamp_millis(),
+                remaining,
+                unix_ms,
                 dispatched,
                 fastrand::f64,
             );
@@ -533,9 +558,37 @@ impl TurnLifecycle<'_, '_> {
             if let Some(reason) = outcome.reason {
                 self.telemetry.retry(self.options.agent, attempt, reason);
             }
-            match outcome.decision {
-                RetryDecision::ReturnError => return Err(error.into()),
-                RetryDecision::Deadline => return Err(RunError::Limit(RunLimit::Timeout)),
+            // Anthropic does not retry HTTP failures during exploration. Honor the
+            // header only for the handoff to a reserved final answer.
+            let decision = if reserved_deadline.is_some()
+                && policy.transport == ApiTransport::Anthropic
+                && policy.enabled
+                && error.retryable()
+                && let Some(delay) = http_retry_after(&error, unix_ms).filter(|d| *d >= remaining)
+            {
+                RetryDecision::RetryAfterExceedsDeadline(delay)
+            } else {
+                outcome.decision
+            };
+            match decision
+                .for_deadline(now, reserved_deadline, self.options.cancel)
+                .await?
+            {
+                RetryDecision::ReturnError | RetryDecision::RetryAfterExceedsDeadline(_) => {
+                    return Err(error.into());
+                }
+                RetryDecision::Deadline => {
+                    if dispatched
+                        && policy.transport == ApiTransport::Anthropic
+                        && matches!(decision, RetryDecision::RetryAfterExceedsDeadline(_))
+                        && let TransportError::Http { status, .. } = error
+                        && (500..=599).contains(&status)
+                    {
+                        // This failed request may have used tokens before the handoff.
+                        self.usage.mark_uncertain();
+                    }
+                    return Err(RunError::Limit(RunLimit::Timeout));
+                }
                 RetryDecision::Wait(delay) => {
                     retry_wait(delay, self.options.cancel)
                         .await
