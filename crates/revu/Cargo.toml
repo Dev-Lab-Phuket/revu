@@ -20,9 +20,10 @@ revu-tui.workspace = true
 rustix.workspace = true
 serde_json.workspace = true
 tempfile.workspace = true
-toml.workspace = true
 tokio = { workspace = true, features = ["signal"] }
 tokio-util.workspace = true
+toml.workspace = true
+toml_edit = "0.25"
 
 [dev-dependencies]
 anyhow.workspace = true

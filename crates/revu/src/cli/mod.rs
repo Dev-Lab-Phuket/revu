@@ -4,6 +4,7 @@ mod ask;
 mod auth;
 mod bench;
 mod cache_clear;
+mod config_file;
 mod database_maintenance;
 mod decisions;
 mod doctor;
@@ -20,6 +21,7 @@ mod poll;
 mod pr;
 mod presentation;
 mod prune;
+mod qmd;
 mod review;
 mod rules;
 mod rules_migrate;
@@ -75,6 +77,7 @@ enum Command {
     Skills(Skills),
     Auth(Auth),
     Init(Init),
+    Qmd(qmd::Qmd),
     Tui(Tui),
     Ask(Ask),
     Pr(Pr),
@@ -163,6 +166,7 @@ pub(super) fn evaluate(
         .or_else(|| setup::validate(&names, leaf))
         .or_else(|| maintenance::validate(&names, leaf))
         .or_else(|| init::dispatch(&names, leaf))
+        .or_else(|| qmd::dispatch(&names, leaf))
         .or_else(|| skills::dispatch(&names, leaf))
         .or_else(|| maintenance::dispatch(&names, leaf, &matches))
         .or_else(|| auth::evaluate(&names, leaf, tty))

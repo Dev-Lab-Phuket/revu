@@ -30,7 +30,7 @@ fn check(output: &mut CheckOutput, context: &Value, cwd: &Path, env: &ChildEnv) 
         output.check(
             "warn",
             "qmd",
-            "no trusted repository collection binding; check remote.origin.url and [context.qmd_collections]",
+            "no trusted repository collection binding; check remote.origin.url and run revu qmd sync",
         );
         return;
     };
@@ -58,7 +58,7 @@ fn check(output: &mut CheckOutput, context: &Value, cwd: &Path, env: &ChildEnv) 
                 output.check(
                     "warn",
                     label,
-                    "unavailable; check the QMD CLI and host index",
+                    "unavailable; check the QMD CLI and host index, then run revu qmd sync",
                 );
             }
         }
@@ -134,7 +134,7 @@ esac
             "[pass] qmd:docs: available (1 indexed documents)",
             "[pass] qmd:empty: available (0 indexed documents)",
             "[pass] qmd:unknown-count: available (document count unavailable)",
-            "[warn] qmd:missing: unavailable",
+            "[warn] qmd:missing: unavailable; check the QMD CLI and host index, then run revu qmd sync",
         ] {
             assert!(stdout.contains(expected), "{stdout}");
         }
@@ -169,7 +169,7 @@ esac
             output
                 .outcome
                 .stdout
-                .contains("no trusted repository collection binding; check remote.origin.url")
+                .contains("no trusted repository collection binding; check remote.origin.url and run revu qmd sync")
         );
         assert!(!calls.exists());
     }

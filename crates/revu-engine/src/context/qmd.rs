@@ -25,9 +25,12 @@ use std::{
     time::{Duration, Instant},
 };
 
+mod collections;
 #[cfg(test)]
 mod evaluation;
 mod query;
+
+pub use collections::{QmdCollections, discover_collections};
 
 pub const QMD_RESULT_LIMIT: usize = 5;
 pub const QMD_QUERY_MAX_BYTES: usize = 1_000;
