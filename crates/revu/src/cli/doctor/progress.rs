@@ -28,11 +28,11 @@ impl Progress {
             loop {
                 let elapsed = start.elapsed();
                 let mut stderr = stderr.lock();
-                let _ = write!(stderr, "{CLEAR_LINE}{}", step.label);
+                let _ = write!(stderr, "{CLEAR_LINE}\x1b[?7l{}", step.label);
                 if let Some((done, total)) = step.count {
                     let _ = write!(stderr, " {done}/{total}");
                 }
-                let _ = write!(stderr, " ({}s)", elapsed.as_secs());
+                let _ = write!(stderr, " ({}s)\x1b[?7h", elapsed.as_secs());
                 let _ = stderr.flush();
                 drop(stderr);
                 match receive.recv_timeout(

@@ -1094,11 +1094,7 @@ fn tui_actions_doctor_terminal_progress_clears_before_results_and_stays_off_in_p
     )?;
     fs::create_dir(context.home.join("qmd"))?;
     fs::write(context.home.join("qmd/index.sqlite"), "")?;
-    tool(
-        &context,
-        "qmd",
-        "sleep 1.5\nprintf '%s\\n' 'No files found in collection: docs'",
-    )?;
+    tool(&context, "qmd", "exec sleep 10")?;
     tool(
         &context,
         "gh",
@@ -1109,7 +1105,14 @@ fn tui_actions_doctor_terminal_progress_clears_before_results_and_stays_off_in_p
     let terminal = String::from_utf8(bytes)?;
     let (frames, results) = terminal.split_once("\r\x1b[2K[").unwrap();
     assert!(
-        frames.starts_with("\r\x1b[2KChecking configuration ("),
+        frames.starts_with("\r\x1b[2K\x1b[?7lChecking configuration ("),
+        "{terminal:?}"
+    );
+    assert!(
+        frames
+            .split("\r\x1b[2K")
+            .skip(1)
+            .all(|frame| { frame.starts_with("\x1b[?7l") && frame.ends_with("\x1b[?7h") }),
         "{terminal:?}"
     );
     assert!(
@@ -1118,7 +1121,7 @@ fn tui_actions_doctor_terminal_progress_clears_before_results_and_stays_off_in_p
     );
     assert!(!results.contains("\x1b[2K"), "{terminal:?}");
     assert!(
-        results.contains("[pass] qmd:docs: available (0 indexed documents)"),
+        results.contains("[warn] qmd:docs: unavailable; check the QMD CLI and host index"),
         "{terminal:?}"
     );
     let seconds = regex::Regex::new(r"Checking local tools \((\d+)s\)")?;
