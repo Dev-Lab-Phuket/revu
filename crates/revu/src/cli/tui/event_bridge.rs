@@ -96,7 +96,7 @@ mod tests {
         let expected_db = std::ptr::from_ref(&db);
         let mut live = Vec::new();
         let warn = |message: &str| panic!("unexpected diagnostic: {message}");
-        run_review_callback(CallbackInput { run_id: id, state: Some(&mut db), cancel: &cancel }, "owner/repo", "branch", warn, async |run| {
+        run_review_callback(CallbackInput { run_id: id, state: Some(&mut db), cancel: &cancel }, "owner/repo", "branch", true, &warn, &warn, async |run| {
             assert_eq!(run.id, id);
             assert!(std::ptr::eq(&*run.state().unwrap(), expected_db));
             assert!(std::ptr::eq(run.cancel, &cancel));

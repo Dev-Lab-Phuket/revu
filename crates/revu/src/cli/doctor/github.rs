@@ -12,9 +12,14 @@ use revu_engine::{
 };
 use tokio_util::sync::CancellationToken;
 
-use super::{CheckOutput, Configured};
+use super::{CheckOutput, Configured, concurrent, progress::Progress};
 
-pub(super) async fn run(output: &mut CheckOutput, loaded: &Configured, gh: &str) {
+pub(super) async fn run(
+    output: &mut CheckOutput,
+    loaded: &Configured,
+    gh: &str,
+    progress: &Progress,
+) {
     let github = &loaded.config["github"];
     let app_mode = github["auth"] == "app";
     let args: &[&str] = if app_mode {
@@ -178,20 +183,39 @@ pub(super) async fn run(output: &mut CheckOutput, loaded: &Configured, gh: &str)
         }
     }
     let environment: ChildEnv = env::vars_os().collect();
-    inspect_repositories(output, &auth, repos, &settings_url, &environment, gh).await;
+    inspect_repositories(
+        output,
+        &auth,
+        repos,
+        &settings_url,
+        &environment,
+        gh,
+        progress,
+    )
+    .await;
 }
 
 async fn inspect_repositories(
     output: &mut CheckOutput,
     auth: &AppAuth,
-    repos: impl IntoIterator<Item = String>,
+    repos: impl IntoIterator<Item = String, IntoIter: ExactSizeIterator>,
     settings_url: &str,
     env: &ChildEnv,
     gh_bin: &str,
+    progress: &Progress,
 ) {
-    for repo in repos {
-        inspect_repo(output, auth, &repo, settings_url, env, gh_bin).await;
-    }
+    concurrent::run(
+        output,
+        repos.into_iter(),
+        progress,
+        "Checking GitHub repositories",
+        |repo| async move {
+            let mut result = CheckOutput::default();
+            inspect_repo(&mut result, auth, &repo, settings_url, env, gh_bin).await;
+            result
+        },
+    )
+    .await;
 }
 
 async fn inspect_repo(
@@ -368,15 +392,55 @@ mod tests {
     use std::{
         collections::BTreeMap,
         io::{BufRead, BufReader, Write},
-        net::TcpListener,
+        net::{TcpListener, TcpStream},
         thread,
         time::Instant,
     };
 
     use super::*;
 
+    fn request(listener: &TcpListener, deadline: Instant) -> (String, TcpStream) {
+        let mut socket = loop {
+            match listener.accept() {
+                Ok((socket, _)) => break socket,
+                Err(error)
+                    if error.kind() == std::io::ErrorKind::WouldBlock
+                        && Instant::now() < deadline =>
+                {
+                    thread::sleep(Duration::from_millis(5))
+                }
+                Err(error) => panic!("fake GitHub expected another request: {error}"),
+            }
+        };
+        // On macOS the accepted socket can inherit the listener's nonblocking mode.
+        socket.set_nonblocking(false).unwrap();
+        socket
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let mut read = BufReader::new(&mut socket);
+        let mut line = String::new();
+        read.read_line(&mut line).unwrap();
+        let request = line.strip_suffix(" HTTP/1.1\r\n").unwrap().to_owned();
+        loop {
+            line.clear();
+            if read.read_line(&mut line).unwrap() == 0 || line == "\r\n" {
+                break;
+            }
+        }
+        (request, socket)
+    }
+
+    fn reply(mut socket: TcpStream, status: u16, body: &str) {
+        write!(
+            socket,
+            "HTTP/1.1 {status} status\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        )
+        .unwrap();
+    }
+
     #[test]
-    fn admin_state_github_app_denials_are_isolated_across_repositories() {
+    fn admin_state_doctor_github_checks_are_bounded_ordered_and_isolated() {
         let ctx = revu_core::test_support::TestContext::new().unwrap();
         let private_key = ctx.root().join("fake-app.pem");
         fs::write(
@@ -393,6 +457,30 @@ mod tests {
         let address = listener.local_addr().unwrap();
         let server = thread::spawn(move || {
             let deadline = Instant::now() + Duration::from_secs(10);
+            let denied = r#"{"permissions":{"contents":"read","pull_requests":"read"}}"#;
+            let mut pending: BTreeMap<_, _> =
+                (0..8).map(|_| request(&listener, deadline)).collect();
+            assert_eq!(pending.len(), 8);
+            assert!(
+                (1..=8).all(|id| pending.contains_key(&format!("GET /app/installations/{id}")))
+            );
+            // With all eight blocked, the ninth must not arrive until a slot is freed.
+            let quiet = Instant::now() + Duration::from_millis(100);
+            while Instant::now() < quiet {
+                assert!(
+                    matches!(listener.accept(), Err(e) if e.kind() == std::io::ErrorKind::WouldBlock)
+                );
+                thread::sleep(Duration::from_millis(5));
+            }
+            reply(
+                pending.remove("GET /app/installations/8").unwrap(),
+                200,
+                denied,
+            );
+            let (ninth, socket) = request(&listener, deadline);
+            assert_eq!(ninth, "GET /app/installations/9");
+            reply(socket, 200, denied);
+            // The first two repositories are still blocked after the last one is admitted.
             let responses = [
                 (
                     "GET /app/installations/1",
@@ -414,52 +502,31 @@ mod tests {
                     201,
                     r#"{"token":"credential-sentinel","expires_at":"2099-01-01T00:00:00Z"}"#,
                 ),
-                ("GET /repos/o/two", 403, "body-sentinel"),
+                ("GET /repos/o/repo2", 403, "body-sentinel"),
                 (
                     "GET /app/installations/3",
                     200,
                     r#"{"permissions":{"contents":"read","pull_requests":"read"}}"#,
                 ),
             ];
-            for (request, status, body) in responses {
-                let mut socket = loop {
-                    match listener.accept() {
-                        Ok((socket, _)) => break socket,
-                        Err(error)
-                            if error.kind() == std::io::ErrorKind::WouldBlock
-                                && Instant::now() < deadline =>
-                        {
-                            thread::sleep(Duration::from_millis(5))
-                        }
-                        Err(error) => panic!("fake GitHub did not receive {request}: {error}"),
-                    }
-                };
-                // On macOS the accepted socket can inherit the listener's nonblocking mode.
-                socket.set_nonblocking(false).unwrap();
-                socket
-                    .set_read_timeout(Some(Duration::from_secs(2)))
-                    .unwrap();
-                let mut read = BufReader::new(&mut socket);
-                let mut line = String::new();
-                read.read_line(&mut line).unwrap();
-                assert_eq!(line.trim_end(), format!("{request} HTTP/1.1"));
-                loop {
-                    line.clear();
-                    if read.read_line(&mut line).unwrap() == 0 || line == "\r\n" {
-                        break;
-                    }
-                }
-                write!(socket, "HTTP/1.1 {status} status\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+            for (expected, status, body) in responses {
+                let socket = pending.remove(expected).unwrap_or_else(|| {
+                    let (received, socket) = request(&listener, deadline);
+                    assert_eq!(received, expected);
+                    socket
+                });
+                reply(socket, status, body);
+            }
+            for socket in pending.into_values() {
+                reply(socket, 200, denied);
             }
         });
+        let installations: BTreeMap<_, _> = (1..=9).map(|id| (format!("o/repo{id}"), id)).collect();
+        let repos: Vec<_> = installations.keys().cloned().collect();
         let auth = AppAuth::with_options(
             11,
             private_key,
-            BTreeMap::from([
-                ("o/one".into(), 1),
-                ("o/two".into(), 2),
-                ("o/three".into(), 3),
-            ]),
+            installations,
             None,
             &format!("http://{address}/"),
             Duration::from_secs(2),
@@ -472,25 +539,33 @@ mod tests {
             .block_on(inspect_repositories(
                 &mut output,
                 &auth,
-                ["o/one".into(), "o/two".into(), "o/three".into()],
+                repos.clone(),
                 "",
                 &ChildEnv::new(),
                 "/usr/bin/false",
+                &Progress::default(),
             ));
         server.join().unwrap();
         let text = output.outcome.stdout;
         assert_eq!(output.outcome.code, 1);
         assert!(!text.contains("sentinel"));
+        let installation_order: Vec<_> = text
+            .lines()
+            .filter_map(|line| line.strip_prefix("[pass] github-installation:"))
+            .map(|line| line.strip_suffix(": installation found").unwrap())
+            .collect();
+        assert_eq!(installation_order, repos);
         assert!(
             text.contains("GitHub App POST /app/installations/1/access_tokens failed: HTTP 403")
         );
-        assert!(text.contains("GitHub App GET /repos/o/two failed: HTTP 403"));
+        assert!(text.contains("GitHub App GET /repos/o/repo2 failed: HTTP 403"));
         let expected = [
-            "[fail] github-token:o/one:",
-            "[fail] github-installation-issues:o/two:",
-            "[fail] github-repo-read:o/two:",
-            "[warn] github-thread-resolve:o/two:",
-            "[fail] github-installation-permissions:o/three:",
+            "[fail] github-token:o/repo1:",
+            "[fail] github-installation-issues:o/repo2:",
+            "[pass] github-token:o/repo2:",
+            "[fail] github-repo-read:o/repo2:",
+            "[warn] github-thread-resolve:o/repo2:",
+            "[fail] github-installation-permissions:o/repo3:",
         ];
         let positions = expected.map(|line| {
             text.find(line)

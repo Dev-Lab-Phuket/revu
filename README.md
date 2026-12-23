@@ -146,10 +146,17 @@ evidence can fall back to the prepared Git checkout.
   bytes without changing the source DB; `revu prune --database` applies one bounded
   batch (100 rows / 16 MiB), reports the backlog and prunes the seven-day chunk cache.
   Repeat explicit batches to drain large backlogs; payload bytes are not disk savings.
+- If `revu doctor` reports stalled runs, preview with `revu prune --stalled-runs --dry-run`,
+  then run `revu prune --stalled-runs` to mark them aborted without deleting saved
+  results or accounting. A run is stalled only if its recorded process no longer
+  exists and its last update is at least 15 minutes old or three times the historical
+  mean per-task duration, whichever is longer. Local and PR reviews also recover
+  stalled runs inactive for at least 24 hours before starting, unless trusted config
+  sets `[retention] enabled = false`. Manual recovery remains available.
 - To reclaim database file space, stop **all** Revu processes and prevent new work,
-  then explicitly run `revu prune --database --compact --confirm`. Active runs or
-  leases refuse compaction; stale records require ordinary recovery, not age-based
-  deletion. Compaction never runs automatically.
+  then explicitly run `revu prune --database --compact --confirm`. Running rows or
+  leases block compaction; stalled-run recovery clears abandoned running rows but
+  leaves live runs alone. Compaction never runs automatically.
 
 ## Rechecking existing PR findings
 

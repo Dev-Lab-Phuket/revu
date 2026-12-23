@@ -42,9 +42,26 @@ fn pr_review_app_key_failure_uses_invocation_directory_and_finalizes_run() {
         // A deliberately invalid local key proves which path was opened without
         // allowing authentication to reach any network endpoint.
         fs::write(fixture.home.join("app.pem"), "invalid-key-sentinel").unwrap();
+        let mut departed = std::process::Command::new("/bin/sh")
+            .args(["-c", "exit 0"])
+            .spawn()
+            .unwrap();
+        let pid = departed.id();
+        assert!(departed.wait().unwrap().success());
+        let retention_enabled = format != "json";
+        let state = StateDb::open(&fixture.state).unwrap();
+        let now = chrono::Utc::now();
+        let pid = pid.to_string();
+        for (id, hours) in [("stalled", 25), ("recent", 23)] {
+            let stamp = (now - chrono::TimeDelta::hours(hours)).to_rfc3339();
+            state.connection().execute("INSERT INTO runs (id, repo, mode, started_at, updated_at, pid) VALUES (?1, 'other/repo', 'pr', ?2, ?2, ?3)",
+                [id, &stamp, &pid]).unwrap();
+        }
+        drop(state);
         let launcher = r#"
             mkdir -p "$XDG_CONFIG_HOME/revu"
-            printf '%s\n' '[github]' 'auth = "app"' 'app_id = 99' 'private_key_path = "app.pem"' > "$XDG_CONFIG_HOME/revu/config.toml"
+            printf '%s\n' '[github]' 'auth = "app"' 'app_id = 99' 'private_key_path = "app.pem"' '[retention]' "enabled = $5" > "$XDG_CONFIG_HOME/revu/config.toml"
+            cp "$4" "$REVU_STATE_PATH" || exit 99
             exec "$1" pr 7 --repo "$2" --dry-run --output-format "$3"
         "#;
         let mut child = fixture
@@ -57,6 +74,8 @@ fn pr_review_app_key_failure_uses_invocation_directory_and_finalizes_run() {
                     OsStr::new(env!("CARGO_BIN_EXE_revu")),
                     fixture.repo.as_os_str(),
                     OsStr::new(format),
+                    fixture.state.as_os_str(),
+                    OsStr::new(if retention_enabled { "true" } else { "false" }),
                 ],
                 ChildLimits::default(),
                 &fixture.home,
@@ -71,6 +90,16 @@ fn pr_review_app_key_failure_uses_invocation_directory_and_finalizes_run() {
         );
         assert!(!stderr.contains("sentinel"));
         let db = StateDb::open(child.root().join("state.db")).unwrap();
+        let stalled = db.get_run("stalled").unwrap().unwrap();
+        assert_eq!(
+            stalled.status,
+            if retention_enabled {
+                "aborted"
+            } else {
+                "running"
+            }
+        );
+        assert_eq!(db.get_run("recent").unwrap().unwrap().status, "running");
         let runs = db.admin_runs("1970-01-01", Some("owner/repo")).unwrap();
         assert_eq!(runs.len(), 1);
         let run = db

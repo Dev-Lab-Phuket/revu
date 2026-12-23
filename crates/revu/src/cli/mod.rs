@@ -128,13 +128,21 @@ impl Outcome {
 }
 
 pub(super) fn run() -> ExitCode {
-    let outcome = evaluate(std::env::args_os(), std::io::stdout().is_terminal());
+    let outcome = evaluate(
+        std::env::args_os(),
+        std::io::stdout().is_terminal(),
+        std::io::stderr().is_terminal(),
+    );
     print!("{}", outcome.stdout);
     eprint!("{}", outcome.stderr);
     ExitCode::from(outcome.code)
 }
 
-pub(super) fn evaluate(args: impl IntoIterator<Item = OsString>, tty: bool) -> Outcome {
+pub(super) fn evaluate(
+    args: impl IntoIterator<Item = OsString>,
+    tty: bool,
+    doctor_progress: bool,
+) -> Outcome {
     let args: Vec<_> = args.into_iter().collect();
     let mut command = Cli::command();
     presentation::configure(&mut command);
@@ -164,7 +172,15 @@ pub(super) fn evaluate(args: impl IntoIterator<Item = OsString>, tty: bool) -> O
         .or_else(|| dispatch_local(&names, leaf))
         .or_else(|| (names == ["pr"]).then(|| pr::run(leaf)))
         .or_else(|| (names == ["ask"]).then(|| ask::run(leaf)))
-        .or_else(|| (names == ["doctor"]).then(|| doctor::run(leaf)))
+        .or_else(|| {
+            (names == ["doctor"]).then(|| {
+                if doctor_progress {
+                    doctor::run_interactive(leaf)
+                } else {
+                    doctor::run(leaf)
+                }
+            })
+        })
         .or_else(|| (names == ["feedback"]).then(|| feedback::run(leaf)))
         .or_else(|| (names == ["poll"]).then(|| poll::run(leaf)))
         .or_else(|| webhook::dispatch(&names, leaf))

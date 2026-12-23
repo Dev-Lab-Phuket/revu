@@ -375,6 +375,11 @@ pub(super) struct Prune {
         help = "prune expired database inputs and reviewer outputs (bounded batch)"
     )]
     database: bool,
+    #[arg(
+        long,
+        help = "abort stalled runs whose recorded processes no longer exist"
+    )]
+    stalled_runs: bool,
     #[arg(long, help = "database-only VACUUM; stop all Revu processes first")]
     compact: bool,
     #[arg(long, help = "confirm idle-only manual database compaction")]
@@ -408,7 +413,9 @@ pub(super) fn validate(path: &[&str], args: &ArgMatches) -> Option<Outcome> {
                 flag(args, "compact"),
                 flag(args, "confirm"),
             );
-            let message = if !db && (compact || confirm) {
+            let message = if flag(args, "stalled_runs") && (db || compact || confirm) {
+                "--stalled-runs cannot be combined with --database, --compact or --confirm"
+            } else if !db && (compact || confirm) {
                 "--compact/--confirm require --database"
             } else if confirm && !compact {
                 "--confirm requires --compact"

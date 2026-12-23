@@ -236,7 +236,9 @@ async fn run(
             callback,
             &repo,
             options.mode.stored_mode(),
-            human,
+            options.config["retention"]["enabled"] != false,
+            &human,
+            diagnostic,
             async |run| {
                 let mut events = wire::Events::new(run, options.format, &stdout, diagnostic);
                 let graph = std::sync::Arc::new(

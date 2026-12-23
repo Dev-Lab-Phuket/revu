@@ -1,6 +1,11 @@
 //! Stored run queries and chunk-result administration; no live planner is involved.
 
-use chrono::{DateTime, Utc};
+#[cfg(test)]
+mod stalled_tests;
+
+use std::time::Duration;
+
+use chrono::{DateTime, SecondsFormat, Utc};
 use revu_core::{
     cost::{CostValidationError, validate_cost_components, validate_stage_costs},
     state::{IdentityError, normalize_repo},
@@ -109,7 +114,42 @@ impl StateDb {
 
     pub fn admin_in_flight(&self, now: DateTime<Utc>) -> rusqlite::Result<Vec<AdminInFlight>> {
         let db = self.connection();
-        let mut history = db.prepare("SELECT started_at, finished_at, planned FROM runs WHERE finished_at IS NOT NULL AND planned > 0")?;
+        let age = |text: String| stamp_ms(&text).map(|ms| (now.timestamp_millis() - ms).max(0));
+        let mut stmt = db.prepare("SELECT id, repo, mode, planned, completed, started_at, updated_at, pid FROM runs WHERE status = 'running' ORDER BY started_at, id")?;
+        const FLOOR_MS: i64 = 15 * 60 * 1000;
+        let mut runs = stmt
+            .query_map([], |row| {
+                let started = row.get(5).ok().and_then(age);
+                let updated = row.get(6).ok().and_then(age);
+                let pid = row
+                    .get::<_, i64>(7)
+                    .ok()
+                    .and_then(|pid| i32::try_from(pid).ok());
+                let stalled = started.is_some()
+                    && updated.is_some_and(|ms| ms >= FLOOR_MS)
+                    && pid
+                        .filter(|&pid| pid > 0)
+                        .and_then(rustix::process::Pid::from_raw)
+                        .is_some_and(|pid| {
+                            rustix::process::test_kill_process(pid) == Err(rustix::io::Errno::SRCH)
+                        });
+                Ok(AdminInFlight {
+                    id: row.get(0)?,
+                    repo: row.get(1)?,
+                    mode: row.get(2)?,
+                    planned: row.get(3)?,
+                    completed: row.get(4)?,
+                    age: started,
+                    updated,
+                    stalled,
+                    pid,
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        if !runs.iter().any(|run| run.stalled) {
+            return Ok(runs);
+        }
+        let mut history = db.prepare("SELECT started_at, finished_at, planned FROM runs WHERE finished_at IS NOT NULL AND planned > 0 AND status IS NOT 'aborted'")?;
         let mut durations = history.query([])?;
         let (mut sum, mut count) = (0.0, 0);
         while let Some(row) = durations.next()? {
@@ -125,24 +165,54 @@ impl StateDb {
                 count += 1;
             }
         }
-        let age = |text: String| stamp_ms(&text).map(|ms| (now.timestamp_millis() - ms).max(0));
-        let mut stmt = db.prepare("SELECT id, repo, mode, planned, completed, started_at, updated_at FROM runs WHERE status = 'running' ORDER BY started_at, id")?;
-        stmt.query_map([], |row| {
-            let updated = age(row.get(6)?);
-            let stalled =
-                count > 0 && updated.is_some_and(|ms| ms as f64 > 3.0 * sum / f64::from(count));
-            Ok(AdminInFlight {
-                id: row.get(0)?,
-                repo: row.get(1)?,
-                mode: row.get(2)?,
-                planned: row.get(3)?,
-                completed: row.get(4)?,
-                age: age(row.get(5)?),
-                updated,
-                stalled,
-            })
-        })?
-        .collect()
+        if count > 0 {
+            let threshold = 3.0 * sum / f64::from(count);
+            for run in &mut runs {
+                run.stalled &= run.updated.is_some_and(|ms| ms as f64 >= threshold);
+            }
+        }
+        Ok(runs)
+    }
+
+    /// Abort only the stalled rows whose identity still matches the observed process.
+    pub fn recover_stalled_runs(
+        &mut self,
+        now: DateTime<Utc>,
+        minimum_inactivity: Duration,
+    ) -> rusqlite::Result<Vec<AdminInFlight>> {
+        let mut runs = self.admin_in_flight(now)?;
+        runs.retain(|run| {
+            run.stalled
+                && run
+                    .updated
+                    .is_some_and(|ms| ms as u128 >= minimum_inactivity.as_millis())
+        });
+        self.abort_stalled_candidates(now, runs)
+    }
+
+    fn abort_stalled_candidates(
+        &mut self,
+        now: DateTime<Utc>,
+        runs: Vec<AdminInFlight>,
+    ) -> rusqlite::Result<Vec<AdminInFlight>> {
+        if runs.is_empty() {
+            return Ok(runs);
+        }
+        let now = now.to_rfc3339_opts(SecondsFormat::Millis, true);
+        let tx = self
+            .conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let mut recovered = Vec::new();
+        {
+            let mut update = tx.prepare("UPDATE runs SET status = 'aborted', finished_at = ?1, updated_at = ?1, pid = NULL, cost_complete = 0 WHERE id = ?2 AND status = 'running' AND pid = ?3")?;
+            for run in runs {
+                if update.execute(rusqlite::params![now, run.id, run.pid])? == 1 {
+                    recovered.push(run);
+                }
+            }
+        }
+        tx.commit()?;
+        Ok(recovered)
     }
 }
 
@@ -164,6 +234,7 @@ pub struct AdminInFlight {
     pub age: Option<i64>,
     pub updated: Option<i64>,
     pub stalled: bool,
+    pid: Option<i32>,
 }
 
 fn stamp_ms(text: &str) -> Option<i64> {

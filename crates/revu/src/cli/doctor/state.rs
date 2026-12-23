@@ -63,7 +63,9 @@ fn accounting(output: &mut CheckOutput, path: &Path, temporary: &Path) -> Option
                 report.verifier_reused
             ),
         );
+        let mut stalled = 0;
         for run in state.admin_in_flight(now)? {
+            stalled += usize::from(run.stalled);
             let progress = if run.planned > 0 {
                 format!("{}/{}", run.completed, run.planned)
             } else {
@@ -79,6 +81,15 @@ fn accounting(output: &mut CheckOutput, path: &Path, temporary: &Path) -> Option
                     duration(run.age),
                     duration(run.updated),
                     if run.stalled { "; stalled" } else { "" }
+                ),
+            );
+        }
+        if stalled > 0 {
+            output.check(
+                "warn",
+                "stalled-runs",
+                format_args!(
+                    "{stalled} stalled; run revu prune --stalled-runs --dry-run, then revu prune --stalled-runs"
                 ),
             );
         }
@@ -113,7 +124,7 @@ fn accounting(output: &mut CheckOutput, path: &Path, temporary: &Path) -> Option
     }
 }
 
-fn duration(ms: Option<i64>) -> String {
+pub(in crate::cli) fn duration(ms: Option<i64>) -> String {
     let Some(ms) = ms else {
         return "NaNh".into();
     };
