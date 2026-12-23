@@ -1,10 +1,5 @@
-use rustix::fs::{FlockOperation, Mode, OFlags, flock, open};
-use std::{
-    fs::{self, File, Metadata, Permissions},
-    io::{self, Read, Write},
-    os::unix::fs::{MetadataExt, PermissionsExt},
-    path::Path,
-};
+use crate::cli::config_file::ConfigFile;
+use std::path::Path;
 
 const UNSUPPORTED: &str = "unsupported TOML theme layout";
 const CHANGED: &str = "config changed; theme not written";
@@ -17,90 +12,21 @@ pub(super) fn write_theme(
     if !revu_tui::theme::valid_name(name) {
         return Err("invalid theme name".into());
     }
-    let parent = path
-        .parent()
-        .filter(|path| !path.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    fs::create_dir_all(parent).map_err(display)?;
-    // Lock the directory, not the replaced inode, so concurrent saves serialize across renames.
-    let directory = File::open(parent).map_err(display)?;
-    flock(&directory, FlockOperation::LockExclusive).map_err(display)?;
-    let snapshot = Snapshot::read(path).map_err(display)?;
-    let text = std::str::from_utf8(&snapshot.bytes).map_err(|_| UNSUPPORTED)?;
+    let config = ConfigFile::open(path, true).map_err(display)?;
+    config.lock().map_err(display)?;
+    let snapshot = config.snapshot().map_err(display)?;
+    let text = snapshot.text().map_err(|_| UNSUPPORTED)?;
     let next = edit_theme(text, name)?;
     if next == text {
         return Ok(());
     }
-    let mut temp = tempfile::NamedTempFile::new_in(parent).map_err(display)?;
-    if let Some(metadata) = &snapshot.metadata {
-        temp.as_file()
-            .set_permissions(Permissions::from_mode(metadata.mode() & 0o777))
-            .map_err(display)?;
-    }
-    temp.write_all(next.as_bytes()).map_err(display)?;
-    temp.as_file().sync_all().map_err(display)?;
-    before_commit();
-    let current_parent = fs::metadata(parent).map_err(|_| CHANGED)?;
-    let initial_parent = directory.metadata().map_err(display)?;
-    if (initial_parent.dev(), initial_parent.ino()) != (current_parent.dev(), current_parent.ino())
-        || !snapshot.matches(&Snapshot::read(path).map_err(|_| CHANGED)?)
-    {
-        return Err(CHANGED.into());
-    }
-    temp.persist(path).map_err(display)?;
-    let _ = directory.sync_all();
-    Ok(())
+    config
+        .replace_locked(&snapshot, &next, before_commit, CHANGED)
+        .map_err(display)
 }
 
 fn display(error: impl std::fmt::Display) -> String {
     error.to_string()
-}
-struct Snapshot {
-    metadata: Option<Metadata>,
-    bytes: Vec<u8>,
-}
-impl Snapshot {
-    fn read(path: &Path) -> io::Result<Self> {
-        let fd = match open(
-            path,
-            OFlags::RDONLY | OFlags::NONBLOCK | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-            Mode::empty(),
-        ) {
-            Ok(fd) => fd,
-            Err(rustix::io::Errno::NOENT) => {
-                return Ok(Self {
-                    metadata: None,
-                    bytes: Vec::new(),
-                });
-            }
-            Err(error) => return Err(error.into()),
-        };
-        let mut file = File::from(fd);
-        let metadata = file.metadata()?;
-        if !metadata.is_file() {
-            return Err(io::Error::other("config target must be a regular file"));
-        }
-        let mut bytes = Vec::new();
-        file.read_to_end(&mut bytes)?;
-        Ok(Self {
-            metadata: Some(metadata),
-            bytes,
-        })
-    }
-    fn matches(&self, other: &Self) -> bool {
-        let identity = |m: &Metadata| {
-            (
-                m.dev(),
-                m.ino(),
-                m.mode(),
-                m.len(),
-                m.mtime(),
-                m.mtime_nsec(),
-            )
-        };
-        self.metadata.as_ref().map(identity) == other.metadata.as_ref().map(identity)
-            && self.bytes == other.bytes
-    }
 }
 
 fn edit_theme(text: &str, name: &str) -> Result<String, String> {

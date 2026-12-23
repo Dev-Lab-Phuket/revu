@@ -277,6 +277,21 @@ fn cli_surface_reference_help_and_version() {
         (result.stdout.as_str(), result.stderr.as_str(), result.code),
         (expected, "", 0)
     );
+    let qmd = parse(&["qmd", "sync", "--help"]);
+    assert_eq!(
+        (qmd.stdout.as_str(), qmd.stderr.as_str(), qmd.code),
+        (
+            concat!(
+                "Usage: revu qmd sync [options]\n\n",
+                "sync host config mappings from QMD collection folders\n\n",
+                "Options:\n",
+                "  --yes       write the previewed changes without asking\n",
+                "  -h, --help  display help for command\n",
+            ),
+            "",
+            0
+        )
+    );
     let root = parse(&["--help"]);
     assert_eq!(root.code, 0);
     assert!(root.stderr.is_empty());

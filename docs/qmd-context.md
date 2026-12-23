@@ -3,28 +3,26 @@
 Revu optionally includes bounded, untrusted wiki excerpts in review prompts.
 Revu searches an existing host QMD index; it never creates an index, indexes
 documents, or builds embeddings.
-The `qmd` program it runs needs write access to the existing index file and may
-update it during database setup.
+The `qmd` program may write during startup, including when listing collections:
+QMD can save its model defaults and refresh collection metadata in the existing
+SQLite database. Revu does not request those writes or run QMD indexing commands.
 
 1. Make the `qmd` executable available on the host `PATH`. Use an existing
    collection or register your documentation directory yourself, for example
    `qmd --index index collection add /absolute/path/to/wiki --name team-docs`.
-2. In `~/.config/revu/config.toml` (or `$XDG_CONFIG_HOME/revu/config.toml`), add:
+2. Run `revu init` if you do not have a host config, then run `revu qmd sync`.
+   It matches collection folders to GitHub origins, including linked worktrees,
+   and previews changes for all repositories. It keeps manual names that still
+   exist and removes stale names. It enables QMD only if `qmd` is unset; an
+   explicit `qmd = false` remains off. Use `--yes` only to approve a write without
+   an interactive prompt. Use the global `--config` option to select a different
+   config file.
 
-   ```toml
-   [context]
-   qmd = true
-
-   [context.qmd_collections]
-   "owner/repo" = ["team-docs"]
-   ```
-
-   Use the lowercase GitHub `owner/repo` from the checkout's single local
-   `remote.origin.url`, not a directory name. Git linked worktrees use their
-   shared repository config. For a fork PR, map the base repository being
-   reviewed, not the fork identified by the head metadata. Each mapping takes
-   1–8 distinct collection names, at most 64 characters each, beginning with an
-   ASCII letter or digit and containing only letters, digits, `_` and `-`.
+   **Check the mappings before approving.** Passages from every mapped collection
+   can be sent to the review model, including private or ignored notes in a
+   collection folder if QMD indexed them. Revu never adds collections or indexes
+   their contents. Run `revu qmd sync` again after adding, renaming, or removing
+   collections in QMD.
 3. Run `revu doctor` from that checkout or worktree. It checks only mapped
    collections and reports availability and document counts when it can read
    a complete supported listing. A missing host index is unavailable; neither
@@ -32,8 +30,27 @@ update it during database setup.
    the shared origin. It does not issue review queries or print document names,
    content, or subprocess diagnostics.
 
-**Migration:** An old `[context] qmd = true` without a matching mapping no
-longer searches anything. Add the explicit mapping above or disable QMD. With
+### Manual mapping
+
+Alternatively, edit `~/.config/revu/config.toml` (or `$XDG_CONFIG_HOME/revu/config.toml`),
+including if sync refuses a layout it cannot preserve:
+
+```toml
+[context]
+qmd = true
+
+[context.qmd_collections]
+"owner/repo" = ["team-docs"]
+```
+
+Use the lowercase GitHub `owner/repo` from the checkout's single local
+`remote.origin.url`, not a directory name. Linked worktrees use their shared
+repository config. For a fork PR, map the base repository being reviewed, not
+its head fork. Each mapping takes 1–8 distinct names, at most 64 characters each,
+starting with a letter or digit and containing only ASCII letters, digits, `_`
+and `-`.
+
+`qmd = true` without a matching mapping does not search anything. With
 no trusted repository identity, no mapping, or a failed lookup, reviews proceed
 without wiki excerpts. An implicitly discovered checkout-relative config
 cannot grant QMD access. Revu uses the host `index`, not a checkout-local `.qmd`

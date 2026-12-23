@@ -1,5 +1,8 @@
 use super::*;
-use std::os::unix::fs::symlink;
+use std::{
+    fs::{self, Permissions},
+    os::unix::fs::{PermissionsExt, symlink},
+};
 
 #[test]
 fn tui_render_theme_save_keeps_format_mode_and_concurrent_edit() {

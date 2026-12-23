@@ -120,9 +120,11 @@ pub(super) fn confirm(diff: &str, prompt: &str, yes: bool) -> io::Result<bool> {
     Ok(answer.trim_matches(js_whitespace).eq_ignore_ascii_case("y"))
 }
 
-fn run_host(args: &ArgMatches) -> Result<Outcome, String> {
-    let cwd = env::current_dir().map_err(|e| e.to_string())?;
-    let home = env::var_os("HOME").map(PathBuf::from);
+pub(super) fn host_config_path(
+    args: &ArgMatches,
+    home: Option<&Path>,
+    cwd: &Path,
+) -> (PathBuf, PathBuf) {
     let xdg = env::var_os("XDG_CONFIG_HOME").map(PathBuf::from);
     let selected = args
         .try_get_one::<std::ffi::OsString>("config")
@@ -131,16 +133,23 @@ fn run_host(args: &ArgMatches) -> Result<Outcome, String> {
         .filter(|path| !path.is_empty());
     let display_path = match selected {
         Some(path) => match path.to_str() {
-            Some(path) => expand_path(path, home.as_deref(), &cwd),
+            Some(path) => expand_path(path, home, cwd),
             None => cwd.join(path),
         },
-        None => config::default_config_path(home.as_deref(), xdg.as_deref()),
+        None => config::default_config_path(home, xdg.as_deref()),
     };
     let path = if let Some(path) = display_path.to_str() {
-        expand_path(path, home.as_deref(), &cwd)
+        expand_path(path, home, cwd)
     } else {
         cwd.join(&display_path)
     };
+    (display_path, path)
+}
+
+fn run_host(args: &ArgMatches) -> Result<Outcome, String> {
+    let cwd = env::current_dir().map_err(|e| e.to_string())?;
+    let home = env::var_os("HOME").map(PathBuf::from);
+    let (display_path, path) = host_config_path(args, home.as_deref(), &cwd);
     let parent = path
         .parent()
         .filter(|_| path.file_name().is_some())

@@ -13,6 +13,7 @@ Commands:
   auth                           owner-local OpenAI Codex authentication
   init [options]                 create a Direct config template or a repository
                                  .revu.yaml
+  qmd                            manage repository QMD collection mappings
   tui [options]                  open the review dashboard
   ask [options] <pr> <question>  answer one read-only question about a pull
                                  request
