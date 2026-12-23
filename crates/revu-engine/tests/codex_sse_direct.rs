@@ -475,6 +475,191 @@ async fn codex_http_date_retry_after_uses_failure_time_and_original_deadline() {
     }
 }
 
+#[derive(Clone, Copy, Debug)]
+enum RefreshCase {
+    Finalize,
+    Retry,
+    TaskDeadline,
+    Cancel,
+    NoReserve,
+    Rejected,
+}
+
+async fn reactive_refresh_at_cutoff(case: RefreshCase) {
+    use base64::{Engine, engine::general_purpose::STANDARD_NO_PAD};
+    use tokio::time::{Instant, advance};
+
+    let fixture = CodexFixture::new().unwrap();
+    seed_runner_credentials(&fixture);
+    let world = http::Fixture::bind().await;
+    let mut runner = runner(&fixture, &world, 300_000, None);
+    runner.freeze_routes(&[MODEL]).unwrap();
+    let cancel = CancellationToken::new();
+    let start = Instant::now();
+    let reserve = !matches!(case, RefreshCase::NoReserve);
+    let expected_choice = match case {
+        RefreshCase::Finalize => Some("none"),
+        RefreshCase::Retry => Some("auto"),
+        _ => None,
+    };
+    let refresh_at = Duration::from_secs(if reserve { 15 } else { 19 });
+    let reply_at = match case {
+        RefreshCase::Retry => Duration::from_millis(15_500),
+        RefreshCase::TaskDeadline | RefreshCase::NoReserve => Duration::from_secs(21),
+        _ => Duration::from_secs(17),
+    };
+    let payload = STANDARD_NO_PAD
+        .encode(br#"{"https://api.openai.com/auth":{"chatgpt_account_id":"account-canary-789"}}"#);
+    let access = format!("x.{payload}.x");
+    let token_reply =
+        json!({"access_token":access,"refresh_token":"rotated-fixture","expires_in":3600});
+
+    // Keep paused time stable during loopback I/O, advancing only at the
+    // checkpoints below. The original task deadline is 20s, cutoff 16s.
+    let (release_clock, hold_clock) = std::sync::mpsc::channel();
+    let clock_guard =
+        tokio::task::spawn_blocking(move || hold_clock.recv_timeout(Duration::from_secs(10)));
+    let serve = async {
+        let (mut first, request) = accept(&world).await;
+        assert_eq!(request.path, "/backend-api/codex/responses");
+        assert_eq!(request.headers["authorization"], "Bearer access-canary-123");
+        let first_body: Value = serde_json::from_slice(&request.body).unwrap();
+        assert_eq!(first_body["tool_choice"], "auto");
+        advance(refresh_at).await;
+        http::reply(
+            &mut first,
+            "401 Unauthorized",
+            "content-type: application/json\r\n",
+            b"{}",
+        )
+        .await
+        .unwrap();
+        let (mut refresh, request) = accept(&world).await;
+        assert_eq!(request.path, "/oauth/token");
+        assert!(
+            String::from_utf8_lossy(&request.body).contains("refresh_token=refresh-canary-456")
+        );
+
+        assert_eq!(start.elapsed(), refresh_at);
+        advance(reply_at - refresh_at).await;
+        if matches!(case, RefreshCase::Cancel) {
+            cancel.cancel();
+        }
+        if matches!(case, RefreshCase::Rejected) {
+            http::reply(
+                &mut refresh,
+                "400 Bad Request",
+                "content-type: application/json\r\n",
+                b"{}",
+            )
+            .await
+            .unwrap();
+        } else if !matches!(case, RefreshCase::TaskDeadline | RefreshCase::NoReserve) {
+            http::reply(
+                &mut refresh,
+                "200 OK",
+                "content-type: application/json\r\n",
+                token_reply.to_string().as_bytes(),
+            )
+            .await
+            .unwrap();
+        }
+        if let Some(choice) = expected_choice {
+            let (mut next, request) = accept(&world).await;
+            assert_eq!(start.elapsed(), reply_at);
+            assert_eq!(request.path, "/backend-api/codex/responses");
+            assert_eq!(request.headers["authorization"], format!("Bearer {access}"));
+            let body: Value = serde_json::from_slice(&request.body).unwrap();
+            assert_eq!(body["tool_choice"], choice);
+            assert_eq!(body["tools"], first_body["tools"]);
+            reply_sse(&mut next, &frame(json!({"type":"response.completed", "response":{"output":[message("valid answer")], "usage":measured_usage()}}))).await;
+        }
+        // Leave a stalled refresh socket open until the run returns, so a
+        // deadline test cannot accidentally pass due to a closed connection.
+        refresh
+    };
+    let run = runner.run(revu_engine::runner::contracts::RunOptions {
+        agent: if reserve { "reviewer" } else { "verifier" },
+        timeout: Duration::from_secs(20),
+        finalize_on_limit: reserve,
+        transport_retries: true,
+        ..options(&cancel)
+    });
+    let (result, _refresh) = if expected_choice.is_some() {
+        let (result, refresh) = tokio::try_join!(run, async { Ok(serve.await) }).unwrap();
+        (Ok(result), refresh)
+    } else {
+        tokio::join!(run, serve)
+    };
+    assert_eq!(start.elapsed(), reply_at);
+    release_clock.send(()).unwrap();
+    clock_guard.await.unwrap().unwrap();
+    assert!(
+        tokio::time::timeout(Duration::from_millis(40), world.accept())
+            .await
+            .is_err(),
+        "unexpected extra request: {case:?}"
+    );
+    match case {
+        RefreshCase::Finalize | RefreshCase::Retry => {
+            let result = result.unwrap();
+            assert_eq!(result.text, "valid answer");
+            assert_eq!(
+                result.meta.limit,
+                matches!(case, RefreshCase::Finalize).then_some(RunLimit::Timeout)
+            );
+            assert_eq!(result.meta.steps, 1);
+            assert!(!result.meta.finalizer_timed_out);
+        }
+        _ => {
+            let failure = result.unwrap_err();
+            assert_eq!(failure.meta.steps, 0);
+            match case {
+                RefreshCase::TaskDeadline | RefreshCase::NoReserve => {
+                    assert!(matches!(failure.kind, RunError::Limit(RunLimit::Timeout)));
+                    assert_eq!(failure.meta.finalizer_timed_out, reserve);
+                }
+                RefreshCase::Cancel => assert!(matches!(failure.kind, RunError::Aborted)),
+                RefreshCase::Rejected => {
+                    assert!(matches!(failure.kind, RunError::CodexAuth));
+                    assert_eq!(failure.meta.limit, None);
+                }
+                _ => unreachable!(),
+            }
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn codex_refresh_crossing_exploration_cutoff_finalizes_with_rotated_credentials() {
+    reactive_refresh_at_cutoff(RefreshCase::Finalize).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn codex_refresh_before_exploration_cutoff_retries_exploration() {
+    reactive_refresh_at_cutoff(RefreshCase::Retry).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn codex_refresh_cannot_exceed_original_task_deadline() {
+    reactive_refresh_at_cutoff(RefreshCase::TaskDeadline).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn codex_refresh_cancellation_after_exploration_cutoff_aborts() {
+    reactive_refresh_at_cutoff(RefreshCase::Cancel).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn codex_refresh_without_reserve_keeps_task_deadline() {
+    reactive_refresh_at_cutoff(RefreshCase::NoReserve).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn codex_refresh_rejected_after_exploration_cutoff_remains_fatal() {
+    reactive_refresh_at_cutoff(RefreshCase::Rejected).await;
+}
+
 #[tokio::test]
 async fn codex_sse_endpoint_timeout_is_not_a_task_limit() {
     let fixture = CodexFixture::new().unwrap();

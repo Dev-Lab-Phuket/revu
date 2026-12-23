@@ -90,14 +90,18 @@ impl CodexTask {
             on_retry,
             on_protocol,
         } = turn;
+        // Credentials are task-scoped, including the reserved final answer. A
+        // refresh started during exploration must not poison that answer just
+        // because the earlier exploration deadline passes during rotation.
+        let auth_deadline = reserved_deadline.unwrap_or(deadline);
         let mut retries = 0;
         check(deadline, cancel)?;
         self.remember_current()?;
         let mut current = self
             .auth
-            .acquire(deadline, cancel)
+            .acquire(auth_deadline, cancel)
             .await
-            .map_err(|_| auth_or_interrupt(deadline, cancel))?;
+            .map_err(|_| auth_or_interrupt(auth_deadline, cancel))?;
         self.remember(&current);
         loop {
             check(deadline, cancel)?;
@@ -176,16 +180,16 @@ impl CodexTask {
             };
             if allow_retries && failure == Some(ProviderFailure::Auth) {
                 if self.auth.reactive_refresh_used() {
-                    let _ = self.auth.rejected(&current, deadline, cancel).await;
+                    let _ = self.auth.rejected(&current, auth_deadline, cancel).await;
                     return Err(auth_failure());
                 }
                 check(deadline, cancel)?;
                 self.remember_current()?;
                 current = self
                     .auth
-                    .rejected(&current, deadline, cancel)
+                    .rejected(&current, auth_deadline, cancel)
                     .await
-                    .map_err(|_| auth_or_interrupt(deadline, cancel))?;
+                    .map_err(|_| auth_or_interrupt(auth_deadline, cancel))?;
                 self.remember(&current);
                 if let Some(report) = on_retry {
                     report(RetryReason::AuthenticationRefresh);
@@ -224,13 +228,18 @@ impl CodexTask {
                     retry_wait(delay, cancel)
                         .await
                         .map_err(|_| RunError::Aborted)?;
+                    // Do not begin another exploration retry after its cutoff,
+                    // even though credential acquisition has a later deadline.
+                    if reserved_deadline.is_some() {
+                        check(deadline, cancel)?;
+                    }
                     retries += 1;
                     self.remember_current()?;
                     current = self
                         .auth
-                        .acquire(deadline, cancel)
+                        .acquire(auth_deadline, cancel)
                         .await
-                        .map_err(|_| auth_or_interrupt(deadline, cancel))?;
+                        .map_err(|_| auth_or_interrupt(auth_deadline, cancel))?;
                     self.remember(&current);
                 }
             }
