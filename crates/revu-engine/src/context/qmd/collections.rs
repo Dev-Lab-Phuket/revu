@@ -114,24 +114,20 @@ fn collection_names(text: &str) -> Result<BTreeSet<String>, String> {
 }
 
 fn collection_folder<'a>(text: &'a str, name: &str) -> Option<&'a Path> {
-    let mut folder = None;
-    for line in text.lines().filter(|line| !line.trim().is_empty()) {
-        if let Some(path) = line.strip_prefix("  Path:") {
-            let path = path.trim_start_matches(' ');
-            if folder.is_some()
-                || path.chars().any(char::is_control)
-                || !Path::new(path).is_absolute()
-            {
-                return None;
-            }
-            folder = Some(Path::new(path));
-        } else if line.strip_prefix("Collection: ") != Some(name)
-            && !["  Pattern:", "  Include:", "  Update:", "  Contexts:"]
-                .iter()
-                .any(|prefix| line.starts_with(prefix))
-        {
-            return None;
-        }
+    let mut lines = text.lines();
+    if lines.next()?.strip_prefix("Collection: ") != Some(name) {
+        return None;
     }
-    folder
+    let path = lines
+        .next()?
+        .strip_prefix("  Path:")?
+        .trim_start_matches(' ');
+    // The remaining metadata may contain arbitrary multiline update commands.
+    if !lines.next()?.starts_with("  Pattern:")
+        || path.chars().any(char::is_control)
+        || !Path::new(path).is_absolute()
+    {
+        return None;
+    }
+    Some(Path::new(path))
 }

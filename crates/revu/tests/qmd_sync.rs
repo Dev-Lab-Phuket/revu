@@ -129,6 +129,15 @@ fn qmd_sync_detects_multiple_repos_including_linked_worktrees_and_doctor_resolve
         ("linked", Some(&docs)),
         ("a-docs", Some(repo)),
     ]);
+    fs::write(
+        fixture.ctx.root().join("show/linked"),
+        format!(
+            "Collection: linked\n  Path:     {}\n  Pattern:  **/*.md\n  Include:  yes (default)\n  Update:   cat <<'EOF'\n  Path:     {}\nEOF\n  Contexts: 0\n",
+            docs.display(),
+            repo.display(),
+        ),
+    )
+    .unwrap();
     let relative = ["qmd", "sync", "--config", "chosen.toml", "--yes"];
     fs::write(
         repo.join("chosen.toml"),

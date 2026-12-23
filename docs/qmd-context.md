@@ -23,7 +23,9 @@ SQLite database. Revu does not request those writes or run QMD indexing commands
    can be sent to the review model, including private or ignored notes in a
    collection folder if QMD indexed them. Revu never adds collections or indexes
    their contents. Run `revu qmd sync` again after adding, renaming, or removing
-   collections in QMD.
+   collections in QMD. Sync offers detected collections again after you remove
+   them from a mapping. If you left one out on purpose, do not use `--yes`;
+   decline the proposed changes and edit the mappings by hand.
 3. Run `revu doctor` from that checkout or worktree. It checks only mapped
    collections and reports availability and document counts when it can read
    a complete supported listing. A missing host index is unavailable; neither
