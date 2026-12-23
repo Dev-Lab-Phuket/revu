@@ -19,18 +19,11 @@ pub(super) fn read(
         std::env::var_os("PATH").unwrap_or_else(|| "/usr/bin:/bin".into()),
     )]
     .into();
-    let git = Git::new(&env);
+    let git = Git::new(&env).for_pull_request();
     let read = |args: &[&str], limit| {
-        let mut command = vec![
-            "--no-pager",
-            "--no-replace-objects",
-            "--no-lazy-fetch",
-            "--no-optional-locks",
-        ];
-        command.extend_from_slice(args);
         git.bytes(
             Path::new(repo),
-            &command,
+            args,
             GitOptions {
                 stdout_limit: Some(limit),
                 timeout: Some(Duration::from_secs(5)),

@@ -99,6 +99,12 @@ impl GitContextProvider {
             fallback_risk: Mutex::new(None),
         }
     }
+    pub fn with_git(mut self, git: &Git) -> Self {
+        self.git = git.clone();
+        self.fallback_risk = Mutex::new(None);
+        self
+    }
+
     pub fn with_executables(mut self, git: impl Into<OsString>, rg: impl Into<OsString>) -> Self {
         self.git = self.git.with_executable(git);
         self.rg = rg.into();
@@ -204,8 +210,14 @@ impl GitContextProvider {
             });
         }
         let mut notes = Vec::new();
+        let pr_git = self.git.for_pull_request();
+        let git = if input.mode == revu_core::input::ReviewMode::Pr {
+            &pr_git
+        } else {
+            &self.git
+        };
         if standalone || !work.available {
-            let availability = self.check_cancellable(cwd, cancelled)?;
+            let availability = self.check_cancellable(git, cwd, cancelled)?;
             work.available = availability.ok;
             // Known changed files can still be searched even when the probe fails.
             if !availability.ok {
@@ -223,7 +235,7 @@ impl GitContextProvider {
             && is_git_object_id(&input.base_sha)
             && is_git_object_id(&input.head_sha)
         {
-            match self.git.text(
+            match git.text(
                 cwd,
                 &[
                     "diff",
@@ -378,6 +390,7 @@ impl GitContextProvider {
 
     fn check_cancellable(
         &self,
+        git: &Git,
         cwd: &Path,
         cancelled: process::Cancel<'_>,
     ) -> io::Result<Availability> {
@@ -388,10 +401,7 @@ impl GitContextProvider {
         let (ok, detail) = if !cwd.is_absolute() {
             (false, "cwd must be absolute")
         } else {
-            match self
-                .git
-                .text(cwd, &["rev-parse", "--is-inside-work-tree"], options)
-            {
+            match git.text(cwd, &["rev-parse", "--is-inside-work-tree"], options) {
                 Ok(Some(text)) if text.trim() == "true" => {
                     if matches!(self.rg(cwd, &["--version"], cancelled), Ok((status, _, false)) if status.success())
                     {
@@ -456,10 +466,11 @@ impl ContextProvider for GitContextProvider {
     }
 
     fn check(&self, cwd: &Path) -> Availability {
-        self.check_cancellable(cwd, None).unwrap_or(Availability {
-            ok: false,
-            detail: "git unavailable",
-        })
+        self.check_cancellable(&self.git, cwd, None)
+            .unwrap_or(Availability {
+                ok: false,
+                detail: "git unavailable",
+            })
     }
 
     fn caller_evidence(
@@ -571,6 +582,12 @@ impl ContextProvider for GitContextProvider {
         let omitted_symbols = selected.len().saturating_sub(limits.max_symbols);
         let mut symbols = Vec::new();
         let cwd = Path::new(&input.cwd);
+        let pr_git = self.git.for_pull_request();
+        let git = if input.mode == revu_core::input::ReviewMode::Pr {
+            &pr_git
+        } else {
+            &self.git
+        };
         let test_chunk = files.iter().all(|f| TEST.is_match(f));
         for (file, symbol, declaration, unsupported) in
             selected.into_iter().take(limits.max_symbols)
@@ -597,7 +614,7 @@ impl ContextProvider for GitContextProvider {
                 cancelled,
                 ..git_options(PROVIDER_READ_CAP_BYTES)
             };
-            let raw = match self.git.text(
+            let raw = match git.text(
                 cwd,
                 &[
                     "grep",

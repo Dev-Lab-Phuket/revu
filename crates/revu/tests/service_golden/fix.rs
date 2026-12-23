@@ -19,10 +19,10 @@ use revu_engine::{
         command::{FixMode, handle_fix_comment, render_fix_result},
         identity::{DEFAULT_BRANCH_PREFIX, fix_branch_name, fix_commit_message},
         run::FixSettings,
-        verify::{MAX_OUTPUT_BYTES, VerifyStatus, run_fix_verify},
+        verify::{MAX_OUTPUT_BYTES, SANDBOX_REQUIRED, VerifyStatus, run_fix_verify},
     },
     runner::contracts::BoxFuture,
-    tools::process::{ProcessError, ProcessOptions, ProcessResult, ProcessRunner, SystemProcess},
+    tools::process::{ProcessError, ProcessOptions, ProcessResult, ProcessRunner},
     vcs::{PrInfo, PrRef, ReviewThread, ThreadComment},
 };
 use serde_json::Value;
@@ -270,93 +270,37 @@ struct VerifyProbe(std::sync::atomic::AtomicUsize);
 impl ProcessRunner for VerifyProbe {
     fn run<'a>(
         &'a self,
-        argv: &'a [&str],
-        options: ProcessOptions<'a>,
+        _argv: &'a [&str],
+        _options: ProcessOptions<'a>,
     ) -> BoxFuture<'a, Result<ProcessResult, ProcessError>> {
         self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        assert_eq!(argv, ["probe", "", "a b", "$(touch outside);", r"a\b"]);
-        assert_eq!(options.max_output_bytes, 1_000_000);
-        assert_eq!(options.timeout, Duration::from_secs(2));
-        Box::pin(async {
-            Ok(ProcessResult {
-                stdout: "bounded".into(),
-                exit_code: 0,
-                killed_for_output: true,
-                truncated: true,
-                ..Default::default()
-            })
-        })
+        panic!("verification must never dispatch a host process")
     }
 }
 
 #[tokio::test]
-async fn service_fix_verifier_bounds_and_literal_arguments() {
+async fn service_fix_verifier_refuses_every_nonempty_command_without_dispatch() {
     let probe = VerifyProbe(0.into());
     let sandbox = revu_core::test_support::TestContext::new().unwrap();
     let cancel = CancellationToken::new();
     let duration = Duration::from_secs(2);
     let cwd = sandbox.root();
-    assert_eq!(
-        run_fix_verify(&probe, "  \t", cwd, duration, &cancel)
-            .await
-            .status,
-        VerifyStatus::Skipped
-    );
-    assert_eq!(
-        run_fix_verify(&probe, "'unterminated", cwd, duration, &cancel)
-            .await
-            .status,
-        VerifyStatus::Failed
-    );
-    assert_eq!(probe.0.load(std::sync::atomic::Ordering::Relaxed), 0);
-    let capped = run_fix_verify(
-        &probe,
+    for command in ["", "  \t", "\u{feff}"] {
+        let result = run_fix_verify(&probe, command, cwd, duration, &cancel).await;
+        assert_eq!(result.status, VerifyStatus::Skipped);
+        assert!(result.output.is_empty());
+    }
+    for command in [
+        "'unterminated",
         r#"probe "" 'a b' '$(touch outside);' a\b"#,
-        cwd,
-        duration,
-        &cancel,
-    )
-    .await;
-    assert_eq!(capped.status, VerifyStatus::Failed);
-    assert_eq!(capped.output, "bounded");
-    assert_eq!(probe.0.load(std::sync::atomic::Ordering::Relaxed), 1);
-    assert_eq!(
-        run_fix_verify(
-            &SystemProcess,
-            "/bin/sleep 1",
-            cwd,
-            Duration::from_millis(20),
-            &cancel
-        )
-        .await
-        .status,
-        VerifyStatus::Timeout
-    );
-    assert_eq!(
-        run_fix_verify(&SystemProcess, "/bin/false", cwd, duration, &cancel)
-            .await
-            .status,
-        VerifyStatus::Failed
-    );
-    assert_eq!(
-        run_fix_verify(
-            &SystemProcess,
-            "/does-not-exist/revu-verifier",
-            cwd,
-            duration,
-            &cancel
-        )
-        .await
-        .status,
-        VerifyStatus::Failed
-    );
-    cancel.cancel();
-    assert_eq!(
-        run_fix_verify(&SystemProcess, "/bin/true", cwd, duration, &cancel)
-            .await
-            .status,
-        VerifyStatus::Failed
-    );
+        "/bin/true",
+        "cargo test",
+    ] {
+        let result = run_fix_verify(&probe, command, cwd, duration, &cancel).await;
+        assert_eq!(result.status, VerifyStatus::Failed);
+        assert_eq!(result.output, SANDBOX_REQUIRED);
+    }
+    assert_eq!(probe.0.load(std::sync::atomic::Ordering::Relaxed), 0);
 }
 
 use revu_engine::{
@@ -399,7 +343,7 @@ const TREE: &str = "dddddddddddddddddddddddddddddddddddddddd";
 const PARENT_TREE: &str = "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee";
 const DATE: &str = "2026-01-01T00:00:00.000Z";
 
-struct LocalCheckout(PrInfo);
+struct LocalCheckout(PrInfo, Cell<usize>);
 impl VcsProvider for LocalCheckout {
     fn pr_info(&self, _: &PrRef) -> Result<PrInfo, ProviderError> {
         Ok(self.0.clone())
@@ -412,15 +356,12 @@ impl VcsProvider for LocalCheckout {
         git: &Git,
         options: GitOptions<'_>,
     ) -> Result<(), ProviderError> {
-        git.text(
+        self.1.set(self.1.get() + 1);
+        revu_engine::input::worktree::populate_pr_worktree(
+            git,
             repo,
-            &[
-                "worktree",
-                "add",
-                "--detach",
-                cwd.to_str().unwrap(),
-                &info.head_sha,
-            ],
+            cwd,
+            &info.head_sha,
             options,
         )?;
         Ok(())
@@ -510,57 +451,6 @@ impl RunnerProbe<'_> {
     }
 }
 
-struct ScopedVerify {
-    calls: AtomicUsize,
-    behavior: &'static str,
-}
-impl ProcessRunner for ScopedVerify {
-    fn run<'a>(
-        &'a self,
-        argv: &'a [&str],
-        options: ProcessOptions<'a>,
-    ) -> BoxFuture<'a, Result<ProcessResult, ProcessError>> {
-        self.calls.fetch_add(1, Ordering::Relaxed);
-        assert_eq!(argv, ["fixture"]);
-        assert_eq!(options.timeout, Duration::from_secs(7));
-        assert_eq!(
-            fs::read_to_string(options.cwd.join("src/file0001.rs")).unwrap(),
-            "fixed\noutside\n"
-        );
-        assert_eq!(
-            fs::read_to_string(options.cwd.join("src/other.rs")).unwrap(),
-            "other\n"
-        );
-        let status = match self.behavior {
-            "outside" => {
-                fs::write(options.cwd.join("src/file0001.rs"), "fixed\nside effect\n").unwrap();
-                Ok(ProcessResult::default())
-            }
-            "empty" => {
-                fs::write(options.cwd.join("src/file0001.rs"), "target\noutside\n").unwrap();
-                Ok(ProcessResult::default())
-            }
-            "cancel" => {
-                options.cancel.cancel();
-                Err(ProcessError::Aborted)
-            }
-            "timeout" => Err(ProcessError::Timeout),
-            "success" => Ok(ProcessResult::default()),
-            "verifier-cap" => Ok(ProcessResult {
-                truncated: true,
-                killed_for_output: true,
-                ..Default::default()
-            }),
-            "verifier-failed" => Ok(ProcessResult {
-                exit_code: 1,
-                ..Default::default()
-            }),
-            _ => panic!("unexpected verifier launch"),
-        };
-        Box::pin(async move { status })
-    }
-}
-
 #[tokio::test]
 async fn service_fix_scoped_execution_and_cleanup() {
     let test = revu_core::test_support::TestContext::new().unwrap();
@@ -583,7 +473,15 @@ async fn service_fix_scoped_execution_and_cleanup() {
     .unwrap();
     let tmp = test.root().join("owned-checkouts");
     fs::create_dir(&tmp).unwrap();
-    let git = Git::default();
+    let git = Git::new(
+        &[
+            ("PATH".into(), "/usr/bin:/bin".into()),
+            ("HOME".into(), test.home.as_os_str().to_owned()),
+            ("GIT_CONFIG_NOSYSTEM".into(), "1".into()),
+            ("GIT_CONFIG_GLOBAL".into(), "/dev/null".into()),
+        ]
+        .into(),
+    );
     let options = GitOptions {
         timeout: Some(Duration::from_secs(10)),
         stdout_limit: Some(64 * 1024),
@@ -609,7 +507,7 @@ output = 2.0
         &test.repo,
     )
     .unwrap();
-    let repo = serde_json::json!({"fix_verify":"fixture"});
+    let repo = serde_json::json!({"fix_verify":""});
     let mut settings = FixSettings::from_host(&cfg, &repo);
     settings.verify_timeout = Duration::from_secs(7);
     let (open, thread) = finding(1, "Simplify the target.".into());
@@ -628,14 +526,9 @@ output = 2.0
         ("cap", "fixer execution failed", 40, 0),
         ("runner-timeout", "fixer execution failed", 2, 0),
         ("unchanged", "no compliant changes produced", 1, 0),
-        ("outside", "diff inspection failed", 2, 1),
-        ("empty", "no compliant changes produced", 2, 1),
-        ("cancel", "verification aborted", 2, 1),
-        ("timeout", "verification timed out", 2, 1),
+        ("configured-verifier", SANDBOX_REQUIRED, 0, 0),
         ("cost", "cost limit exceeded", 2, 0),
-        ("verifier-cap", "verification failed", 2, 1),
-        ("verifier-failed", "verification failed", 2, 1),
-        ("success", "fix published", 2, 1),
+        ("success", "fix published", 2, 0),
     ] {
         let mut info = info(&fixture());
         info.head_sha.clone_from(&head_sha);
@@ -647,16 +540,13 @@ output = 2.0
         if case == "missing" {
             snapshot.head_repo = None;
         }
-        let vcs = LocalCheckout(snapshot.info.clone());
+        let vcs = LocalCheckout(snapshot.info.clone(), Cell::new(0));
         let runner = RunnerProbe {
             config: &cfg,
             turns: Arc::new(AtomicUsize::new(0)),
             behavior: case,
         };
-        let process = ScopedVerify {
-            calls: AtomicUsize::new(0),
-            behavior: case,
-        };
+        let process = VerifyProbe(0.into());
         let publication = PublishProbe {
             owned: true.into(),
             local: Some((
@@ -669,6 +559,11 @@ output = 2.0
         settings.max_cost_usd = if case == "cost" { 0.000001 } else { 2.0 };
         settings.limits.max_files = usize::from(case != "invalid") * 20;
         settings.timeout = Duration::from_secs(10);
+        settings.verify_command = if case == "configured-verifier" {
+            "fixture"
+        } else {
+            "  \t"
+        };
         let result = handle_fix_comment(
             &snapshot.info,
             "123",
@@ -698,9 +593,18 @@ output = 2.0
         )
         .await
         .unwrap();
-        assert_eq!(result.reply, expected, "{case}");
-        if case == "empty" {
-            assert_eq!(result.status, FixStatus::Completed);
+        if case == "configured-verifier" {
+            let prompt =
+                handle_fix_comment(&snapshot.info, "123", &open, &threads, FixMode::PromptOnly)
+                    .await
+                    .unwrap();
+            assert_eq!(result.status, FixStatus::Refused);
+            assert_eq!(result.reply, format!("{expected}\n\n{}", prompt.reply));
+            assert_eq!(vcs.1.get(), 0, "verification refusal must precede checkout");
+            assert!(result.usage.is_none());
+            assert!(result.publication.is_none());
+        } else {
+            assert_eq!(result.reply, expected, "{case}");
         }
         if case == "runner-timeout" {
             tokio::time::resume();
@@ -715,8 +619,12 @@ output = 2.0
             assert!(render_fix_result(&result).contains("Cost: $0.000020"));
         }
         assert_eq!(runner.turns.load(Ordering::Relaxed), steps, "{case}");
-        assert_eq!(process.calls.load(Ordering::Relaxed), checks, "{case}");
+        assert_eq!(process.0.load(Ordering::Relaxed), checks, "{case}");
         if case == "success" {
+            assert_eq!(
+                result.verification.as_ref().unwrap().status,
+                VerifyStatus::Skipped
+            );
             let branch = fix_branch_name(
                 DEFAULT_BRANCH_PREFIX,
                 snapshot.info.number,

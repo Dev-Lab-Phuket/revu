@@ -197,9 +197,10 @@ case "$*" in
   'api repos/example/project/check-runs/8/annotations --paginate --slurp') printf '%s' '[[{"path":"c"}]]';;
   'api repos/example/project/check-runs/10/annotations --paginate --slurp') printf '%s' '[[]]';;
   'api repos/example/project/actions/runs?head_sha='*'&per_page=100 --paginate --slurp') /bin/cat workflow;;
-  'run download 50 '*) printf 'no valid artifacts found' >&2; exit 1;;
-  'run download 51 '*) printf 'downloaded' > "$9/artifact";;
-  'run download 52 '*) printf 'transient failure' >&2; exit 1;;
+  'api repos/example/project/actions/runs/50/artifacts?'*) printf '%s' '[{"artifacts":[]}]';;
+  'api repos/example/project/actions/runs/51/artifacts?'*) printf '%s' '[{"artifacts":[{"id":51,"name":"report","expired":false}]}]';;
+  'api repos/example/project/actions/runs/52/artifacts?'*) printf 'transient failure' >&2; exit 1;;
+  'api repos/example/project/actions/artifacts/51/zip') printf 'downloaded';;
   *) exit 90;;
 esac"#,
     );
@@ -276,9 +277,12 @@ esac"#,
             .collect();
         fs::write(fake.path("workflow"), json!(pages).to_string()).unwrap();
         assert_eq!(
-            run(fake
-                .gh
-                .download_artifact("example/project", &commit, "report", fake.dir.path()))
+            run(fake.gh.download_artifact(
+                "example/project",
+                &commit,
+                "report",
+                &fake.path("artifact")
+            ))
             .unwrap(),
             expected
         );
@@ -289,8 +293,8 @@ esac"#,
     }
     let calls = fake.calls();
     assert!(!calls.contains("check-runs/9/"));
-    assert!(!calls.contains("download 999"));
-    assert!(calls.contains("download 51 -R example/project -n report -D"));
+    assert!(!calls.contains("runs/999/artifacts"));
+    assert!(calls.contains("actions/artifacts/51/zip"));
 }
 
 fn fixture_git() -> (TestContext, Git) {

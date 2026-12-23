@@ -4,7 +4,7 @@ use revu_core::types::{CacheAccounting, Finding};
 
 use super::{
     CacheCancelled, LocalCachePlan, PersistLocalCache, PrepareLocalCache, persist_local_cache,
-    prepare_local_cache,
+    prepare_local_cache_with_evidence_policy,
 };
 use crate::{
     cli::local_cache_fresh::{BuildFreshCacheGroups, FreshCacheGroups, build_fresh_cache_groups},
@@ -40,13 +40,25 @@ pub fn prepare_cache_for_runner<'p, 'a>(
     runner: &dyn Runner,
     warn: impl FnOnce(&str),
 ) -> Result<LocalCachePlan<'p, 'a>, CacheCancelled> {
+    prepare_cache_for_runner_with_evidence_policy(plan, args, runner, false, warn)
+}
+
+/// Restricted posting runs cannot reuse a result built with private evidence.
+pub(crate) fn prepare_cache_for_runner_with_evidence_policy<'p, 'a>(
+    plan: &'p PlannedReviews<'a>,
+    args: &PrepareLocalCache<'_>,
+    runner: &dyn Runner,
+    restricted_evidence: bool,
+    warn: impl FnOnce(&str),
+) -> Result<LocalCachePlan<'p, 'a>, CacheCancelled> {
     let signature = |model: &str, agent: &str| Ok(runner.signature(model, agent));
-    prepare_local_cache(
+    prepare_local_cache_with_evidence_policy(
         plan,
         &PrepareLocalCache {
             signature_for: Some(&signature),
             ..*args
         },
+        restricted_evidence,
         warn,
     )
 }

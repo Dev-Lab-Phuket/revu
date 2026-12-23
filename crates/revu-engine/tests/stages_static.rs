@@ -1,6 +1,7 @@
 use std::{
     cell::RefCell,
     fs,
+    io::Write,
     os::unix::fs::symlink,
     path::{Path, PathBuf},
     time::Duration,
@@ -46,6 +47,19 @@ fn config(name: &str, runner: StaticRunnerKind) -> StaticToolConfig {
     }
 }
 
+fn zip_options() -> zip::write::SimpleFileOptions {
+    zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated)
+}
+
+fn zip_bytes(files: &[(&str, String)]) -> Vec<u8> {
+    let mut writer = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+    for (name, text) in files {
+        writer.start_file(*name, zip_options()).unwrap();
+        writer.write_all(text.as_bytes()).unwrap();
+    }
+    writer.finish().unwrap().into_inner()
+}
+
 #[derive(Clone)]
 enum Download<'a> {
     Missing,
@@ -53,6 +67,7 @@ enum Download<'a> {
     Error,
     Files(Vec<(&'a str, String)>),
     WithExternalSymlink(PathBuf),
+    Archive(Vec<u8>),
     Empty,
 }
 
@@ -106,24 +121,30 @@ impl ActionsProvider for Vcs<'_> {
                 format!("{repo}@{head}"),
                 name.into(),
             ));
-            self.dirs.borrow_mut().push(dest.into());
+            self.dirs.borrow_mut().push(dest.parent().unwrap().into());
             match &self.artifact {
                 Download::Missing => Ok(ArtifactStatus::Missing),
                 Download::Pending => Ok(ArtifactStatus::Pending),
                 Download::Error => Err(std::io::Error::other("fixture download error").into()),
                 Download::Empty => {
-                    symlink("nothing", dest.join("ignored"))?;
+                    fs::write(dest, zip_bytes(&[]))?;
                     Ok(ArtifactStatus::Ok)
                 }
                 Download::WithExternalSymlink(target) => {
-                    fs::write(dest.join("only-report.json"), eslint_report("inside.ts"))?;
-                    symlink(target, dest.join("outside.json"))?;
+                    let mut zip = zip::ZipWriter::new(fs::File::create(dest)?);
+                    zip.start_file("only-report.json", zip_options()).unwrap();
+                    zip.write_all(eslint_report("inside.ts").as_bytes())?;
+                    zip.add_symlink("outside.json", target.to_str().unwrap(), zip_options())
+                        .unwrap();
+                    zip.finish().unwrap();
                     Ok(ArtifactStatus::Ok)
                 }
                 Download::Files(files) => {
-                    for (file, text) in files {
-                        fs::write(dest.join(file), text)?;
-                    }
+                    fs::write(dest, zip_bytes(files))?;
+                    Ok(ArtifactStatus::Ok)
+                }
+                Download::Archive(bytes) => {
+                    fs::write(dest, bytes)?;
                     Ok(ArtifactStatus::Ok)
                 }
             }
@@ -396,10 +417,153 @@ async fn stages_static_artifact_ignores_readable_external_symlink() {
 }
 
 #[tokio::test]
+async fn stages_static_artifact_refuses_corrupt_and_excess_entry_archives() {
+    let temp = tempfile::tempdir().unwrap();
+    let filenames: Vec<_> = (0..5_001).map(|i| format!("{i:04}.json")).collect();
+    let too_many = zip_bytes(
+        &filenames
+            .iter()
+            .map(|name| (name.as_str(), eslint_report("hit.ts")))
+            .collect::<Vec<_>>(),
+    );
+    let mut duplicates = too_many.clone();
+    // Rename every central directory entry to the same name. The ZIP crate's
+    // distinct-name count is then one, but there are still 5001 entries.
+    let headers: Vec<_> = duplicates
+        .windows(4)
+        .enumerate()
+        .filter_map(|(i, window)| (window == b"PK\x01\x02").then_some(i))
+        .collect();
+    assert_eq!(headers.len(), 5_001);
+    for i in headers {
+        duplicates[i + 46..i + 50].copy_from_slice(b"0000");
+    }
+    let mut corrupt = zip_bytes(&[("report", eslint_report("hit.ts"))]);
+    corrupt.truncate(corrupt.len() / 2);
+    for (bytes, detail) in [
+        (too_many, "artifact ZIP exceeds 5000 entries"),
+        (duplicates, "artifact ZIP refused: duplicate entry names"),
+        (corrupt, "artifact ZIP corrupt or unsupported"),
+    ] {
+        let vcs = Vcs::new(CheckStatus::Ok, Download::Archive(bytes));
+        let rows = run_static_stage(
+            &[artifact_tool()],
+            &input(temp.path(), ReviewMode::Pr, &[]),
+            StaticStageOptions {
+                vcs: Some(&vcs),
+                temp_root: Some(temp.path()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(rows[0].status, StaticStatus::Failed);
+        assert_eq!(rows[0].detail.as_deref(), Some(detail));
+        assert!(rows[0].findings.is_empty());
+        assert!(!vcs.dirs.borrow()[0].exists());
+    }
+}
+
+#[tokio::test]
+async fn stages_static_artifact_rejects_underreported_expansion() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut report = eslint_report("oversized.ts");
+    report.push_str(&" ".repeat(1_000_001));
+    let mut archive = zip_bytes(&[("report.json", report)]);
+    assert!(archive.len() < 10_000, "fixture must genuinely compress");
+    // Understate the uncompressed length in both headers, leaving the actual
+    // compressed payload and its CRC unchanged.
+    for (signature, offset) in [(b"PK\x03\x04", 22), (b"PK\x01\x02", 24)] {
+        let index = archive
+            .windows(4)
+            .position(|window| window == signature)
+            .unwrap()
+            + offset;
+        archive[index..index + 4].copy_from_slice(&100u32.to_le_bytes());
+    }
+    let vcs = Vcs::new(CheckStatus::Ok, Download::Archive(archive));
+    let rows = run_static_stage(
+        &[artifact_tool()],
+        &input(temp.path(), ReviewMode::Pr, &[]),
+        StaticStageOptions {
+            vcs: Some(&vcs),
+            temp_root: Some(temp.path()),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(rows[0].status, StaticStatus::Failed);
+    assert!(rows[0].findings.is_empty());
+    let detail = rows[0].detail.as_deref().unwrap();
+    assert!(
+        detail.contains("byte cap exceeded") || detail.contains("ZIP corrupt"),
+        "{detail}"
+    );
+}
+
+#[tokio::test]
+async fn stages_static_artifact_ignores_unsafe_zip_paths() {
+    let temp = tempfile::tempdir().unwrap();
+    let outside = temp.path().join("outside.json");
+    let unsafe_names = [
+        "../outside.json",
+        outside.to_str().unwrap(),
+        "nested/../../unsafe.json",
+        "C:/unsafe.json",
+        "a\\..\\unsafe.json",
+    ];
+    // Write safe equal-length names first: the ZIP writer may normalize paths.
+    // Replace the exact local and central directory names to test raw input.
+    let placeholders: Vec<_> = unsafe_names
+        .iter()
+        .enumerate()
+        .map(|(i, name)| format!("{i}{}", "x".repeat(name.len() - 1)))
+        .collect();
+    let mut files: Vec<_> = placeholders
+        .iter()
+        .map(|name| (name.as_str(), eslint_report("unsafe.ts")))
+        .collect();
+    files.push(("nested/report.json", eslint_report("inside.ts")));
+    let mut archive = zip_bytes(&files);
+    for (placeholder, unsafe_name) in placeholders.iter().zip(unsafe_names) {
+        let positions: Vec<_> = archive
+            .windows(placeholder.len())
+            .enumerate()
+            .filter_map(|(i, bytes)| (bytes == placeholder.as_bytes()).then_some(i))
+            .collect();
+        assert_eq!(positions.len(), 2);
+        for position in positions {
+            archive[position..position + placeholder.len()].copy_from_slice(unsafe_name.as_bytes());
+        }
+    }
+    let vcs = Vcs::new(CheckStatus::Ok, Download::Archive(archive));
+    let rows = run_static_stage(
+        &[artifact_tool()],
+        &input(temp.path(), ReviewMode::Pr, &[]),
+        StaticStageOptions {
+            vcs: Some(&vcs),
+            temp_root: Some(temp.path()),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(rows[0].status, StaticStatus::Ok);
+    assert_eq!(rows[0].findings.len(), 1);
+    assert_eq!(rows[0].findings[0].file, "inside.ts");
+    assert!(!outside.exists());
+    assert_eq!(fs::read_dir(temp.path()).unwrap().count(), 0);
+}
+
+#[tokio::test]
 async fn stages_static_artifact_selects_first_fifty_sorted_reports() {
     let temp = tempfile::tempdir().unwrap();
-    let paths = (1..=51).map(|i| format!("{i:02}.ts")).collect::<Vec<_>>();
-    // Create reports in reverse order so creation order cannot be used as the cap.
+    let mut paths = (1..=49).map(|i| format!("{i:02}.ts")).collect::<Vec<_>>();
+    // UTF-16 ordering (as used before extraction was removed) puts the
+    // supplementary-plane name before the BMP private-use name.
+    paths.extend(["\u{10000}.ts".into(), "\u{e000}.ts".into()]);
+    // Create reports in reverse order so archive order cannot be used as the cap.
     let files = paths
         .iter()
         .rev()
@@ -427,13 +591,15 @@ async fn stages_static_artifact_selects_first_fifty_sorted_reports() {
 async fn stages_static_gh_artifact_uses_pinned_head_and_bounded_reports() {
     let temp = tempfile::tempdir().unwrap();
     let bin = temp.path().join("gh");
-    let report = temp.path().join("fixture.json");
-    fs::write(&report, eslint_report("hit.ts")).unwrap();
-    let oversized = temp.path().join("oversized.json");
-    fs::File::create(&oversized)
-        .unwrap()
-        .set_len(1_000_001)
-        .unwrap();
+    let archive = temp.path().join("fixture.zip");
+    fs::write(
+        &archive,
+        zip_bytes(&[
+            ("nested/report.json", eslint_report("hit.ts")),
+            ("oversized.json", "x".repeat(1_000_001)),
+        ]),
+    )
+    .unwrap();
     let head = "a".repeat(40);
     let runs = json!([{"total_count":2,"workflow_runs":[{"id":8,"head_sha":"b".repeat(40)},{"id":9,"head_sha":head}]}]);
     fake(
@@ -442,13 +608,12 @@ async fn stages_static_gh_artifact_uses_pinned_head_and_bounded_reports() {
             r#"
 case "$*" in
   'api repos/fixture/revu/actions/runs?head_sha={head}&per_page=100 --paginate --slurp') printf '%s' '{runs}';;
-  'run download 9 -R fixture/revu -n revu-static-bundle -D '*)
-    /bin/mkdir "$9/nested" && /bin/cp '{}' "$9/nested/report.json" &&
-    /bin/cp '{}' "$9/oversized.json";;
+  'api repos/fixture/revu/actions/runs/9/artifacts?per_page=100 --paginate --slurp')
+    printf '%s' '[{{"artifacts":[{{"id":17,"name":"revu-static-bundle","expired":true}},{{"id":18,"name":"other","expired":false}},{{"id":19,"name":"revu-static-bundle","expired":false}}]}}]';;
+  'api repos/fixture/revu/actions/artifacts/19/zip') /bin/cat '{}';;
   *) printf 'unexpected gh arguments\n' >&2; exit 90;;
 esac"#,
-            report.display(),
-            oversized.display()
+            archive.display()
         ),
     );
     let gh = Gh::new(bin, &Default::default());
@@ -470,7 +635,7 @@ esac"#,
     );
     assert_eq!(rows[0].findings.len(), 1);
     assert_eq!(rows[0].findings[0].file, "hit.ts");
-    assert_eq!(fs::read_dir(temp.path()).unwrap().count(), 4);
+    assert_eq!(fs::read_dir(temp.path()).unwrap().count(), 3);
 }
 
 #[test]

@@ -45,10 +45,12 @@ pub struct Worktree {
     root: PathBuf,
     cwd: PathBuf,
     head: String,
+    git: Git,
 }
 
 impl Worktree {
     pub(crate) fn create(
+        git: &Git,
         repo: &Path,
         tmp: &Path,
         kind: WorktreeKind,
@@ -68,6 +70,11 @@ impl Worktree {
             root,
             cwd,
             head: head.into(),
+            git: if matches!(kind, WorktreeKind::Pr) {
+                git.for_pull_request()
+            } else {
+                git.without_hooks()
+            },
         })
     }
     pub fn cwd(&self) -> &Path {
@@ -80,8 +87,18 @@ impl Worktree {
         &self.root
     }
 
+    /// The policy bound to this checkout, including all subsequent reads.
+    pub fn git(&self) -> &Git {
+        &self.git
+    }
+
     pub fn cleanup(self, git: &Git) -> Result<(), WorktreeError> {
-        cleanup_worktree(git, &self.repo, &self.cwd, &self.root, &self.tmp)
+        let git = if self.git.is_pull_request() {
+            self.git.clone()
+        } else {
+            git.without_hooks()
+        };
+        cleanup_worktree(&git, &self.repo, &self.cwd, &self.root, &self.tmp)
     }
 
     pub fn cleanup_after_failure(self, git: &Git, diagnostic: impl FnOnce(&str)) {
@@ -127,9 +144,18 @@ pub fn add_worktree(
     if !is_git_object_id(head) {
         return Err(GitError::InvalidObjectId.into());
     }
-    let worktree = Worktree::create(repo, tmp, kind, head)?;
+    let worktree = Worktree::create(git, repo, tmp, kind, head)?;
     let result = (|| {
-        git.bytes(
+        if worktree.git().is_pull_request() {
+            return populate_pr_worktree(
+                worktree.git(),
+                &worktree.repo,
+                worktree.cwd(),
+                head,
+                options,
+            );
+        }
+        worktree.git().bytes(
             &worktree.repo,
             &[
                 "worktree".as_ref(),
@@ -152,6 +178,38 @@ pub fn add_worktree(
         return Err(error.into());
     }
     Ok(worktree)
+}
+
+/// Register first, then discover the effective filter config in the new
+/// checkout itself before materializing any PR-controlled attributes.
+pub fn populate_pr_worktree(
+    git: &Git,
+    repo: &Path,
+    cwd: &Path,
+    head: &str,
+    options: GitOptions<'_>,
+) -> Result<(), GitError> {
+    if !is_git_object_id(head) {
+        return Err(GitError::InvalidObjectId);
+    }
+    let git = git.for_pull_request();
+    git.bytes(
+        repo,
+        &[
+            "worktree".as_ref(),
+            "add".as_ref(),
+            "--detach".as_ref(),
+            "--no-checkout".as_ref(),
+            "--".as_ref(),
+            cwd.as_os_str(),
+            head.as_ref(),
+        ],
+        options,
+    )?
+    .ok_or(GitError::OutputLimit("worktree add"))?;
+    git.bytes(cwd, &["read-tree", "--reset", "-u", head], options)?
+        .ok_or(GitError::OutputLimit("read-tree"))?;
+    check_cancelled(options.cancelled)
 }
 
 pub fn cleanup_worktree(
@@ -209,6 +267,7 @@ pub fn cleanup_worktree(
     {
         return Err(WorktreeError::UnsafePath);
     }
+    let git = git.without_hooks();
     let opts = GitOptions::default();
     let remove = || {
         git.bytes(

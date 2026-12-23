@@ -196,11 +196,41 @@ impl ToolPolicy {
     }
 }
 
-pub struct Worktree(PathBuf);
+pub struct Worktree(PathBuf, Option<PrGitScope>);
+
+pub(super) struct PrGitScope {
+    pub git: crate::input::git::Git,
+    pub head: String,
+    pub base: String,
+}
 
 impl Worktree {
     pub fn bind(root: &Path) -> Result<Self, ToolPathError> {
-        canonical_worktree_root(root).map(Self)
+        canonical_worktree_root(root).map(|root| Self(root, None))
+    }
+
+    /// Bind the host-verified head and advertised base to every tool session.
+    pub(crate) fn bind_pr(
+        root: &Path,
+        git: &crate::input::git::Git,
+        head: &str,
+        base: &str,
+    ) -> Result<Self, ToolPathError> {
+        use crate::input::git::is_git_object_id;
+        if !git.is_pull_request() || !is_git_object_id(head) || !is_git_object_id(base) {
+            return Err(ToolPathError::Unsafe);
+        }
+        let mut tree = Self::bind(root)?;
+        tree.1 = Some(PrGitScope {
+            git: git.clone(),
+            head: head.into(),
+            base: base.into(),
+        });
+        Ok(tree)
+    }
+
+    pub(super) fn pr_git(&self) -> Option<&PrGitScope> {
+        self.1.as_ref()
     }
 
     pub fn root(&self) -> &Path {

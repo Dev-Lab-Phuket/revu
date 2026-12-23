@@ -31,6 +31,9 @@ fi
 git add .
 git commit -qm base
 base=$(git rev-parse HEAD)
+if [ "$scenario" = hostile ] || [ "$scenario" = hostile-ask ]; then
+  . "$assets/hostile.sh"
+else
 case "$scenario" in
   trivial) printf 'first line\n    value: 0\nlast line\n' > source.txt ;;
   trivial-static)
@@ -46,13 +49,14 @@ esac
 git add -A
 git commit -qm head
 head=$(git rev-parse HEAD)
-printf '{"number":7,"baseRefName":"main","baseRefOid":"%s","headRefName":"topic","headRefOid":"%s","author":{"login":"fixture-author"},"isCrossRepository":false,"isDraft":false,"state":"OPEN"}\n' "$base" "$head" > "$HOME/pr.json"
+fi
+printf '{"number":7,"baseRefName":"main","baseRefOid":"%s","headRefName":"topic","headRefOid":"%s","author":{"login":"fixture-author"},"headRepository":{"name":"repo","nameWithOwner":"owner/repo"},"headRepositoryOwner":{"login":"owner"},"isCrossRepository":false,"isDraft":false,"state":"OPEN"}\n' "$base" "$head" > "$HOME/pr.json"
 printf 'dirty caller contents\n' > source.txt
-case "$scenario" in post|post-dry|no-op|fresh|partial-post|cancel-post|continuity-race|stable-suggestion|head-race|unverified-post|trivial-static|early-fix-refusal|late-fix-refusal) touch "$HOME/allow-post" ;; esac
+case "$scenario" in post|post-dry|no-op|fresh|partial-post|cancel-post|continuity-race|stable-suggestion|head-race|unverified-post|trivial-static|early-fix-refusal|late-fix-refusal|hostile) touch "$HOME/allow-post" ;; esac
 case "$scenario" in
   partial-post) touch "$HOME/fail-sticky" ;;
   cancel-post) touch "$HOME/cancel-post" ;;
-  head-race) printf '{"number":7,"baseRefName":"main","baseRefOid":"%s","headRefName":"topic","headRefOid":"%s","author":{"login":"fixture-author"},"isCrossRepository":false,"isDraft":false,"state":"OPEN"}\n' "$base" "$base" > "$HOME/pr-later.json" ;;
+  head-race) printf '{"number":7,"baseRefName":"main","baseRefOid":"%s","headRefName":"topic","headRefOid":"%s","author":{"login":"fixture-author"},"headRepository":{"name":"repo","nameWithOwner":"owner/repo"},"headRepositoryOwner":{"login":"owner"},"isCrossRepository":false,"isDraft":false,"state":"OPEN"}\n' "$base" "$base" > "$HOME/pr-later.json" ;;
 esac
 review_overrides=''
 case "$scenario" in

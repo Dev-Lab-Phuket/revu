@@ -14,11 +14,21 @@ use crate::stages::{
 };
 
 const REPRESENTATION: &str = "ordinary-representation-v1";
+const RESTRICTED_EVIDENCE: &str = "pr-restricted-private-evidence-v1";
+
+fn cache_policy_digest<'a>(parts: impl IntoIterator<Item = &'a str>, restricted: bool) -> String {
+    prompt_digest(
+        parts
+            .into_iter()
+            .chain(restricted.then_some(RESTRICTED_EVIDENCE)),
+    )
+}
 
 pub(super) fn planned_group<'p, 'a>(
     task: &'p PlannedReviewTask<'a>,
     args: &PrepareLocalCache<'_>,
     engine: String,
+    restricted_evidence: bool,
 ) -> Result<LocalCacheGroup<'p, 'a>, PreparationFailure> {
     let chunk = &task.chunk;
     let reviewer = reviewer_name(task.config.reviewer);
@@ -83,7 +93,7 @@ pub(super) fn planned_group<'p, 'a>(
     let rules = prompt_digest([parts.rules.as_str()]);
     let learnings = prompt_digest([parts.learnings.as_str()]);
     let agents = prompt_digest([parts.agents.as_str()]);
-    let policy = prompt_digest(
+    let policy = cache_policy_digest(
         [
             parts.policy.as_str(),
             &review_prompt,
@@ -103,6 +113,7 @@ pub(super) fn planned_group<'p, 'a>(
         .chain(security.as_deref())
         .chain(maintainability.as_deref())
         .chain(args.graph_context_identity),
+        restricted_evidence,
     );
     let custom_identity = task.custom_agent.map(|a| a.identity.as_str());
     let custom_agents_hash = task.custom_agent.map(|a| a.custom_agents_hash.as_str());
@@ -134,6 +145,12 @@ pub(super) fn planned_group<'p, 'a>(
     .chain(args.graph_context_identity.map(|v| ("graph_context", v)))
     .map(|(k, v)| (k.to_owned(), prompt_digest([v])))
     .collect();
+    if restricted_evidence {
+        extras.insert(
+            "private_evidence".into(),
+            prompt_digest([RESTRICTED_EVIDENCE]),
+        );
+    }
     extras.insert(
         "custom_agent".into(),
         prompt_digest([
@@ -224,5 +241,57 @@ pub(super) fn reviewer_name(reviewer: Reviewer) -> &'static str {
         Reviewer::Guidelines => "guidelines",
         Reviewer::Security => "security",
         Reviewer::Maintainability => "maintainability",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn restricted_cache_policy_is_distinct_and_unrestricted_policy_is_unchanged() {
+        let parts = ["policy", "reviewer", "verifier", "graph"];
+        let legacy = prompt_digest(parts);
+        assert_eq!(cache_policy_digest(parts, false), legacy);
+        assert_ne!(cache_policy_digest(parts, true), legacy);
+        assert_eq!(
+            cache_policy_digest(parts, true),
+            prompt_digest(parts.into_iter().chain([RESTRICTED_EVIDENCE]))
+        );
+        let key = |policy_hash: &str| {
+            ChunkCacheKeyInput {
+                repo: "owner/repo",
+                profile: "quick",
+                reviewer: "correctness",
+                model: "fixture/model",
+                variant: None,
+                rules_hash: "rules",
+                learnings_hash: "learnings",
+                agents_hash: "agents",
+                policy_hash,
+                custom_agent_identity: None,
+                custom_agents_hash: None,
+                task_kind: Some("ordinary"),
+                chunk_semantic_id: Some("fixture"),
+                representation_policy: Some(REPRESENTATION),
+                sample_count: 1,
+                task_ids: None,
+                hunks: vec![revu_core::types::DiffHunk {
+                    file: "src/main.rs".into(),
+                    text: "@@ -1 +1 @@\n-old\n+new".into(),
+                    new_start: 1,
+                    new_lines: 1,
+                    added_lines: vec![1],
+                }],
+                files: None,
+                documentation_binding: None,
+                policy_extras: Default::default(),
+            }
+            .key()
+            .expect("valid cache key")
+        };
+        let preview = key(&legacy);
+        assert_eq!(key(&cache_policy_digest(parts, false)), preview);
+        assert_ne!(key(&cache_policy_digest(parts, true)), preview);
     }
 }

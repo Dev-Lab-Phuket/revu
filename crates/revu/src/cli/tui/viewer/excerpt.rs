@@ -23,6 +23,11 @@ pub(super) fn excerpt(
         return Ok(None);
     }
     let git = Git::default();
+    let git = if run.mode == "pr" {
+        git.for_pull_request()
+    } else {
+        git
+    };
     let show = |spec: &str| -> Result<String, Error> {
         let bytes = git
             .bytes(

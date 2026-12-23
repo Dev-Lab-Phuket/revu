@@ -1,6 +1,9 @@
 #!/bin/sh
 set -eu
 [ -n "${PULL_FIXTURE:?}" ]
+if [ -f "$PULL_FIXTURE/hostile-control" ]; then
+  printf '%s\n' "$*" >> "$PULL_FIXTURE/github-requests"
+fi
 case "$1:$2" in
   pr:view)
     case " $* " in
@@ -21,12 +24,17 @@ case "$1:$2" in
     exec /usr/bin/git worktree add --detach -- "$8" "$head" ;;
   api:graphql)
     payload=$(/bin/cat)
+    if [ -f "$PULL_FIXTURE/hostile-control" ]; then
+      printf '%s\n' "$payload" >> "$PULL_FIXTURE/github-requests"
+    fi
     case "$payload $*" in
       *addPullRequestReviewThreadReply*|*resolveReviewThread*)
         exec /bin/sh "$PULL_FIXTURE/fixcheck-gh" "$@" <<EOF
 $payload
 EOF
         ;;
+      *RevuRepositoryVisibility*)
+        printf '{"data":{"repository":{"nameWithOwner":"owner/repo","visibility":"PRIVATE","isPrivate":true}}}\n'; exit 0 ;;
       *reviewThreads*)
         if [ -f "$PULL_FIXTURE/threads.json" ]; then exec /bin/cat "$PULL_FIXTURE/threads.json"; fi
         printf '{"data":{"repository":{"pullRequest":{"reviewThreads":{"pageInfo":{"hasNextPage":false},"nodes":[]}}}}}\n'; exit 0 ;;

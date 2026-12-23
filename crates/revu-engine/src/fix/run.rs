@@ -174,6 +174,13 @@ pub async fn run_fix_command(
     findings: &[Finding],
 ) -> FixCommandResult {
     use FixStatus::Refused;
+    if let Some(result) = super::command::verification_refusal(
+        &input.snapshot.info,
+        findings,
+        input.settings.verify_command,
+    ) {
+        return result;
+    }
     let snapshot = input.snapshot;
     let info = &snapshot.info;
     let invalid = || FixCommandResult::new(Refused, "invalid timeout, limit, or plan");
@@ -215,7 +222,7 @@ pub async fn run_fix_command(
     let cancelled = || input.cancel.is_cancelled();
     let mut context = input.context;
     context.options.cancelled = Some(&cancelled);
-    let Ok(((), checkout)) = with_pinned_pr(
+    let Ok((target_base, checkout)) = with_pinned_pr(
         context,
         input.repo_path,
         PrRequest::Ref(&reference),
@@ -223,7 +230,7 @@ pub async fn run_fix_command(
         None,
         |_, _, fresh, _, _, head| {
             if fresh.number == info.number && head.eq_ignore_ascii_case(&info.head_sha) {
-                Ok(())
+                Ok(fresh.base_sha)
             } else {
                 Err(PrepareError::Message("preparation failed".into()))
             }
@@ -232,12 +239,22 @@ pub async fn run_fix_command(
         return FixCommandResult::new(Refused, "preparation failed");
     };
 
+    let git = checkout.git().clone();
     let policy = std::mem::replace(&mut input.tool_policy, ToolPolicy::new(&[], None));
     let mut checkout = OwnedCheckout {
         checkout: Some(checkout),
-        git: context.git,
+        git: &git,
     };
-    let mut result = execute(&input, plan, policy, checkout.cwd(), &branch, &message).await;
+    let mut result = execute(
+        &input,
+        plan,
+        policy,
+        checkout.worktree(),
+        &target_base,
+        &branch,
+        &message,
+    )
+    .await;
     if checkout.cleanup().is_err() {
         if result.status == FixStatus::Completed {
             result.status = FixStatus::Failed;
@@ -253,8 +270,8 @@ struct OwnedCheckout<'a> {
 }
 
 impl OwnedCheckout<'_> {
-    fn cwd(&self) -> &Path {
-        self.checkout.as_ref().expect("checkout still owned").cwd()
+    fn worktree(&self) -> &crate::input::worktree::Worktree {
+        self.checkout.as_ref().expect("checkout still owned")
     }
 
     fn cleanup(&mut self) -> Result<(), crate::input::worktree::WorktreeError> {
@@ -275,11 +292,14 @@ async fn execute(
     input: &FixCommandInput<'_>,
     plan: FixPlan,
     policy: ToolPolicy,
-    cwd: &Path,
+    checkout: &crate::input::worktree::Worktree,
+    target_base: &str,
     branch: &str,
     message: &str,
 ) -> FixCommandResult {
     use FixStatus::{Completed, Failed};
+    let cwd = checkout.cwd();
+    let git = checkout.git();
     let mut result = FixCommandResult::new(Failed, "fixer execution failed");
     let prompt = compose_fix_prompt(&plan);
     if !valid_fixer_input(cwd, &prompt, input.settings.timeout)
@@ -288,10 +308,11 @@ async fn execute(
     {
         return result;
     }
-    let Ok(worktree) = Worktree::bind(cwd) else {
+    let Ok(worktree) = Worktree::bind_pr(cwd, git, &input.snapshot.info.head_sha, target_base)
+    else {
         return result;
     };
-    let Ok(scope) = prepare_write_scope(input.context.git, &worktree, &plan, &policy) else {
+    let Ok(scope) = prepare_write_scope(git, &worktree, &plan, &policy) else {
         return result;
     };
     let Ok(tools) = FixTools::new(
@@ -347,7 +368,7 @@ async fn execute(
 
     let inspect = || {
         inspect_fix_diff(
-            input.context.git,
+            git,
             cwd,
             &input.snapshot.info.head_sha,
             &plan,

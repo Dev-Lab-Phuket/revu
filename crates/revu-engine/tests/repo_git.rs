@@ -40,6 +40,10 @@ impl Fixture {
         env.insert("TMPDIR".into(), test.root().into());
         env.insert("HOME".into(), test.home.as_path().into());
         env.insert("XDG_CONFIG_HOME".into(), test.xdg_config.as_path().into());
+        env.insert(
+            "REVU_STATE_PATH".into(),
+            test.root().join("state.db").into(),
+        );
         let f = Self {
             test,
             git: Git::new(&env),
@@ -708,22 +712,431 @@ impl VcsProvider for Fake {
         opts: GitOptions<'_>,
     ) -> Result<(), ProviderError> {
         self.calls.set(self.calls.get() + 1);
-        git.bytes(
-            repo,
-            &[
-                "worktree",
-                "add",
-                "--detach",
-                cwd.to_str().unwrap(),
-                &self.head,
-            ],
-            opts,
-        )?;
+        revu_engine::input::worktree::populate_pr_worktree(git, repo, cwd, &self.head, opts)?;
         if self.checkout_error {
             return Err(io::Error::other("fixture checkout denied").into());
         }
         Ok(())
     }
+}
+
+#[test]
+fn repo_git_pr_disables_helpers_but_local_checkout_keeps_filters() {
+    use std::os::unix::fs::PermissionsExt;
+    let f = Fixture::new();
+    f.write(".gitattributes", "clean.txt filter=clean-canary\nsmudge.txt filter=smudge-canary\nprocess.txt filter=process-canary\nconditional.txt filter=conditional-canary\nconverted.txt diff=conversion\nopaque.txt -diff\n");
+    for file in [
+        "clean.txt",
+        "smudge.txt",
+        "process.txt",
+        "conditional.txt",
+        "converted.txt",
+        "opaque.txt",
+    ] {
+        f.write(file, "before\n");
+    }
+    f.write("binary.dat", b"before\0binary");
+    let base = f.commit("base");
+    for file in [
+        "clean.txt",
+        "smudge.txt",
+        "process.txt",
+        "conditional.txt",
+        "converted.txt",
+        "opaque.txt",
+    ] {
+        f.write(file, "after\n");
+    }
+    f.write("binary.dat", b"after\0binary");
+    let head = f.commit("head");
+    f.run(&[
+        "config",
+        "remote.origin.url",
+        "https://github.com/owner/repo",
+    ]);
+    let root = f.test.root();
+    let canaries = [
+        "hook",
+        "clean",
+        "smudge",
+        "process",
+        "conditional",
+        "textconv",
+        "external",
+        "fsmonitor",
+    ];
+    let command =
+        |name: &str, action: &str| format!("printf x > '{}'; {action}", root.join(name).display());
+    let hook = f.repo().join(".git/hooks/post-checkout");
+    fs::write(&hook, format!("#!/bin/sh\n{}\n", command("hook", "exit 0"))).unwrap();
+    fs::set_permissions(&hook, fs::Permissions::from_mode(0o700)).unwrap();
+    for (key, marker, action) in [
+        ("filter.clean-canary.clean", "clean", "cat"),
+        ("filter.smudge-canary.smudge", "smudge", "cat"),
+        ("filter.process-canary.process", "process", "exit 1"),
+        ("diff.conversion.textconv", "textconv", "cat \"$@\""),
+        ("diff.external", "external", "exit 0"),
+        ("core.fsmonitor", "fsmonitor", "exit 1"),
+    ] {
+        // A standalone script also accepts Git's appended textconv argument.
+        let script = root.join(format!("{marker}.sh"));
+        fs::write(&script, format!("#!/bin/sh\n{}\n", command(marker, action))).unwrap();
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o700)).unwrap();
+        if marker == "smudge" {
+            fs::write(
+                f.test.home.join(".gitconfig"),
+                format!(
+                    "[filter \"smudge-canary\"]\n\tclean = cat\n\tsmudge = {}\n\trequired = true\n",
+                    script.display()
+                ),
+            )
+            .unwrap();
+        } else {
+            f.run(&["config", key, script.to_str().unwrap()]);
+        }
+    }
+    let conditional_script = root.join("conditional.sh");
+    fs::write(
+        &conditional_script,
+        format!("#!/bin/sh\n{}\n", command("conditional", "cat")),
+    )
+    .unwrap();
+    fs::set_permissions(&conditional_script, fs::Permissions::from_mode(0o700)).unwrap();
+    let conditional_config = root.join("conditional.gitconfig");
+    fs::write(
+        &conditional_config,
+        format!(
+            "[filter \"conditional-canary\"]\n\tclean = cat\n\tsmudge = {}\n\trequired = true\n",
+            conditional_script.display()
+        ),
+    )
+    .unwrap();
+    let condition = format!(
+        "includeIf.gitdir:{}/.git/worktrees/**.path",
+        f.repo().canonicalize().unwrap().display()
+    );
+    f.run(&["config", &condition, conditional_config.to_str().unwrap()]);
+
+    // The process canary deliberately rejects Git's filter protocol. The
+    // ordinary checkout must fail after starting it; the hardened one must
+    // succeed without starting it. Disable it only for the successful controls.
+    let process_control = root.join("process-positive-control");
+    assert!(
+        f.git
+            .bytes(
+                f.repo(),
+                &[
+                    "worktree",
+                    "add",
+                    "--detach",
+                    process_control.to_str().unwrap(),
+                    &head
+                ],
+                f.ctx().options
+            )
+            .is_err()
+    );
+    assert!(root.join("process").is_file());
+    f.run(&["config", "--unset", "filter.process-canary.process"]);
+    let _ = f.git.bytes(
+        f.repo(),
+        &[
+            "worktree",
+            "remove",
+            "--force",
+            process_control.to_str().unwrap(),
+        ],
+        f.ctx().options,
+    );
+    let plain = root.join("positive-control");
+    f.git
+        .bytes(
+            f.repo(),
+            &[
+                "worktree",
+                "add",
+                "--detach",
+                plain.to_str().unwrap(),
+                &head,
+            ],
+            f.ctx().options,
+        )
+        .unwrap()
+        .unwrap();
+    let plain_git = |args: &[&str]| f.git.bytes(&plain, args, f.ctx().options);
+    plain_git(&["add", "--renormalize", "."]).unwrap().unwrap();
+    plain_git(&["diff", &base, &head]).unwrap().unwrap();
+    plain_git(&["diff", "--no-ext-diff", &base, &head])
+        .unwrap()
+        .unwrap();
+    plain_git(&["status", "--short"]).unwrap().unwrap();
+    for marker in canaries {
+        assert!(
+            root.join(marker).is_file(),
+            "plain Git must execute {marker}"
+        );
+        fs::remove_file(root.join(marker)).unwrap();
+    }
+    f.run(&["worktree", "remove", "--force", plain.to_str().unwrap()]);
+    // Removal may consult the owner's fsmonitor; reset after the control.
+    for marker in canaries {
+        let _ = fs::remove_file(root.join(marker));
+    }
+    f.run(&[
+        "config",
+        "filter.process-canary.process",
+        root.join("process.sh").to_str().unwrap(),
+    ]);
+
+    let provider = fake(&head, &base);
+    let pr = prepare_pr_input(
+        f.ctx(),
+        f.repo(),
+        PrRequest::Number(7),
+        &provider,
+        &PreparePrOptions::default(),
+    )
+    .unwrap();
+    let prepared = &pr.prepared;
+    assert!(prepared.git().is_pull_request());
+    assert_eq!(
+        fs::read_to_string(prepared.cwd().join("conditional.txt")).unwrap(),
+        "after\n"
+    );
+    assert_eq!(
+        fs::read_to_string(prepared.cwd().join("smudge.txt")).unwrap(),
+        "after\n"
+    );
+    for file in ["opaque.txt", "binary.dat"] {
+        assert!(prepared.input.changed_files.contains(&file.to_owned()));
+        assert!(!prepared.input.hunks.iter().any(|h| h.file == file));
+    }
+    assert!(
+        prepared
+            .input
+            .hunks
+            .iter()
+            .any(|h| h.file == "converted.txt" && h.text.contains("+after"))
+    );
+    let git = prepared.git();
+    let cwd = prepared.cwd();
+    git.bytes(cwd, &["diff", &base, &head], f.ctx().options)
+        .unwrap()
+        .unwrap();
+    git.bytes(cwd, &["add", "--renormalize", "."], f.ctx().options)
+        .unwrap()
+        .unwrap();
+    git.bytes(cwd, &["status", "--short"], f.ctx().options)
+        .unwrap()
+        .unwrap();
+    git.bytes(
+        cwd,
+        &["-c", "core.filemode=true", "status", "--short"],
+        f.ctx().options,
+    )
+    .unwrap()
+    .unwrap();
+    git.bytes(
+        cwd,
+        &["-c", "core.autocrlf=false", "diff", &base, &head],
+        f.ctx().options,
+    )
+    .unwrap()
+    .unwrap();
+    git.bytes(
+        cwd,
+        &[
+            "--literal-pathspecs",
+            "diff",
+            &base,
+            &head,
+            "--",
+            "converted.txt",
+        ],
+        f.ctx().options,
+    )
+    .unwrap()
+    .unwrap();
+    assert!(matches!(
+        git.bytes(
+            cwd,
+            &["-c", "core.fsmonitor=true", "status"],
+            f.ctx().options
+        ),
+        Err(GitError::Policy(_))
+    ));
+    git.bytes(
+        cwd,
+        &["blame", &head, "--", "converted.txt"],
+        f.ctx().options,
+    )
+    .unwrap()
+    .unwrap();
+    pr.prepared.cleanup(&f.git).unwrap();
+    for marker in canaries {
+        assert!(!root.join(marker).exists(), "PR executed {marker}");
+    }
+
+    assert!(prepare_branch_input(f.ctx(), f.repo(), Some(&base)).is_err());
+    assert!(
+        root.join("process").is_file(),
+        "local Git lost process filter"
+    );
+    assert!(!root.join("hook").exists());
+    f.run(&["config", "--unset", "filter.process-canary.process"]);
+    let local = prepare_branch_input(f.ctx(), f.repo(), Some(&base)).unwrap();
+    for marker in ["smudge", "conditional", "textconv"] {
+        assert!(root.join(marker).exists(), "local Git lost {marker}");
+    }
+    assert!(
+        !root.join("hook").exists(),
+        "local worktree must not execute hooks"
+    );
+    local.cleanup(&f.git).unwrap();
+    let _ = fs::remove_file(root.join("clean"));
+    f.write("clean.txt", "local change\n");
+    let changes = prepare_all_changes_input(f.ctx(), f.repo()).unwrap();
+    assert!(
+        root.join("clean").exists(),
+        "local changes must keep clean filters"
+    );
+    assert!(!root.join("hook").exists());
+    f.cleanup(changes);
+    f.assert_clean();
+}
+
+#[test]
+fn repo_git_pr_legacy_git_refuses_promisor_repository_but_reads_complete_repo() {
+    let f = Fixture::new();
+    let head = initial_changes(&f);
+    let legacy = wrapper(
+        &f,
+        r#"for arg in "$@"; do
+    if [ "$arg" = --no-lazy-fetch ]; then
+        printf 'unknown option: --no-lazy-fetch\n' >&2; exit 129
+    fi
+done"#,
+    )
+    .for_pull_request();
+    assert_eq!(
+        legacy
+            .resolve_commit(f.repo(), "HEAD", f.ctx().options)
+            .unwrap(),
+        head
+    );
+    f.run(&["config", "remote.origin.promisor", "true"]);
+    let error = legacy
+        .resolve_commit(f.repo(), "HEAD", f.ctx().options)
+        .unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("legacy Git cannot disable lazy fetching for promisor sources")
+    );
+}
+
+#[test]
+fn repo_git_pr_fetch_preserves_url_rewriting_without_network() {
+    let f = Fixture::new();
+    let base = initial_changes(&f);
+    let origin = f.test.root().join("origin.git");
+    let target = f.test.root().join("target");
+    fs::create_dir(&target).unwrap();
+    let git = &f.git;
+    let opts = f.ctx().options;
+    git.bytes(
+        f.test.root(),
+        &["init", "--bare", origin.to_str().unwrap()],
+        opts,
+    )
+    .unwrap()
+    .unwrap();
+    git.bytes(
+        f.repo(),
+        &["push", origin.to_str().unwrap(), "HEAD:refs/heads/main"],
+        opts,
+    )
+    .unwrap()
+    .unwrap();
+    git.bytes(&target, &["init"], opts).unwrap().unwrap();
+    let url = "https://github.com/owner/repo.git";
+    let rewrite = format!("url.file://{}.insteadOf", origin.display());
+    for (key, value) in [
+        ("remote.origin.url", url),
+        (rewrite.as_str(), url),
+        ("protocol.file.allow", "always"),
+    ] {
+        git.bytes(&target, &["config", key, value], opts)
+            .unwrap()
+            .unwrap();
+    }
+    let config_before = fs::read(target.join(".git/config")).unwrap();
+    assert!(git.resolve_commit(&target, &base, opts).is_err());
+    ensure_base_commit(git, &target, &base, "main", TEST_WATCHDOG, opts).unwrap();
+    assert_eq!(git.resolve_commit(&target, &base, opts).unwrap(), base);
+    assert_eq!(fs::read(target.join(".git/config")).unwrap(), config_before);
+}
+
+#[test]
+fn repo_git_pr_comparison_output_limit() {
+    use revu_engine::input::git::PR_COMPARISON_LIMIT;
+    assert_eq!(PR_COMPARISON_LIMIT, 64 * 1024 * 1024);
+    let f = Fixture::new();
+    // Each stream fits the individual bound, but their combined output does not.
+    let git = wrapper(
+        &f,
+        "case \" $* \" in *' diff '*) /bin/dd if=/dev/zero bs=1048576 count=33 2>/dev/null; /bin/dd if=/dev/zero bs=1048576 count=33 >&2 2>/dev/null; exit 0;; esac",
+    );
+    f.write("file.txt", "before\n");
+    let base = f.commit("base");
+    f.write("file.txt", format!("{}\n", "x".repeat(4096)));
+    let head = f.commit("head");
+    f.run(&[
+        "config",
+        "remote.origin.url",
+        "https://github.com/owner/repo",
+    ]);
+    let provider = fake(&head, &base);
+    let context = PrepareContext {
+        git: &git,
+        ..f.ctx()
+    };
+    let error = prepare_pr_input(
+        context,
+        f.repo(),
+        PrRequest::Number(7),
+        &provider,
+        &PreparePrOptions::default(),
+    )
+    .unwrap_err();
+    assert!(error.to_string().contains("exceeded its bound"), "{error}");
+    f.assert_clean();
+    let pr = prepare_pr_input(
+        f.ctx(),
+        f.repo(),
+        PrRequest::Number(7),
+        &provider,
+        &PreparePrOptions::default(),
+    )
+    .unwrap();
+    assert!(pr.prepared.input.hunks[0].text.contains(&"x".repeat(4096)));
+    // Ask's existing narrower caller-supplied limit still produces an omitted
+    // comparison, not the hard PR limit error.
+    assert!(
+        pr.prepared
+            .git()
+            .bytes(
+                pr.prepared.cwd(),
+                &["diff", &base, &head],
+                GitOptions {
+                    stdout_limit: Some(256),
+                    ..f.ctx().options
+                }
+            )
+            .unwrap()
+            .is_none()
+    );
+    f.cleanup(pr.prepared);
 }
 
 fn fake(head: &str, base: &str) -> Fake {
@@ -829,20 +1242,22 @@ fn repo_git_pr_fetch_sequence_never_substitutes_tip() {
         &f,
         &format!(
             r#"
-if [ "$7" = cat-file ] && [ "${{9}}" = '{missing}^{{commit}}' ]; then
-    test -f "$TMPDIR/present"; exit $?
-fi
-if [ "$7" = fetch ]; then
-    printf '%s\n' "${{11}}" >> "$TMPDIR/fetches"
+case " $* " in
+  *' cat-file -e {missing}^{{commit}} '*) test -f "$TMPDIR/present"; exit $?;;
+esac
+case " $* " in
+  *' fetch '*)
+    for target in "$@"; do :; done
+    printf '%s\n' "$target" >> "$TMPDIR/fetches"
     mode=
     IFS= read -r mode < "$TMPDIR/mode"
-    if [ "${{11}}" = '{missing}' ]; then
+    if [ "$target" = '{missing}' ]; then
         case "$mode" in exact) : > "$TMPDIR/present"; exit 0;; timeout) exec /bin/sleep 60;; *) exit 1;; esac
     fi
     if [ "$mode" = failed ]; then printf '%s' 'fallback fetch failed' >&2; exit 5; fi
     if [ "$mode" != moved ]; then : > "$TMPDIR/present"; fi
-    exit 0
-fi"#
+    exit 0;;
+esac"#
         ),
     );
     let mark = f.test.root().join("present");
@@ -908,6 +1323,7 @@ fi"#
 
 struct IsolatedProvider {
     info: PrInfo,
+    fixture_git: Git,
 }
 
 impl VcsProvider for IsolatedProvider {
@@ -920,10 +1336,10 @@ impl VcsProvider for IsolatedProvider {
         _: &PrInfo,
         cwd: &Path,
         repo: &Path,
-        git: &Git,
+        _git: &Git,
         options: GitOptions<'_>,
     ) -> Result<(), ProviderError> {
-        git.bytes(
+        self.fixture_git.bytes(
             repo,
             &[
                 "-c",
@@ -961,6 +1377,7 @@ fn repo_git_pr_recovered_advertised_base_is_not_the_moved_tip() {
         "https://github.com/Owner/Repo",
     ]);
     let provider = IsolatedProvider {
+        fixture_git: f.git.clone(),
         info: PrInfo {
             base_ref: "target".into(),
             ..fake(&head, &target).info
@@ -971,11 +1388,13 @@ fn repo_git_pr_recovered_advertised_base_is_not_the_moved_tip() {
             &f,
             &format!(
                 r#"
-if [ "$7" = fetch ]; then
-    printf '%s\n' "${{11}}" >> "$TMPDIR/attempts"
-    if [ '{mode}' != exact ] && [ "${{11}}" = '{target}' ]; then exit 1; fi
-    exec /usr/bin/git -c protocol.file.allow=always "$@"
-fi"#
+case " $* " in
+  *' fetch '*)
+    for target in "$@"; do :; done
+    printf '%s\n' "$target" >> "$TMPDIR/attempts"
+    if [ '{mode}' != exact ] && [ "$target" = '{target}' ]; then exit 1; fi
+    exec /usr/bin/git -c protocol.file.allow=always "$@";;
+esac"#
             ),
         );
         if mode == "moved" {

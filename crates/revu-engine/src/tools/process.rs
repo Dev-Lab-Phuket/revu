@@ -40,6 +40,62 @@ pub trait ProcessRunner: Send + Sync {
     ) -> crate::runner::contracts::BoxFuture<'a, Result<ProcessResult, ProcessError>>;
 }
 
+pub(super) struct PullRequestProcess<'a>(pub &'a crate::input::git::Git);
+
+impl ProcessRunner for PullRequestProcess<'_> {
+    fn run<'a>(
+        &'a self,
+        argv: &'a [&str],
+        options: ProcessOptions<'a>,
+    ) -> crate::runner::contracts::BoxFuture<'a, Result<ProcessResult, ProcessError>> {
+        Box::pin(async move {
+            use crate::input::git::{GitError, GitOptions};
+            let Some(("git", args)) = argv.split_first().map(|(p, a)| (*p, a)) else {
+                return Err(ProcessError::Io);
+            };
+            let args = args.iter().map(|a| a.to_string()).collect::<Vec<_>>();
+            let cwd = options.cwd.to_owned();
+            let git = self.0.clone();
+            let cancel = options.cancel.child_token();
+            let _guard = cancel.clone().drop_guard();
+            let result = tokio::task::spawn_blocking(move || {
+                let stopped = || cancel.is_cancelled();
+                git.bytes(
+                    &cwd,
+                    &args,
+                    GitOptions {
+                        stdout_limit: Some(options.max_output_bytes),
+                        stderr_limit: Some(options.max_output_bytes),
+                        timeout: Some(options.timeout),
+                        cancelled: Some(&stopped),
+                        ..Default::default()
+                    },
+                )
+            })
+            .await
+            .map_err(|_| ProcessError::Io)?;
+            match result {
+                Ok(Some(bytes)) => Ok(ProcessResult {
+                    stdout: String::from_utf8_lossy(&bytes).into_owned(),
+                    ..Default::default()
+                }),
+                Ok(None) => Ok(ProcessResult {
+                    truncated: true,
+                    killed_for_output: true,
+                    ..Default::default()
+                }),
+                Err(GitError::Exit { code, .. }) => Ok(ProcessResult {
+                    exit_code: code,
+                    ..Default::default()
+                }),
+                Err(GitError::Cancelled) => Err(ProcessError::Aborted),
+                Err(GitError::Timeout { .. }) => Err(ProcessError::Timeout),
+                Err(_) => Err(ProcessError::Io),
+            }
+        })
+    }
+}
+
 pub struct SystemProcess;
 
 impl ProcessRunner for SystemProcess {

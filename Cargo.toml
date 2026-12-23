@@ -56,6 +56,7 @@ ryu-js = "1"
 icu_collator = "2"
 tokenizers = { version = "0.23", default-features = false, features = ["fancy-regex"] }
 uuid = { version = "1", features = ["v4"] }
+zip = { version = "9.10.1", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

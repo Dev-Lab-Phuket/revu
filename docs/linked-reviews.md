@@ -5,6 +5,8 @@ refer to another configured checkout. Revu searches those local checkouts for
 consumers of changed API targets; it does not fetch or review their PRs, grant
 reviewer tools access to them, or make changes to them.
 
+For a PR review that may post, Revu uses linked checkout evidence, QMD and Hindsight recall only when GitHub confirms the base repository is private and the head belongs to that same repository. Other posted reviews omit these sources and do not reuse preview caches or verifier memos. Local reviews and unpublished previews are unchanged.
+
 Local and PR reviews use the invoking checkout's canonical root, even when run
 from a subdirectory. An exact configured checkout entry wins, including an
 empty `linked` list. Otherwise a linked worktree can use only the linked paths

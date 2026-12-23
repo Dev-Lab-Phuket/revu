@@ -251,13 +251,14 @@ impl Gh {
             note: None,
         };
         let local = options.checkout.and_then(|(git, checkout)| {
-            git.bytes(
-                checkout,
-                &["show", &format!("{revision}:{}", options.path)],
-                git_bounds(CONTENT_LIMIT),
-            )
-            .ok()
-            .flatten()
+            git.for_pull_request()
+                .bytes(
+                    checkout,
+                    &["show", &format!("{revision}:{}", options.path)],
+                    git_bounds(CONTENT_LIMIT),
+                )
+                .ok()
+                .flatten()
         });
         let raw = match local {
             Some(bytes) => String::from_utf8(bytes).ok(),
@@ -349,6 +350,7 @@ impl VcsProvider for Gh {
             return Err(GhError::Cancelled.into());
         }
         let revision = sha(&info.head_sha)?;
+        let git = git.for_pull_request();
         let options = GitOptions {
             timeout: Some(options.timeout.unwrap_or(GIT_TIMEOUT)),
             ..options
@@ -387,19 +389,7 @@ impl VcsProvider for Gh {
                 return Err(GhError::Failed("pinned PR head is unavailable").into());
             }
         }
-        git.bytes(
-            repo,
-            &[
-                "worktree",
-                "add",
-                "--detach",
-                "--",
-                cwd.to_str().ok_or(GhError::Invalid("worktree path"))?,
-                &revision,
-            ],
-            options,
-        )?
-        .ok_or(GhError::Failed("PR checkout exceeded its output limit"))?;
+        crate::input::worktree::populate_pr_worktree(&git, repo, cwd, &revision, options)?;
         Ok(())
     }
 }

@@ -6,8 +6,8 @@ use tokio_util::sync::CancellationToken;
 
 use super::{
     path::validate_relative,
-    policy::ToolContext,
-    process::{ProcessError, ProcessOptions, ProcessRunner},
+    policy::{PrGitScope, ToolContext},
+    process::{ProcessError, ProcessOptions, ProcessRunner, PullRequestProcess},
 };
 
 const MAX_BYTES: usize = 256 * 1024;
@@ -44,6 +44,14 @@ async fn run_inner(
         .collect::<Option<_>>()
         .ok_or(ProcessError::Io)?;
     let (before, paths) = validate(name, &args, ctx)?;
+    let pr = ctx.worktree().pr_git();
+    let secure_runner;
+    let runner = if let Some(pr) = pr {
+        secure_runner = PullRequestProcess(&pr.git);
+        &secure_runner as &dyn ProcessRunner
+    } else {
+        runner
+    };
     let options = ProcessOptions {
         cwd: ctx.worktree().root(),
         git: true,
@@ -55,7 +63,10 @@ async fn run_inner(
     // object can emit raw content even in a name-only invocation.
     let pinned;
     let mut base = vec!["git", name];
-    if name == "show" {
+    if let Some(pr) = pr {
+        pinned = pin_pr_args(name, before, pr, runner, options).await?;
+        base.extend(pinned.iter().map(String::as_str));
+    } else if name == "show" {
         pinned = pin_show_args(before, runner, options).await?;
         base.extend(pinned.iter().map(String::as_str));
     } else {
@@ -63,6 +74,15 @@ async fn run_inner(
     }
     if matches!(name, "diff" | "show" | "log") {
         base.extend(["--no-ext-diff", "--no-textconv"]);
+    }
+    if pr.is_some() {
+        if matches!(name, "log" | "show") {
+            base.extend(["--no-decorate", "--no-notes", "--no-show-signature"]);
+        } else if name == "blame" {
+            base.push("--no-textconv");
+        } else if name == "status" {
+            base.extend(["--short", "--no-branch", "--no-show-stash"]);
+        }
     }
     let ignores = !ctx.policy().ignores().is_empty();
     if ignores && matches!(name, "diff" | "show") {
@@ -104,6 +124,142 @@ async fn run_inner(
         value["notice"] = json!("Output truncated after 262144 bytes.");
     }
     Ok(value)
+}
+
+/// Only host-pinned history is visible. Model-supplied names are deliberately
+/// not resolved, even if a private branch happens to point into that history.
+async fn pin_pr_args(
+    command: &str,
+    before: &[&str],
+    scope: &PrGitScope,
+    runner: &dyn ProcessRunner,
+    options: ProcessOptions<'_>,
+) -> Result<Vec<String>, ProcessError> {
+    let mut pinned = Vec::new();
+    let mut has_revision = false;
+    let mut count_arg = false;
+    let mut has_format = false;
+    for &arg in before {
+        if count_arg || arg.starts_with('-') {
+            if let Some(format) = arg.strip_prefix("--format=") {
+                if !safe_pr_format(format) {
+                    return Err(ProcessError::Io);
+                }
+                has_format = true;
+            }
+            has_format |= arg == "--oneline";
+            pinned.push(arg.to_owned());
+            count_arg = matches!(arg, "-n" | "-L");
+            continue;
+        }
+        has_revision = true;
+        let revision = if let Some((start, end)) = arg.split_once("..") {
+            let (separator, end) = end
+                .strip_prefix('.')
+                .map_or(("..", end), |end| ("...", end));
+            let start = resolve_pr_commit(start, scope, runner, options).await?;
+            let end = resolve_pr_commit(end, scope, runner, options).await?;
+            format!("{start}{separator}{end}")
+        } else {
+            resolve_pr_commit(arg, scope, runner, options).await?
+        };
+        pinned.push(revision);
+    }
+    if !has_revision && command != "status" {
+        pinned.push(scope.head.clone());
+    }
+    if matches!(command, "log" | "show") && !has_format {
+        pinned.push("--format=medium".into());
+    }
+    Ok(pinned)
+}
+
+async fn resolve_pr_commit(
+    revision: &str,
+    scope: &PrGitScope,
+    runner: &dyn ProcessRunner,
+    options: ProcessOptions<'_>,
+) -> Result<String, ProcessError> {
+    use crate::input::git::is_git_object_id;
+    let expression = if let Some(suffix) = revision
+        .strip_prefix("HEAD")
+        .filter(|suffix| suffix.is_empty() || suffix.starts_with(['~', '^']))
+    {
+        format!("{}{suffix}", scope.head)
+    } else if (4..=64).contains(&revision.len()) && revision.bytes().all(|b| b.is_ascii_hexdigit())
+    {
+        revision.to_ascii_lowercase()
+    } else {
+        return Err(ProcessError::Io);
+    };
+    let result = runner
+        .run(
+            &[
+                "git",
+                "rev-parse",
+                "--verify",
+                "--end-of-options",
+                &expression,
+            ],
+            options,
+        )
+        .await?;
+    let oid = result.stdout.trim_end_matches('\n');
+    if result.exit_code != 0
+        || result.truncated
+        || result.killed_for_output
+        || !is_git_object_id(oid)
+        || (!revision.starts_with("HEAD") && !oid.starts_with(&expression))
+    {
+        return Err(ProcessError::Io);
+    }
+    // Do not peel annotated tags or accept trees/blobs.
+    let kind = runner.run(&["git", "cat-file", "-t", oid], options).await?;
+    if kind.exit_code != 0 || kind.truncated || kind.killed_for_output || kind.stdout != "commit\n"
+    {
+        return Err(ProcessError::Io);
+    }
+    for bound in [&scope.head, &scope.base] {
+        let reachable = runner
+            .run(&["git", "merge-base", "--is-ancestor", oid, bound], options)
+            .await?;
+        if reachable.exit_code == 0 && !reachable.truncated && !reachable.killed_for_output {
+            return Ok(oid.to_owned());
+        }
+    }
+    Err(ProcessError::Io)
+}
+
+// Reject ref decorations, notes, reflog and signature placeholders, including
+// extended forms (e.g. %(describe:...)). Only ordinary commit fields may be
+// formatted. Fixed built-in formats cannot consult private refs or notes.
+fn safe_pr_format(format: &str) -> bool {
+    if matches!(
+        format,
+        "oneline" | "short" | "medium" | "full" | "fuller" | "reference" | "email"
+    ) {
+        return true;
+    }
+    let format = format
+        .strip_prefix("format:")
+        .or_else(|| format.strip_prefix("tformat:"))
+        .unwrap_or(format);
+    let mut chars = format.chars();
+    while let Some(ch) = chars.next() {
+        if ch != '%' {
+            continue;
+        }
+        match chars.next() {
+            Some('%' | 'n' | 'H' | 'h' | 'T' | 't' | 'P' | 'p' | 's' | 'f' | 'b' | 'B' | 'e') => (),
+            Some('a' | 'c')
+                if chars
+                    .next()
+                    .is_some_and(|field| "nNemMdDriIst".contains(field)) => {}
+            _ => return false,
+        }
+    }
+    // A bare name without a placeholder could select a configured pretty format.
+    format.contains('%')
 }
 
 async fn pin_show_args(
@@ -282,4 +438,149 @@ fn safe_ref(value: &str) -> bool {
         return REF.is_match(start) && REF.is_match(end) && !end.contains("..");
     }
     REF.is_match(value)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        input::git::{Git, GitOptions},
+        runner::registry::Registry,
+        tools::{
+            policy::{ToolPolicy, Worktree},
+            process::SystemProcess,
+        },
+    };
+    use std::fs;
+
+    #[tokio::test]
+    async fn pr_git_tools_only_read_pinned_history() {
+        let temp = tempfile::tempdir().unwrap();
+        let cwd = temp.path().join("repo");
+        let home = temp.path().join("home");
+        fs::create_dir(&cwd).unwrap();
+        fs::create_dir(&home).unwrap();
+        let git = Git::new(
+            &[
+                ("PATH".into(), std::env::var_os("PATH").unwrap()),
+                ("HOME".into(), home.as_os_str().to_owned()),
+                ("XDG_CONFIG_HOME".into(), home.as_os_str().to_owned()),
+                (
+                    "REVU_STATE_PATH".into(),
+                    home.join("state.db").into_os_string(),
+                ),
+                ("GIT_CONFIG_NOSYSTEM".into(), "1".into()),
+                ("GIT_CONFIG_GLOBAL".into(), "/dev/null".into()),
+            ]
+            .into(),
+        );
+        let command = |args: &[&str]| {
+            git.text(&cwd, args, GitOptions::default())
+                .unwrap()
+                .unwrap()
+                .trim()
+                .to_owned()
+        };
+        command(&["init", "-qb", "main"]);
+        command(&["config", "user.name", "Fixture"]);
+        command(&["config", "user.email", "fixture@example.invalid"]);
+        fs::write(cwd.join("visible"), "ancestor\n").unwrap();
+        command(&["add", "visible"]);
+        command(&["commit", "-qm", "ancestor"]);
+        let ancestor = command(&["rev-parse", "HEAD"]);
+        fs::write(cwd.join("visible"), "advertised base\n").unwrap();
+        command(&["commit", "-qam", "advertised base"]);
+        let base = command(&["rev-parse", "HEAD"]);
+        command(&["checkout", "-qb", "topic", &ancestor]);
+        fs::write(cwd.join("visible"), "reviewed head\n").unwrap();
+        fs::write(cwd.join(".gitattributes"), "visible diff=custom\n").unwrap();
+        command(&["add", "."]);
+        command(&["commit", "-qm", "reviewed head"]);
+        let head = command(&["rev-parse", "HEAD"]);
+        let blob = command(&["rev-parse", "HEAD:visible"]);
+        let tree = command(&["rev-parse", "HEAD^{tree}"]);
+        command(&["tag", "-am", "tag", "private-tag", &head]);
+        let tag = command(&["rev-parse", "private-tag"]);
+        command(&["branch", "private-ref", &head]);
+        command(&["notes", "add", "-m", "PRIVATE NOTE", &head]);
+        command(&["checkout", "-qb", "private-branch", &ancestor]);
+        fs::write(cwd.join("visible"), "PRIVATE CONTENT\n").unwrap();
+        command(&["commit", "-qam", "PRIVATE COMMIT"]);
+        let private = command(&["rev-parse", "HEAD"]);
+        command(&["checkout", "--detach", &head]);
+        command(&["config", "log.decorate", "full"]);
+        command(&["config", "format.pretty", "format:%D %N %s"]);
+        command(&["config", "diff.custom.textconv", "touch textconv-ran; cat"]);
+        let worktree = Worktree::bind_pr(&cwd, &git.for_pull_request(), &head, &base).unwrap();
+        let policy = ToolPolicy::new(&[], None);
+        let registry = Registry::bundled();
+        let agent = registry.get("reviewer").unwrap();
+        let cancel = CancellationToken::new();
+        let ctx = ToolContext::new(&worktree, &policy, agent, None, &cancel);
+        let call = |subcommand: &str, args: &[&str]| {
+            let input = json!({"subcommand":subcommand,"args":args});
+            let context = &ctx;
+            let cancellation = &cancel;
+            async move { run(&input, context, &SystemProcess, cancellation).await }
+        };
+        for command in ["diff", "show", "log", "blame"] {
+            for revision in [
+                private.as_str(),
+                "private-ref",
+                "private-branch",
+                "stash",
+                "HEAD@{1}",
+                &blob,
+                &tree,
+                &tag,
+            ] {
+                let args = if command == "blame" {
+                    vec![revision, "--", "visible"]
+                } else {
+                    vec![revision]
+                };
+                assert_eq!(
+                    call(command, &args).await,
+                    json!({"ok":false,"error":"git failed"}),
+                    "{command} {revision}"
+                );
+            }
+        }
+        for range in [format!("{head}..{private}"), format!("{private}...{head}")] {
+            for command in ["diff", "show", "log"] {
+                assert_eq!(
+                    call(command, &[&range]).await["ok"],
+                    false,
+                    "{command} {range}"
+                );
+            }
+        }
+        for format in [
+            "--format=%D",
+            "--format=%d",
+            "--format=%N",
+            "--format=%G?",
+            "--format=%S",
+            "--format=%(describe)",
+        ] {
+            assert_eq!(call("log", &[format]).await["ok"], false, "{format}");
+            assert_eq!(call("show", &[format]).await["ok"], false, "{format}");
+        }
+        for (command, args, expected) in [
+            ("log", vec!["-n", "1"], "reviewed head"),
+            ("log", vec!["--format=%s", &base], "advertised base"),
+            ("show", vec!["HEAD^"], "ancestor"),
+            ("diff", vec![&base, &head], "+reviewed head"),
+            ("blame", vec!["--", "visible"], "reviewed head"),
+        ] {
+            let result = call(command, &args).await;
+            assert_eq!(result["ok"], true, "{command} {args:?}: {result}");
+            let output = result["output"].as_str().unwrap();
+            assert!(output.contains(expected), "{command}: {output}");
+            for forbidden in ["PRIVATE", "private-ref", "private-tag", "private-branch"] {
+                assert!(!output.contains(forbidden), "{command}: {output}");
+            }
+        }
+        assert!(!cwd.join("textconv-ran").exists());
+    }
 }

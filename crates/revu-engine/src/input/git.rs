@@ -2,7 +2,10 @@
 
 pub mod callers;
 pub mod local;
+mod policy;
 pub mod snapshot;
+pub use policy::PR_COMPARISON_LIMIT;
+pub(crate) use policy::{SAFE_OBJECT_ARGS, probe_no_lazy_fetch};
 
 use crate::diff::parse::parse_name_status;
 use revu_core::child_env::{ChildEnv, sanitized_git_env};
@@ -57,6 +60,10 @@ pub enum GitError {
     },
     #[error("invalid git object id")]
     InvalidObjectId,
+    #[error("PR Git policy: {0}")]
+    Policy(&'static str),
+    #[error("PR comparison Git output exceeded its bound ({bytes} bytes; maximum 64 MiB)")]
+    ComparisonLimit { bytes: usize },
 }
 
 impl GitError {
@@ -86,6 +93,13 @@ pub(crate) fn git_options(stdout_limit: usize) -> GitOptions<'static> {
 pub struct Git {
     env: ChildEnv,
     executable: OsString,
+    policy: policy::Policy,
+}
+
+impl std::fmt::Debug for Git {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Git").finish_non_exhaustive()
+    }
 }
 
 impl Default for Git {
@@ -99,6 +113,7 @@ impl Git {
         Self {
             env: sanitized_git_env(env),
             executable: "git".into(),
+            policy: policy::Policy::Local,
         }
     }
 
@@ -120,6 +135,16 @@ impl Git {
         cwd: &Path,
         args: &[S],
         options: GitOptions<'_>,
+    ) -> Result<Option<Vec<u8>>, GitError> {
+        self.policy.execute(self, cwd, args, options)
+    }
+
+    fn raw_bytes<S: AsRef<OsStr>>(
+        &self,
+        cwd: &Path,
+        args: &[S],
+        options: GitOptions<'_>,
+        mut total_remaining: Option<usize>,
     ) -> Result<Option<Vec<u8>>, GitError> {
         check_cancelled(options.cancelled)?;
         let started = Instant::now();
@@ -198,18 +223,26 @@ impl Git {
             }
             let wait = remaining.map_or(TICK, |time| time.min(TICK));
             match rx.recv_timeout(wait) {
-                Ok(Event::Data(0, bytes)) => {
-                    if exceeds(&stdout, &bytes, options.stdout_limit) {
-                        break Ok(None);
+                Ok(Event::Data(stream, bytes)) => {
+                    if let Some(remaining) = &mut total_remaining {
+                        if bytes.len() > *remaining {
+                            break Ok(None);
+                        }
+                        *remaining -= bytes.len();
                     }
-                    stdout.extend(bytes);
-                }
-                Ok(Event::Data(_, bytes)) => {
-                    if exceeds(&stderr, &bytes, options.stderr_limit) {
-                        break Ok(None);
+                    if stream == 0 {
+                        if exceeds(&stdout, &bytes, options.stdout_limit) {
+                            break Ok(None);
+                        }
+                        stdout.extend(bytes);
+                    } else {
+                        if exceeds(&stderr, &bytes, options.stderr_limit) {
+                            break Ok(None);
+                        }
+                        let limit = options.stderr_limit.unwrap_or(DIAGNOSTIC_LIMIT * 4 + 1);
+                        stderr
+                            .extend(&bytes[..bytes.len().min(limit.saturating_sub(stderr.len()))]);
                     }
-                    let limit = options.stderr_limit.unwrap_or(DIAGNOSTIC_LIMIT * 4 + 1);
-                    stderr.extend(&bytes[..bytes.len().min(limit.saturating_sub(stderr.len()))]);
                 }
                 Ok(Event::End) => pending -= 1,
                 Ok(Event::Input(result)) => {

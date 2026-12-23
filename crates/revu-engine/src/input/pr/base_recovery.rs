@@ -15,6 +15,7 @@ pub fn ensure_base_commit(
     timeout: Duration,
     options: GitOptions<'_>,
 ) -> Result<(), PrepareError> {
+    let git = &git.for_pull_request();
     let oid = oid.to_ascii_lowercase();
     if !is_git_object_id(&oid) {
         return Err(GitError::InvalidObjectId.into());

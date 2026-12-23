@@ -55,6 +55,31 @@ pub async fn handle_fix_comment(
     Ok(result)
 }
 
+/// Refuse before preparation or model execution, and provide the same prompt
+/// that the non-automated command would have returned.
+pub(super) fn verification_refusal(
+    info: &PrInfo,
+    findings: &[revu_core::types::Finding],
+    verify_command: &str,
+) -> Option<FixCommandResult> {
+    use super::verify::{SANDBOX_REQUIRED, verification_requested};
+
+    if !verification_requested(verify_command) {
+        return None;
+    }
+    let mut findings = findings.to_vec();
+    findings.sort_by(compare_findings);
+    let prompt = if findings.is_empty() {
+        NO_FINDINGS.to_owned()
+    } else {
+        render_prompt_reply(info, &findings)
+    };
+    Some(FixCommandResult::new(
+        FixStatus::Refused,
+        &format!("{SANDBOX_REQUIRED}\n\n{prompt}"),
+    ))
+}
+
 fn render_prompt_reply(info: &PrInfo, findings: &[revu_core::types::Finding]) -> String {
     for included in (1..=findings.len()).rev() {
         let omitted = findings.len() - included;
