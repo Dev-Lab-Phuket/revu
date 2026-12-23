@@ -1077,26 +1077,81 @@ fn tui_render_binary_excerpt_range_emphasis() -> Result<()> {
 }
 
 #[test]
-fn tui_actions_doctor_enrichment_fixture_checks_owned_provider_and_state() -> Result<()> {
+fn tui_actions_doctor_terminal_progress_clears_before_results_and_stays_off_in_pipes() -> Result<()>
+{
     let context = TestContext::new()?;
+    context.git(&["init", "-q", "--template="])?;
+    context.git(&[
+        "remote",
+        "add",
+        "origin",
+        "https://github.com/owner/repo.git",
+    ])?;
     let config = context.root().join("fixture.toml");
     fs::write(
         &config,
-        "[context]\nprovider = 'git'\nqmd = false\n[memory]\nprovider = 'file'\n[hindsight]\nenabled = false\n[documentation]\nenabled = false\n",
+        "[context]\nprovider = 'git'\nqmd = true\n[context.qmd_collections]\n'owner/repo' = ['docs']\n[memory]\nprovider = 'file'\n[hindsight]\nenabled = false\n[documentation]\nenabled = false\n",
+    )?;
+    fs::create_dir(context.home.join("qmd"))?;
+    fs::write(context.home.join("qmd/index.sqlite"), "")?;
+    tool(
+        &context,
+        "qmd",
+        "sleep 1.5\nprintf '%s\\n' 'No files found in collection: docs'",
     )?;
     tool(
         &context,
         "gh",
         r#"printf '%s\n' "$@" > doctor-gh.args; test "$*" = 'auth status'"#,
     )?;
-    let output = pipe(&context, &["--config", config.to_str().unwrap(), "doctor"])?;
+    let args = ["--config", config.to_str().unwrap(), "doctor"];
+    let (code, bytes) = pty(&context, &args, b"", PtySize::default())?;
+    let terminal = String::from_utf8(bytes)?;
+    let (frames, results) = terminal.split_once("\r\x1b[2K[").unwrap();
+    assert!(
+        frames.starts_with("\r\x1b[2KChecking configuration ("),
+        "{terminal:?}"
+    );
+    assert!(
+        !frames.contains("[warn]") && !frames.contains("[pass]") && !frames.contains("[fail]"),
+        "{terminal:?}"
+    );
+    assert!(!results.contains("\x1b[2K"), "{terminal:?}");
+    assert!(
+        results.contains("[pass] qmd:docs: available (0 indexed documents)"),
+        "{terminal:?}"
+    );
+    let seconds = regex::Regex::new(r"Checking local tools \((\d+)s\)")?;
+    let ticks: Vec<_> = seconds
+        .captures_iter(frames)
+        .map(|m| m[1].parse::<u64>().unwrap())
+        .collect();
+    assert!(
+        ticks.windows(2).any(|pair| pair[0] < pair[1]),
+        "{terminal:?}"
+    );
+
+    let output = pipe(&context, &args)?;
+    assert_eq!(output.status.code(), Some(code as i32));
+    assert!(output.stderr.is_empty(), "{:?}", output.stderr);
     let stdout = String::from_utf8(output.stdout)?;
+    assert!(!stdout.contains("Checking local tools"), "{stdout}");
     assert!(stdout.contains("[pass] gh: gh ok"), "{stdout}");
     assert!(stdout.contains("[pass] accounting:"), "{stdout}");
     assert_eq!(
         fs::read_to_string(context.repo.join("doctor-gh.args"))?,
         "auth\nstatus\n"
     );
+
+    fs::write(&config, "[malformed")?;
+    let (code, bytes) = pty(&context, &args, b"", PtySize::default())?;
+    assert_eq!(code, 1);
+    let terminal = String::from_utf8(bytes)?;
+    assert!(
+        terminal.contains("\r\x1b[2K[warn] auth:openai-codex:"),
+        "{terminal:?}"
+    );
+    assert!(terminal.contains("[fail] config:"), "{terminal:?}");
     Ok(())
 }
 

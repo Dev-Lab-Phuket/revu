@@ -20,9 +20,11 @@ use std::path::{Path, PathBuf};
 
 use super::{Outcome, database_maintenance, doctor_codex, flag, runs, value};
 
+mod concurrent;
 mod discovery;
 mod github;
 mod probe;
+mod progress;
 mod qmd;
 mod readiness;
 mod state;
@@ -115,6 +117,14 @@ impl Configured {
 }
 
 pub(super) fn run(args: &ArgMatches) -> Outcome {
+    run_checks(args, &progress::Progress::default())
+}
+
+pub(super) fn run_interactive(args: &ArgMatches) -> Outcome {
+    run_checks(args, &progress::Progress::start())
+}
+
+fn run_checks(args: &ArgMatches, progress: &progress::Progress) -> Outcome {
     let mut output = CheckOutput::default();
     let model = value(args, "model_probe");
     let loaded = configured(args);
@@ -159,6 +169,7 @@ pub(super) fn run(args: &ArgMatches) -> Outcome {
     let home_canonical = home
         .filter(|path| path.is_absolute())
         .and_then(|path| path.canonicalize().ok());
+    progress.set("Checking local credentials", None);
     output.append(doctor_codex::auth_checks(
         home_canonical.as_deref(),
         repository,
@@ -167,6 +178,7 @@ pub(super) fn run(args: &ArgMatches) -> Outcome {
         Ok(loaded) => {
             let repos = loaded.config["repos"].as_array().map_or(0, Vec::len);
             output.check("pass", "config", format_args!("loaded {repos} repos"));
+            progress.set("Checking Codex endpoints", None);
             let mut codex = doctor_codex::run(args, loaded);
             let codex_model = if let Some(start) = codex.stdout.find("[fail] model-probe:") {
                 Some(codex.stdout.split_off(start))
@@ -174,6 +186,7 @@ pub(super) fn run(args: &ArgMatches) -> Outcome {
                 None
             };
             output.append(codex);
+            progress.set("Checking decision models", None);
             let decisions = &loaded.config["decisions"];
             let options = onnx_options(decisions, loaded.home.as_deref(), &loaded.cwd);
             output
@@ -184,13 +197,15 @@ pub(super) fn run(args: &ArgMatches) -> Outcome {
                 .outcome
                 .stdout
                 .push_str(&check(decisions, options, flag(args, "deep")));
+            progress.set("Checking local tools", None);
             readiness::run(&mut output, loaded, args);
             let endpoint_selected = args.get_many::<String>("endpoint").is_some();
             match runtime() {
                 Ok(runtime) => runtime.block_on(async {
-                    discovery::run(&mut output, &loaded.config).await;
+                    discovery::run(&mut output, &loaded.config, progress).await;
                     if model.is_none() || endpoint_selected {
-                        github::run(&mut output, loaded, gh).await;
+                        progress.set("Checking GitHub access", None);
+                        github::run(&mut output, loaded, gh, progress).await;
                     }
                 }),
                 Err(_) if model.is_none() || endpoint_selected => {
@@ -202,9 +217,11 @@ pub(super) fn run(args: &ArgMatches) -> Outcome {
                 if let Some(refusal) = codex_model {
                     output.outcome.stdout.push_str(&refusal);
                 } else {
+                    progress.set("Checking model response", None);
                     probe::run(&mut output, &loaded.config, model);
                 }
             } else {
+                progress.set("Checking background services", None);
                 readiness::background_services(&mut output, loaded);
             }
         }
@@ -216,6 +233,7 @@ pub(super) fn run(args: &ArgMatches) -> Outcome {
     }
     // Never open local accounting state for either flavor of model probe.
     if model.is_none() {
+        progress.set("Checking stored runs", None);
         state::run(&mut output, home, state_path, &temporary);
     }
     output.outcome
@@ -432,6 +450,7 @@ mod tests {
             std::iter::once("revu")
                 .chain(args.iter().copied())
                 .map(OsString::from),
+            false,
             false,
         );
         TEST_PATHS.with(|paths| paths.replace(None));
