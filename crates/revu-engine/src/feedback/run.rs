@@ -817,7 +817,7 @@ impl Context<'_> {
                 explicit_retention(&trusted, cursor, classification.outcome)
             && feedback_retention_target(thread, &record, retention_actor)
             && feedback_retention_target(target, &record, retention_actor)
-            && let Some(root) = target.comments.first()
+            && let Some(root) = thread.comments.first()
             && let evidence = (Evidence {
                 thread: thread.id.clone(),
                 root: root.clone(),

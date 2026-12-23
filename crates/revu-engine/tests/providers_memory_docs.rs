@@ -828,9 +828,21 @@ fn providers_memory_docs_hindsight_oracle() {
                 request.header("authorization"),
                 Some("Bearer synthetic-token")
             );
+            let mut expected = expected.clone();
+            // The captured oracle predates putting feedback before the explanation.
+            if let Some(content) = expected["body"]["items"][0]["content"].as_str() {
+                expected["body"]["items"][0]["content"] = json!(
+                    content
+                        .replace(
+                            "Public fixture body Note: Fixture note",
+                            "Note: Fixture note Public fixture body"
+                        )
+                        .replace("Public fixture body  ", "Public fixture body ")
+                );
+            }
             assert_eq!(
                 json!({"method":request.method,"path":request.target,"body":serde_json::from_slice::<Value>(&request.body).unwrap()}),
-                *expected
+                expected
             );
         }
     });

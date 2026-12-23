@@ -28,12 +28,12 @@ If configured, the server's bearer token is sent in the authorization header.
 - **Bank setup:** the bank name, fixed mission ("Store revu review outcomes for
   this repository.") and fixed skepticism, literalism and empathy values (1).
 - **Verified fixes and authorized feedback:** outcome, file and line, rule ID
-  (or finding kind), finding title (200 UTF-16 units), explanation (800), optional
-  classification note (400) and durable instruction (300). The explanation can
-  quote short pieces of reviewed code. Recognizable secrets are redacted before
-  truncation; file and rule are bounded to 100 units each. The request also
-  contains outcome, file and rule tags, a deterministic operation ID and
-  `sync: true`. A verified fix has no note or instruction.
+  (or finding kind), finding title (200 UTF-16 units), optional durable
+  instruction (300) and classification note (400), followed by the explanation
+  (800). The explanation can quote short pieces of reviewed code. Recognizable
+  secrets are redacted before truncation; file and rule are bounded to 100 units
+  each. The request also contains outcome, file and rule tags, a deterministic
+  operation ID and `sync: true`. A verified fix has no note or instruction.
 - **TUI outcome records:** the existing format retains the outcome, file and
   line, rule (or kind), title and body, plus action, run, target fingerprint,
   author, apply/undo phase and retention version in the record and tags.

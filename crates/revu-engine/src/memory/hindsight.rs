@@ -392,7 +392,7 @@ impl HindsightClient {
         };
         let note = note
             .filter(|note| !note.is_empty())
-            .map_or_else(String::new, |note| format!("Note: {note}"));
+            .map_or_else(String::new, |note| format!("\nNote: {note}"));
         let instruction = instruction
             .filter(|statement| !statement.is_empty())
             .map_or_else(String::new, |statement| {
@@ -400,7 +400,7 @@ impl HindsightClient {
             });
         let content = clip(
             &format!(
-                "Outcome: {outcome}\nFile: {}:{}\nRule: {rule}\nTitle: {}\n{}\n{note}{instruction}\n{details}",
+                "Outcome: {outcome}\nFile: {}:{}\nRule: {rule}\nTitle: {}{instruction}{note}\n{}\n{details}",
                 finding.file, finding.line, finding.title, finding.body
             ),
             MAX_TEXT,

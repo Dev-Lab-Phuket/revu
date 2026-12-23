@@ -798,6 +798,56 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn verified_retention_note_and_instruction_survive_reviewer_context_limit() {
+        let body = "💡".repeat(400);
+        let memory = OutcomeMemory::new(OutcomeProjection {
+            repo: REPO,
+            pr: 7,
+            fingerprint: FP,
+            cursor: Some("cursor"),
+            file: "src/fixed.rs",
+            line: 3,
+            rule_id: Some("correctness"),
+            title: "Historical finding",
+            body: &body,
+            kind: FindingKind::Bug,
+            outcome: Outcome::Instruction,
+            note: Some("Explicit learning"),
+            directive: Some("Avoid partial writes"),
+        });
+        assert_eq!(memory.finding.body.encode_utf16().count(), 800);
+        let server = test_support::Server::bind();
+        let client = HindsightClient::new(super::super::hindsight::HindsightOptions::new(
+            &server.origin(),
+            "review::owner__repo",
+        ))
+        .unwrap();
+        let worker = std::thread::spawn(move || {
+            let post = server.reply(200, "{}").unwrap();
+            let payload: serde_json::Value = serde_json::from_slice(&post.body).unwrap();
+            let response = serde_json::json!({"results":[{
+                "id":"feedback", "text":payload["items"][0]["content"], "score":1
+            }]});
+            server.reply(200, &response.to_string()).unwrap();
+        });
+        client
+            .send_outcome(
+                &memory.finding,
+                memory.outcome,
+                memory.note.as_deref(),
+                memory.directive.as_deref(),
+                None,
+            )
+            .await
+            .unwrap();
+        let recall = client.recall(&["src/fixed.rs".into()], 1).await;
+        worker.join().unwrap();
+        let rendered = crate::input::pack::render_recall(Some(&recall));
+        assert!(rendered.contains("Instruction: Avoid partial writes"));
+        assert!(rendered.contains("Note: Explicit learning"));
+    }
+
+    #[tokio::test]
     async fn verified_retention_projection_sanitizes_and_bounds_outcome_record() {
         let prefix = "x".repeat(188);
         let title = format!("{prefix} ghp_{}", "a".repeat(36));
@@ -890,7 +940,7 @@ mod tests {
         assert_eq!(
             payload["items"][0]["content"],
             format!(
-                "Outcome: instruction File: {file}:{} Rule: {rule} Title: {title} {body} Note: {note} Instruction: {instruction} ",
+                "Outcome: instruction File: {file}:{} Rule: {rule} Title: {title} Instruction: {instruction} Note: {note} {body} ",
                 u64::MAX,
             )
         );

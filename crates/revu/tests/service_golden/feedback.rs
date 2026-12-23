@@ -611,6 +611,44 @@ fn service_feedback_verified_retention_runs_after_committed_cursor() {
     fs::remove_file(root.join("thread-fresh.json")).unwrap();
     assert!(String::from_utf8_lossy(&edited.stdout).contains("attempted 0, retained 0"));
 
+    // The refreshed root has the same identity and marker, but its finding text changed.
+    fs::remove_file(root.join("thread-listed")).unwrap();
+    graph(
+        "thread.json",
+        &[reply("edited-root-cursor", "Accepted", 4, false)],
+        true,
+        true,
+    );
+    let initial = fs::read_to_string(root.join("thread.json")).unwrap();
+    fs::write(
+        root.join("thread-fresh.json"),
+        initial.replace("Historical feedback problem", "Edited feedback problem"),
+    )
+    .unwrap();
+    let edited_root = run();
+    assert!(edited_root.status.success(), "{edited_root:?}");
+    assert!(root.join("thread-listed").is_file());
+    fs::remove_file(root.join("thread-fresh.json")).unwrap();
+    let row = db
+        .lookup_feedback_state("owner/repo", 7, &fp)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        row.last_seen_comment_id.as_deref(),
+        Some("edited-root-cursor")
+    );
+    assert!(
+        String::from_utf8_lossy(&edited_root.stdout)
+            .contains("attempted 0, retained 0, failed 0, uncertain 0, skipped 0")
+    );
+    assert_eq!(
+        server
+            .reply_with_timeout(std::time::Duration::ZERO, |_| (200, "{}"))
+            .unwrap_err()
+            .kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+
     graph(
         "thread.json",
         &[
