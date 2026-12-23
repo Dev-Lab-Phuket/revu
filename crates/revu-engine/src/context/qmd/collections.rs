@@ -43,7 +43,7 @@ pub fn discover_collections(
                 by_repo.entry(repo).or_default().push(name.clone());
                 continue;
             } else {
-                "folder is not in a Git repository with exactly one GitHub origin"
+                "could not find exactly one GitHub origin for its folder"
             }
         };
         warn(format!("Skipped QMD collection {name:?}: {reason}"));

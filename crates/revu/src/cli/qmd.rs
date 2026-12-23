@@ -164,6 +164,13 @@ fn update(
             .filter(|name| inventory.names.contains(*name))
             .collect();
         let kept = next.len();
+        for (detected_repo, names) in &inventory.by_repo {
+            if detected_repo != &repo {
+                for name in names.iter().filter(|name| next.contains(&name.as_str())) {
+                    notes.push(format!("Kept QMD collection {name:?} for {repo}, but its folder belongs to {detected_repo}. Remove it from the config if that is not intended."));
+                }
+            }
+        }
         for name in inventory
             .by_repo
             .get(&repo)

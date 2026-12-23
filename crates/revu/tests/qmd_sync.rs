@@ -216,7 +216,7 @@ fn qmd_sync_preserves_manual_mappings_format_mode_and_explicit_opt_out() {
     for warning in [
         "\"-bad\": invalid Revu collection name",
         "\"manual-a\": collection folder is missing",
-        "\"manual-z\": folder is not in a Git repository with exactly one GitHub origin",
+        "\"manual-z\": could not find exactly one GitHub origin for its folder",
         "\"c7\" for owner/repo: limit of 8 collections",
         "QMD is still switched off",
     ] {
@@ -233,6 +233,47 @@ fn qmd_sync_preserves_manual_mappings_format_mode_and_explicit_opt_out() {
         fs::metadata(&f.config).unwrap().permissions().mode() & 0o777,
         0o640
     );
+}
+
+#[test]
+fn qmd_sync_reports_kept_names_detected_for_another_repo() {
+    let f = Fixture::new();
+    let repo = &f.ctx.repo;
+    f.repo(repo, "https://github.com/owner/b.git");
+    let plain = f.ctx.root().join("plain");
+    fs::create_dir(&plain).unwrap();
+    f.inventory(&[("docs", Some(repo)), ("manual", Some(&plain))]);
+    let original =
+        "[context]\nqmd = true\n[context.qmd_collections]\n'owner/a' = ['docs', 'manual']\n";
+    fs::write(&f.config, original).unwrap();
+    let run = || f.run(repo, &["qmd", "sync", "--yes"]);
+    let assert_note = |out: &Output| {
+        assert!(out.status.success(), "{out:?}");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        let notes: Vec<_> = stderr
+            .lines()
+            .filter(|line| line.starts_with("Kept QMD collection"))
+            .collect();
+        assert_eq!(
+            notes,
+            [
+                "Kept QMD collection \"docs\" for owner/a, but its folder belongs to owner/b. Remove it from the config if that is not intended."
+            ]
+        );
+    };
+    assert_note(&run());
+    let text = fs::read_to_string(&f.config).unwrap();
+    let config = revu_core::config::parse_config(&text, None, repo).unwrap();
+    assert_eq!(
+        config["context"]["qmd_collections"],
+        serde_json::json!({
+            "owner/a": ["docs", "manual"], "owner/b": ["docs"]
+        })
+    );
+    let second = run();
+    assert_note(&second);
+    assert_eq!(second.stdout, b"QMD collections are up to date.\n");
+    assert_eq!(fs::read_to_string(&f.config).unwrap(), text);
 }
 
 #[test]
@@ -309,10 +350,13 @@ fn qmd_sync_refuses_to_prune_without_a_complete_inventory() {
     assert_eq!(fs::read_to_string(&f.config).unwrap(), concurrent);
     assert_eq!(fs::read_dir(f.config.parent().unwrap()).unwrap().count(), 1);
 
+    fs::remove_file(f.ctx.root().join("concurrent.toml")).unwrap();
+    fs::remove_file(&calls).unwrap();
     let target = f.ctx.root().join("target.toml");
     fs::rename(&f.config, &target).unwrap();
     symlink(&target, &f.config).unwrap();
     assert_eq!(run().status.code(), Some(1));
+    assert!(!calls.exists());
     assert_eq!(fs::read_to_string(&target).unwrap(), concurrent);
 }
 

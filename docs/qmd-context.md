@@ -13,7 +13,8 @@ SQLite database. Revu does not request those writes or run QMD indexing commands
 2. Run `revu init` if you do not have a host config, then run `revu qmd sync`.
    It matches collection folders to GitHub origins, including linked worktrees,
    and previews changes for all repositories. It keeps manual names that still
-   exist and removes stale names. It enables QMD only if `qmd` is unset; an
+   exist and removes stale names. It reports kept names whose folders belong to a
+   different repository. It enables QMD only if `qmd` is unset; an
    explicit `qmd = false` remains off. Use `--yes` only to approve a write without
    an interactive prompt. Use the global `--config` option to select a different
    config file.
