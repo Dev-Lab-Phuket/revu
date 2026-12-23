@@ -105,15 +105,9 @@ impl Policy {
         match self {
             Self::Local => git.raw_bytes(cwd, args, options, None),
             Self::NoHooks => {
-                let mut child = git.clone();
-                child.env.insert("GIT_CONFIG_COUNT".into(), "1".into());
-                child
-                    .env
-                    .insert("GIT_CONFIG_KEY_0".into(), "core.hooksPath".into());
-                child
-                    .env
-                    .insert("GIT_CONFIG_VALUE_0".into(), "/dev/null".into());
-                child.raw_bytes(cwd, args, options, None)
+                let mut secure = vec![OsString::from("-c"), "core.hooksPath=/dev/null".into()];
+                secure.extend(args.iter().map(|arg| arg.as_ref().to_owned()));
+                git.raw_bytes(cwd, &secure, options, None)
             }
             Self::PullRequest => {
                 let comparison_limit = PR_COMPARISON_LIMIT;
@@ -206,6 +200,13 @@ impl Policy {
                     .map_err(|_| GitError::Policy("effective Git configuration is not UTF-8"))?;
                 let mut filters = BTreeSet::new();
                 for key in keys.split('\0') {
+                    // Fetch may enumerate alternate object stores. Refuse custom
+                    // enumeration commands rather than executing a configured helper.
+                    if fetch && key == "core.alternaterefscommand" {
+                        return Err(GitError::Policy(
+                            "custom alternate reference commands are not supported for PR fetches",
+                        ));
+                    }
                     if !no_lazy
                         && (key == "extensions.partialclone"
                             || key.starts_with("remote.") && key.ends_with(".promisor"))
@@ -221,7 +222,10 @@ impl Policy {
                         filters.insert(name);
                     }
                 }
+                // Command-line overrides work on Git versions predating the
+                // GIT_CONFIG_COUNT environment interface. Spawn failure is fatal.
                 let mut count = 0;
+                let mut probe_key = None;
                 for name in filters {
                     for (suffix, value) in [
                         ("clean", ""),
@@ -229,19 +233,64 @@ impl Policy {
                         ("process", ""),
                         ("required", "false"),
                     ] {
-                        child.env.insert(
-                            format!("GIT_CONFIG_KEY_{count}").into(),
-                            format!("filter.{name}.{suffix}").into(),
-                        );
-                        child
-                            .env
-                            .insert(format!("GIT_CONFIG_VALUE_{count}").into(), value.into());
-                        count += 1;
+                        let key = format!("filter.{name}.{suffix}");
+                        if name.contains('=') {
+                            // -c would split this key at the wrong '='. Use the
+                            // separate key/value interface, but verify support.
+                            if suffix == "required" {
+                                probe_key = Some(key.clone());
+                            }
+                            child
+                                .env
+                                .insert(format!("GIT_CONFIG_KEY_{count}").into(), key.into());
+                            child
+                                .env
+                                .insert(format!("GIT_CONFIG_VALUE_{count}").into(), value.into());
+                            count += 1;
+                        } else {
+                            secure.extend(["-c".into(), format!("{key}={value}").into()]);
+                        }
                     }
                 }
-                child
-                    .env
-                    .insert("GIT_CONFIG_COUNT".into(), count.to_string().into());
+                if let Some(key) = probe_key {
+                    child
+                        .env
+                        .insert("GIT_CONFIG_COUNT".into(), count.to_string().into());
+                    let mut probe = secure.clone();
+                    probe.extend([
+                        "config".into(),
+                        "--show-origin".into(),
+                        "--get".into(),
+                        key.into(),
+                    ]);
+                    query_options.timeout = Some(
+                        options
+                            .timeout
+                            .unwrap_or(Duration::from_secs(10))
+                            .min(Duration::from_secs(10))
+                            .saturating_sub(started.elapsed()),
+                    );
+                    match child
+                        .with_c_locale()
+                        .raw_bytes(cwd, &probe, query_options, None)
+                    {
+                        Ok(Some(value)) if value == b"command line:\tfalse\n" => (),
+                        Err(error) if error.is_cancelled() => return Err(error),
+                        _ => {
+                            return Err(GitError::Policy(
+                                "filter name cannot be safely overridden",
+                            ));
+                        }
+                    }
+                }
+                if matches!(command, "log" | "show" | "blame") {
+                    secure.extend([
+                        "-c".into(),
+                        "mailmap.file=/dev/null".into(),
+                        "-c".into(),
+                        "mailmap.blob=".into(),
+                    ]);
+                }
                 let mut comparison_bound = None;
                 secure.extend(global.iter().map(|arg| arg.as_ref().to_owned()));
                 secure.push(command.into());

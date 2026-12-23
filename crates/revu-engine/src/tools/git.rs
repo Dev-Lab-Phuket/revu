@@ -510,6 +510,15 @@ mod tests {
         command(&["checkout", "--detach", &head]);
         command(&["config", "log.decorate", "full"]);
         command(&["config", "format.pretty", "format:%D %N %s"]);
+        let mailmap = home.join("private-mailmap");
+        fs::write(
+            &mailmap,
+            "PRIVATE NAME <private@example.invalid> Fixture <fixture@example.invalid>\n",
+        )
+        .unwrap();
+        command(&["config", "mailmap.file", mailmap.to_str().unwrap()]);
+        let mailmap_blob = command(&["hash-object", "-w", mailmap.to_str().unwrap()]);
+        command(&["config", "mailmap.blob", &mailmap_blob]);
         command(&["config", "diff.custom.textconv", "touch textconv-ran; cat"]);
         let worktree = Worktree::bind_pr(&cwd, &git.for_pull_request(), &head, &base).unwrap();
         let policy = ToolPolicy::new(&[], None);
@@ -568,6 +577,11 @@ mod tests {
         }
         for (command, args, expected) in [
             ("log", vec!["-n", "1"], "reviewed head"),
+            (
+                "log",
+                vec!["-n", "1", "--format=%aN <%ae>"],
+                "Fixture <fixture@example.invalid>",
+            ),
             ("log", vec!["--format=%s", &base], "advertised base"),
             ("show", vec!["HEAD^"], "ancestor"),
             ("diff", vec![&base, &head], "+reviewed head"),

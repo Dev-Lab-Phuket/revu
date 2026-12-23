@@ -593,6 +593,11 @@ fn wrapper(f: &Fixture, body: &str) -> Git {
         ("LC_ALL".into(), "C".into()),
     ]);
     env.insert("HOME".into(), f.test.home.as_path().into());
+    env.insert("XDG_CONFIG_HOME".into(), f.test.xdg_config.as_path().into());
+    env.insert(
+        "REVU_STATE_PATH".into(),
+        f.test.root().join("state.db").into(),
+    );
     env.insert("TMPDIR".into(), f.test.root().into());
     Git::new(&env).with_executable(path)
 }
@@ -637,7 +642,7 @@ fn repo_git_patch_failure_and_abort_cleanup() {
     let previous = f.run(&["diff", "--cached"]);
     let git = wrapper(
         &f,
-        "if [ \"$7\" = apply ]; then printf 'invalid patch' | /usr/bin/git apply --index --binary; exit $?; fi",
+        "case \" $* \" in *' apply '*) printf 'invalid patch' | /usr/bin/git apply --index --binary; exit $?;; esac",
     );
     let context = PrepareContext {
         git: &git,
@@ -645,20 +650,19 @@ fn repo_git_patch_failure_and_abort_cleanup() {
     };
     let error = prepare_staged_input(context, f.repo()).unwrap_err();
     assert!(
-        error
-            .to_string()
-            .contains("git apply --index --binary failed"),
+        error.to_string().contains("apply --index --binary failed"),
         "{error:#?}"
     );
     f.assert_clean();
     let git = wrapper(
         &f,
         r#"
-if [ "$7 $8" = 'worktree add' ]; then
+case " $* " in
+  *' worktree add '*)
     /usr/bin/git "$@" || exit $?
     touch "$TMPDIR/registered"
-    exec /bin/sleep 30
-fi"#,
+    exec /bin/sleep 30;;
+esac"#,
     );
     let marker = f.test.root().join("registered");
     let cancel = || marker.exists();
@@ -1011,7 +1015,10 @@ fn repo_git_pr_legacy_git_refuses_promisor_repository_but_reads_complete_repo() 
     let head = initial_changes(&f);
     let legacy = wrapper(
         &f,
-        r#"for arg in "$@"; do
+        r#"if [ -n "${GIT_CONFIG_COUNT+x}" ]; then
+    printf 'legacy fixture requires command-line configuration overrides\n' >&2; exit 1
+fi
+for arg in "$@"; do
     if [ "$arg" = --no-lazy-fetch ]; then
         printf 'unknown option: --no-lazy-fetch\n' >&2; exit 129
     fi
@@ -1024,6 +1031,43 @@ done"#,
             .unwrap(),
         head
     );
+    f.run(&["config", "filter.fixture.required", "true"]);
+    assert_eq!(
+        legacy
+            .text(
+                f.repo(),
+                &["config", "--get", "filter.fixture.required"],
+                f.ctx().options
+            )
+            .unwrap()
+            .unwrap()
+            .trim(),
+        "false"
+    );
+    f.run(&["config", "filter.fixture=ambiguous.required", "true"]);
+    assert_eq!(
+        f.git
+            .for_pull_request()
+            .text(
+                f.repo(),
+                &["config", "--get", "filter.fixture=ambiguous.required"],
+                f.ctx().options
+            )
+            .unwrap()
+            .unwrap()
+            .trim(),
+        "false"
+    );
+    let error = legacy
+        .resolve_commit(f.repo(), "HEAD", f.ctx().options)
+        .unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("filter name cannot be safely overridden"),
+        "{error}"
+    );
+    f.run(&["config", "--unset", "filter.fixture=ambiguous.required"]);
     f.run(&["config", "remote.origin.promisor", "true"]);
     let error = legacy
         .resolve_commit(f.repo(), "HEAD", f.ctx().options)
@@ -1074,6 +1118,26 @@ fn repo_git_pr_fetch_preserves_url_rewriting_without_network() {
     assert!(git.resolve_commit(&target, &base, opts).is_err());
     ensure_base_commit(git, &target, &base, "main", TEST_WATCHDOG, opts).unwrap();
     assert_eq!(git.resolve_commit(&target, &base, opts).unwrap(), base);
+    assert_eq!(fs::read(target.join(".git/config")).unwrap(), config_before);
+
+    git.bytes(
+        &target,
+        &["config", "core.alternateRefsCommand", "/usr/bin/true"],
+        opts,
+    )
+    .unwrap()
+    .unwrap();
+    let config_before = fs::read(target.join(".git/config")).unwrap();
+    let error = git
+        .for_pull_request()
+        .bytes(&target, &["fetch", "origin", "main"], opts)
+        .unwrap_err();
+    assert!(matches!(error, GitError::Policy(_)));
+    assert!(
+        error
+            .to_string()
+            .contains("custom alternate reference commands")
+    );
     assert_eq!(fs::read(target.join(".git/config")).unwrap(), config_before);
 }
 
@@ -1321,44 +1385,6 @@ esac"#
     f.assert_clean();
 }
 
-struct IsolatedProvider {
-    info: PrInfo,
-    fixture_git: Git,
-}
-
-impl VcsProvider for IsolatedProvider {
-    fn pr_info(&self, _: &PrRef) -> Result<PrInfo, ProviderError> {
-        Ok(self.info.clone())
-    }
-
-    fn checkout_worktree(
-        &self,
-        _: &PrInfo,
-        cwd: &Path,
-        repo: &Path,
-        _git: &Git,
-        options: GitOptions<'_>,
-    ) -> Result<(), ProviderError> {
-        self.fixture_git.bytes(
-            repo,
-            &[
-                "-c",
-                "protocol.file.allow=always",
-                "clone",
-                "--no-local",
-                "--single-branch",
-                "--branch",
-                "fixture",
-                "--",
-                repo.to_str().unwrap(),
-                cwd.to_str().unwrap(),
-            ],
-            options,
-        )?;
-        Ok(())
-    }
-}
-
 #[test]
 fn repo_git_pr_recovered_advertised_base_is_not_the_moved_tip() {
     let f = Fixture::new();
@@ -1371,44 +1397,98 @@ fn repo_git_pr_recovered_advertised_base_is_not_the_moved_tip() {
     let target = f.commit("advertised");
     f.write("a.ts", "moved target\n");
     f.commit("moved tip");
-    f.run(&[
-        "config",
-        "remote.origin.url",
-        "https://github.com/Owner/Repo",
-    ]);
-    let provider = IsolatedProvider {
-        fixture_git: f.git.clone(),
-        info: PrInfo {
-            base_ref: "target".into(),
-            ..fake(&head, &target).info
-        },
-    };
+    let origin = f.test.root().join("base-origin.git");
+    f.git
+        .bytes(
+            f.repo(),
+            &[
+                "-c",
+                "protocol.file.allow=always",
+                "clone",
+                "--bare",
+                "--no-local",
+                ".",
+                origin.to_str().unwrap(),
+            ],
+            f.ctx().options,
+        )
+        .unwrap()
+        .unwrap();
+    let mut provider = fake(&head, &target);
+    provider.info.base_ref = "target".into();
     for mode in ["exact", "fallback", "moved"] {
+        if mode == "moved" {
+            // The origin no longer advertises a branch containing the requested object.
+            f.run(&[
+                "-C",
+                origin.to_str().unwrap(),
+                "update-ref",
+                "refs/heads/target",
+                &head,
+            ]);
+        }
+        let source = f.test.root().join(mode);
+        f.git
+            .bytes(
+                f.repo(),
+                &[
+                    "-c",
+                    "protocol.file.allow=always",
+                    "clone",
+                    "--no-local",
+                    "--single-branch",
+                    "--branch",
+                    "fixture",
+                    origin.to_str().unwrap(),
+                    source.to_str().unwrap(),
+                ],
+                f.ctx().options,
+            )
+            .unwrap()
+            .unwrap();
+        let source = source.canonicalize().unwrap();
+        let url = "https://github.com/Owner/Repo";
+        f.run(&[
+            "-C",
+            source.to_str().unwrap(),
+            "config",
+            "remote.origin.url",
+            url,
+        ]);
+        f.run(&[
+            "-C",
+            source.to_str().unwrap(),
+            "config",
+            &format!("url.file://{}.insteadOf", origin.display()),
+            url,
+        ]);
+        assert!(
+            f.git
+                .resolve_commit(&source, &target, f.ctx().options)
+                .is_err()
+        );
         let wrapper = wrapper(
             &f,
             &format!(
                 r#"
 case " $* " in
   *' fetch '*)
+    test "$PWD" = '{}' || exit 2
     for target in "$@"; do :; done
     printf '%s\n' "$target" >> "$TMPDIR/attempts"
     if [ '{mode}' != exact ] && [ "$target" = '{target}' ]; then exit 1; fi
     exec /usr/bin/git -c protocol.file.allow=always "$@";;
-esac"#
+esac"#,
+                source.display()
             ),
         );
-        if mode == "moved" {
-            // The source no longer advertises a branch containing the requested object.
-            f.run(&["switch", "fixture"]);
-            f.run(&["update-ref", "refs/heads/target", &head]);
-        }
         let context = PrepareContext {
             git: &wrapper,
             ..f.ctx()
         };
         let result = prepare_pr_input(
             context,
-            f.repo(),
+            &source,
             PrRequest::Number(7),
             &provider,
             &PreparePrOptions::default(),

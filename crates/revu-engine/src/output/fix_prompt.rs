@@ -24,6 +24,19 @@ pub struct FixPromptInput<'a> {
     pub outcomes: Option<&'a BTreeMap<String, FixPromptOutcome>>,
 }
 
+/// Only the terminal report uses the single-cell display representation.
+pub(crate) fn render_terminal_fix_prompt(input: &FixPromptInput<'_>) -> String {
+    let mut findings = input.findings.to_vec();
+    for finding in &mut findings {
+        finding.file = super::report::safe_cell(&finding.file);
+        finding.title = super::report::safe_cell(&finding.title);
+    }
+    render_fix_prompt(&FixPromptInput {
+        findings: &findings,
+        ..*input
+    })
+}
+
 pub fn render_fix_prompt(input: &FixPromptInput<'_>) -> String {
     use FixPromptOutcome::*;
     let mut findings: Vec<_> = input

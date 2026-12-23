@@ -109,7 +109,11 @@ impl ProcessRunner for SystemProcess {
 }
 
 pub(super) fn command(executable: impl AsRef<OsStr>, cwd: &Path, git: bool) -> Command {
+    let executable = executable.as_ref();
     let mut command = Command::new(executable);
+    if git && executable == OsStr::new("git") {
+        command.args(["-c", "core.hooksPath=/dev/null"]);
+    }
     use revu_core::child_env::{sanitized_child_env, sanitized_git_env};
     let env = std::env::vars_os().collect();
     let env = if git {
@@ -244,4 +248,26 @@ async fn append(
     } else {
         Chunk::More
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn local_model_git_disables_hooks_without_other_git_overrides() {
+        let mut child = command("git", Path::new("."), true);
+        child.args(["status", "--short"]);
+        assert_eq!(
+            child.as_std().get_args().collect::<Vec<_>>(),
+            ["-c", "core.hooksPath=/dev/null", "status", "--short"]
+        );
+        assert_eq!(
+            command("node", Path::new("."), true)
+                .as_std()
+                .get_args()
+                .count(),
+            0
+        );
+    }
 }

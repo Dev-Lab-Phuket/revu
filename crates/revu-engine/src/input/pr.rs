@@ -396,6 +396,14 @@ pub(crate) fn with_pinned_pr<T>(
         )));
     }
     check_cancelled(context.options.cancelled)?;
+    ensure_base_commit(
+        context.git,
+        &repo,
+        &info.base_sha,
+        &info.base_ref,
+        fetch_timeout.unwrap_or(FETCH_TIMEOUT),
+        context.options,
+    )?;
     let checkout = Worktree::create(
         context.git,
         &repo,
@@ -415,14 +423,6 @@ pub(crate) fn with_pinned_pr<T>(
                 info.head_sha
             )));
         }
-        ensure_base_commit(
-            context.git,
-            cwd,
-            &info.base_sha,
-            &info.base_ref,
-            fetch_timeout.unwrap_or(FETCH_TIMEOUT),
-            context.options,
-        )?;
         let base = context.git.merge_base(
             cwd,
             &info.base_sha.to_ascii_lowercase(),

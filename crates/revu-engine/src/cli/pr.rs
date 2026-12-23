@@ -72,7 +72,7 @@ use crate::{
         },
         debug_artifacts::{ApplicationPrompt, DebugArtifactSink},
         documentation::documentation_output,
-        fix_prompt::{FixPromptInput, render_fix_prompt},
+        fix_prompt::{FixPromptInput, render_terminal_fix_prompt},
         protocol::{
             CompletionStatus, FinalJsonOutput, JsonEventSink, OutputPlan, OutputProfile, OutputRun,
             OutputRunMode, write_final_json,
@@ -2662,7 +2662,7 @@ async fn review_pinned(
             text.push_str(&format!("\n\nVerifier memo reused: {}", verified.reused));
         }
         if options.fix_prompt {
-            let prompt = render_fix_prompt(&FixPromptInput {
+            let prompt = render_terminal_fix_prompt(&FixPromptInput {
                 repo,
                 base: &input.base_sha,
                 head: &input.head_sha,
@@ -3226,6 +3226,18 @@ mod terminal_tests {
             text,
             "Dry run: 1 findings (1 inline, 0 summary).\nhigh src/evil  [2J.rs:3 bad  title"
         );
+        let prompt = render_terminal_fix_prompt(&FixPromptInput {
+            repo: "owner/repo",
+            base: "base",
+            head: "head",
+            findings: std::slice::from_ref(&finding),
+            outcomes: None,
+        });
+        assert!(
+            prompt.contains("Review comment at @src/evil  [2J.rs around lines 3 - 3:"),
+            "{prompt}"
+        );
+        assert!(prompt.contains("\nbad  title\n"), "{prompt}");
         assert_eq!(serde_json::to_value(&finding).unwrap(), before);
     }
 }
