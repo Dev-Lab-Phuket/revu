@@ -227,11 +227,13 @@ fn run_case(case: &Case) {
             normalize(&mut actual, &fixture);
             assert_eq!(&actual, expected, "{}: {part}", case.name);
         };
-        check(
-            config.as_value().clone(),
-            case.config.as_ref().unwrap(),
-            "host",
-        );
+        let mut expected = case.config.clone().unwrap();
+        // The historical capture includes developer-bank settings.
+        if let Some(section) = expected["hindsight"].as_object_mut() {
+            section.remove("recall_dev_bank");
+            section.remove("dev_bank_bindings");
+        }
+        check(config.as_value().clone(), &expected, "host");
         let runtime = repo_runtime_overrides(&fixture.repo);
         check(
             json!({ "overrides": runtime.overrides, "diagnostics": diagnostics(runtime.diagnostics) }),

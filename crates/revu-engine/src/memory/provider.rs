@@ -5,12 +5,8 @@ use std::{future::Future, pin::Pin};
 use revu_core::types::{Finding, Outcome};
 
 use crate::{
-    memory::RecallSource,
     providers::build_tui_hit_filter,
-    state::{
-        db::StateDb,
-        memory_diagnostics::{Count, RecallCounts},
-    },
+    state::{db::StateDb, memory_diagnostics::RecallCounts},
 };
 
 use super::{
@@ -55,16 +51,11 @@ pub(crate) fn unavailable_recall() -> RecallResult {
 pub(crate) struct HindsightMemory {
     local: FileMemory,
     client: HindsightClient,
-    enabled: bool,
 }
 
 impl HindsightMemory {
-    pub(crate) fn new(local: FileMemory, client: HindsightClient, enabled: bool) -> Self {
-        Self {
-            local,
-            client,
-            enabled,
-        }
+    pub(crate) fn new(local: FileMemory, client: HindsightClient) -> Self {
+        Self { local, client }
     }
 }
 
@@ -95,28 +86,14 @@ pub(crate) async fn recall_hindsight_observed(
     counts: &mut RecallCounts,
 ) -> RecallResult {
     let current = build_tui_hit_filter(state);
-    let mut result = client
+    let result = client
         .recall_observed(queries, limit, |hits| current(repo, hits), counts)
         .await;
     if queries.is_empty() {
-        result = unavailable_recall();
+        unavailable_recall()
+    } else {
+        result
     }
-    for source in [RecallSource::Review, RecallSource::Dev] {
-        if let Some(observed) = counts.source_mut(&source)
-            && observed.returned_hits.is_some()
-        {
-            let mut usable = Count::default();
-            usable.add(
-                result
-                    .hits
-                    .iter()
-                    .filter(|hit| hit.source == source)
-                    .count(),
-            );
-            observed.usable_hits = Some(usable);
-        }
-    }
-    result
 }
 
 impl MemoryProvider for HindsightMemory {
@@ -139,12 +116,9 @@ impl MemoryProvider for HindsightMemory {
         queries: &'a [String],
         limit: usize,
     ) -> MemoryOperation<'a, Option<RecallResult>> {
-        Box::pin(async move {
-            if !self.enabled {
-                return None;
-            }
-            Some(recall_hindsight(&self.client, state, repo, queries, limit).await)
-        })
+        Box::pin(
+            async move { Some(recall_hindsight(&self.client, state, repo, queries, limit).await) },
+        )
     }
 
     fn retain_outcome<'a>(

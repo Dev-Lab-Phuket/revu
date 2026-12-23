@@ -178,6 +178,9 @@ target=$(printf '%s' "$payload" | /usr/bin/sed -n 's/.*"threadId":"\([^"]*\)".*/
     };
     let mut result = execute(&input, prepared, &mut FixedModel, "fixture/verifier", None).await;
     assert_eq!(result.successful, 1);
+    let decisions = serde_json::to_string(&result.decisions).unwrap();
+    assert!(!decisions.contains("Historical finding"));
+    assert!(!decisions.contains("private finding body"));
     let server = http::Server::bind();
     let config = parse_config(
         &format!(
@@ -366,9 +369,17 @@ target=$(printf '%s' "$payload" | /usr/bin/sed -n 's/.*"threadId":"\([^"]*\)".*/
     let payload: Value = serde_json::from_slice(&post.body).unwrap();
     let content = payload["items"][0]["content"].as_str().unwrap();
     assert!(content.contains("Outcome: fixed"));
-    assert!(content.contains("Verified historical fix"));
+    assert!(content.contains("Title: Historical finding"));
+    assert!(content.contains("private finding body"));
     assert!(content.contains("File: src/renamed.rs:3"));
-    assert!(!content.contains("private"));
+    assert!(!content.contains("private verifier reason"));
+    assert!(!content.contains("Original private body"));
+    assert!(!content.contains("Fixed in"));
+    assert!(!content.contains("Note:"));
+    assert!(!content.contains("Instruction:"));
+    let decisions = serde_json::to_string(&result.decisions).unwrap();
+    assert!(!decisions.contains("Historical finding"));
+    assert!(!decisions.contains("private finding body"));
 
     // Bank setup fails before the drain checks thread evidence or claims a receipt.
     result.decisions = (0..12)
@@ -387,6 +398,7 @@ target=$(printf '%s' "$payload" | /usr/bin/sed -n 's/.*"threadId":"\([^"]*\)".*/
                 file: "src/renamed.rs".into(),
                 line: 3,
                 rule_id: None,
+                text: OutcomeText::new("Title", "Body", revu_core::types::FindingKind::Bug),
                 thread_id: format!("thread-{}", index + 1),
                 seen: Vec::new(),
                 expected_bot: None,

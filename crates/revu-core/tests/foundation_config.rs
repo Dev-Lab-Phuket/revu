@@ -176,11 +176,16 @@ fn base_config_oracle() {
     let root = Path::new("/revu-oracle");
     let vectors: Vec<Value> =
         serde_json::from_str(include_str!("../../../parity/vectors/identity/config.json")).unwrap();
-    for case in vectors {
+    for mut case in vectors {
         let result = parse_config(case["toml"].as_str().unwrap(), None, root);
         if case.get("error").is_some() {
             assert!(result.is_err(), "{}", case["name"]);
         } else {
+            // Historical capture predates removal of developer-bank settings.
+            if let Some(section) = case["result"]["hindsight"].as_object_mut() {
+                section.remove("recall_dev_bank");
+                section.remove("dev_bank_bindings");
+            }
             assert_eq!(
                 result.unwrap().as_value(),
                 &case["result"],
@@ -266,39 +271,16 @@ fn base_config_discovery_and_runtime_boundaries() {
 }
 
 #[test]
-fn developer_bank_bindings_are_host_only_and_do_not_default_to_opt_in() {
-    let root = tempfile::tempdir().unwrap();
-    let path = root.path().canonicalize().unwrap();
-    let missing = parse_config("", None, &path).unwrap();
-    assert_eq!(missing["hindsight"]["recall_dev_bank"], false);
-    assert!(missing["hindsight"].get("dev_bank_bindings").is_none());
-    let host = parse_config(
-        &format!(
-            "[hindsight]\nenabled = true\nrecall_dev_bank = true\n\
-             [[hindsight.dev_bank_bindings]]\npath = {path:?}\n\
-             repo = 'Owner/Repo'\nbank = 'opencode::fixture'"
-        ),
-        None,
-        &path,
-    )
-    .unwrap();
-    assert_eq!(
-        host["hindsight"]["dev_bank_bindings"],
-        json!([{ "path": path, "repo": "Owner/Repo", "bank": "opencode::fixture" }])
+fn legacy_developer_bank_settings_are_ignored() {
+    let dir = tempfile::tempdir().unwrap();
+    let clean = "[memory]\nprovider = 'hindsight'\n[hindsight]\nenabled = true\n";
+    let old = format!(
+        "{clean}recall_dev_bank = true\n\
+         [[hindsight.dev_bank_bindings]]\npath = '/checkout'\n\
+         repo = 'Owner/Repo'\nbank = 'opencode::fixture'"
     );
-    // Invalid optional bindings must not prevent the review bank from working.
-    assert!(parse_config("[hindsight]\ndev_bank_bindings = false", None, &path).is_ok());
-    let runtime = repo_runtime_overrides_with(|name| {
-        Ok((name == ".revu.yaml").then(|| {
-            "revu:\n  scan: true\n  hindsight:\n    recall_dev_bank: true\n    dev_bank_bindings: []\n"
-                .into()
-        }))
-    });
-    assert_eq!(runtime.overrides, json!({"scan": true}));
-    assert_eq!(
-        host["hindsight"]["dev_bank_bindings"][0]["bank"],
-        "opencode::fixture"
-    );
+    let load = |text| parse_config(text, None, dir.path()).unwrap();
+    assert_eq!(load(&old), load(clean));
 }
 
 #[test]

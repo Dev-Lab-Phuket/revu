@@ -386,7 +386,17 @@ fn service_feedback_verified_retention_runs_after_committed_cursor() {
     let graph = |file: &str, replies: &[Value], resolved, can_resolve| {
         let mut comments = vec![reply(
             "PRRC_kwDOVu_Dd88AAAABKtTCiw",
-            &format!("Do not export the original private review body.\n<!-- revu:{fp} -->"),
+            &format!(
+                concat!(
+                    "Historical feedback problem\n\nPartial writes leave durable state inconsistent.",
+                    "\n\n<!-- revu-suggestion:v1 -->\n<details>\n<summary>Proposed fix</summary>\n\n",
+                    "Mechanically matched to reviewed source; not semantic approval of the fix.\n\n",
+                    "```diff\n-before\n+private suggestion\n```\n</details>\n<!-- /revu-suggestion:v1 -->",
+                    "\n\n<!-- revu-agent-prompt:v1 -->\n<details>\n<summary>Prompt for AI agents</summary>\n\n",
+                    "```text\nprivate generated prompt\n```\n</details>\n\n<!-- revu:{} -->"
+                ),
+                fp
+            ),
             0,
             true,
         )];
@@ -477,8 +487,12 @@ fn service_feedback_verified_retention_runs_after_committed_cursor() {
     let payload: Value = serde_json::from_slice(&post.body).unwrap();
     let content = payload["items"][0]["content"].as_str().unwrap();
     assert!(content.contains("Outcome: accepted"));
-    assert!(!content.contains("private review body"));
+    assert!(content.contains("Title: Historical feedback problem"));
+    assert!(content.contains("Partial writes leave durable state inconsistent."));
+    assert!(!content.contains("private suggestion"));
+    assert!(!content.contains("private generated prompt"));
     assert!(!content.contains("Good catch"));
+    assert!(!content.contains("Noted. Recorded accepted."));
     fs::remove_file(root.join("thread-acked.json")).unwrap();
     graph("thread.json", &[accepted], true, true);
     let replay = run();
@@ -545,7 +559,13 @@ fn service_feedback_verified_retention_runs_after_committed_cursor() {
         let body: Value = serde_json::from_slice(&post.body).unwrap();
         let content = body["items"][0]["content"].as_str().unwrap();
         assert!(content.contains("Outcome: instruction"));
-        assert!(content.contains("Avoid partial writes"));
+        assert!(content.contains("Title: Historical feedback problem"));
+        assert!(content.contains("Partial writes leave durable state inconsistent."));
+        assert!(content.contains("Note: explicit learning"));
+        assert!(content.contains("Instruction: Avoid partial writes"));
+        assert!(!content.contains("private suggestion"));
+        assert!(!content.contains("private generated prompt"));
+        assert!(!content.contains("@revu learn:"));
         assert!(content.contains("[REDACTED]"));
         assert!(!content.contains("ghp_"));
         server

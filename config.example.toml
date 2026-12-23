@@ -99,11 +99,14 @@ auth = "gh"                                   # "gh" | "app"
 # app_id = 123456
 # private_key_path = "~/.config/revu/app.pem"
 
+[memory]
+provider = "file" # Set to "hindsight" and leave hindsight.enabled true to opt in.
+
 [hindsight]
+# Used only when memory.provider is "hindsight"; false also disables Hindsight.
 enabled = true
 url = "http://localhost:8888"
 bank_template = "review::{repo}"
-recall_dev_bank = false
 
 [[repos]]
 path = "~/projects/example"

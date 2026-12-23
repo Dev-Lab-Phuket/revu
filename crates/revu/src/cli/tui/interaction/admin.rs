@@ -294,7 +294,6 @@ impl Shortcuts<'_> {
                     FileMemory::new(context.store.clone()),
                     repo,
                     None,
-                    None,
                     |_| {},
                 );
                 let mut service = Triage {
@@ -374,7 +373,6 @@ impl Shortcuts<'_> {
                 &settings.config,
                 FileMemory::new(context.store.clone()),
                 repo,
-                None,
                 None,
                 |_| {},
             );

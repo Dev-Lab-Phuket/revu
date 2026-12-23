@@ -1,7 +1,7 @@
 //! Provider operations on the existing TypeScript-compatible SQLite schema.
 
 use super::{StateDb, transactions::now};
-use crate::memory::{RecallHit, RecallSource};
+use crate::memory::RecallHit;
 use crate::{input::git::is_git_object_id, stages::fixcheck::FixedReceipt};
 use revu_core::state::{IdentityError, normalize_identity_path, normalize_repo};
 use revu_core::types::{Finding, Outcome, Severity};
@@ -223,7 +223,6 @@ impl StateDb {
                     format!("rule:{rule}"),
                     format!("outcome:{outcome}"),
                 ],
-                source: RecallSource::Review,
             });
         }
         Ok(hits)

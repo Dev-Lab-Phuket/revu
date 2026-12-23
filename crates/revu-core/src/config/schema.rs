@@ -469,9 +469,6 @@ pub(super) fn host(raw: &Value) -> Result<Value> {
             object(o(vec![
                 Field("url", d(Text, json!("http://localhost:8888"))),
                 Field("bank_template", d(Text, json!("review::{repo}"))),
-                Field("recall_dev_bank", d(Bool, json!(false))),
-                // Bad optional bindings disable developer recall, not review.
-                Field("dev_bank_bindings", opt(Any)),
                 Field("enabled", d(Bool, json!(true))),
                 Field("mutation_timeout_ms", d(n(120000), json!(15000))),
             ])),

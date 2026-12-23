@@ -177,6 +177,90 @@ fn doctor_dispatch_reports_invalid_config_without_booting_other_checks() {
 }
 
 #[test]
+fn doctor_hindsight_probes_only_when_selected_and_enabled() {
+    use revu_core::test_support::shell_fixture;
+    use std::{
+        io::{BufRead, BufReader, Write},
+        net::TcpListener,
+        time::Duration,
+    };
+
+    let fixture = TestContext::new().unwrap();
+    let bin = fixture.root().join("bin");
+    fs::create_dir(&bin).unwrap();
+    shell_fixture(&bin.join("gh"), "test \"$*\" = 'auth status'").unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let config = fixture.repo.join("doctor.toml");
+    let run = |provider, enabled| {
+        fs::write(&config, format!("[memory]\nprovider = '{provider}'\n[hindsight]\nurl = 'http://{}'\nenabled = {enabled}\n", listener.local_addr().unwrap())).unwrap();
+        fixture
+            .spawn_in(
+                "/bin/sh",
+                &[
+                    OsStr::new("-c"),
+                    OsStr::new(r#"export PATH="$1:/usr/bin:/bin"; exec "$2" --config "$3" doctor"#),
+                    OsStr::new("doctor-fixture"),
+                    bin.as_os_str(),
+                    OsStr::new(env!("CARGO_BIN_EXE_revu")),
+                    config.as_os_str(),
+                ],
+                ChildLimits::default(),
+                &fixture.repo,
+            )
+            .unwrap()
+    };
+    for (provider, enabled) in [("file", true), ("hindsight", false)] {
+        let output = run(provider, enabled).wait_output().unwrap();
+        let stdout = String::from_utf8(output.stdout).unwrap();
+        assert!(stdout.contains("[pass] config:"), "{stdout}");
+        assert!(
+            !stdout.contains("hindsight:")
+                && !String::from_utf8_lossy(&output.stderr).contains("hindsight:")
+        );
+        assert_eq!(
+            listener.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+    }
+    let mut child = run("hindsight", true);
+    let deadline = std::time::Instant::now() + revu_core::test_support::TEST_WATCHDOG;
+    let mut stream = loop {
+        match listener.accept() {
+            Ok((stream, _)) => break stream,
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                assert!(
+                    child.try_wait().unwrap().is_none() && std::time::Instant::now() < deadline,
+                    "no Hindsight health request"
+                );
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            Err(error) => panic!("accept: {error}"),
+        }
+    };
+    stream.set_nonblocking(false).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(3)))
+        .unwrap();
+    let mut reader = BufReader::new(&mut stream);
+    let mut line = String::new();
+    reader.read_line(&mut line).unwrap();
+    assert_eq!(line, "GET /health HTTP/1.1\r\n");
+    loop {
+        line.clear();
+        assert_ne!(reader.read_line(&mut line).unwrap(), 0);
+        if line == "\r\n" {
+            break;
+        }
+    }
+    stream
+        .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}")
+        .unwrap();
+    let output = child.wait_output().unwrap();
+    assert!(String::from_utf8_lossy(&output.stdout).contains("[pass] hindsight: ok"));
+}
+
+#[test]
 fn doctor_qmd_reports_scoped_health_without_creating_index_or_leaking_output() {
     use revu_core::test_support::shell_fixture;
 

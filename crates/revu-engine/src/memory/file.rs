@@ -8,7 +8,7 @@ use revu_core::types::{Finding, Outcome};
 use crate::state::db::StateDb;
 
 use super::{
-    RecallHit, RecallSource,
+    RecallHit,
     hindsight::{HindsightStatus, RecallResult, RetainResult, TuiRetention},
     learnings::LearningStore,
     provider::{MemoryOperation, MemoryProvider, unavailable_recall},
@@ -45,7 +45,6 @@ impl FileMemory {
                     text: learning.statement,
                     score: 1.,
                     tags,
-                    source: RecallSource::Review,
                 }
             })
             .collect()

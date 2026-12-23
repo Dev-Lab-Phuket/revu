@@ -115,6 +115,12 @@ fn service_pr_verified_retention_requires_nonpartial_publication() -> Result<()>
                 r#""id":"comment-1""#,
                 r#""id":"PRRC_kwDOVu_Dd88AAAABKtTCiw","fullDatabaseId":"5013553803""#,
             )
+            .replace("Historical issue", concat!(
+                "Historical issue\\n\\nThe old value was incorrect.",
+                "\\n\\n<!-- revu-suggestion:v1 -->\\n<details>\\n<summary>Proposed fix</summary>\\n\\n",
+                "Mechanically matched to reviewed source; not semantic approval of the fix.\\n\\n",
+                "```diff\\n-before\\n+private suggestion\\n```\\n</details>\\n<!-- /revu-suggestion:v1 -->"
+            ))
             .replace("revu[bot]", "revu")
             .replace(
                 r#""pullRequest":{"#,
@@ -204,7 +210,17 @@ fn service_pr_verified_retention_requires_nonpartial_publication() -> Result<()>
                             let status: String = db.connection().query_row("SELECT status FROM runs WHERE id <> 'seed'", [], |row| row.get(0)).unwrap();
                             assert_eq!(status, "completed");
                             let payload: Value = serde_json::from_slice(&request.body).unwrap();
-                            assert!(payload["items"][0]["content"].as_str().unwrap().contains("Outcome: fixed"));
+                            let content = payload["items"][0]["content"].as_str().unwrap();
+                            assert!(content.contains("Outcome: fixed"));
+                            assert!(content.contains("Title: Historical issue"));
+                            assert!(content.contains("The old value was incorrect."));
+                            assert!(!content.contains("private suggestion"));
+                            assert!(!content.contains("Value corrected in source"));
+                            assert!(!content.contains("Fixed in"));
+                            assert!(!content.contains("Note:"));
+                            assert!(!content.contains("Instruction:"));
+                            // This is the operation ID from the original fixed-outcome identity.
+                            assert_eq!(payload["operation_id"], "194827f1-f480-4edd-a8f9-af7cb8a0a039");
                             effects.push("retain fixed");
                             (200, "{}")
                         }

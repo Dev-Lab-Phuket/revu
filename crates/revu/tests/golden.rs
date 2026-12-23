@@ -255,7 +255,7 @@ fn admin_state_inspect_memory_diagnostics() {
     let ctx = TestContext::new().unwrap();
     let stamp = "2099-01-02T00:00:00.000Z";
     let reviewer = json!({"fresh_submissions":2,"uncertain_submissions":1,
-        "rendered_hits":{"review":3,"developer":1}});
+        "rendered_hits":{"review":3}});
     {
         let state = StateDb::open(&ctx.state).unwrap();
         let db = state.connection();
@@ -408,7 +408,6 @@ fn providers_memory_docs_hindsight_constructor_falls_back_without_leaking_errors
         &config,
         FileMemory::new(LearningStore::new(&path).unwrap()),
         "example/project",
-        None,
         Some("synthetic private token\n"),
         |text| warning.push_str(text),
     );

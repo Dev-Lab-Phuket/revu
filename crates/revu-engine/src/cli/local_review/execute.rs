@@ -40,7 +40,10 @@ use crate::{
             detect_trivial_change, effective_review_ignore, select_review_input,
         },
     },
-    memory::{file::FileMemory, learning_context::LearningMode, learnings::LearningStore},
+    memory::{
+        file::FileMemory, hindsight_enabled, learning_context::LearningMode,
+        learnings::LearningStore,
+    },
     output::{
         cost_cache::render_cache_diagnostic,
         documentation::DocumentationOutput,
@@ -62,10 +65,7 @@ use crate::{
         pr_snapshot::{self, PrSnapshotOptions},
         walkthrough as walkthrough_output,
     },
-    providers::{
-        RecallIdentity, build_memory_provider, recall_origin_repo, recall_review,
-        review_context_provider,
-    },
+    providers::{build_memory_provider, recall_review, review_context_provider},
     rules::coderabbit::{MatchRulesOptions, match_rules_with_diagnostics},
     runner::{
         admission::AdmissionGuards, contracts::Runner, decision::DecisionCancellation,
@@ -337,7 +337,6 @@ pub(super) async fn review(
                     .map_err(review_error)?,
             ),
             run.repo,
-            None,
             opts.env
                 .get(std::ffi::OsStr::new("HINDSIGHT_API_KEY"))
                 .and_then(|v| v.to_str()),
@@ -977,8 +976,8 @@ pub(super) async fn review(
     let hints = context.tool_hints();
     let recall = if skip.is_none() {
         progress("recall", "start");
-        let state = run.state();
-        let result = if config["hindsight"]["enabled"] == true {
+        let result = if hindsight_enabled(config) {
+            let state = run.state();
             let queries = crate::stages::recall::build_scoped_recall_queries(
                 input,
                 rules.values().flatten().map(|rule| rule.rule_id.as_str()),
@@ -987,27 +986,6 @@ pub(super) async fn review(
             );
             let mut counts = RecallCounts::default();
             counts.selected_queries.add(queries.len());
-            let cancelled = || run.cancel.is_cancelled();
-            let origin = (config["hindsight"]["recall_dev_bank"] == true)
-                .then(|| {
-                    recall_origin_repo(
-                        opts.git,
-                        root,
-                        crate::input::git::GitOptions {
-                            cancelled: Some(&cancelled),
-                            timeout: Some(Duration::from_secs(1)),
-                            ..Default::default()
-                        },
-                    )
-                })
-                .flatten();
-            let identity = RecallIdentity {
-                original_checkout: root,
-                repo: run.repo,
-                origin_repo: origin.as_deref(),
-                admitted_repo: None,
-                require_admitted: false,
-            };
             let token = opts
                 .env
                 .get(std::ffi::OsStr::new("HINDSIGHT_API_KEY"))
@@ -1015,7 +993,7 @@ pub(super) async fn review(
             let result = tokio::select! {
                 biased;
                 _ = run.cancel.cancelled() => None,
-                result = recall_review(config, state.as_deref(), identity, &queries, token, &mut counts) => result,
+                result = recall_review(config, state.as_deref(), run.repo, &queries, token, &mut counts) => result,
             };
             if let Some(state) = &state
                 && state
@@ -1396,7 +1374,7 @@ pub(super) async fn review(
             Err(_) => None,
         };
         if let Some(observed) = observed {
-            if config["hindsight"]["enabled"] == true
+            if hindsight_enabled(config)
                 && let Some(state) = run.state()
                 && let Ok(counts) = memory_submissions.lock()
                 && state

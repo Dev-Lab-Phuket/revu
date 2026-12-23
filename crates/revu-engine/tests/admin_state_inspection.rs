@@ -65,14 +65,13 @@ fn admin_state_inspection_projects_observed_memory_without_inferring_from_events
         )
         .unwrap();
     let recall = json!({"selected_queries":2,
-        "review":{"attempted_requests":2,"returned_hits":3,"usable_hits":1},
-        "developer":{"attempted_requests":1,"returned_hits":null,"usable_hits":null}});
+        "review":{"attempted_requests":2,"returned_hits":3,"usable_hits":1}});
     checkpoint(&state, 1, "recall", recall.clone());
     other.execute("INSERT INTO run_events VALUES ('run', 2, ?)", [json!({
         "type":"task.reused","ts":STAMP,"run_id":"run","reviewer":"correctness","chunk":0,"sample":1
     }).to_string()]).unwrap();
     let reviewer = json!({"fresh_submissions":0,"uncertain_submissions":0,
-        "rendered_hits":{"review":0,"developer":0}});
+        "rendered_hits":{"review":0}});
     checkpoint(&state, 3, "reviewer", reviewer.clone());
     other.execute("INSERT INTO run_events VALUES ('run', 4, ?)", [json!({
         "type":"run.completed","ts":STAMP,"run_id":"run","stats":{"findings_n":0},"exit_code":0,"status":"partial"
@@ -116,14 +115,14 @@ fn admin_state_inspection_projects_observed_memory_without_inferring_from_events
 fn admin_state_inspection_rejects_corrupt_memory_axes_and_private_metadata() {
     let (_root, state) = review();
     let empty = json!({"selected_queries":0,
-        "review":{"attempted_requests":0,"returned_hits":0,"usable_hits":0},"developer":null});
+        "review":{"attempted_requests":0,"returned_hits":0,"usable_hits":0}});
     checkpoint(&state, 1, "recall", empty.clone());
     checkpoint(
         &state,
         2,
         "reviewer",
         json!({"fresh_submissions":1_000_001,
-        "uncertain_submissions":0,"rendered_hits":{"review":1,"developer":0}}),
+        "uncertain_submissions":0,"rendered_hits":{"review":1}}),
     );
     checkpoint(
         &state,
@@ -147,6 +146,33 @@ fn admin_state_inspection_rejects_corrupt_memory_axes_and_private_metadata() {
     assert_eq!(
         result["memory_diagnostics"],
         json!({"recall":null,"reviewer":null,"retention":null})
+    );
+}
+
+#[test]
+fn admin_state_inspection_legacy_developer_counts_are_unavailable() {
+    let (_root, state) = review();
+    checkpoint(
+        &state,
+        1,
+        "recall",
+        json!({"selected_queries":2,
+            "review":{"attempted_requests":2,"returned_hits":3,"usable_hits":1},
+            "developer":{"attempted_requests":1,"returned_hits":null,"usable_hits":null}}),
+    );
+    checkpoint(
+        &state,
+        2,
+        "reviewer",
+        json!({"fresh_submissions":1,"uncertain_submissions":0,
+            "rendered_hits":{"review":1,"developer":0}}),
+    );
+    let retention = json!({"attempted":1,"retained":1,"failed":0,"uncertain":0,"skipped":0});
+    checkpoint(&state, 3, "retention", retention.clone());
+    let result = inspect_run(&state, "run", false).unwrap().unwrap();
+    assert_eq!(
+        result["memory_diagnostics"],
+        json!({"recall":null,"reviewer":null,"retention":retention})
     );
 }
 

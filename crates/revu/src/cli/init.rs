@@ -61,7 +61,11 @@ const DEFAULT_CONFIG: &str = r#"# Direct is the sole runner. Uncomment and confi
 provider = "git"
 
 [memory]
-provider = "file"
+provider = "file" # Set to "hindsight" to opt in.
+
+# Hindsight is used only when memory.provider = "hindsight" and enabled is true.
+# [hindsight]
+# enabled = true
 
 # Set CONTEXT7_API_KEY in your environment, never here.
 [documentation]

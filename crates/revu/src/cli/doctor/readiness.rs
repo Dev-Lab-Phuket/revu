@@ -7,7 +7,10 @@ use std::{
 use clap::ArgMatches;
 use revu_core::child_env::ChildEnv;
 use revu_engine::{
-    memory::hindsight::{HindsightClient, HindsightOptions, render_review_bank},
+    memory::{
+        hindsight::{HindsightClient, HindsightOptions, render_review_bank},
+        hindsight_enabled,
+    },
     providers::build_context_provider,
     runner::routing::TrustedRoutes,
     stages::documentation::{Context7Options, DocumentationProvider, LookupStatus, probe_context7},
@@ -143,25 +146,21 @@ fn documentation(
 
 pub(super) fn background_services(output: &mut CheckOutput, loaded: &Configured) {
     let config = &loaded.config;
-    if config["memory"]["provider"] == "hindsight" {
+    if hindsight_enabled(config) {
         let settings = &config["hindsight"];
-        if settings["enabled"] != true {
-            output.check("warn", "hindsight", "disabled");
-        } else {
-            let url = settings["url"].as_str().unwrap_or_default();
-            let template = settings["bank_template"].as_str().unwrap_or_default();
-            let result = render_review_bank(template, "revu/doctor")
-                .and_then(|bank| HindsightClient::new(HindsightOptions::new(url, &bank)));
-            match result {
-                Ok(client) => {
-                    let (ok, detail) = super::runtime().map_or_else(
-                        |_| (false, "Hindsight runtime unavailable".into()),
-                        |runtime| runtime.block_on(client.check()),
-                    );
-                    output.check(if ok { "pass" } else { "warn" }, "hindsight", detail);
-                }
-                Err(error) => output.check("warn", "hindsight", error),
+        let url = settings["url"].as_str().unwrap_or_default();
+        let template = settings["bank_template"].as_str().unwrap_or_default();
+        let result = render_review_bank(template, "revu/doctor")
+            .and_then(|bank| HindsightClient::new(HindsightOptions::new(url, &bank)));
+        match result {
+            Ok(client) => {
+                let (ok, detail) = super::runtime().map_or_else(
+                    |_| (false, "Hindsight runtime unavailable".into()),
+                    |runtime| runtime.block_on(client.check()),
+                );
+                output.check(if ok { "pass" } else { "warn" }, "hindsight", detail);
             }
+            Err(error) => output.check("warn", "hindsight", error),
         }
     }
     let data = loaded.home.as_ref().and_then(|home| {

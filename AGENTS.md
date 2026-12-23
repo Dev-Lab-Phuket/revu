@@ -47,7 +47,7 @@ Preserve finding/fingerprint identities, filtered incremental scope, cache corre
 - Reviewer, verifier, gate, fix-verifier, and classifier agents are read-only. Only fixer may receive a host-minted immutable `WriteScope`; `edit_file` is its only write tool. Finalizers retain stable tool definitions with execution disabled.
 - Keep usage/cost/cache telemetry, timeout/cap partial accounting, run guards, CLI events and exit codes intact. Adding classifier changes the registry digest once. Preserve byte-identical OpenAI-compatible and Anthropic Direct signatures. The Rust cut accepts one Codex-only cache miss for the revu-owned revision in `openai-subscription.md` §4.4. Keep actual configured-fallback endpoint identity as required by §6.4. Never include account identifiers or credentials in signatures.
 - Deleting engine.mcp is the GitNexus relocation: keep the existing trusted tool-policy boundary; add no replacement key.
-- Never write to Hindsight banks named `opencode::*`. revu owns
+- Never read or write Hindsight banks named `opencode::*`. Revu uses
   `review::<repo>` only, via HTTP.
 - Reviews run in a throwaway worktree, never the dev checkout. Read tools enforce sandbox and ignore policy; Git commands use fixed read-only allowlists.
 - Static tools with a toolchain read CI results (GitHub Actions

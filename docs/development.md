@@ -40,29 +40,8 @@ sh -n scripts/install-lint-hook.sh
 sh scripts/test-lint-hook.sh
 ```
 
-## Opt in to developer memory during reviews
+## Opt in to review memory
 
-Add the binding to your **host Revu `config.toml`**, not to the reviewed repository:
-
-```toml
-[hindsight]
-enabled = true
-recall_dev_bank = true
-
-[[hindsight.dev_bank_bindings]]
-path = "/absolute/canonical/path/to/original/checkout"
-repo = "owner/repo"
-bank = "opencode::explicit-bank-id"
-```
-
-Use the physical checkout root (no symlink, relative path, or `~`). A
-checkout's single local GitHub origin must agree with the configured repository;
-service reviews also require the independently admitted repository to agree.
-Do not repeat a checkout binding. A copied checkout, invalid or conflicting
-binding, or missing identity uses only the review bank. PR and TUI reviews use
-the original checkout identity, not the detached review worktree. Revu does not
-read OpenCode configuration or mutate developer banks.
-
-Recall keeps the existing file, rule, and hunk queries. At most two of the eight
-queries can gain bounded labels from selected added declarations and scoped risk
-evidence. Recalled records are untrusted reviewer context, not rules or findings.
+In your **host Revu `config.toml`**, set `[memory] provider = "hindsight"`
+and leave `[hindsight] enabled = true`. See [Hindsight](hindsight.md)
+for the configuration and diagnostics.

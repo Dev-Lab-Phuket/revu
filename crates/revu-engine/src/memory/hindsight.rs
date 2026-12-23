@@ -13,10 +13,12 @@ use tokio::time::Instant;
 
 use crate::state::memory_diagnostics::{Count, RecallCounts, RecallSourceCounts};
 
-use super::{RECALL_HIT_CAP, RECALL_QUERY_CAP, RecallHit, RecallSource, learnings::clip_utf16};
+use super::{RECALL_HIT_CAP, RECALL_QUERY_CAP, RecallHit, learnings::clip_utf16};
 
 const MAX_BYTES: usize = 512_000;
 const MAX_TEXT: usize = 2000;
+// Measured on real review banks: same-file matches scored near 1.0, unrelated ones near 0.
+const MIN_RECALL_SCORE: f64 = 0.7;
 const BANKS: &str = "/v1/default/banks";
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -98,7 +100,6 @@ pub enum HindsightError {
 pub struct HindsightOptions<'a> {
     pub base_url: &'a str,
     pub review_bank_id: &'a str,
-    pub dev_bank_id: Option<&'a str>,
     pub bearer_token: Option<&'a str>,
     pub timeout: Duration,
     pub recall_timeout: Duration,
@@ -111,7 +112,6 @@ impl<'a> HindsightOptions<'a> {
         Self {
             base_url,
             review_bank_id,
-            dev_bank_id: None,
             bearer_token: None,
             timeout: Duration::from_secs(3),
             recall_timeout: Duration::from_secs(15),
@@ -125,7 +125,6 @@ pub struct HindsightClient {
     client: Client,
     base: Url,
     review_bank: String,
-    dev_bank: Option<String>,
     token: Option<reqwest::header::HeaderValue>,
     timeout: Duration,
     recall_timeout: Duration,
@@ -163,10 +162,6 @@ impl HindsightClient {
             client,
             base,
             review_bank,
-            dev_bank: options
-                .dev_bank_id
-                .filter(|id| !id.is_empty() && *id != options.review_bank_id)
-                .map(str::to_owned),
             token,
             timeout: options.timeout,
             recall_timeout: options.recall_timeout,
@@ -227,65 +222,45 @@ impl HindsightClient {
         let mut parsed_hits = Vec::new();
         let mut notes = Vec::new();
         let deadline = Instant::now() + self.recall_budget;
-        let source_counts = || RecallSourceCounts {
+        let observed = counts.review.insert(RecallSourceCounts {
             returned_hits: queries.is_empty().then(Count::default),
             ..Default::default()
-        };
-        counts.review = Some(source_counts());
-        counts.developer = self.dev_bank.as_ref().map(|_| source_counts());
-        let banks = std::iter::once((&self.review_bank, RecallSource::Review))
-            .chain(self.dev_bank.iter().map(|id| (id, RecallSource::Dev)));
-        'banks: for (bank, source) in banks {
-            let path = format!("{}/memories/recall", bank_path(bank));
-            let observed = counts
-                .source_mut(&source)
-                .as_mut()
-                .expect("configured recall source");
-            for query in &queries {
-                let left = deadline.saturating_duration_since(Instant::now());
-                if left.is_zero() {
-                    add_note(&mut notes, "recall budget exhausted".into());
-                    break 'banks;
+        });
+        let path = format!("{}/memories/recall", bank_path(&self.review_bank));
+        for query in &queries {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                add_note(&mut notes, "recall budget exhausted".into());
+                break;
+            }
+            let body = json!({"query": query, "limit": limit.min(RECALL_HIT_CAP)});
+            let result = self
+                .request_observed(
+                    Method::POST,
+                    &path,
+                    Some(body),
+                    left.min(self.recall_timeout),
+                    Some(&mut observed.attempted_requests),
+                )
+                .await;
+            if let Ok(json) = &result
+                && let Some(rows) = json.get("results").and_then(Value::as_array)
+            {
+                observed
+                    .returned_hits
+                    .get_or_insert_default()
+                    .add(rows.len());
+            }
+            match result.and_then(|json| parse_hits(&json, &mut notes)) {
+                Ok(parsed) => parsed_hits.extend(parsed),
+                Err(HindsightError::Http(404)) => {
+                    observed.returned_hits.get_or_insert_default();
                 }
-                let body = json!({"query": query, "limit": limit.min(RECALL_HIT_CAP)});
-                let result = self
-                    .request_observed(
-                        Method::POST,
-                        &path,
-                        Some(body),
-                        left.min(self.recall_timeout),
-                        Some(&mut observed.attempted_requests),
-                    )
-                    .await;
-                if let Ok(json) = &result
-                    && let Some(rows) = json.get("results").and_then(Value::as_array)
-                {
-                    observed
-                        .returned_hits
-                        .get_or_insert_default()
-                        .add(rows.len());
-                }
-                match result.and_then(|json| parse_hits(&json, &source, &mut notes)) {
-                    Ok(parsed) => parsed_hits.extend(parsed),
-                    Err(HindsightError::Http(404)) if source == RecallSource::Review => {
-                        add_note(&mut notes, "review bank not created".into())
-                    }
-                    Err(error) => add_note(
-                        &mut notes,
-                        format!(
-                            "{} recall unavailable: {error}",
-                            if source == RecallSource::Review {
-                                "review"
-                            } else {
-                                "dev"
-                            }
-                        ),
-                    ),
-                }
-                if Instant::now() >= deadline {
-                    add_note(&mut notes, "recall budget exhausted".into());
-                    break 'banks;
-                }
+                Err(error) => add_note(&mut notes, format!("review recall unavailable: {error}")),
+            }
+            if Instant::now() >= deadline {
+                add_note(&mut notes, "recall budget exhausted".into());
+                break;
             }
         }
         let mut hits: BTreeMap<String, RecallHit> = BTreeMap::new();
@@ -303,6 +278,11 @@ impl HindsightClient {
                 .then_with(|| revu_core::control::locale_cmp(&a.id, &b.id))
         });
         hits.truncate(RECALL_HIT_CAP);
+        if observed.returned_hits.is_some() {
+            let mut usable = Count::default();
+            usable.add(hits.len());
+            observed.usable_hits = Some(usable);
+        }
         let status = if notes.is_empty() {
             HindsightStatus::Ok
         } else if hits.is_empty() {
@@ -325,7 +305,10 @@ impl HindsightClient {
         context: Option<&TuiRetention<'_>>,
     ) -> RetainResult {
         let retained = match self.ensure_review_bank().await {
-            Ok(()) => self.send_outcome(finding, outcome, note, context).await,
+            Ok(()) => {
+                self.send_outcome(finding, outcome, note, None, context)
+                    .await
+            }
             Err(error) => Err(error),
         };
         match retained {
@@ -354,6 +337,7 @@ impl HindsightClient {
         finding: &Finding,
         outcome: Outcome,
         note: Option<&str>,
+        instruction: Option<&str>,
         context: Option<&TuiRetention<'_>>,
     ) -> Result<(), HindsightError> {
         let path = bank_path(&self.review_bank);
@@ -409,9 +393,14 @@ impl HindsightClient {
         let note = note
             .filter(|note| !note.is_empty())
             .map_or_else(String::new, |note| format!("Note: {note}"));
+        let instruction = instruction
+            .filter(|statement| !statement.is_empty())
+            .map_or_else(String::new, |statement| {
+                format!("\nInstruction: {statement}")
+            });
         let content = clip(
             &format!(
-                "Outcome: {outcome}\nFile: {}:{}\nRule: {rule}\nTitle: {}\n{}\n{note}\n{details}",
+                "Outcome: {outcome}\nFile: {}:{}\nRule: {rule}\nTitle: {}\n{}\n{note}{instruction}\n{details}",
                 finding.file, finding.line, finding.title, finding.body
             ),
             MAX_TEXT,
@@ -538,11 +527,7 @@ fn network(error: reqwest::Error) -> HindsightError {
     }
 }
 
-fn parse_hits(
-    json: &Value,
-    source: &RecallSource,
-    notes: &mut Vec<String>,
-) -> Result<Vec<RecallHit>, HindsightError> {
+fn parse_hits(json: &Value, notes: &mut Vec<String>) -> Result<Vec<RecallHit>, HindsightError> {
     let raw = json["results"].as_array().ok_or(HindsightError::Recall)?;
     let mut hits = Vec::new();
     for row in raw {
@@ -563,6 +548,9 @@ fn parse_hits(
             .or_else(|| row["score"].as_f64())
             .or_else(|| row["relevance"].as_f64())
             .unwrap_or(0.);
+        if score < MIN_RECALL_SCORE {
+            continue;
+        }
         let tags = row["tags"]
             .as_array()
             .into_iter()
@@ -576,7 +564,6 @@ fn parse_hits(
             text,
             score,
             tags,
-            source: source.clone(),
         });
     }
     Ok(hits)
