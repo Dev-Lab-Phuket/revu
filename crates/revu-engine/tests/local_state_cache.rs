@@ -1971,7 +1971,7 @@ async fn local_state_cache_cleanup_warning_preserves_report_error() {
     let config = fixture.config(endpoint.port);
     let overrides = ModelStats::new();
     let wrapper = fixture.context.root().join("git-wrapper");
-    shell_fixture(&wrapper, "#!/bin/sh\nif [ \"$7\" = worktree ] && [ \"$8\" = remove ]; then printf 'injected removal failure\\n' >&2; exit 1; fi\nexec /usr/bin/git \"$@\"\n").unwrap();
+    shell_fixture(&wrapper, "#!/bin/sh\nif [ \"$9\" = worktree ] && [ \"${10}\" = remove ]; then printf 'injected removal failure\\n' >&2; exit 1; fi\nexec /usr/bin/git \"$@\"\n").unwrap();
     let git = Git::new(&fixture.env).with_executable(&wrapper);
     let mut opts = fixture.options(&config, &overrides, Mode::Staged);
     opts.git = &git;
