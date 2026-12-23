@@ -64,13 +64,19 @@ pub fn extract_json(text: &str) -> Result<&str, JsonFenceError> {
     if trimmed.starts_with('[') && trimmed.ends_with(']') {
         return Ok(trimmed);
     }
-    let (start, end, payload) = fences(trimmed).next().ok_or_else(|| {
-        if trimmed.contains(OPEN) {
+    let Some((start, end, payload)) = fences(trimmed).next() else {
+        if let Some(rest) = trimmed.strip_prefix(OPEN) {
+            let rest = rest.trim_matches(js_whitespace);
+            if rest.starts_with('[') && rest.ends_with(']') {
+                return Ok(rest);
+            }
+        }
+        return Err(if trimmed.contains(OPEN) {
             JsonFenceError::Unclosed
         } else {
             JsonFenceError::Missing
-        }
-    })?;
+        });
+    };
     if trimmed[end..].contains(OPEN) {
         return Err(JsonFenceError::Multiple);
     }
