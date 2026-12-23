@@ -30,24 +30,18 @@ use crate::tools::{
 };
 use revu_core::runner::{RunInputDigest, ToolStatus};
 
-pub(crate) const HOSTED_COMPLETION_TOKENS: u64 = 4_096;
-
 pub struct DirectRunner {
     trusted: Arc<TrustedRoutes>,
     frozen: Option<Arc<BTreeMap<String, Route>>>,
     execution: BTreeMap<(String, String), Option<String>>,
     registry: Arc<Registry>,
-    local: Option<Arc<LocalTools>>,
+    worktree: Arc<Worktree>,
+    policy: Arc<ToolPolicy>,
     transport: Arc<dyn Transport>,
+    tools: Arc<dyn ToolHandler>,
     max_turns: usize,
     codex: Option<(Arc<CodexHost>, Arc<HttpClient>)>,
     codex_notice: Option<Arc<NoticeSink>>,
-}
-
-struct LocalTools {
-    worktree: Worktree,
-    policy: ToolPolicy,
-    handler: Box<dyn ToolHandler>,
 }
 
 type NoticeSink = dyn for<'a> Fn(CodexNotice<'a>) + Send + Sync;
@@ -96,38 +90,16 @@ impl DirectRunner {
             frozen: None,
             execution: BTreeMap::new(),
             registry: Arc::new(Registry::bundled()),
-            local: Some(Arc::new(LocalTools {
-                worktree,
-                policy,
-                handler: tools.unwrap_or_else(|| Box::new(SandboxTools::default())),
-            })),
+            worktree: Arc::new(worktree),
+            policy: Arc::new(policy),
+            tools: tools.map_or_else(
+                || Arc::new(SandboxTools::default()) as Arc<dyn ToolHandler>,
+                Arc::from,
+            ),
             transport: Arc::from(transport),
             max_turns: config["engine"]["max_turns"]
                 .as_u64()
                 .map_or(45, |n| n as usize),
-            codex: None,
-            codex_notice: None,
-        }
-    }
-
-    /// A fixed API route with no worktree, policy, or host handler to dispatch to.
-    #[cfg(unix)]
-    pub(crate) fn hosted_chat(
-        endpoint: url::Url,
-        model: &str,
-        transport: Arc<dyn Transport>,
-    ) -> Self {
-        Self {
-            trusted: Arc::new(TrustedRoutes::empty()),
-            frozen: Some(Arc::new(BTreeMap::from([(
-                model.to_owned(),
-                Route::hosted_chat(endpoint, model),
-            )]))),
-            execution: BTreeMap::new(),
-            registry: Arc::new(Registry::bundled()),
-            local: None,
-            transport,
-            max_turns: 1,
             codex: None,
             codex_notice: None,
         }
@@ -175,8 +147,10 @@ impl DirectRunner {
             frozen: Some(self.frozen.clone().ok_or(RouteError::NotFrozen)?),
             execution: BTreeMap::new(),
             registry: self.registry.clone(),
-            local: self.local.clone(),
+            worktree: self.worktree.clone(),
+            policy: self.policy.clone(),
             transport: self.transport.clone(),
+            tools: self.tools.clone(),
             max_turns: self.max_turns,
             codex: self.codex.clone(),
             codex_notice: self.codex_notice.clone(),
@@ -201,16 +175,6 @@ impl DirectRunner {
             .registry
             .get(options.agent)
             .ok_or(RunError::Authority)?;
-        let hosted = self.local.is_none();
-        if hosted
-            && (!matches!(
-                agent.definition.name,
-                AgentName::Reviewer | AgentName::Verifier
-            ) || options.transport_retries
-                || options.finalize_on_limit)
-        {
-            return Err(RunError::Authority);
-        }
         let write_allowed = agent.definition.name == AgentName::Fixer
             && agent.definition.writes
             && agent
@@ -218,11 +182,9 @@ impl DirectRunner {
                 .tools
                 .iter()
                 .any(|tool| tool == "edit_file")
-            && self.local.as_ref().is_some_and(|local| {
-                options
-                    .write_scope
-                    .is_some_and(|scope| scope.belongs_to(&local.worktree))
-            });
+            && options
+                .write_scope
+                .is_some_and(|scope| scope.belongs_to(&self.worktree));
         if (agent.definition.writes || options.write_scope.is_some()) && !write_allowed {
             return Err(RunError::Authority);
         }
@@ -245,22 +207,15 @@ impl DirectRunner {
         } else {
             None
         };
-        let offered = self.local.as_ref().map_or_else(Vec::new, |local| {
-            local.policy.offered_tools(agent, write_allowed)
-        });
+        let offered = self.policy.offered_tools(agent, write_allowed);
         let mut budget = DispatchBudget::new(options.tool_budget.unwrap_or(usize::MAX));
         let mut messages = if codex.is_some() {
             vec![codex_adapter::user_text(options.prompt)]
         } else if anthropic {
             vec![json!({"role":"user","content":anthropic_input(options.prompt)})]
         } else {
-            let system = if hosted {
-                hosted_system(agent).ok_or(RunError::Authority)?
-            } else {
-                agent.prompt.to_owned()
-            };
             vec![
-                json!({"role":"system","content":system}),
+                json!({"role":"system","content":agent.prompt}),
                 json!({"role":"user","content":options.prompt}),
             ]
         };
@@ -280,7 +235,6 @@ impl DirectRunner {
             telemetry: TurnTelemetry::new(options.telemetry),
             usage: UsageAccumulator::default(),
             usage_complete_before_abort: None,
-            strict_metering: hosted,
         };
         let result = loop {
             if options.cancel.is_cancelled() {
@@ -379,9 +333,6 @@ impl DirectRunner {
             } else {
                 let mut body = request_body(route, agent, &offered, &messages, options, effort);
                 finalization.apply(transport.expect("API route"), &mut body);
-                if hosted {
-                    body["max_completion_tokens"] = json!(HOSTED_COMPLETION_TOKENS);
-                }
                 turns
                     .complete(
                         &*self.transport,
@@ -408,9 +359,6 @@ impl DirectRunner {
             turns.telemetry.completed(options.agent, attempt);
             meta.steps += 1;
             turns.usage.add(&response.accounting);
-            if hosted && !response.calls.is_empty() {
-                break Err(TransportError::Protocol("hosted model requested a tool").into());
-            }
             if !finalization.may_execute_tools() || response.calls.is_empty() {
                 break finalization.validate_text(response.text);
             }
@@ -502,14 +450,11 @@ impl DirectRunner {
         deadline: Instant,
         call: &ToolCall,
     ) -> Value {
-        let Some(local) = &self.local else {
-            return json!({"ok":false,"error":"tools unavailable"});
-        };
         let cancel = options.cancel.child_token();
         let _cleanup = cancel.drop_guard_ref();
         let context = ToolContext::new(
-            &local.worktree,
-            &local.policy,
+            &self.worktree,
+            &self.policy,
             agent,
             options.write_scope,
             &cancel,
@@ -522,7 +467,7 @@ impl DirectRunner {
             biased;
             () = cancel.cancelled() => expired(),
             () = sleep_until(deadline) => expired(),
-            result = local.handler.call(&call.name, &call.input, &context) => result,
+            result = self.tools.call(&call.name, &call.input, &context) => result,
         }
     }
 }
@@ -532,7 +477,6 @@ struct TurnLifecycle<'a, 'run> {
     telemetry: TurnTelemetry<'run>,
     usage: UsageAccumulator,
     usage_complete_before_abort: Option<bool>,
-    strict_metering: bool,
 }
 
 impl TurnLifecycle<'_, '_> {
@@ -587,17 +531,12 @@ impl TurnLifecycle<'_, '_> {
                 }
                 Err(error) => error,
             };
-            if self.strict_metering && dispatched && error != TransportError::NotConnected {
-                // An unaccounted dispatched request is never a known zero charge.
-                self.usage.mark_uncertain();
-            }
             let dispatched = dispatched
                 && !matches!(
                     error,
                     TransportError::Authentication
                         | TransportError::Endpoint
                         | TransportError::Proxy
-                        | TransportError::NotConnected
                 );
             let now = Instant::now();
             let remaining = bounds.overall_remaining(now);
@@ -744,9 +683,8 @@ impl DirectRunner {
             return None;
         }
         let digest = self.registry.digest(Some(agent.definition.name));
-        let local = self.local.as_ref()?;
-        let tools = json!(local.policy.offered_tools(agent, false)).to_string();
-        let ignore = json!(local.policy.ignores()).to_string();
+        let tools = json!(self.policy.offered_tools(agent, false)).to_string();
+        let ignore = json!(self.policy.ignores()).to_string();
         let host = &route.url()[url::Position::BeforeHost..url::Position::AfterPort];
         let endpoint = route.endpoint();
         let transport = endpoint["transport"].as_str()?;
@@ -844,34 +782,6 @@ base_url = "http://127.0.0.1:9161/v1"
             expected["signature"]
         );
     }
-}
-
-fn hosted_system(agent: &Agent) -> Option<String> {
-    let policy = match agent.definition.name {
-        AgentName::Reviewer => include_str!("direct/hosted-review.md"),
-        AgentName::Verifier => include_str!("direct/hosted-verify.md"),
-        _ => return None,
-    };
-    Some(format!("{}\n\n{policy}", agent.prompt))
-}
-
-#[cfg(unix)]
-pub(crate) fn hosted_input_token_bound(body: &Value) -> Option<u64> {
-    // Charge up to one input token per UTF-8 byte of the serialized request,
-    // plus a framing allowance. The operator route must honor that bound.
-    let bytes = serde_json::to_vec(body).ok()?.len() as u64;
-    bytes.checked_add(4_096)
-}
-
-#[cfg(unix)]
-pub(crate) fn hosted_request_token_bound(model: &str, role: &str, prompt: &str) -> Option<u64> {
-    let registry = Registry::bundled();
-    let system = hosted_system(registry.get(role)?)?;
-    hosted_input_token_bound(&json!({
-        "model": model,
-        "messages": [{"role":"system","content":system}, {"role":"user","content":prompt}],
-        "max_completion_tokens": HOSTED_COMPLETION_TOKENS,
-    }))
 }
 
 fn anthropic_input(prompt: &str) -> Vec<Value> {

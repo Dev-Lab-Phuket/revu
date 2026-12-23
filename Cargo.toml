@@ -1,13 +1,5 @@
 [workspace]
-members = [
-    "crates/revu-core",
-    "crates/revu-engine",
-    "crates/revu-hosted",
-    "crates/revu-hosted-protocol",
-    "crates/revu-tui",
-    "crates/revu-worker",
-    "crates/revu",
-]
+members = ["crates/revu-core", "crates/revu-engine", "crates/revu-tui", "crates/revu"]
 resolver = "3"
 
 [workspace.package]
@@ -18,7 +10,6 @@ rust-version = "1.100"
 [workspace.dependencies]
 revu-core = { path = "crates/revu-core" }
 revu-engine = { path = "crates/revu-engine" }
-revu-hosted-protocol = { path = "crates/revu-hosted-protocol" }
 revu-tui = { path = "crates/revu-tui" }
 anyhow = "1"
 ratatui = { version = "0.30", default-features = false, features = ["crossterm"] }

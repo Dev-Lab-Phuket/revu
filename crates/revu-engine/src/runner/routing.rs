@@ -28,20 +28,6 @@ pub struct Route {
 }
 
 impl Route {
-    #[cfg(unix)]
-    pub(super) fn hosted_chat(url: Url, model: &str) -> Self {
-        Self {
-            alias: "hosted-metered".into(),
-            model: model.into(),
-            endpoint: serde_json::json!({"transport": "openai-compatible", "billing": "api"}),
-            url,
-            transport: Some(ApiTransport::OpenAiCompatible),
-            codex: None,
-            provider_pin: None,
-            fallback_from: None,
-        }
-    }
-
     pub fn alias(&self) -> &str {
         &self.alias
     }
@@ -105,14 +91,6 @@ pub struct TrustedRoutes {
 }
 
 impl TrustedRoutes {
-    #[cfg(unix)]
-    pub(super) fn empty() -> Self {
-        Self {
-            direct: Value::Null,
-            required: Vec::new(),
-        }
-    }
-
     pub fn from_config(config: &Config) -> Self {
         let mut required = config["models"]
             .as_object()
