@@ -1,5 +1,5 @@
 //! Command-scoped hardening, without modifying any Git configuration file.
-use super::{Git, GitError, GitOptions};
+use super::{Git, GitError, GitOptions, GitOutput};
 use std::{
     collections::BTreeSet,
     ffi::{OsStr, OsString},
@@ -101,13 +101,13 @@ impl Policy {
         cwd: &Path,
         args: &[S],
         mut options: GitOptions<'_>,
-    ) -> Result<Option<Vec<u8>>, GitError> {
+    ) -> Result<GitOutput, GitError> {
         match self {
-            Self::Local => git.raw_bytes(cwd, args, options, None),
+            Self::Local => git.raw_output(cwd, args, options, None),
             Self::NoHooks => {
                 let mut secure = vec![OsString::from("-c"), "core.hooksPath=/dev/null".into()];
                 secure.extend(args.iter().map(|arg| arg.as_ref().to_owned()));
-                git.raw_bytes(cwd, &secure, options, None)
+                git.raw_output(cwd, &secure, options, None)
             }
             Self::PullRequest => {
                 let comparison_limit = PR_COMPARISON_LIMIT;
@@ -326,29 +326,32 @@ impl Policy {
                 options.timeout = options
                     .timeout
                     .map(|limit| limit.saturating_sub(started.elapsed()));
-                child
-                    .raw_bytes(
+                let original_command = || {
+                    args.iter()
+                        .map(|arg| arg.as_ref().to_string_lossy())
+                        .collect::<Vec<_>>()
+                        .join(" ")
+                };
+                let mut output = child
+                    .raw_output(
                         cwd,
                         &secure,
                         options,
                         (command == "diff").then_some(comparison_limit),
                     )
                     .map_err(|mut error| {
-                        if let GitError::Exit { command, .. } | GitError::Timeout { command, .. } =
-                            &mut error
-                        {
-                            *command = args
-                                .iter()
-                                .map(|arg| arg.as_ref().to_string_lossy())
-                                .collect::<Vec<_>>()
-                                .join(" ");
+                        if let GitError::Timeout { command, .. } = &mut error {
+                            *command = original_command();
                         }
                         error
-                    })
-                    .and_then(|output| match (output, comparison_bound) {
-                        (None, Some(bytes)) => Err(GitError::ComparisonLimit { bytes }),
-                        (output, _) => Ok(output),
-                    })
+                    })?;
+                if let (None, Some(bytes)) = (output.status, comparison_bound) {
+                    return Err(GitError::ComparisonLimit { bytes });
+                }
+                if output.status.is_some_and(|status| !status.success()) {
+                    output.command = original_command();
+                }
+                Ok(output)
             }
         }
     }

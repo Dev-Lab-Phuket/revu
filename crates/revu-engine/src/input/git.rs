@@ -89,6 +89,30 @@ pub(crate) fn git_options(stdout_limit: usize) -> GitOptions<'static> {
     }
 }
 
+/// Bounded process output, including the prefix when an output limit stops Git.
+pub(crate) struct GitOutput {
+    pub stdout: Vec<u8>,
+    pub stderr: Vec<u8>,
+    pub status: Option<ExitStatus>,
+    command: String,
+}
+
+impl GitOutput {
+    fn into_bytes(self) -> Result<Option<Vec<u8>>, GitError> {
+        let Some(status) = self.status else {
+            return Ok(None);
+        };
+        if !status.success() {
+            return Err(GitError::Exit {
+                command: self.command,
+                code: status.code().unwrap_or(-1),
+                stderr: bounded(&String::from_utf8_lossy(&self.stderr)),
+            });
+        }
+        Ok(Some(self.stdout))
+    }
+}
+
 #[derive(Clone)]
 pub struct Git {
     env: ChildEnv,
@@ -136,6 +160,16 @@ impl Git {
         args: &[S],
         options: GitOptions<'_>,
     ) -> Result<Option<Vec<u8>>, GitError> {
+        self.policy.execute(self, cwd, args, options)?.into_bytes()
+    }
+
+    /// Model tools can display bounded output; strict input callers use `bytes`.
+    pub(crate) fn tool_output<S: AsRef<OsStr>>(
+        &self,
+        cwd: &Path,
+        args: &[S],
+        options: GitOptions<'_>,
+    ) -> Result<GitOutput, GitError> {
         self.policy.execute(self, cwd, args, options)
     }
 
@@ -144,8 +178,19 @@ impl Git {
         cwd: &Path,
         args: &[S],
         options: GitOptions<'_>,
-        mut total_remaining: Option<usize>,
+        total_remaining: Option<usize>,
     ) -> Result<Option<Vec<u8>>, GitError> {
+        self.raw_output(cwd, args, options, total_remaining)?
+            .into_bytes()
+    }
+
+    fn raw_output<S: AsRef<OsStr>>(
+        &self,
+        cwd: &Path,
+        args: &[S],
+        options: GitOptions<'_>,
+        mut total_remaining: Option<usize>,
+    ) -> Result<GitOutput, GitError> {
         check_cancelled(options.cancelled)?;
         let started = Instant::now();
         let command = || {
@@ -198,7 +243,7 @@ impl Git {
         }
         let mut stderr = Vec::new();
         let mut stdout = Vec::new();
-        let mut input_error = None;
+        let mut input_error: Option<io::Error> = None;
         let result = loop {
             if let Err(error) = check_cancelled(options.cancelled) {
                 break Err(error);
@@ -215,7 +260,21 @@ impl Git {
             if pending == 0 {
                 match child.try_wait() {
                     Ok(Some(status)) => {
-                        return finish(status, command, stdout, stderr, input_error);
+                        if status.success()
+                            && let Some(error) = input_error
+                        {
+                            return Err(error.into());
+                        }
+                        return Ok(GitOutput {
+                            stdout,
+                            stderr,
+                            status: Some(status),
+                            command: if status.success() {
+                                String::new()
+                            } else {
+                                command()
+                            },
+                        });
                     }
                     Ok(None) => (),
                     Err(error) => break Err(error.into()),
@@ -224,24 +283,32 @@ impl Git {
             let wait = remaining.map_or(TICK, |time| time.min(TICK));
             match rx.recv_timeout(wait) {
                 Ok(Event::Data(stream, bytes)) => {
+                    let mut capped = false;
+                    let mut bytes = bytes.as_slice();
                     if let Some(remaining) = &mut total_remaining {
-                        if bytes.len() > *remaining {
-                            break Ok(None);
-                        }
+                        capped = bytes.len() > *remaining;
+                        bytes = &bytes[..bytes.len().min(*remaining)];
                         *remaining -= bytes.len();
                     }
-                    if stream == 0 {
-                        if exceeds(&stdout, &bytes, options.stdout_limit) {
-                            break Ok(None);
-                        }
-                        stdout.extend(bytes);
+                    let (output, limit) = if stream == 0 {
+                        (&mut stdout, options.stdout_limit)
                     } else {
-                        if exceeds(&stderr, &bytes, options.stderr_limit) {
-                            break Ok(None);
-                        }
-                        let limit = options.stderr_limit.unwrap_or(DIAGNOSTIC_LIMIT * 4 + 1);
-                        stderr
-                            .extend(&bytes[..bytes.len().min(limit.saturating_sub(stderr.len()))]);
+                        (&mut stderr, options.stderr_limit)
+                    };
+                    capped |= exceeds(output, bytes, limit);
+                    let limit = limit.unwrap_or(if stream == 0 {
+                        usize::MAX
+                    } else {
+                        DIAGNOSTIC_LIMIT * 4 + 1
+                    });
+                    output.extend(&bytes[..bytes.len().min(limit.saturating_sub(output.len()))]);
+                    if capped {
+                        break Ok(GitOutput {
+                            stdout,
+                            stderr,
+                            status: None,
+                            command: String::new(),
+                        });
                     }
                 }
                 Ok(Event::End) => pending -= 1,
@@ -453,26 +520,6 @@ pub(crate) fn bounded(value: &str) -> String {
 
 fn exceeds(current: &[u8], next: &[u8], limit: Option<usize>) -> bool {
     limit.is_some_and(|limit| next.len() > limit.saturating_sub(current.len()))
-}
-
-fn finish(
-    status: ExitStatus,
-    command: impl FnOnce() -> String,
-    stdout: Vec<u8>,
-    stderr: Vec<u8>,
-    input_error: Option<io::Error>,
-) -> Result<Option<Vec<u8>>, GitError> {
-    if !status.success() {
-        return Err(GitError::Exit {
-            command: command(),
-            code: status.code().unwrap_or(-1),
-            stderr: bounded(&String::from_utf8_lossy(&stderr)),
-        });
-    }
-    if let Some(error) = input_error {
-        return Err(error.into());
-    }
-    Ok(Some(stdout))
 }
 
 pub(crate) fn kill_process_group(pid: u32) {
