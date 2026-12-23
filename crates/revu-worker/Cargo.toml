@@ -1,0 +1,17 @@
+[package]
+name = "revu-worker"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+name = "revu-worker"
+path = "src/main.rs"
+
+[lints]
+workspace = true
+
+[dependencies]
+base64.workspace = true
+revu-hosted-protocol.workspace = true
+sha1.workspace = true
