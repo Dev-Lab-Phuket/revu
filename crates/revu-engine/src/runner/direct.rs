@@ -577,7 +577,18 @@ impl TurnLifecycle<'_, '_> {
                 RetryDecision::ReturnError | RetryDecision::RetryAfterExceedsDeadline(_) => {
                     return Err(error.into());
                 }
-                RetryDecision::Deadline => return Err(RunError::Limit(RunLimit::Timeout)),
+                RetryDecision::Deadline => {
+                    if dispatched
+                        && policy.transport == ApiTransport::Anthropic
+                        && matches!(decision, RetryDecision::RetryAfterExceedsDeadline(_))
+                        && let TransportError::Http { status, .. } = error
+                        && (500..=599).contains(&status)
+                    {
+                        // This failed request may have used tokens before the handoff.
+                        self.usage.mark_uncertain();
+                    }
+                    return Err(RunError::Limit(RunLimit::Timeout));
+                }
                 RetryDecision::Wait(delay) => {
                     retry_wait(delay, self.options.cancel)
                         .await

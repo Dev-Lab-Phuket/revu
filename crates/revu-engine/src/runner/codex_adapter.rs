@@ -4,7 +4,7 @@ use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
 
 use super::{
-    codex_admission::{ProviderFailure, classify_failure},
+    codex_admission::{ProviderFailure, classify_failure_with_delay},
     codex_credentials::CodexCredentials,
     codex_response::{NativeResponse, ResponseError, ResponseReader},
     codex_secrets::{CodexSecrets, derived_account},
@@ -90,6 +90,10 @@ impl Attempt<'_> {
         let mut reader = ResponseReader::new(&offered, self.now_ms);
         let mut error_body = Vec::new();
         let mut rejected = None;
+        let retry_delay = |value: Option<&str>| {
+            value
+                .and_then(|value| super::retry::codex_retry_after(value, http.codex_retry_now_ms()))
+        };
         let result = http
             .codex_responses(
                 CodexHttpRequest {
@@ -103,15 +107,11 @@ impl Attempt<'_> {
                 self.cancel,
                 |head, chunk| {
                     if (200..300).contains(&head.status) {
-                        reader
-                            .push(chunk, head.retry_after.as_deref())
-                            .map_err(|error| {
-                                let delay = head.retry_after.as_deref().and_then(|value| {
-                                    super::retry::codex_retry_after(value, self.now_ms)
-                                });
-                                rejected = Some((AttemptError::Response(error), delay));
-                                TransportError::Protocol("Codex response refused")
-                            })?;
+                        let delay = retry_delay(head.retry_after.as_deref());
+                        reader.push_with_delay(chunk, delay).map_err(|error| {
+                            rejected = Some((AttemptError::Response(error), delay));
+                            TransportError::Protocol("Codex response refused")
+                        })?;
                     } else {
                         error_body.extend_from_slice(chunk);
                     }
@@ -136,16 +136,9 @@ impl Attempt<'_> {
             }
             Ok(head) if !(200..300).contains(&head.status) => {
                 let body = serde_json::from_slice(&error_body).unwrap_or(Value::Null);
-                let kind = classify_failure(
-                    Some(head.status),
-                    &body,
-                    head.retry_after.as_deref(),
-                    self.now_ms,
-                );
-                let delay = head
-                    .retry_after
-                    .as_deref()
-                    .and_then(|value| super::retry::codex_retry_after(value, self.now_ms));
+                let delay = retry_delay(head.retry_after.as_deref());
+                let kind =
+                    classify_failure_with_delay(Some(head.status), &body, delay, self.now_ms);
                 Err(failure(
                     AttemptError::Response(ResponseError::Provider(kind)),
                     delay,

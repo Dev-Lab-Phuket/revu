@@ -167,6 +167,7 @@ mod reviewer {
         Calls(usize),
         Rejected {
             at: Duration,
+            status: u16,
             retry_after: Option<u64>,
         },
     }
@@ -174,6 +175,7 @@ mod reviewer {
     fn retry_after(seconds: u64) -> Exploration {
         Exploration::Rejected {
             at: secs(770),
+            status: 429,
             retry_after: Some(seconds),
         }
     }
@@ -210,13 +212,17 @@ mod reviewer {
                             }));
                             ""
                         }
-                        Exploration::Rejected { at, retry_after } => {
+                        Exploration::Rejected {
+                            at,
+                            status,
+                            retry_after,
+                        } => {
                             sleep(at).await;
                             if retry_after.is_none() {
                                 fastrand::seed(7);
                             }
                             return Err(TransportError::Http {
-                                status: 429,
+                                status,
                                 retry_after: retry_after.map(|seconds| seconds.to_string()),
                             });
                         }
@@ -491,6 +497,35 @@ request_timeout_ms = 900000
     }
 
     #[tokio::test(start_paused = true)]
+    async fn anthropic_handoff_marks_only_server_error_usage_incomplete() {
+        for (status, usage_complete) in [(504, false), (429, true)] {
+            let (result, trace) = run(
+                "reviewer",
+                900,
+                Exploration::Rejected {
+                    at: secs(770),
+                    status,
+                    retry_after: Some(20),
+                },
+                0,
+                ANSWER,
+                (5, None),
+                Controls {
+                    anthropic: true,
+                    ..Controls::default()
+                },
+            )
+            .await;
+            let result = result.unwrap();
+            assert_eq!(result.text, ANSWER);
+            assert_eq!(result.meta.limit, Some(RunLimit::Timeout));
+            assert_eq!(result.meta.usage.input, 5);
+            assert_eq!(result.meta.usage_complete, usage_complete, "HTTP {status}");
+            assert_requests(&trace, [0, 790], [780, 110]);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn retry_after_at_or_after_original_deadline_preserves_provider_error() {
         for (agent, seconds) in [("reviewer", 130), ("reviewer", 131), ("verifier", 130)] {
             let start = Instant::now();
@@ -551,6 +586,7 @@ request_timeout_ms = 900000
             900,
             Exploration::Rejected {
                 at,
+                status: 429,
                 retry_after: None,
             },
             0,

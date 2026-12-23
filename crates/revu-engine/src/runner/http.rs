@@ -104,6 +104,8 @@ pub struct HttpClient {
     client: Client,
     #[cfg(any(test, feature = "test-support"))]
     codex_fixture_origin: Option<Url>,
+    #[cfg(any(test, feature = "test-support"))]
+    codex_fixture_clock: Option<Box<dyn Fn() -> i64 + Send + Sync>>,
 }
 
 /// One physical attempt. Retry and quota decisions belong to the runner.
@@ -149,6 +151,8 @@ impl HttpClient {
                 client,
                 #[cfg(any(test, feature = "test-support"))]
                 codex_fixture_origin: None,
+                #[cfg(any(test, feature = "test-support"))]
+                codex_fixture_clock: None,
             })
             .map_err(|_| TransportError::Network)
     }
@@ -162,6 +166,23 @@ impl HttpClient {
         let mut client = Self::new()?;
         client.codex_fixture_origin = Some(url);
         Ok(client)
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn with_codex_fixture_clock(
+        mut self,
+        clock: impl Fn() -> i64 + Send + Sync + 'static,
+    ) -> Self {
+        self.codex_fixture_clock = Some(Box::new(clock));
+        self
+    }
+
+    pub(super) fn codex_retry_now_ms(&self) -> i64 {
+        #[cfg(any(test, feature = "test-support"))]
+        if let Some(clock) = &self.codex_fixture_clock {
+            return clock();
+        }
+        crate::state::subscription::unix_ms()
     }
 
     fn codex_url(&self, production: &str) -> Url {
