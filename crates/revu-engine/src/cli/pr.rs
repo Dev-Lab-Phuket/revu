@@ -87,6 +87,7 @@ use crate::{
         decisions::{self, GateChunkTreatments},
         documentation as docs, equivalence,
         execute::{ReviewFollowups, ReviewPipeline, VerifyEvidence, write_review_cache},
+        linked as linked_context,
         observed_cost::{self, GateCost},
         planned_cost::{ReviewPlan, estimated_followups},
         scope::trivial_skip,
@@ -269,6 +270,8 @@ async fn run_pr_with_identity(
         repo,
         number: options.number,
     };
+    let links =
+        linked_context::resolve_paths(&options.config["repos"], &root, &git, options.cancel);
     let origin_repo = (options.config["hindsight"]["enabled"] == true
         && options.config["hindsight"]["recall_dev_bank"] == true)
         .then(|| crate::providers::recall_origin_repo(&git, &root, git_options))
@@ -422,6 +425,7 @@ async fn run_pr_with_identity(
             &input,
             selected,
             repository.as_ref(),
+            &links,
             prior,
             &mut events,
             &mut started,
@@ -538,6 +542,7 @@ async fn review_pinned(
     pinned: &PreparedPrInput,
     selected: crate::input::selection::SelectionResult,
     repository: Option<&Value>,
+    links: &linked_context::ResolvedLinks,
     prior: Option<&crate::state::db::transactions::PrState>,
     events: &mut Events<'_>,
     started: &mut bool,
@@ -606,6 +611,7 @@ async fn review_pinned(
         );
         if options.format == OutputFormat::Text {
             warn(reason);
+            warn(&links.render_status(None, linked_context::skip_reason(input, false)));
         }
         final_json(
             options,
@@ -717,21 +723,28 @@ async fn review_pinned(
         warn(&format!("GitNexus snapshot unavailable: {reason}"));
     }
     let linked = pinned
-        .collect_linked_context(
+        .collect_linked_context_with_outcomes(
             input,
-            &strings(&repo_cfg["linked"]),
+            links.paths(),
             snapshot_options.trivial || snapshot_options.admission_refused,
             env,
             options.cancel,
         )
         .await?;
     if options.format == OutputFormat::Text
-        && let Some(linked) = &linked
+        && (!snapshot_options.admission_refused || input.hunks.is_empty())
     {
-        for note in &linked.diagnostics {
-            warn(&format!("Linked: {note}"));
-        }
+        let status = links
+            .render_review_status(
+                input,
+                linked.as_ref(),
+                snapshot_options.trivial,
+                options.cancel,
+            )
+            .await?;
+        warn(&status);
     }
+    let linked = linked.map(|collection| collection.evidence);
     let profile = profile_for(
         options,
         repository,

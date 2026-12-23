@@ -1,4 +1,6 @@
-use crate::context::linked::{LinkedEvidence, LinkedOptions, LinkedStatus, linked_consumers};
+use crate::context::linked::{
+    LinkedCollection, LinkedEvidence, LinkedOptions, LinkedStatus, collect_with_outcomes,
+};
 use revu_core::types::ReviewInput;
 use std::io;
 
@@ -7,15 +9,23 @@ pub fn run_linked_stage(
     linked: &[String],
     options: LinkedOptions<'_>,
 ) -> io::Result<LinkedEvidence> {
-    match linked_consumers(input, linked, options) {
-        Ok(evidence) => Ok(evidence),
+    run_linked_stage_with_outcomes(input, linked, options).map(|result| result.evidence)
+}
+
+pub(crate) fn run_linked_stage_with_outcomes(
+    input: &ReviewInput,
+    linked: &[String],
+    options: LinkedOptions<'_>,
+) -> io::Result<LinkedCollection> {
+    match collect_with_outcomes(input, linked, options) {
+        Ok(result) => Ok(result),
         Err(error) if error.kind() == io::ErrorKind::Interrupted => Err(error),
         Err(_) => {
             let mut evidence = LinkedEvidence::empty(LinkedStatus::Unavailable);
             evidence
                 .diagnostics
                 .push("linked context unavailable".into());
-            Ok(evidence)
+            Ok(LinkedCollection::without_outcomes(evidence))
         }
     }
 }

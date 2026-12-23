@@ -1932,6 +1932,597 @@ fn providers_context_qmd_reaps_timeout_cancellation_and_overflow() {
 }
 
 #[test]
+fn providers_context_linked_graphql_and_http() {
+    use revu_engine::{
+        context::linked::{LinkedEvidence, collect_linked_targets},
+        input::pack::{
+            InputPackContext, assemble_input_pack, input_pack_cache_parts, prompt_digest,
+        },
+    };
+    let s = Sandbox::new();
+    let cwd = s.checkout();
+    init(&s, &cwd);
+    let route = format!(
+        "/api/v2/{}/reserve",
+        "schedule/".repeat(8).trim_end_matches('/')
+    );
+    let consumer = [
+        "query ReserveWidget { booked: reserveWidget { receiptCode } }".to_owned(),
+        "mutation UpdateWidget { updateWidget { scheduleTime } }".to_owned(),
+        format!("router.post('{route}#private-fragment', reserve);"),
+        "fetch('https://other.invalid/api/widgets.v2?token=private-consumer');".to_owned(),
+        "axios.get<User[]>('/api/metadata');".to_owned(),
+        "fetch('/api/widgets.v2/extra'); fetch('/prefix/api/widgets.v2');".to_owned(),
+        "const example = '/api/widgets.v2'; // fetch('/api/widgets.v2')".to_owned(),
+        "fetch('https://owner:password@other.invalid/api/widgets.v2');".to_owned(),
+        "fetch(`/api/widgets.v2?arg=${secret}`);".to_owned(),
+        "const unrelated = ReserveWidgetSuffix;".to_owned(),
+        "/*\nfetch('/api/widgets.v2');\n*/".to_owned(),
+        "const multiline = `\nfetch('/api/widgets.v2');\n`;".to_owned(),
+        "const nested = `outer ${`fetch('/api/widgets.v2')`} end`;".to_owned(),
+        "fetch('/api/widgets.v2');".to_owned(),
+        "query GetWidget { newField ...WidgetDetails }".to_owned(),
+        "fragment WidgetDetails on Widget { label: publicName }".to_owned(),
+        "window\n  .fetch(\n    '/api/widgets.v2'\n  );".to_owned(),
+        "fetch(\n  '/api/widgets.v2' + suffix);".to_owned(),
+        "// A later line is not needed after this delimiter.\nfetch(\n  '/api/metadata'\n);"
+            .to_owned(),
+    ]
+    .join("\n");
+    fs::write(cwd.join("consumer.ts"), format!("{consumer}\n")).unwrap();
+    fs::write(cwd.join("schema.json"), "SchemaOnly\n").unwrap();
+    fs::write(
+        cwd.join("catalog.json"),
+        "\"/api/widgets.v2\"\n".repeat(20_000),
+    )
+    .unwrap();
+    let head = commit(&s, &cwd, "consumer");
+    let linked = s.path("linked-worktree");
+    git(
+        &s,
+        &cwd,
+        &[
+            "worktree",
+            "add",
+            "--detach",
+            linked.to_str().unwrap(),
+            &head,
+        ],
+    );
+    let mut review = input(&cwd, &head, &head, &["schedule.graphql", "client.ts"]);
+    review.hunks = vec![
+        hunk(
+            "schedule.graphql",
+            "-query OldWidget { oldWidget }\n+query ReserveWidget($filter: WidgetFilter = {source: \"internal\"}) {\n+  booked: reserveWidget(filter: $filter) @cached { receiptCode }\n+  ...OtherWidget\n+  ... on Widget { receiptCode }\n+  # discardedField\n+}\n type SchemaOnly { ignoredField: String }",
+            1,
+        ),
+        hunk(
+            "client.ts",
+            &format!(
+                " const doc = gql`\n+  mutation UpdateWidget {{ updateWidget {{ scheduleTime }} }}\n `;\n+await fetch('https://producer.invalid/api/widgets.v2?token=private-producer#note');\n+axios.get('/api/metadata');\n+app.post(\n+  '{route}', reserve);\n+fetch('https://owner:password@producer.invalid/api/unsafe');\n+fetch(`/api/interpolate?arg=${{secret}}`);\n+fetch('/api/concat' + suffix);\n+fetch('//other.invalid/api/protocolRelative');\n+const ignored = '/api/arbitrary';\n+const example = \"fetch('/api/quoted')\";\n+// axios.get('/api/commented');\n fetch('/api/unchanged');"
+            ),
+            1,
+        ),
+        hunk("other.gql", "+mutation RemoveWidget { removeWidget }", 1),
+        hunk(
+            "fragment.graphql",
+            " }\n query GetWidget {\n-  oldField\n+  newField\n   ...WidgetDetails\n }\n fragment WidgetDetails on Widget {\n-  label: displayName\n+  label: publicName\n }",
+            1,
+        ),
+        hunk(
+            "unsafe.ts",
+            r#"+fetch('https://hooks.slack.com/services/Tdemo/Bdemo/example-only');
++axios.post('/services/Tdemo/Bdemo/example-only');
++const nested = `outer ${ { sample: `fetch('/api/example')` } } end`;"#,
+            1,
+        ),
+    ];
+    let targets = collect_linked_targets(&review);
+    assert_eq!(
+        targets.symbols,
+        [
+            "/api/metadata",
+            "/api/widgets.v2",
+            &route,
+            "OldWidget",
+            "RemoveWidget",
+            "ReserveWidget",
+            "SchemaOnly",
+            "UpdateWidget",
+            "booked",
+            "displayName",
+            "label",
+            "newField",
+            "oldField",
+            "oldWidget",
+            "publicName",
+            "receiptCode",
+            "removeWidget",
+            "reserveWidget",
+            "scheduleTime",
+            "updateWidget",
+        ]
+        .into_iter()
+        .collect::<std::collections::BTreeSet<_>>()
+        .into_iter()
+        .collect::<Vec<_>>()
+    );
+    // Use actual fixture contents and the provider's search arguments; the
+    // fixture adapter keeps this offline test independent of ripgrep installs.
+    let rg = s.fake(
+        "linked-fixture-search",
+        r#"[ "$1 $2 $3" = '--with-filename --line-number --no-heading' ] || exit 2
+shift 3
+while [ "$1" = --glob ]; do shift 2; done
+files='catalog.json schema.json consumer.ts'
+if [ "$1" = --type-add ]; then
+    [ "$2" = 'revuapiscript:*.{[jJ][sS],[jJ][sS][xX],[tT][sS],[tT][sS][xX],[mM][jJ][sS],[cC][jJ][sS],[mM][tT][sS],[cC][tT][sS]}' ] || exit 2
+    [ "$3 $4" = '--type revuapiscript' ] || exit 2
+    files=consumer.ts
+    shift 4
+fi
+patterns=
+while [ "$1" = -e ]; do
+    patterns="${patterns:+$patterns|}$2"
+    shift 2
+done
+[ "$1 $2" = '-- .' ] && [ -n "$patterns" ] || exit 2
+exec grep -HnE -- "$patterns" $files"#,
+    );
+    let env = env(&s);
+    let git = Git::new(&env).with_executable("/usr/bin/git");
+    let repos = [linked.display().to_string()];
+    let evidence = run_linked_stage(
+        &review,
+        &repos,
+        LinkedOptions {
+            git: &git,
+            rg: rg.as_os_str(),
+            env: &env,
+            cancelled: None,
+        },
+    )
+    .unwrap();
+    let matches: Vec<_> = evidence
+        .consumers
+        .iter()
+        .map(|row| {
+            let file = if row.symbol == "SchemaOnly" {
+                "schema.json"
+            } else {
+                "consumer.ts"
+            };
+            assert_eq!(row.file, file);
+            (row.symbol.as_str(), row.line)
+        })
+        .collect();
+    let mut matches = matches;
+    matches.sort_unstable();
+    assert_eq!(
+        matches,
+        [
+            ("/api/metadata", 5),
+            ("/api/metadata", 29),
+            (route.as_str(), 3),
+            ("/api/widgets.v2", 4),
+            ("/api/widgets.v2", 18),
+            ("/api/widgets.v2", 23),
+            ("ReserveWidget", 1),
+            ("SchemaOnly", 1),
+            ("UpdateWidget", 2),
+            ("booked", 1),
+            ("label", 20),
+            ("newField", 19),
+            ("publicName", 20),
+            ("receiptCode", 1),
+            ("reserveWidget", 1),
+            ("scheduleTime", 2),
+            ("updateWidget", 2),
+        ]
+    );
+    assert_eq!(evidence.consumers.len(), 17);
+
+    let context = InputPackContext {
+        linked: Some(&evidence),
+        ..Default::default()
+    };
+    let rules = Default::default();
+    let pack = assemble_input_pack(&review, &rules, &context);
+    let cache = input_pack_cache_parts(&review, &rules, &context);
+    let start = pack.find("\n\n## Linked repository evidence").unwrap();
+    let end = pack.find("\n\n## Static analysis").unwrap();
+    let section = &pack[start..end];
+    assert_eq!(cache.policy_parts["linked"], prompt_digest([section]));
+    assert_eq!(section.matches(&route).count(), 2);
+    assert!(section.contains("\"file\": \"consumer.ts\""));
+    let mut changed = evidence.clone();
+    changed.consumers[0].line += 1;
+    let changed_context = InputPackContext {
+        linked: Some(&changed),
+        ..context
+    };
+    assert_ne!(
+        cache.policy,
+        input_pack_cache_parts(&review, &rules, &changed_context).policy
+    );
+    assert!(!section.contains("private-consumer"));
+    assert!(!section.contains("private-producer"));
+    assert!(!section.contains("repo_outcomes"));
+    // An external caller can still use the original literal and wire shape.
+    let literal = LinkedEvidence {
+        status: evidence.status,
+        exact: evidence.exact,
+        symbols: evidence.symbols.clone(),
+        consumers: evidence.consumers.clone(),
+        provenance: evidence.provenance.clone(),
+        diagnostics: evidence.diagnostics.clone(),
+        truncated: evidence.truncated,
+    };
+    let serialized = serde_json::to_value(&literal).unwrap();
+    assert_eq!(serialized.as_object().unwrap().len(), 7);
+    assert!(serialized.get("repo_outcomes").is_none());
+    assert_eq!(
+        serde_json::from_value::<LinkedEvidence>(serialized).unwrap(),
+        evidence
+    );
+}
+
+#[test]
+fn providers_context_linked_prompt_preserves_targets() {
+    use revu_engine::{
+        context::linked::{
+            LINKED_RENDER_MAX_BYTES, LinkedConsumer, LinkedEvidence, LinkedProvenance,
+        },
+        input::pack::{
+            InputPackContext, assemble_input_pack, input_pack_cache_parts, prompt_digest,
+        },
+    };
+    let s = Sandbox::new();
+    let review = input(&s.checkout(), "", "", &[]);
+    let mut evidence = LinkedEvidence::empty(LinkedStatus::Ok);
+    let commit = "c".repeat(40);
+    evidence.provenance = vec![LinkedProvenance {
+        repo: format!("/{}checkout", "directory/".repeat(45)),
+        branch: "main".into(),
+        commit: commit.clone(),
+        index: "git-text".into(),
+        dirty: true,
+    }];
+    let route = "/api/changed-with-no-consumers";
+    evidence.symbols = vec![route.to_owned(), "Widget".to_owned()];
+    evidence.consumers = (1..=20)
+        .map(|line| LinkedConsumer {
+            repo: format!("/{}checkout", "directory/".repeat(45)),
+            symbol: "Widget".into(),
+            file: format!("{}caller.ts", "directory/".repeat(45)),
+            line,
+        })
+        .collect();
+    let rules = Default::default();
+    let context = InputPackContext {
+        linked: Some(&evidence),
+        ..Default::default()
+    };
+    let pack = assemble_input_pack(&review, &rules, &context);
+    let start = pack.find("\n\n## Linked repository evidence").unwrap();
+    let end = pack.find("\n\n## Static analysis").unwrap();
+    let section = &pack[start..end];
+    assert!(section.len() <= LINKED_RENDER_MAX_BYTES);
+    assert!(section.contains(route));
+    assert!(section.contains(&commit));
+    assert!(section.contains("caller.ts"));
+    assert!(section.contains("\"consumers_omitted\""));
+    assert!(!section.contains("\"symbols_omitted\""));
+    let cache = input_pack_cache_parts(&review, &rules, &context);
+    assert_eq!(cache.policy_parts["linked"], prompt_digest([section]));
+}
+
+#[test]
+fn providers_context_linked_target_cap_preserves_exports() {
+    use revu_engine::context::linked::{LINKED_MAX_SYMBOLS, collect_linked_targets};
+
+    let s = Sandbox::new();
+    let mut review = input(&s.checkout(), "", "", &[]);
+    let routes: Vec<_> = (0..LINKED_MAX_SYMBOLS + 1)
+        .map(|i| format!("/api/widget-{i:02}"))
+        .collect();
+    let calls: String = routes
+        .iter()
+        .rev()
+        .map(|route| format!("+fetch('{route}');\n"))
+        .collect();
+    review.hunks.push(hunk("routes.ts", &calls, 1));
+    let route_only = collect_linked_targets(&review);
+    assert!(route_only.truncated);
+    assert_eq!(route_only.symbols, routes[..LINKED_MAX_SYMBOLS]);
+
+    review
+        .hunks
+        .push(hunk("api.ts", "+export function listWidgets() {}", 1));
+    let mixed = collect_linked_targets(&review);
+    let mut expected = routes[..LINKED_MAX_SYMBOLS - 1].to_vec();
+    expected.push("listWidgets".into());
+    assert!(mixed.truncated);
+    assert_eq!(mixed.symbols, expected);
+}
+
+#[test]
+fn providers_context_linked_script_and_subscription_edges() {
+    use revu_engine::context::linked::collect_linked_targets;
+    let s = Sandbox::new();
+    let mut review = input(&s.checkout(), "", "", &[]);
+    review.hunks = vec![
+        hunk(
+            "subscription.gql",
+            "+subscription Updates { updatedWidget }",
+            1,
+        ),
+        hunk(
+            "shorthand.gql",
+            " fragment Details on User { id }\n { viewer {\n+displayName\n } }",
+            1,
+        ),
+        hunk(
+            "client.tsx",
+            r#"+const expr = () => /['"`]/; fetch('/api/after-arrow');
++const view = <div>fetch('/api/jsx-text');<span>axios.get('/api/nested-text')</span>{fetch('/api/jsx-expression')}</div>;
++const fragment = <>fetch('/api/fragment-text'){fetch('/api/fragment-expression')}</>;
++export default <div>fetch('/api/default-text'){fetch('/api/default-expression')}</div>;
++const id = <T extends unknown>(x: T) => x; fetch('/api/after-generic');
++axios.get<User>('/api/typed');
++axios.get<User[]>('/api/typed-array');
++api.post<Page<User>>('/api/typed-nested');
++api.post<{ id: string }>('/api/typed-object');
++const comparison = axios.get < limit > ('/api/comparison');
++const conjunction = axios.get<limit && limit>('/api/conjunction');
++const unbalanced = axios.get<Page<User>('/api/unbalanced');
++préfetch('/api/unicode-helper');
++const filter = cached || /[fetch('/api/regex-class')]/;
++const doc = gql`subscription Embedded { embeddedWidget }`;"#,
+            1,
+        ),
+    ];
+    assert_eq!(
+        collect_linked_targets(&review).symbols,
+        [
+            "/api/after-arrow",
+            "/api/after-generic",
+            "/api/default-expression",
+            "/api/fragment-expression",
+            "/api/jsx-expression",
+            "/api/typed",
+            "/api/typed-array",
+            "/api/typed-nested",
+            "/api/typed-object",
+            "Embedded",
+            "Updates",
+            "displayName",
+            "embeddedWidget",
+            "updatedWidget",
+        ]
+    );
+}
+
+#[test]
+fn providers_context_linked_discovery_hunks() {
+    use revu_engine::context::linked::collect_linked_targets;
+
+    let s = Sandbox::new();
+    let mut review = input(&s.checkout(), "", "", &[]);
+    review.hunks = vec![
+        hunk("operation.gql", " query GetWidget {\n   widgetList {", 1),
+        hunk("operation.gql", "-    oldField\n+    newField\n   }\n }", 3),
+        hunk("arguments.gql", " query FindWidgets {\n   findWidgets(", 1),
+        hunk(
+            "arguments.gql",
+            "-    filter: OLD\n+    filter: NEW\n   ) {",
+            3,
+        ),
+        hunk("arguments.gql", "+    visibleField\n   }\n }", 5),
+        hunk("gap.gql", " query SearchWidgets {", 1),
+        hunk(
+            "gap.gql",
+            "+  { hiddenArgument: ENUM }\n+  query: { nestedArgument: OTHER }\n   )\n }\n+query RecoveredWidget { recoveredField }",
+            10,
+        ),
+        hunk("unknown.gql", "+  { unknownArgument: ENUM }\n   )\n }", 20),
+        hunk("other.gql", "+  unanchoredField\n }", 3),
+        hunk("shorthand.gql", "+{ topField }", 1),
+        hunk(
+            "client.ts",
+            r#"+const a = /['"`/]/g; fetch('/api/after-regex');
++const b = /\/*not-a-comment/; fetch('/api/after-escaped');
++const c = `${/}/.test(v) ? "{" : "}"}`; fetch('/api/after-template');
++const divisor = numerator / fetch('/api/division') / denominator;
+ fetch(
+   '/api/new-delimiter'
+-  + suffix
++  , options
+ );
+ fetch(
+   '/api/old-delimiter'
+-  )
++  + suffix)
+ fetch(
+   '/api/options-only',
+-  oldOptions
++  newOptions
+ );"#,
+            1,
+        ),
+        hunk(
+            "client.ts",
+            r#"-fetch('/api/old-comment-example');
++fetch('/api/new-comment-example');
+ */
+-fetch('/api/old-after-comment');
++fetch('/api/new-after-comment');
+ const marker = "*/";"#,
+            20,
+        ),
+    ];
+    assert_eq!(
+        collect_linked_targets(&review).symbols,
+        [
+            "/api/after-escaped",
+            "/api/after-regex",
+            "/api/after-template",
+            "/api/division",
+            "/api/new-after-comment",
+            "/api/new-delimiter",
+            "/api/old-after-comment",
+            "/api/old-delimiter",
+            "RecoveredWidget",
+            "newField",
+            "oldField",
+            "recoveredField",
+            "topField",
+            "visibleField",
+        ],
+    );
+}
+
+#[test]
+fn providers_context_linked_http_ambiguous_search_path_is_partial() {
+    let s = Sandbox::new();
+    let cwd = s.checkout();
+    init(&s, &cwd);
+    fs::write(
+        cwd.join("consumer:123:client.ts"),
+        "fetch('/api/widget');\n",
+    )
+    .unwrap();
+    let head = commit(&s, &cwd, "consumer");
+    let mut review = input(&cwd, &head, &head, &["api.ts"]);
+    review.hunks = vec![hunk("api.ts", "+fetch('/api/widget');", 1)];
+    let rg = s.fake(
+        "linked-ambiguous-search-path",
+        "exec grep -HnF /api/widget ./consumer:123:client.ts",
+    );
+    let env = env(&s);
+    let git = Git::new(&env).with_executable("/usr/bin/git");
+    let evidence = run_linked_stage(
+        &review,
+        &[cwd.display().to_string()],
+        LinkedOptions {
+            git: &git,
+            rg: rg.as_os_str(),
+            env: &env,
+            cancelled: None,
+        },
+    )
+    .unwrap();
+    assert_eq!(evidence.status, LinkedStatus::Partial);
+    assert!(evidence.consumers.is_empty());
+    assert!(!evidence.truncated);
+    assert!(
+        evidence.diagnostics.is_empty(),
+        "{:?}",
+        evidence.diagnostics
+    );
+}
+
+#[test]
+fn providers_context_linked_mixed_search_retains_partial_results() {
+    let s = Sandbox::new();
+    let cwd = s.checkout();
+    init(&s, &cwd);
+    fs::write(
+        cwd.join("consumer.ts"),
+        "const re = /['\"`/]/g; fetch('/api/widget');\nfindWidget();\n",
+    )
+    .unwrap();
+    let head = commit(&s, &cwd, "consumer");
+    let mut review = input(&cwd, &head, &head, &["api.ts"]);
+    review.hunks = vec![hunk(
+        "api.ts",
+        "+export function findWidget() {}\n+fetch('/api/widget');",
+        1,
+    )];
+    let env = env(&s);
+    let git = Git::new(&env).with_executable("/usr/bin/git");
+    let repos = [cwd.display().to_string()];
+    for (name, route_pass, identifier_pass, expected, truncated, diagnostic) in [
+        (
+            "identifier-fails",
+            "grep -HnF /api/widget consumer.ts",
+            "exit 2",
+            &["/api/widget"][..],
+            false,
+            "search pass failed",
+        ),
+        (
+            "route-fails",
+            "exit 2",
+            "grep -HnF findWidget consumer.ts",
+            &["findWidget"],
+            false,
+            "search pass failed",
+        ),
+        (
+            "route-caps",
+            "grep -HnF /api/widget consumer.ts; printf '%300000s' x",
+            "grep -HnF findWidget consumer.ts",
+            &["/api/widget", "findWidget"],
+            true,
+            "search output truncated",
+        ),
+        (
+            "route-source-limit",
+            "grep -HnF /api/widget consumer.ts; i=0; while [ $i -lt 256 ]; do i=$((i+1)); echo \"missing$i.ts:1:fetch('/api/widget')\"; done",
+            "grep -HnF findWidget consumer.ts",
+            &["/api/widget", "findWidget"],
+            true,
+            "HTTP source limit reached",
+        ),
+        (
+            "route-times-out",
+            "exec /bin/sleep 60",
+            "grep -HnF findWidget consumer.ts",
+            &["findWidget"],
+            false,
+            "search pass timed out",
+        ),
+    ] {
+        let rg = s.fake(
+            name,
+            &format!(
+                "for arg in \"$@\"; do\n  if [ \"$arg\" = --type-add ]; then\n    {route_pass}\n    exit $?\n  fi\ndone\n{identifier_pass}"
+            ),
+        );
+        let evidence = run_linked_stage(
+            &review,
+            &repos,
+            LinkedOptions {
+                git: &git,
+                rg: rg.as_os_str(),
+                env: &env,
+                cancelled: None,
+            },
+        )
+        .unwrap();
+        assert_eq!(evidence.status, LinkedStatus::Partial, "{name}");
+        assert_eq!(evidence.truncated, truncated, "{name}");
+        assert_eq!(evidence.provenance.len(), 1, "{name}");
+        assert!(
+            evidence
+                .diagnostics
+                .iter()
+                .any(|line| line.contains(diagnostic)),
+            "{name}: {:?}",
+            evidence.diagnostics
+        );
+        let mut matches: Vec<_> = evidence
+            .consumers
+            .iter()
+            .map(|row| row.symbol.as_str())
+            .collect();
+        matches.sort_unstable();
+        assert_eq!(matches, expected, "{name}");
+    }
+}
+
+#[test]
 fn providers_context_linked_checkout() {
     let sandbox = Sandbox::new();
     let cwd = sandbox.checkout();
@@ -1996,6 +2587,9 @@ fn providers_context_linked_checkout() {
     assert!(evidence.provenance[0].dirty);
     assert_eq!(evidence.consumers.len(), 2);
     assert!(!evidence.exact);
+    assert_eq!(evidence.provenance.len(), 1);
+    assert_eq!(evidence.diagnostics.len(), 2);
+    fs::remove_file(linked.join("dirty")).unwrap();
     let none = sandbox.fake("linked-none", "exit 1");
     let no_matches = run_linked_stage(
         &input,
@@ -2007,6 +2601,7 @@ fn providers_context_linked_checkout() {
     )
     .unwrap();
     assert!(no_matches.consumers.is_empty() && !no_matches.exact);
+    assert_eq!(no_matches.status, LinkedStatus::Ok);
     assert!(
         no_matches
             .diagnostics
@@ -2017,11 +2612,43 @@ fn providers_context_linked_checkout() {
         run_linked_stage(&input, &[], opts()).unwrap().status,
         LinkedStatus::Unavailable
     );
+    for (script, body, reason) in [
+        ("linked-failed", "exit 2", "search unavailable"),
+        ("linked-timeout", "exec /bin/sleep 60", "search timed out"),
+    ] {
+        let rg = sandbox.fake(script, body);
+        let unavailable = run_linked_stage(
+            &input,
+            &repos,
+            LinkedOptions {
+                rg: rg.as_os_str(),
+                ..opts()
+            },
+        )
+        .unwrap();
+        assert_eq!(unavailable.status, LinkedStatus::Unavailable);
+        assert!(unavailable.consumers.is_empty());
+        assert!(
+            unavailable
+                .diagnostics
+                .iter()
+                .any(|line| line.ends_with(reason))
+        );
+    }
     input.hunks.clear();
-    assert_eq!(
-        run_linked_stage(&input, &repos, opts()).unwrap().status,
-        LinkedStatus::Skipped
-    );
+    let probe = sandbox.path("unexpected-search");
+    let rg = sandbox.fake("unexpected-rg", &format!("touch '{}'", probe.display()));
+    let skipped = run_linked_stage(
+        &input,
+        &repos,
+        LinkedOptions {
+            rg: rg.as_os_str(),
+            ..opts()
+        },
+    )
+    .unwrap();
+    assert_eq!(skipped.status, LinkedStatus::Skipped);
+    assert!(!probe.exists());
 }
 
 fn private_snapshot_fixture() -> (Sandbox, ReviewInput, SnapshotAnalyzer, PathBuf) {
@@ -3973,12 +4600,23 @@ fn providers_context_linked_limits_and_cancellation() {
         env: &env,
         cancelled: None,
     };
-    let repos = vec![cwd.display().to_string(); 9];
+    let alias = s.path("same-checkout");
+    std::os::unix::fs::symlink(&cwd, &alias).unwrap();
+    let mut repos = vec![cwd.display().to_string(); 9];
+    repos[1] = alias.display().to_string();
     let result = run_linked_stage(&input, &repos, opts()).unwrap();
-    assert_eq!(fs::read_to_string(&probe).unwrap().lines().count(), 8);
+    assert_eq!(fs::read_to_string(&probe).unwrap().lines().count(), 1);
     assert_eq!(result.status, LinkedStatus::Partial);
     assert!(result.truncated);
-    assert!(result.consumers.len() <= 20);
+    assert_eq!(result.provenance.len(), 1);
+    assert_eq!(
+        result
+            .consumers
+            .iter()
+            .map(|row| row.line)
+            .collect::<Vec<_>>(),
+        [1, 2, 3, 4, 5]
+    );
     assert!(
         result
             .diagnostics
@@ -3986,6 +4624,14 @@ fn providers_context_linked_limits_and_cancellation() {
             .any(|d| d.contains("consumer matches capped"))
     );
     fs::remove_file(&probe).unwrap();
+    // A distinct ninth checkout is searchable but past the repository cap.
+    let mut past_cap: Vec<_> = (0..8)
+        .map(|i| s.path(&format!("missing-{i}")).display().to_string())
+        .collect();
+    past_cap.push(cwd.display().to_string());
+    let result = run_linked_stage(&input, &past_cap, opts()).unwrap();
+    assert!(!probe.exists());
+    assert!(result.consumers.is_empty());
     let blocked = s.fake(
         "rg-stop",
         &format!("echo $$ >> '{}'; while :; do :; done", probe.display()),
@@ -4005,6 +4651,159 @@ fn providers_context_linked_limits_and_cancellation() {
     assert_eq!(fs::read_to_string(&probe).unwrap().lines().count(), 1);
     assert_reaped(&probe);
     assert!(git(&s, &cwd, &["status", "--porcelain"]).is_empty());
+}
+
+#[test]
+fn providers_context_linked_mixed_consumer_limit_shares_checkout_slots() {
+    let s = Sandbox::new();
+    let cwd = s.checkout();
+    init(&s, &cwd);
+    let routes = ["/alpha", "/bravo", "/charlie", "/delta"];
+    let identifiers = ["WidgetOne", "WidgetTwo", "WidgetThree", "WidgetFour"];
+    let calls = routes.map(|route| format!("fetch('{route}');\n")).concat();
+    let references = identifiers.map(|name| format!("{name}();\n")).concat();
+    fs::write(cwd.join("client.ts"), calls.repeat(6)).unwrap();
+    fs::write(cwd.join("widgets.ts"), references.repeat(6)).unwrap();
+    let head = commit(&s, &cwd, "mixed consumers");
+    let rg = s.fake(
+        "linked-mixed-cap",
+        "case \" $* \" in\n  *' --type-add '*) exec grep -Hn fetch client.ts ;;\n  *) exec grep -Hn Widget widgets.ts ;;\nesac",
+    );
+    let env = env(&s);
+    let git = Git::new(&env).with_executable("/usr/bin/git");
+    let repos = [cwd.display().to_string()];
+    for (route_count, identifier_count, expected) in [(4, 4, 10), (4, 1, 15), (1, 4, 5)] {
+        let mut review = input(&cwd, &head, &head, &["api.ts"]);
+        let changed: String = routes[..route_count]
+            .iter()
+            .map(|route| format!("+fetch('{route}');\n"))
+            .chain(
+                identifiers[..identifier_count]
+                    .iter()
+                    .map(|name| format!("+export const {name} = 1;\n")),
+            )
+            .collect();
+        review.hunks.push(hunk("api.ts", &changed, 1));
+        let evidence = run_linked_stage(
+            &review,
+            &repos,
+            LinkedOptions {
+                git: &git,
+                rg: rg.as_os_str(),
+                env: &env,
+                cancelled: None,
+            },
+        )
+        .unwrap();
+        assert_eq!(evidence.consumers.len(), 20);
+        assert_eq!(
+            evidence
+                .consumers
+                .iter()
+                .filter(|row| row.symbol.starts_with('/'))
+                .count(),
+            expected,
+            "routes retained with {route_count} route targets and {identifier_count} identifiers"
+        );
+        assert_eq!(evidence.status, LinkedStatus::Partial);
+        assert!(evidence.truncated);
+    }
+}
+
+#[test]
+fn providers_context_linked_global_consumer_limit() {
+    let s = Sandbox::new();
+    let cwd = s.checkout();
+    init(&s, &cwd);
+    let symbols = ["WidgetOne", "WidgetTwo", "WidgetThree", "WidgetFour"];
+    let lines = symbols.map(|symbol| format!("{symbol}();\n")).concat();
+    fs::write(cwd.join("caller.ts"), lines.repeat(5)).unwrap();
+    let head = commit(&s, &cwd, "consumers");
+    let mut repos = Vec::new();
+    for index in 1..=4 {
+        let repo = s.path(&format!("linked-{index}"));
+        git(
+            &s,
+            &cwd,
+            &["worktree", "add", "--detach", repo.to_str().unwrap(), &head],
+        );
+        if index == 4 {
+            fs::write(repo.join("caller.ts"), "WidgetOne();\n").unwrap();
+            commit(&s, &repo, "one consumer");
+        }
+        repos.push(repo.display().to_string());
+    }
+    let mut review = input(&cwd, &head, &head, &["api.ts"]);
+    review.hunks.push(hunk(
+        "api.ts",
+        &symbols
+            .map(|symbol| format!("+export const {symbol} = 1;\n"))
+            .concat(),
+        1,
+    ));
+    let rg = s.fake(
+        "linked-global-cap",
+        "exec grep -HnE 'Widget(One|Two|Three|Four)' caller.ts",
+    );
+    let env = env(&s);
+    let git = Git::new(&env).with_executable("/usr/bin/git");
+    let evidence = run_linked_stage(
+        &review,
+        &repos,
+        LinkedOptions {
+            git: &git,
+            rg: rg.as_os_str(),
+            env: &env,
+            cancelled: None,
+        },
+    )
+    .unwrap();
+    assert_eq!(evidence.consumers.len(), 60);
+    for (repo, count) in repos.iter().zip([20, 20, 20, 0]) {
+        assert_eq!(
+            evidence
+                .consumers
+                .iter()
+                .filter(|row| &row.repo == repo)
+                .count(),
+            count
+        );
+    }
+    assert_eq!(evidence.status, LinkedStatus::Partial);
+    assert!(evidence.truncated);
+}
+
+#[test]
+fn providers_context_linked_cancels_during_discovery() {
+    use std::cell::Cell;
+    let s = Sandbox::new();
+    let cwd = s.checkout();
+    let mut review = input(&cwd, "", "", &["api.ts"]);
+    // One changed row: cancellation must be checked during token scanning,
+    // not just before discovery or during hunk reconstruction.
+    review
+        .hunks
+        .push(hunk("api.ts", &format!("+{}", "x++;".repeat(20_000)), 1));
+    let polls = Cell::new(0);
+    let cancel = || {
+        polls.set(polls.get() + 1);
+        polls.get() >= 16
+    };
+    let env = env(&s);
+    let git = Git::new(&env).with_executable("/usr/bin/git");
+    let err = run_linked_stage(
+        &review,
+        &[cwd.display().to_string()],
+        LinkedOptions {
+            git: &git,
+            rg: std::ffi::OsStr::new("unused-search"),
+            env: &env,
+            cancelled: Some(&cancel),
+        },
+    )
+    .unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::Interrupted);
+    assert_eq!(polls.get(), 16);
 }
 
 #[test]
