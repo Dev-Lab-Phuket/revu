@@ -45,14 +45,6 @@ Revu uses `.revu.yaml` for writable repository rules and reads `.coderabbit.yaml
 - [Development hooks](docs/development.md)
 - [License](LICENSE)
 
-## Isolated hosted PR review
-
-For manually authorized, same-repository PRs on a dedicated Linux Docker host,
-use the separate `revu-hosted` executable. It previews by default and does not
-use a local checkout or local Revu credentials. Real containment qualification
-is required before rollout; see the [hosted operator runbook](docs/hosted.md).
-The local polling and webhook commands remain trusted-local only.
-
 ## Build options and workspace
 
 The default release binary needs no ONNX Runtime library. Typed decisions can

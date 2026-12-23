@@ -2612,7 +2612,6 @@ dependencies = [
  "reqwest",
  "revu-core",
  "revu-engine",
- "revu-hosted-protocol",
  "rusqlite",
  "rustix",
  "ryu-js",
@@ -2629,27 +2628,6 @@ dependencies = [
  "toml",
  "url",
  "uuid",
-]
-
-[[package]]
-name = "revu-hosted"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "clap",
- "revu-engine",
- "serde_json",
- "tempfile",
- "tokio",
- "tokio-util",
-]
-
-[[package]]
-name = "revu-hosted-protocol"
-version = "0.1.0"
-dependencies = [
- "serde",
- "serde_json",
 ]
 
 [[package]]
@@ -2680,15 +2658,6 @@ dependencies = [
  "tree-sitter-swift",
  "tree-sitter-typescript",
  "tree-sitter-zig",
-]
-
-[[package]]
-name = "revu-worker"
-version = "0.1.0"
-dependencies = [
- "base64 0.23.1",
- "revu-hosted-protocol",
- "sha1",
 ]
 
 [[package]]
