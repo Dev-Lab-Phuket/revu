@@ -1,32 +1,26 @@
-//! CLI dispatch for independent worktree and database maintenance modes.
+//! CLI dispatch for worktree, stalled-run, and database maintenance modes.
 
-use std::{env, fmt::Write as _, time::SystemTime};
+use std::{
+    env,
+    fmt::Write as _,
+    path::Path,
+    time::{Duration, SystemTime},
+};
 
 use clap::ArgMatches;
-use revu_engine::input::worktree_prune::prune_worktrees;
+use revu_engine::{input::worktree_prune::prune_worktrees, state::StateDb};
 
 use super::{Outcome, database_maintenance, flag};
 
 pub(super) fn run(args: &ArgMatches) -> Outcome {
-    let (database, compact, confirm, dry_run) = (
-        flag(args, "database"),
-        flag(args, "compact"),
-        flag(args, "confirm"),
-        flag(args, "dry_run"),
-    );
-    if !database && (compact || confirm) {
-        return Outcome::error("--compact/--confirm require --database");
+    let dry_run = flag(args, "dry_run");
+    if flag(args, "stalled_runs") {
+        return match stalled_runs(dry_run) {
+            Ok(output) => Outcome::stdout(output, 0),
+            Err(error) => Outcome::error(error),
+        };
     }
-    if confirm && !compact {
-        return Outcome::error("--confirm requires --compact");
-    }
-    if compact && dry_run {
-        return Outcome::error("--compact cannot be combined with --dry-run");
-    }
-    if compact && !confirm {
-        return Outcome::error("--compact requires --confirm; stop all Revu processes first");
-    }
-    if database {
+    if flag(args, "database") {
         return database_maintenance::run(args);
     }
 
@@ -58,4 +52,33 @@ pub(super) fn run(args: &ArgMatches) -> Outcome {
         output.push_str("no stale worktrees\n");
     }
     Outcome::stdout(output, u8::from(failed))
+}
+
+fn stalled_runs(dry_run: bool) -> Result<String, Box<dyn std::error::Error>> {
+    let home = env::var_os("HOME");
+    let path = database_maintenance::configured_state_path(home.as_deref().map(Path::new))?;
+    let now = SystemTime::now().into();
+    let runs = if dry_run {
+        StateDb::open_read_only(path)?
+            .state()
+            .admin_in_flight(now)?
+    } else {
+        StateDb::open(path)?.recover_stalled_runs(now, Duration::ZERO)?
+    };
+    let verb = if dry_run { "would abort" } else { "aborted" };
+    let mut output = String::new();
+    for run in runs.into_iter().filter(|run| run.stalled) {
+        let age = run
+            .age
+            .map_or_else(|| "unknown".into(), |ms| format!("{}s", ms / 1000));
+        let _ = writeln!(
+            output,
+            "{verb} {} {} {}, age {age}",
+            run.id, run.repo, run.mode
+        );
+    }
+    if output.is_empty() {
+        output.push_str("no stalled runs\n");
+    }
+    Ok(output)
 }

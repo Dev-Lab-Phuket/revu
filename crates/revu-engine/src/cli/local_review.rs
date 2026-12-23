@@ -21,7 +21,9 @@ use revu_core::{
 use crate::{
     cli::{
         local_repo::{optional_review_root, safe_repo_key},
-        local_runtime::{CallbackError, CallbackInput, run_review_callback, with_prepare_context},
+        local_runtime::{
+            CallbackError, CallbackInput, run_review_callback_with_retention, with_prepare_context,
+        },
     },
     context::linked::LinkedSkipReason,
     input::{
@@ -232,11 +234,13 @@ async fn run(
     };
     let stdout = wire::SharedWriter(std::cell::RefCell::new(stdout));
     let result = if let Ok(repo) = repo {
-        run_review_callback(
+        run_review_callback_with_retention(
             callback,
             &repo,
             options.mode.stored_mode(),
-            human,
+            options.config["retention"]["enabled"] != false,
+            &human,
+            diagnostic,
             async |run| {
                 let mut events = wire::Events::new(run, options.format, &stdout, diagnostic);
                 let graph = std::sync::Arc::new(

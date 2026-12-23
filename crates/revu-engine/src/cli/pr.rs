@@ -42,7 +42,7 @@ use crate::{
         local_repo::local_review_root,
         poll,
         review_history::median_task_cost,
-        run_completion::{reviewer_skips, set_reviewer_metrics},
+        run_completion::{recover_stalled_before_review, reviewer_skips, set_reviewer_metrics},
         strings,
     },
     context::snapshot::SnapshotPreparation,
@@ -309,6 +309,11 @@ async fn run_pr_with_identity(
     let mut state = StateDb::open(options.state_path)?;
     let events_state = StateDb::open(options.state_path)?;
     let id = run_id.map_or_else(|| uuid::Uuid::new_v4().to_string(), str::to_owned);
+    recover_stalled_before_review(
+        &mut state,
+        options.config["retention"]["enabled"] != false,
+        &warn,
+    );
     state.start_run(StartRun {
         id: &id,
         repo: &reference.repo,

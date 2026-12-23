@@ -15,6 +15,7 @@ use crate::{
         local_cache::CachedReviewError,
         run_completion::{
             ReviewerCheckpoint, RunInputError, Stage, finish_review_run, put_run_input,
+            recover_stalled_before_review,
         },
     },
     input::recorded_input::RecordedRunInput,
@@ -205,6 +206,18 @@ pub async fn run_review_callback<T>(
     warn: impl Fn(&str),
     review: impl AsyncFnOnce(&LocalRun<'_>) -> Result<T, CallbackError>,
 ) -> Result<T, CallbackError> {
+    run_review_callback_with_retention(input, repo, stored_mode, true, &warn, &warn, review).await
+}
+
+pub(super) async fn run_review_callback_with_retention<T>(
+    input: CallbackInput<'_>,
+    repo: &str,
+    stored_mode: &str,
+    retention_enabled: bool,
+    warn: &dyn Fn(&str),
+    diagnostic: &dyn Fn(&str),
+    review: impl AsyncFnOnce(&LocalRun<'_>) -> Result<T, CallbackError>,
+) -> Result<T, CallbackError> {
     let CallbackInput {
         run_id,
         state,
@@ -216,9 +229,12 @@ pub async fn run_review_callback<T>(
         cancel,
         state: RefCell::new(state),
         reviewer: RefCell::new(ReviewerCheckpoint::default()),
-        warn: &warn,
+        warn,
     };
     run.check_cancelled()?;
+    if let Some(state) = run.state.get_mut().as_deref_mut() {
+        recover_stalled_before_review(state, retention_enabled, diagnostic);
+    }
     if let Some(state) = run.state.get_mut().as_deref()
         && let Err(error) = state.start_run(StartRun {
             id: run_id,
@@ -267,7 +283,7 @@ pub async fn run_review_callback<T>(
             };
             run.reviewer
                 .get_mut()
-                .apply(state, run_id, &mut finish.metrics, &warn);
+                .apply(state, run_id, &mut finish.metrics, warn);
             if status == RunStatus::Completed {
                 finish_review_run(state, run_id, finish, &[]).map(|_| ())
             } else {
@@ -307,4 +323,69 @@ pub fn with_prepare_context<T>(
 
 fn bounded(text: &str) -> String {
     revu_core::control::utf16_prefix(&text.split_whitespace().collect::<Vec<_>>().join(" "), 500)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn stalled_runs_recover_on_review_start_only_with_retention_and_a_day_of_inactivity() {
+        let mut child = std::process::Command::new("/bin/sh")
+            .args(["-c", "exit 0"])
+            .spawn()
+            .unwrap();
+        let pid = child.id();
+        assert!(child.wait().unwrap().success());
+        for (enabled, fails) in [(false, false), (true, false), (true, true)] {
+            let mut db = StateDb::open(":memory:").unwrap();
+            let now = chrono::Utc::now();
+            for (id, hours) in [("old", 24), ("recent", 23)] {
+                db.connection().execute("INSERT INTO runs (id, repo, mode, started_at, updated_at, pid) VALUES (?1, 'o/r', 'branch', ?2, ?2, ?3)",
+                    rusqlite::params![id, (now - chrono::TimeDelta::hours(hours)).to_rfc3339(), pid]).unwrap();
+            }
+            if fails {
+                db.connection().execute_batch("CREATE TEMP TRIGGER recovery_fails BEFORE UPDATE ON runs WHEN OLD.id = 'old' BEGIN SELECT RAISE(ABORT, 'fixture failure'); END").unwrap();
+            }
+            let diagnostics = RefCell::new(Vec::new());
+            run_review_callback_with_retention(
+                CallbackInput {
+                    run_id: "new-review",
+                    state: Some(&mut db),
+                    cancel: &CancellationToken::new(),
+                },
+                "o/r",
+                "branch",
+                enabled,
+                &|warning| panic!("{warning}"),
+                &|warning| diagnostics.borrow_mut().push(warning.to_owned()),
+                async |run| {
+                    let db = run.state().unwrap();
+                    for (id, status) in [
+                        (
+                            "old",
+                            if enabled && !fails {
+                                "aborted"
+                            } else {
+                                "running"
+                            },
+                        ),
+                        ("recent", "running"),
+                        ("new-review", "running"),
+                    ] {
+                        assert_eq!(db.get_run(id).unwrap().unwrap().status, status);
+                    }
+                    Ok(())
+                },
+            )
+            .await
+            .unwrap();
+            let expected: &[&str] = if fails {
+                &["warning: stalled-run recovery unavailable; review continues"]
+            } else {
+                &[]
+            };
+            assert_eq!(diagnostics.into_inner(), expected);
+        }
+    }
 }

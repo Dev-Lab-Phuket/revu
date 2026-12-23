@@ -1,5 +1,7 @@
 //! Persist explicit stage accounting and immutable rerun input.
 
+use std::time::{Duration, SystemTime};
+
 use revu_core::{
     output::js_number::json_stringify,
     types::{ReviewerInstanceStats, ReviewerSkippedStats, TaskCounts},
@@ -28,6 +30,20 @@ use crate::{
         },
     },
 };
+
+pub(super) fn recover_stalled_before_review(
+    state: &mut StateDb,
+    retention_enabled: bool,
+    warn: &dyn Fn(&str),
+) {
+    if retention_enabled
+        && state
+            .recover_stalled_runs(SystemTime::now().into(), Duration::from_secs(24 * 60 * 60))
+            .is_err()
+    {
+        warn("warning: stalled-run recovery unavailable; review continues");
+    }
+}
 
 /// References to stage results, not guesses based on findings or memo hits.
 pub enum Stage<'a> {

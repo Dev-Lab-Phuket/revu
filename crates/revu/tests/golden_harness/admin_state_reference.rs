@@ -51,8 +51,100 @@ fn seed(path: &Path, doctor: bool) {
     )
     .unwrap();
     if doctor {
-        db.execute_batch(&format!("INSERT INTO runs(id,repo,mode,started_at,updated_at,status,planned,completed) VALUES ('stalled','o/r','branch','{OLD}','{OLD}','running',8,2),('progress','o/r','branch','{START}','{START}','running',8,1)")).unwrap();
+        db.execute(&format!("INSERT INTO runs(id,repo,mode,started_at,updated_at,status,planned,completed,pid) VALUES ('stalled','o/r','branch','{OLD}','{OLD}','running',8,2,?1),('progress','o/r','branch','{START}','{START}','running',8,1,?2)"), [dead_pid(), std::process::id()]).unwrap();
     }
+}
+
+#[test]
+fn admin_state_stalled_runs_preview_apply_and_flag_conflicts() {
+    let ctx = TestContext::new().unwrap();
+    seed(&ctx.state, true);
+    let baseline = fs::read(&ctx.state).unwrap();
+    let invoke = |args: &[&str]| {
+        let mut invocation = vec![
+            "-c",
+            SETUP,
+            "stalled_test",
+            "stalled",
+            ctx.state.to_str().unwrap(),
+            env!("CARGO_BIN_EXE_revu"),
+            "prune",
+            "--stalled-runs",
+        ];
+        invocation.extend_from_slice(args);
+        let argv = invocation.into_iter().map(OsStr::new).collect::<Vec<_>>();
+        let mut child = ctx
+            .spawn_in("/bin/sh", &argv, ChildLimits::default(), &ctx.repo)
+            .unwrap();
+        let output = child.wait_output().unwrap();
+        (child, output)
+    };
+    let (child, preview) = invoke(&["--dry-run"]);
+    assert!(preview.status.success(), "{preview:?}");
+    assert_eq!(
+        normalize(
+            String::from_utf8(preview.stdout).unwrap(),
+            child.root(),
+            &ctx.repo
+        ),
+        "would abort stalled o/r branch, age <clock>\n"
+    );
+    assert!(preview.stderr.is_empty());
+    let path = child.root().join("state.db");
+    assert_eq!(fs::read(&path).unwrap(), baseline);
+    assert!(!path.with_extension("db-wal").exists());
+    assert!(!path.with_extension("db-shm").exists());
+
+    let (child, applied) = invoke(&[]);
+    assert!(applied.status.success(), "{applied:?}");
+    assert_eq!(
+        normalize(
+            String::from_utf8(applied.stdout).unwrap(),
+            child.root(),
+            &ctx.repo
+        ),
+        "aborted stalled o/r branch, age <clock>\n"
+    );
+    let applied_path = child.root().join("state.db");
+    let snapshot = StateDb::open_read_only(&applied_path).unwrap();
+    assert_eq!(
+        snapshot.state().get_run("stalled").unwrap().unwrap().status,
+        "aborted"
+    );
+    assert_eq!(
+        snapshot
+            .state()
+            .get_run("progress")
+            .unwrap()
+            .unwrap()
+            .status,
+        "running"
+    );
+    fs::copy(applied_path, &ctx.state).unwrap();
+    let (_, again) = invoke(&[]);
+    assert!(again.status.success(), "{again:?}");
+    assert_eq!(again.stdout, b"no stalled runs\n");
+
+    for conflict in ["--database", "--compact", "--confirm"] {
+        let (_, output) = invoke(&[conflict]);
+        assert_eq!(output.status.code(), Some(1));
+        assert!(output.stdout.is_empty());
+        assert!(
+            String::from_utf8(output.stderr)
+                .unwrap()
+                .contains("--stalled-runs cannot be combined")
+        );
+    }
+}
+
+fn dead_pid() -> u32 {
+    let mut child = std::process::Command::new("/bin/sh")
+        .args(["-c", "exit 0"])
+        .spawn()
+        .unwrap();
+    let pid = child.id();
+    assert!(child.wait().unwrap().success());
+    pid
 }
 
 fn normalize(mut text: String, sandbox: &Path, repo: &Path) -> String {
@@ -186,6 +278,13 @@ fn compare(case: &Value, name: &str, out: Output, child: &Path, repo: &Path) {
     }
     if name == "doctor-healthy" {
         assert!(child.join("tmp/revu-pr-orphan").is_dir());
+    }
+    if name.starts_with("doctor-") {
+        let snapshot = StateDb::open_read_only(child.join("state.db")).unwrap();
+        assert_eq!(
+            snapshot.state().get_run("stalled").unwrap().unwrap().status,
+            "running"
+        );
     }
 }
 
