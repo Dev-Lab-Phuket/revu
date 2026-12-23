@@ -124,7 +124,7 @@ fn accounting(output: &mut CheckOutput, path: &Path, temporary: &Path) -> Option
     }
 }
 
-fn duration(ms: Option<i64>) -> String {
+pub(in crate::cli) fn duration(ms: Option<i64>) -> String {
     let Some(ms) = ms else {
         return "NaNh".into();
     };

@@ -68,9 +68,7 @@ fn stalled_runs(dry_run: bool) -> Result<String, Box<dyn std::error::Error>> {
     let verb = if dry_run { "would abort" } else { "aborted" };
     let mut output = String::new();
     for run in runs.into_iter().filter(|run| run.stalled) {
-        let age = run
-            .age
-            .map_or_else(|| "unknown".into(), |ms| format!("{}s", ms / 1000));
+        let age = super::doctor::duration(run.age);
         let _ = writeln!(
             output,
             "{verb} {} {} {}, age {age}",

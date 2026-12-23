@@ -59,6 +59,14 @@ fn seed(path: &Path, doctor: bool) {
 fn admin_state_stalled_runs_preview_apply_and_flag_conflicts() {
     let ctx = TestContext::new().unwrap();
     seed(&ctx.state, true);
+    StateDb::open(&ctx.state)
+        .unwrap()
+        .connection()
+        .execute(
+            "UPDATE runs SET started_at = ? WHERE id = 'stalled'",
+            [(chrono::Utc::now() - chrono::TimeDelta::days(90)).to_rfc3339()],
+        )
+        .unwrap();
     let baseline = fs::read(&ctx.state).unwrap();
     let invoke = |args: &[&str]| {
         let mut invocation = vec![
@@ -82,12 +90,8 @@ fn admin_state_stalled_runs_preview_apply_and_flag_conflicts() {
     let (child, preview) = invoke(&["--dry-run"]);
     assert!(preview.status.success(), "{preview:?}");
     assert_eq!(
-        normalize(
-            String::from_utf8(preview.stdout).unwrap(),
-            child.root(),
-            &ctx.repo
-        ),
-        "would abort stalled o/r branch, age <clock>\n"
+        preview.stdout,
+        b"would abort stalled o/r branch, age 2160h\n"
     );
     assert!(preview.stderr.is_empty());
     let path = child.root().join("state.db");
@@ -97,14 +101,7 @@ fn admin_state_stalled_runs_preview_apply_and_flag_conflicts() {
 
     let (child, applied) = invoke(&[]);
     assert!(applied.status.success(), "{applied:?}");
-    assert_eq!(
-        normalize(
-            String::from_utf8(applied.stdout).unwrap(),
-            child.root(),
-            &ctx.repo
-        ),
-        "aborted stalled o/r branch, age <clock>\n"
-    );
+    assert_eq!(applied.stdout, b"aborted stalled o/r branch, age 2160h\n");
     let applied_path = child.root().join("state.db");
     let snapshot = StateDb::open_read_only(&applied_path).unwrap();
     assert_eq!(

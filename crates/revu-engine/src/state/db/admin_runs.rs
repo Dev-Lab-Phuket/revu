@@ -180,22 +180,14 @@ impl StateDb {
         now: DateTime<Utc>,
         minimum_inactivity: Duration,
     ) -> rusqlite::Result<Vec<AdminInFlight>> {
-        // Review startup must not wait for a lock on behalf of optional upkeep.
-        let previous = self
-            .conn
-            .pragma_query_value(None, "busy_timeout", |row| row.get(0))?;
-        self.conn.busy_timeout(Duration::ZERO)?;
-        let result = self.admin_in_flight(now).and_then(|mut runs| {
-            runs.retain(|run| {
-                run.stalled
-                    && run
-                        .updated
-                        .is_some_and(|ms| ms as u128 >= minimum_inactivity.as_millis())
-            });
-            self.abort_stalled_candidates(now, runs)
+        let mut runs = self.admin_in_flight(now)?;
+        runs.retain(|run| {
+            run.stalled
+                && run
+                    .updated
+                    .is_some_and(|ms| ms as u128 >= minimum_inactivity.as_millis())
         });
-        let restored = self.conn.busy_timeout(Duration::from_millis(previous));
-        result.and_then(|runs| restored.map(|()| runs))
+        self.abort_stalled_candidates(now, runs)
     }
 
     fn abort_stalled_candidates(

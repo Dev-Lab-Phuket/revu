@@ -169,14 +169,13 @@ fn stalled_runs_recovery_skips_changed_pid_or_finished_run() {
 }
 
 #[test]
-fn stalled_runs_recovery_does_not_wait_for_concurrent_writes() {
+fn stalled_runs_recovery_respects_connection_busy_timeout() {
     let fixture = TestContext::new().unwrap();
     let mut db = StateDb::open(&fixture.state).unwrap();
     let writer = StateDb::open(&fixture.state).unwrap();
     seed(&db, "dead", OLD, Some(dead_pid()));
-    db.connection()
-        .busy_timeout(Duration::from_secs(60))
-        .unwrap();
+    let timeout = Duration::from_millis(200);
+    db.connection().busy_timeout(timeout).unwrap();
     writer
         .connection()
         .execute_batch("BEGIN IMMEDIATE")
@@ -190,11 +189,11 @@ fn stalled_runs_recovery_does_not_wait_for_concurrent_writes() {
         error.sqlite_error_code(),
         Some(rusqlite::ErrorCode::DatabaseBusy)
     );
-    assert!(start.elapsed() < Duration::from_secs(5));
+    assert!(start.elapsed() >= timeout);
     assert_eq!(
         db.connection()
             .pragma_query_value(None, "busy_timeout", |row| row.get::<_, u64>(0))
             .unwrap(),
-        60_000
+        200
     );
 }

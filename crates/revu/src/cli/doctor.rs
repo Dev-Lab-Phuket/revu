@@ -29,6 +29,8 @@ mod qmd;
 mod readiness;
 mod state;
 
+pub(super) use state::duration;
+
 #[derive(Default)]
 struct CheckOutput {
     outcome: Outcome,
