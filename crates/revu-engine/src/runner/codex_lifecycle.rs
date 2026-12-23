@@ -84,7 +84,7 @@ impl CodexTask {
             route,
             body,
             deadline,
-            reserve_for_finalizer,
+            reserved_deadline,
             cancel,
             retries: allow_retries,
             on_retry,
@@ -199,20 +199,24 @@ impl CodexTask {
             if cancel.is_cancelled() {
                 return Err(RunError::Aborted);
             }
+            let now = Instant::now();
             let (decision, reason) = RetryPolicy::decide_codex(
                 allow_retries,
                 transport_error,
                 failure,
                 retries,
-                deadline.saturating_duration_since(Instant::now()),
+                deadline.saturating_duration_since(now),
                 result.retry_after,
                 fastrand::f64,
             );
             if let (Some(report), Some(reason)) = (on_retry, reason) {
                 report(reason);
             }
-            match decision.for_deadline(reserve_for_finalizer) {
-                RetryDecision::ReturnError | RetryDecision::RetryAfterExceedsDeadline => {
+            match decision
+                .for_deadline(now, reserved_deadline, cancel)
+                .await?
+            {
+                RetryDecision::ReturnError | RetryDecision::RetryAfterExceedsDeadline(_) => {
                     return Err(error);
                 }
                 RetryDecision::Deadline => return Err(RunError::Limit(RunLimit::Timeout)),
@@ -238,7 +242,7 @@ pub struct CodexTurn<'a> {
     pub route: &'a Route,
     pub body: &'a Value,
     pub deadline: Instant,
-    pub reserve_for_finalizer: bool,
+    pub reserved_deadline: Option<Instant>,
     pub cancel: &'a CancellationToken,
     pub retries: bool,
     pub on_retry: Option<&'a (dyn Fn(RetryReason) + Sync)>,

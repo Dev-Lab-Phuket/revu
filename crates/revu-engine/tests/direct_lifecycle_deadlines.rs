@@ -165,7 +165,17 @@ mod reviewer {
     enum Exploration {
         Stall,
         Calls(usize),
-        RetryAfter(u64),
+        Rejected {
+            at: Duration,
+            retry_after: Option<u64>,
+        },
+    }
+
+    fn retry_after(seconds: u64) -> Exploration {
+        Exploration::Rejected {
+            at: secs(770),
+            retry_after: Some(seconds),
+        }
     }
 
     struct Script {
@@ -200,17 +210,19 @@ mod reviewer {
                             }));
                             ""
                         }
-                        Exploration::RetryAfter(seconds) => {
-                            sleep(secs(770)).await;
+                        Exploration::Rejected { at, retry_after } => {
+                            sleep(at).await;
+                            if retry_after.is_none() {
+                                fastrand::seed(7);
+                            }
                             return Err(TransportError::Http {
                                 status: 429,
-                                retry_after: Some(seconds.to_string()),
+                                retry_after: retry_after.map(|seconds| seconds.to_string()),
                             });
                         }
                     }
                 } else {
-                    assert_eq!(number, 2, "only one final answer request");
-                    assert_eq!(request.body["tool_choice"], "none");
+                    assert_eq!(number, 2, "only one follow-up request");
                     let _guard = InFlight(&self.trace, "finalizer", self.start);
                     if !self.final_delay.is_zero() {
                         sleep(self.final_delay).await;
@@ -259,6 +271,13 @@ mod reviewer {
         }
     }
 
+    #[derive(Default)]
+    struct Controls<'a> {
+        stall_tool: bool,
+        anthropic: bool,
+        cancel: Option<&'a CancellationToken>,
+    }
+
     async fn run(
         agent: &str,
         budget: u64,
@@ -266,18 +285,26 @@ mod reviewer {
         final_delay: u64,
         final_text: &'static str,
         caps: (usize, Option<usize>),
-        stall_tool: bool,
+        controls: Controls<'_>,
     ) -> (Result<RunResult, RunFailure>, Arc<Trace>) {
         let root = TestContext::new().unwrap();
+        let (transport, extra) = if controls.anthropic {
+            ("anthropic", "max_tokens = 1000")
+        } else {
+            ("openai-compatible", "")
+        };
         let config = parse_config(
-            r#"
+            &format!(
+                r#"
 [engine.direct]
-models = { "provider/model" = "gateway" }
+models = {{ "provider/model" = "gateway" }}
 [engine.direct.endpoints.gateway]
-transport = "openai-compatible"
+transport = "{transport}"
 base_url = "http://127.0.0.1:1/v1"
 request_timeout_ms = 900000
-"#,
+{extra}
+"#
+            ),
             Some(&root.home),
             &root.repo,
         )
@@ -288,7 +315,7 @@ request_timeout_ms = 900000
             &config,
             Worktree::bind(&root.repo).unwrap(),
             ToolPolicy::new(&[], None),
-            Some(Box::new(Tool(trace.clone(), start, stall_tool))),
+            Some(Box::new(Tool(trace.clone(), start, controls.stall_tool))),
             Box::new(Script {
                 trace: trace.clone(),
                 start,
@@ -298,6 +325,7 @@ request_timeout_ms = 900000
             }),
         );
         runner.freeze_routes(&["provider/model"]).unwrap();
+        let cancel = CancellationToken::new();
         let result = runner
             .run(RunOptions {
                 model: "provider/model",
@@ -312,7 +340,7 @@ request_timeout_ms = 900000
                 write_scope: None,
                 cache_key: Some("synthetic-cache"),
                 variant: None,
-                cancel: &CancellationToken::new(),
+                cancel: controls.cancel.unwrap_or(&cancel),
             })
             .await;
         (result, trace)
@@ -333,8 +361,13 @@ request_timeout_ms = 900000
                 .is_some_and(|tools| !tools.is_empty())
         );
         assert_eq!(normal["tools"], finalizer["tools"]);
-        assert_ne!(normal["tool_choice"], "none");
-        assert_eq!(finalizer["tool_choice"], "none");
+        let disabled = if finalizer["tool_choice"].is_object() {
+            json!({"type":"none"})
+        } else {
+            json!("none")
+        };
+        assert_ne!(normal["tool_choice"], disabled);
+        assert_eq!(finalizer["tool_choice"], disabled);
     }
 
     #[tokio::test(start_paused = true)]
@@ -346,7 +379,7 @@ request_timeout_ms = 900000
             84,
             ANSWER,
             (5, None),
-            false,
+            Controls::default(),
         )
         .await;
         let result = result.unwrap();
@@ -373,7 +406,7 @@ request_timeout_ms = 900000
             120,
             ANSWER,
             (5, None),
-            false,
+            Controls::default(),
         )
         .await;
         let failure = result.unwrap_err();
@@ -397,7 +430,10 @@ request_timeout_ms = 900000
             0,
             ANSWER,
             (5, Some(2)),
-            true,
+            Controls {
+                stall_tool: true,
+                ..Controls::default()
+            },
         )
         .await;
         let result = result.unwrap();
@@ -427,22 +463,130 @@ request_timeout_ms = 900000
     }
 
     #[tokio::test(start_paused = true)]
-    async fn retry_after_that_does_not_fit_leads_to_finalization() {
+    async fn retry_after_delays_finalization_without_extending_the_deadline() {
+        for anthropic in [false, true] {
+            let (result, trace) = run(
+                "reviewer",
+                900,
+                retry_after(20),
+                111,
+                ANSWER,
+                (5, None),
+                Controls {
+                    anthropic,
+                    ..Controls::default()
+                },
+            )
+            .await;
+            let failure = result.unwrap_err();
+            assert!(matches!(failure.kind, RunError::Limit(RunLimit::Timeout)));
+            assert_eq!(failure.meta.limit, Some(RunLimit::Timeout));
+            assert!(failure.meta.finalizer_timed_out);
+            assert_requests(&trace, [0, 790], [780, 110]);
+            assert_eq!(
+                *trace.dropped.lock().unwrap(),
+                [("exploration", secs(770)), ("finalizer", secs(900))]
+            );
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn retry_after_at_or_after_original_deadline_preserves_provider_error() {
+        for (agent, seconds) in [("reviewer", 130), ("reviewer", 131), ("verifier", 130)] {
+            let start = Instant::now();
+            let (result, trace) = run(
+                agent,
+                900,
+                retry_after(seconds),
+                0,
+                ANSWER,
+                (5, None),
+                Controls::default(),
+            )
+            .await;
+            let failure = result.unwrap_err();
+            assert!(
+                matches!(failure.kind, RunError::Transport(TransportError::Http {
+                status: 429, retry_after: Some(value),
+            }) if value == seconds.to_string())
+            );
+            assert_eq!(failure.meta.limit, None);
+            assert_eq!(start.elapsed(), secs(770));
+            assert_eq!(trace.requests.lock().unwrap().len(), 1);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn cancelling_during_retry_after_wait_prevents_finalization() {
+        let cancel = CancellationToken::new();
+        let start = Instant::now();
+        let ((result, trace), ()) = tokio::join!(
+            run(
+                "reviewer",
+                900,
+                retry_after(20),
+                10,
+                ANSWER,
+                (5, None),
+                Controls {
+                    cancel: Some(&cancel),
+                    ..Controls::default()
+                }
+            ),
+            async {
+                sleep(secs(775)).await;
+                cancel.cancel();
+            },
+        );
+        assert!(result.unwrap_err().kind.is_aborted());
+        assert_eq!(start.elapsed(), secs(775));
+        assert_eq!(trace.requests.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn computed_backoff_that_exceeds_exploration_budget_still_finalizes_immediately() {
+        let at = Duration::from_millis(779_999);
         let (result, trace) = run(
             "reviewer",
             900,
-            Exploration::RetryAfter(20),
+            Exploration::Rejected {
+                at,
+                retry_after: None,
+            },
             0,
             ANSWER,
             (5, None),
-            false,
+            Controls::default(),
         )
         .await;
         let result = result.unwrap();
         assert_eq!(result.text, ANSWER);
         assert_eq!(result.meta.limit, Some(RunLimit::Timeout));
-        assert_eq!(result.meta.steps, 1);
-        assert_requests(&trace, [0, 770], [780, 130]);
+        let requests = trace.requests.lock().unwrap();
+        assert_eq!(requests.len(), 2);
+        assert_eq!(requests[1].0, at);
+        assert_eq!(requests[1].2["tool_choice"], "none");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn verifier_retries_with_tools_when_retry_after_fits_its_budget() {
+        let (result, trace) = run(
+            "verifier",
+            900,
+            retry_after(20),
+            0,
+            ANSWER,
+            (5, None),
+            Controls::default(),
+        )
+        .await;
+        let result = result.unwrap();
+        assert_eq!(result.text, ANSWER);
+        assert_eq!(result.meta.limit, None);
+        let requests = trace.requests.lock().unwrap();
+        assert_eq!(requests.len(), 2);
+        assert_eq!(requests[1].0, secs(790));
+        assert_eq!(requests[1].2, requests[0].2);
     }
 
     #[tokio::test(start_paused = true)]
@@ -455,7 +599,7 @@ request_timeout_ms = 900000
                 1,
                 ANSWER,
                 caps,
-                false,
+                Controls::default(),
             )
             .await;
             let result = result.unwrap();
@@ -475,7 +619,7 @@ request_timeout_ms = 900000
             5,
             ANSWER,
             (5, None),
-            false,
+            Controls::default(),
         )
         .await;
         assert_eq!(result.unwrap().text, ANSWER);
@@ -487,7 +631,7 @@ request_timeout_ms = 900000
             59,
             "answer",
             (5, None),
-            false,
+            Controls::default(),
         )
         .await;
         assert_eq!(result.unwrap().text, "answer");
@@ -496,8 +640,16 @@ request_timeout_ms = 900000
 
     #[tokio::test(start_paused = true)]
     async fn empty_reviewer_final_answer_is_still_a_failure() {
-        let (result, trace) =
-            run("reviewer", 30, Exploration::Stall, 1, "", (5, None), false).await;
+        let (result, trace) = run(
+            "reviewer",
+            30,
+            Exploration::Stall,
+            1,
+            "",
+            (5, None),
+            Controls::default(),
+        )
+        .await;
         let failure = result.unwrap_err();
         assert!(matches!(failure.kind, RunError::EmptyFinalizer));
         assert_eq!(failure.meta.steps, 1);

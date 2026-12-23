@@ -308,6 +308,83 @@ async fn codex_sse_task_timeout_finalizes_with_stable_tools_but_never_dispatches
     assert_eq!(handled.load(Ordering::Relaxed), 0);
 }
 
+#[tokio::test(start_paused = true)]
+async fn codex_sse_retry_after_delays_the_reserved_final_answer() {
+    use revu_engine::runner::telemetry::Event;
+    use tokio::time::{Instant, advance};
+
+    let fixture = CodexFixture::new().unwrap();
+    seed_runner_credentials(&fixture);
+    let world = http::Fixture::bind().await;
+    let mut runner = runner(&fixture, &world, 300_000, None);
+    runner.freeze_routes(&[MODEL]).unwrap();
+    let cancel = CancellationToken::new();
+    let start = Instant::now();
+    let checkpoint = Duration::from_secs(85);
+    let retry_observed = tokio::sync::Notify::new();
+    let checkpoint_reached = tokio::sync::Notify::new();
+    let heartbeat = AtomicUsize::new(0);
+    let telemetry = |event: Event<'_>| match event {
+        Event::Retry { .. } => retry_observed.notify_one(),
+        Event::Heartbeat { elapsed_ms, .. } if start.elapsed() == checkpoint => {
+            heartbeat.store(elapsed_ms as usize, Ordering::Relaxed);
+            checkpoint_reached.notify_one();
+        }
+        _ => {}
+    };
+    let (release_clock, hold_clock) = std::sync::mpsc::channel();
+    let clock_guard =
+        tokio::task::spawn_blocking(move || hold_clock.recv_timeout(Duration::from_secs(10)));
+    let serve = async {
+        let (mut socket, request) = accept(&world).await;
+        let body: Value = serde_json::from_slice(&request.body).unwrap();
+        assert_eq!(body["tool_choice"], "auto");
+        advance(Duration::from_secs(70)).await;
+        http::reply(
+            &mut socket,
+            "429 Too Many Requests",
+            "content-type: application/json\r\nretry-after: 20\r\n",
+            br#"{"error":{"code":"rate_limit_exceeded"}}"#,
+        )
+        .await
+        .unwrap();
+        retry_observed.notified().await;
+        advance(checkpoint - start.elapsed()).await;
+        tokio::select! {
+            _ = accept(&world) => panic!("early finalizer request"),
+            () = checkpoint_reached.notified() => {
+                // An early finalizer would have started its own heartbeat clock at 70s.
+                assert_eq!(heartbeat.load(Ordering::Relaxed), 85_000);
+            }
+        }
+        advance(Duration::from_secs(5)).await;
+        let (mut finalizer, request) = accept(&world).await;
+        assert_eq!(start.elapsed(), Duration::from_secs(90));
+        let body: Value = serde_json::from_slice(&request.body).unwrap();
+        assert_eq!(body["tool_choice"], "none");
+        reply_sse(&mut finalizer, &frame(
+            json!({"type":"response.completed", "response":{"output":[message("final answer")]}}),
+        )).await;
+        Ok(())
+    };
+    let (result, ()) = tokio::try_join!(
+        runner.run(revu_engine::runner::contracts::RunOptions {
+            timeout: Duration::from_secs(100),
+            finalize_on_limit: true,
+            transport_retries: true,
+            telemetry: Some(&telemetry),
+            ..options(&cancel)
+        }),
+        serve,
+    )
+    .unwrap();
+    release_clock.send(()).unwrap();
+    clock_guard.await.unwrap().unwrap();
+    assert_eq!(result.text, "final answer");
+    assert_eq!(result.meta.limit, Some(RunLimit::Timeout));
+    assert_eq!(result.meta.steps, 1);
+}
+
 #[tokio::test]
 async fn codex_sse_endpoint_timeout_is_not_a_task_limit() {
     let fixture = CodexFixture::new().unwrap();

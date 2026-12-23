@@ -18,7 +18,7 @@ use super::{
     http::{ANTHROPIC_VERSION, ApiTransport, HttpClient, HttpRequest, TransportError},
     openai_compatible,
     registry::{Agent, AgentName, Registry, framed_digest},
-    retry::{RetryDecision, RetryPolicy},
+    retry::{RetryDecision, RetryPolicy, http_retry_after},
     routing::{Route, RouteError, TrustedRoutes},
     telemetry::TurnTelemetry,
     usage::{TurnAccounting, UsageAccumulator},
@@ -268,7 +268,8 @@ impl DirectRunner {
                     };
                 }
             }
-            let reserve_for_finalizer = reserved_finalization && finalization.may_execute_tools();
+            let reserved_deadline = (reserved_finalization && finalization.may_execute_tools())
+                .then_some(main_deadline);
             let attempt = meta.steps + 1;
             let result = if let (Some(task), Some(model)) = (&mut codex, route.codex()) {
                 let tools = tool_definitions(agent, &offered, false)
@@ -300,7 +301,7 @@ impl DirectRunner {
                                 route,
                                 body: &body,
                                 deadline,
-                                reserve_for_finalizer,
+                                reserved_deadline,
                                 cancel: options.cancel,
                                 retries: options.transport_retries,
                                 on_retry: Some(&|reason| {
@@ -338,7 +339,7 @@ impl DirectRunner {
                         route,
                         &body,
                         deadline,
-                        reserve_for_finalizer,
+                        reserved_deadline,
                         attempt,
                     )
                     .await
@@ -426,7 +427,7 @@ impl DirectRunner {
             if anthropic && !native.is_empty() {
                 messages.push(json!({"role":"user","content":native}));
             }
-            if budget.exhausted() && (!reserve_for_finalizer || Instant::now() < deadline) {
+            if budget.exhausted() && (reserved_deadline.is_none() || Instant::now() < deadline) {
                 meta.limit = Some(RunLimit::Cap);
             }
         };
@@ -485,7 +486,7 @@ impl TurnLifecycle<'_, '_> {
         route: &Route,
         body: &Value,
         deadline: Instant,
-        reserve_for_finalizer: bool,
+        reserved_deadline: Option<Instant>,
         attempt: usize,
     ) -> Result<TurnResponse, RunError> {
         let timeout = Duration::from_millis(
@@ -537,12 +538,15 @@ impl TurnLifecycle<'_, '_> {
                         | TransportError::Endpoint
                         | TransportError::Proxy
                 );
+            let now = Instant::now();
+            let remaining = bounds.overall_remaining(now);
+            let unix_ms = chrono::DateTime::<chrono::Utc>::from(std::time::SystemTime::now())
+                .timestamp_millis();
             let outcome = policy.decide(
                 &error,
                 retries,
-                bounds.overall_remaining(Instant::now()),
-                chrono::DateTime::<chrono::Utc>::from(std::time::SystemTime::now())
-                    .timestamp_millis(),
+                remaining,
+                unix_ms,
                 dispatched,
                 fastrand::f64,
             );
@@ -554,8 +558,23 @@ impl TurnLifecycle<'_, '_> {
             if let Some(reason) = outcome.reason {
                 self.telemetry.retry(self.options.agent, attempt, reason);
             }
-            match outcome.decision.for_deadline(reserve_for_finalizer) {
-                RetryDecision::ReturnError | RetryDecision::RetryAfterExceedsDeadline => {
+            // Anthropic does not retry HTTP failures during exploration. Honor the
+            // header only for the handoff to a reserved final answer.
+            let decision = if reserved_deadline.is_some()
+                && policy.transport == ApiTransport::Anthropic
+                && policy.enabled
+                && error.retryable()
+                && let Some(delay) = http_retry_after(&error, unix_ms).filter(|d| *d >= remaining)
+            {
+                RetryDecision::RetryAfterExceedsDeadline(delay)
+            } else {
+                outcome.decision
+            };
+            match decision
+                .for_deadline(now, reserved_deadline, self.options.cancel)
+                .await?
+            {
+                RetryDecision::ReturnError | RetryDecision::RetryAfterExceedsDeadline(_) => {
                     return Err(error.into());
                 }
                 RetryDecision::Deadline => return Err(RunError::Limit(RunLimit::Timeout)),

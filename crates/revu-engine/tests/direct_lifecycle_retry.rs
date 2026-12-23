@@ -141,10 +141,13 @@ fn direct_lifecycle_retry_after_honors_deadline_and_preserves_http_rejection() {
         let two_seconds = Duration::from_secs(2);
         for (remaining, expected) in [
             (ROOM, RetryDecision::Wait(two_seconds)),
-            (two_seconds, RetryDecision::RetryAfterExceedsDeadline),
+            (
+                two_seconds,
+                RetryDecision::RetryAfterExceedsDeadline(two_seconds),
+            ),
             (
                 Duration::from_secs(1),
-                RetryDecision::RetryAfterExceedsDeadline,
+                RetryDecision::RetryAfterExceedsDeadline(two_seconds),
             ),
         ] {
             let result =
