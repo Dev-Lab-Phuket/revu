@@ -28,6 +28,7 @@ use crate::{
         pack::fill_input_pack_template,
         reviewed_source::list_git_tree_blobs,
     },
+    memory::retention::OutcomeText,
     output::{
         documentation::DocumentationInventoryResult,
         github::{ACK_MARKER, strip_agent_prompt},
@@ -73,7 +74,7 @@ pub struct Decision {
     #[serde(skip)]
     thread_id: Option<String>,
     #[serde(skip)]
-    verified_fixed: bool,
+    verified_fixed: Option<OutcomeText>,
     #[serde(skip)]
     retention: Option<FixedReceipt>,
 }
@@ -97,7 +98,7 @@ impl Decision {
             reason: None,
             blob: None,
             thread_id: None,
-            verified_fixed: false,
+            verified_fixed: None,
             retention: None,
         }
     }
@@ -120,6 +121,7 @@ pub(crate) struct FixedReceipt {
     pub file: String,
     pub line: u64,
     pub rule_id: Option<String>,
+    pub text: OutcomeText,
     pub thread_id: String,
     /// The thread's comments when the fix was acknowledged.
     pub seen: Vec<ThreadComment>,
@@ -595,7 +597,8 @@ pub async fn execute(
                     decision.line = Some(line);
                 }
                 if let Some(inventory) = &documentation {
-                    decision.verified_fixed = verdict.status == Status::Fixed;
+                    decision.verified_fixed = (verdict.status == Status::Fixed)
+                        .then(|| OutcomeText::new(&finding.title, &finding.body, finding.kind));
                     finding.file = decision.file.clone().unwrap_or(finding.file);
                     finding.line = decision.line.unwrap_or(finding.line);
                     record_conclusion(&mut verified, inventory, finding, &verdict);
@@ -606,7 +609,8 @@ pub async fn execute(
                 {
                     decision.set(Status::Unsure, "documentation qualification unavailable");
                 } else {
-                    decision.verified_fixed = verdict.status == Status::Fixed;
+                    decision.verified_fixed = (verdict.status == Status::Fixed)
+                        .then(|| OutcomeText::new(&finding.title, &finding.body, finding.kind));
                     decision.set(verdict.status, verdict.reason);
                 }
             } else {
@@ -627,11 +631,11 @@ pub async fn execute(
                 .find(|f| f.id == decision.fingerprint)
             {
                 if qualified.get(&decision.fingerprint).copied() != Some(conclusion) {
-                    decision.verified_fixed = false;
+                    decision.verified_fixed = None;
                     decision.set(Status::Unsure, "documentation qualification unavailable");
                 }
             } else {
-                decision.verified_fixed = false;
+                decision.verified_fixed = None;
             }
         }
     }

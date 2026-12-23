@@ -27,13 +27,41 @@ use crate::{
 pub(crate) const MAX_BATCH: usize = 8;
 const MAX_BUDGET: Duration = Duration::from_secs(5);
 
-/// A closed projection; never copy a finding title, patch, verifier reason or
-/// thread body into an external memory. Human-authored durable directives are
-/// the only optional prose and are bounded and sanitized independently.
+/// A closed, sanitized projection of the finding's problem description and
+/// authorized feedback. Never copy suggestions, verifier reasoning, raw replies,
+/// acknowledgements or other thread text into an external memory.
 pub(crate) struct OutcomeMemory {
     finding: Finding,
     outcome: Outcome,
+    note: Option<String>,
     directive: Option<String>,
+}
+
+/// Only bounded finding text crosses the fix-check effect boundary.
+pub(crate) struct OutcomeText {
+    title: String,
+    body: String,
+    kind: FindingKind,
+}
+
+impl OutcomeText {
+    pub(crate) fn new(title: &str, body: &str, kind: FindingKind) -> Self {
+        // Reconstructed titles are already clipped to the first body line.
+        // Redact against that full line so a token crossing the earlier cut
+        // cannot survive as an unrecognizable prefix in the title.
+        let first_line = body.split('\n').next().unwrap_or(body);
+        let units = title.encode_utf16().count();
+        let title = if first_line != title && utf16_prefix(first_line, units) == title {
+            sanitize(&utf16_prefix(&redact_secrets(first_line), units), 200)
+        } else {
+            sanitize(title, 200)
+        };
+        Self {
+            title,
+            body: sanitize(body, 800),
+            kind,
+        }
+    }
 }
 
 pub(crate) struct OutcomeProjection<'a> {
@@ -44,7 +72,11 @@ pub(crate) struct OutcomeProjection<'a> {
     pub file: &'a str,
     pub line: u64,
     pub rule_id: Option<&'a str>,
+    pub title: &'a str,
+    pub body: &'a str,
+    pub kind: FindingKind,
     pub outcome: Outcome,
+    pub note: Option<&'a str>,
     pub directive: Option<&'a str>,
 }
 
@@ -58,7 +90,11 @@ impl OutcomeMemory {
             file,
             line,
             rule_id,
+            title,
+            body,
+            kind,
             outcome,
+            note,
             directive,
         } = projection;
         let identity = serde_json::json!([
@@ -70,24 +106,20 @@ impl OutcomeMemory {
             outcome
         ]);
         let id = revu_core::digest::lower_hex(&Sha256::digest(identity.to_string()));
+        let OutcomeText { title, body, kind } = OutcomeText::new(title, body, kind);
         Self {
             finding: Finding {
                 id: id.clone(),
                 fingerprint: Some(id),
                 source: FindingSource::Correctness,
-                kind: FindingKind::Bug,
+                kind,
                 severity: Severity::Medium,
                 file: sanitize(file, 100),
                 line,
                 end_line: None,
                 rule_id: rule_id.map(|rule| sanitize(rule, 100)),
-                title: if cursor.is_some() {
-                    "Authorized review feedback"
-                } else {
-                    "Verified historical fix"
-                }
-                .into(),
-                body: String::new(),
+                title,
+                body,
                 suggestion: None,
                 suggestion_base: None,
                 confidence: 1.0,
@@ -97,6 +129,7 @@ impl OutcomeMemory {
                 verifier_reason: None,
             },
             outcome,
+            note: note.map(|note| sanitize(note, 400)),
             directive: directive.map(|statement| sanitize(statement, 300)),
         }
     }
@@ -116,10 +149,6 @@ fn sanitize(text: &str, limit: usize) -> String {
         })
         .collect();
     utf16_prefix(cleaned.trim(), limit)
-}
-
-pub(crate) fn retention_enabled(config: &Config) -> bool {
-    config["hindsight"]["enabled"] == true && config["memory"]["provider"] == "hindsight"
 }
 
 /// One batch of deliverable outcomes, plus how many the cap left out.
@@ -267,6 +296,7 @@ impl<'a> Delivery<'a> {
             .within(client.send_outcome(
                 &memory.finding,
                 memory.outcome,
+                memory.note.as_deref(),
                 memory.directive.as_deref(),
                 None,
             ))
@@ -299,7 +329,7 @@ pub(crate) async fn drain_pr_retention(
     cancel: &CancellationToken,
 ) -> RetentionCounts {
     let receipts: Vec<_> = fix.fixed_retention_receipts().collect();
-    if !retention_enabled(config)
+    if !super::hindsight_enabled(config)
         || receipts.is_empty()
         || fix.stopped.is_some()
         || fix.incomplete_threads
@@ -359,7 +389,11 @@ pub(crate) async fn drain_pr_retention(
                     file: &receipt.file,
                     line: receipt.line,
                     rule_id: receipt.rule_id.as_deref(),
+                    title: &receipt.text.title,
+                    body: &receipt.text.body,
+                    kind: receipt.text.kind,
                     outcome: Outcome::Fixed,
+                    note: None,
                     directive: None,
                 }),
             )
@@ -423,7 +457,11 @@ mod tests {
             file: "src/fixed.rs",
             line: 3,
             rule_id: Some("correctness"),
+            title: "Historical finding",
+            body: "Explain the problem",
+            kind: FindingKind::Bug,
             outcome: Outcome::Accepted,
+            note: None,
             directive: None,
         })
     }
@@ -440,7 +478,15 @@ mod tests {
             let db = StateDb::open(&database).unwrap();
             feedback_db(&db);
             let server = test_support::Server::bind();
-            let config = parse_config(&format!("[memory]\nprovider='hindsight'\n[hindsight]\nenabled=true\nrecall_dev_bank=true\nurl='{}'\n", server.origin()), None, sandbox.path()).unwrap();
+            let config = parse_config(
+                &format!(
+                    "[memory]\nprovider='hindsight'\n[hindsight]\nenabled=true\nurl='{}'\n",
+                    server.origin()
+                ),
+                None,
+                sandbox.path(),
+            )
+            .unwrap();
             let worker = std::thread::spawn(move || {
                 (
                     server.reply(200, "{}").unwrap(),
@@ -704,6 +750,7 @@ mod tests {
             file: "src/fixed.rs".into(),
             line: 3,
             rule_id: None,
+            text: OutcomeText::new("Title", "Body", FindingKind::Bug),
             thread_id: "thread-1".into(),
             seen: Vec::new(),
             expected_bot: None,
@@ -750,27 +797,152 @@ mod tests {
         assert_eq!(batch.omitted, 12 - MAX_BATCH);
     }
 
-    #[test]
-    fn verified_retention_projection_excludes_raw_content_and_sanitizes_directives() {
+    #[tokio::test]
+    async fn verified_retention_note_and_instruction_survive_reviewer_context_limit() {
+        let body = "💡".repeat(400);
         let memory = OutcomeMemory::new(OutcomeProjection {
+            repo: REPO,
+            pr: 7,
+            fingerprint: FP,
+            cursor: Some("cursor"),
+            file: "src/fixed.rs",
+            line: 3,
+            rule_id: Some("correctness"),
+            title: "Historical finding",
+            body: &body,
+            kind: FindingKind::Bug,
+            outcome: Outcome::Instruction,
+            note: Some("Explicit learning"),
+            directive: Some("Avoid partial writes"),
+        });
+        assert_eq!(memory.finding.body.encode_utf16().count(), 800);
+        let server = test_support::Server::bind();
+        let client = HindsightClient::new(super::super::hindsight::HindsightOptions::new(
+            &server.origin(),
+            "review::owner__repo",
+        ))
+        .unwrap();
+        let worker = std::thread::spawn(move || {
+            let post = server.reply(200, "{}").unwrap();
+            let payload: serde_json::Value = serde_json::from_slice(&post.body).unwrap();
+            let response = serde_json::json!({"results":[{
+                "id":"feedback", "text":payload["items"][0]["content"], "score":1
+            }]});
+            server.reply(200, &response.to_string()).unwrap();
+        });
+        client
+            .send_outcome(
+                &memory.finding,
+                memory.outcome,
+                memory.note.as_deref(),
+                memory.directive.as_deref(),
+                None,
+            )
+            .await
+            .unwrap();
+        let recall = client.recall(&["src/fixed.rs".into()], 1).await;
+        worker.join().unwrap();
+        let rendered = crate::input::pack::render_recall(Some(&recall));
+        assert!(rendered.contains("Instruction: Avoid partial writes"));
+        assert!(rendered.contains("Note: Explicit learning"));
+    }
+
+    #[tokio::test]
+    async fn verified_retention_projection_sanitizes_and_bounds_outcome_record() {
+        let prefix = "x".repeat(188);
+        let title = format!("{prefix} ghp_{}", "a".repeat(36));
+        let projection = OutcomeProjection {
             repo: REPO,
             pr: 7,
             fingerprint: FP,
             cursor: Some("private-cursor"),
             file: "src/<tag>\nfile.rs",
             line: 3,
-            rule_id: Some("rule\u{1b}"),
+            rule_id: None,
+            title: &title,
+            body: "Explanation with <code> and Bearer private-token",
+            kind: FindingKind::Security,
             outcome: Outcome::Instruction,
+            note: Some("note\u{1b} Bearer private-token"),
             directive: Some("Avoid ``` unsafe framing <!-- <x> --> and Bearer private-token"),
-        });
-        let statement = memory.directive.unwrap();
-        assert!(!statement.contains("private-token"));
-        assert!(!statement.contains("```"));
-        assert!(!statement.contains('<'));
+        };
+        let memory = OutcomeMemory::new(projection);
+        // A token straddling the title limit must be redacted before clipping.
+        assert_eq!(memory.finding.title, format!("{prefix} [REDACTED]"));
+        assert_eq!(
+            memory.finding.body,
+            "Explanation with ‹code› and Bearer [REDACTED]"
+        );
+        assert_eq!(memory.finding.kind, FindingKind::Security);
+        assert_eq!(memory.note.as_deref(), Some("note  Bearer [REDACTED]"));
+        assert_eq!(
+            memory.directive.as_deref(),
+            Some("Avoid ˋˋˋ unsafe framing ‹!-- ‹x› --› and Bearer [REDACTED]")
+        );
         assert_eq!(memory.finding.file, "src/‹tag› file.rs");
-        assert_eq!(memory.finding.rule_id.as_deref(), Some("rule"));
-        assert!(memory.finding.body.is_empty());
         assert!(!memory.finding.id.contains(FP));
         assert!(!memory.finding.id.contains("private-cursor"));
+
+        // The finding reconstructed from a posted comment has a title already
+        // clipped to 80 units. Redaction must cover that earlier cut as well.
+        let prefix = "x".repeat(69);
+        let body = format!("{prefix} ghp_{}", "a".repeat(36));
+        let title = utf16_prefix(&body, 80);
+        let text = OutcomeText::new(&title, &body, FindingKind::Bug);
+        assert_eq!(text.title, format!("{prefix} [REDACTED]"));
+        assert_eq!(text.body, text.title);
+
+        let file = "📁".repeat(50);
+        let rule = "🔒".repeat(50);
+        let title = "🐛".repeat(100);
+        let body = "💡".repeat(400);
+        let note = "📝".repeat(200);
+        let instruction = "📌".repeat(150);
+        let full = OutcomeMemory::new(OutcomeProjection {
+            repo: REPO,
+            pr: 7,
+            fingerprint: FP,
+            cursor: Some("private-cursor"),
+            file: &format!("{file}extra"),
+            line: u64::MAX,
+            rule_id: Some(&format!("{rule}extra")),
+            title: &format!("{title}extra"),
+            body: &format!("{body}extra"),
+            kind: FindingKind::Security,
+            outcome: Outcome::Instruction,
+            note: Some(&format!("{note}extra")),
+            directive: Some(&format!("{instruction}extra")),
+        });
+        assert_eq!(memory.finding.id, full.finding.id);
+        assert_eq!(full.finding.title, title);
+        assert_eq!(full.finding.body, body);
+        assert_eq!(full.note.as_deref(), Some(note.as_str()));
+        assert_eq!(full.directive.as_deref(), Some(instruction.as_str()));
+        let server = test_support::Server::bind();
+        let client = HindsightClient::new(super::super::hindsight::HindsightOptions::new(
+            &server.origin(),
+            "review::owner__repo",
+        ))
+        .unwrap();
+        let worker = std::thread::spawn(move || server.reply(200, "{}").unwrap());
+        client
+            .send_outcome(
+                &full.finding,
+                full.outcome,
+                full.note.as_deref(),
+                full.directive.as_deref(),
+                None,
+            )
+            .await
+            .unwrap();
+        let request = worker.join().unwrap();
+        let payload: serde_json::Value = serde_json::from_slice(&request.body).unwrap();
+        assert_eq!(
+            payload["items"][0]["content"],
+            format!(
+                "Outcome: instruction File: {file}:{} Rule: {rule} Title: {title} Instruction: {instruction} Note: {note} {body} ",
+                u64::MAX,
+            )
+        );
     }
 }

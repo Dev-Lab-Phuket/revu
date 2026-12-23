@@ -162,11 +162,23 @@ fn admin_files_typescript_git_and_warning() -> Result<()> {
                 .replace("<repo>", sandbox.context.repo.to_str().unwrap())
                 .replace("<home>", sandbox.context.home.to_str().unwrap());
             match expected {
-                Some(expected) => assert_eq!(
-                    sandbox.normalize(&fs::read(&path).with_context(|| path.clone())?),
-                    *expected,
-                    "{name}: {path}"
-                ),
+                Some(expected) => {
+                    let expected = if name == "init-auth-warning"
+                        && path.ends_with("/revu/config.toml")
+                    {
+                        expected.replace(
+                            "[memory]\nprovider = \"file\"\n",
+                            "[memory]\nprovider = \"file\" # Set to \"hindsight\" to opt in.\n\n# Hindsight is used only when memory.provider = \"hindsight\" and enabled is true.\n# [hindsight]\n# enabled = true\n",
+                        )
+                    } else {
+                        expected.clone()
+                    };
+                    assert_eq!(
+                        sandbox.normalize(&fs::read(&path).with_context(|| path.clone())?),
+                        expected,
+                        "{name}: {path}"
+                    );
+                }
                 None => assert!(!Path::new(&path).exists(), "{name}: unexpected {path}"),
             }
         }

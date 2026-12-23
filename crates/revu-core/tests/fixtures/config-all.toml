@@ -168,7 +168,6 @@ max_daily_cost_usd = 0
 [hindsight]
 url = "http://localhost:1234"
 bank_template = "review::{repo}"
-recall_dev_bank = true
 enabled = false
 mutation_timeout_ms = 3000
 [[repos]]

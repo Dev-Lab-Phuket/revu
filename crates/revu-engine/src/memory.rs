@@ -18,11 +18,9 @@ pub(crate) const RECALL_HIT_CAP: usize = 20;
 use revu_core::types::wire_number;
 use serde::{Deserialize, Serialize};
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum RecallSource {
-    Review,
-    Dev,
+/// Hindsight is opt-in and can be disabled independently of provider selection.
+pub fn hindsight_enabled(config: &revu_core::config::Config) -> bool {
+    config["hindsight"]["enabled"] == true && config["memory"]["provider"] == "hindsight"
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -32,5 +30,4 @@ pub struct RecallHit {
     #[serde(serialize_with = "wire_number")]
     pub score: f64,
     pub tags: Vec<String>,
-    pub source: RecallSource,
 }

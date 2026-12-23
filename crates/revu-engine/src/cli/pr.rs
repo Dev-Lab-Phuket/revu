@@ -63,6 +63,7 @@ use crate::{
         },
         selection::{SelectionOptions, detect_trivial_change, select_review_input},
     },
+    memory::hindsight_enabled,
     output::{
         approval::{
             ApprovalDecision, ApprovalMode, ApprovalReason, ApprovalResult, ApprovalRunStatus,
@@ -93,7 +94,7 @@ use crate::{
         scope::trivial_skip,
         walkthrough as walkthrough_output,
     },
-    providers::{RecallIdentity, build_github_vcs_provider, recall_review},
+    providers::{build_github_vcs_provider, recall_review},
     rules::coderabbit::{MatchRulesOptions, match_rules_with_diagnostics},
     runner::{contracts::Runner, decision::DecisionCancellation, direct::create_runner},
     stages::{
@@ -272,18 +273,6 @@ async fn run_pr_with_identity(
     };
     let links =
         linked_context::resolve_paths(&options.config["repos"], &root, &git, options.cancel);
-    let origin_repo = (options.config["hindsight"]["enabled"] == true
-        && options.config["hindsight"]["recall_dev_bank"] == true)
-        .then(|| crate::providers::recall_origin_repo(&git, &root, git_options))
-        .flatten();
-    let recall_identity = RecallIdentity {
-        original_checkout: &root,
-        repo: &reference.repo,
-        origin_repo: origin_repo.as_deref(),
-        admitted_repo,
-        // Intents on the legacy guarded API do not convey an admitted identity.
-        require_admitted: intent.is_some(),
-    };
     let configured = options.config["repos"]
         .as_array()
         .into_iter()
@@ -435,7 +424,6 @@ async fn run_pr_with_identity(
             intent,
             guards,
             exact,
-            recall_identity,
             &graph,
         ))
         .await;
@@ -552,7 +540,6 @@ async fn review_pinned(
     intent: Option<ReviewIntent>,
     guards: CommandGuards<'_>,
     exact: Option<crate::input::chunk::ReviewChunk>,
-    recall_identity: RecallIdentity<'_>,
     graph: &std::sync::Arc<crate::context::gitnexus::diagnostics::GraphMeasurements>,
 ) -> Result<u8> {
     guards.check()?;
@@ -797,7 +784,7 @@ async fn review_pinned(
     });
     let recall = if skipped.is_none()
         && !snapshot_options.admission_refused
-        && options.config["hindsight"]["enabled"] == true
+        && hindsight_enabled(options.config)
     {
         let rule_ids = rules
             .rules
@@ -817,18 +804,9 @@ async fn review_pinned(
         let result = tokio::select! {
             biased;
             _ = options.cancel.cancelled() => None,
-            result = recall_review(options.config, Some(state), recall_identity, &queries, hindsight_token(env), &mut counts) => result,
+            result = recall_review(options.config, Some(state), repo, &queries, hindsight_token(env), &mut counts) => result,
         };
         measured.recall = Some(counts);
-        // The posted summary carries recall notes, but a dry run has no summary.
-        if options.format == OutputFormat::Text
-            && let Some(note) = result
-                .iter()
-                .flat_map(|recall| &recall.notes)
-                .find(|note| *note == crate::providers::DEV_RECALL_UNAVAILABLE)
-        {
-            warn(&format!("Warning: {note}"));
-        }
         if options.cancel.is_cancelled() {
             return Err(ABORTED.into());
         }
@@ -1833,7 +1811,7 @@ async fn review_pinned(
     };
     if let Some(observed) = observed {
         if skipped.is_none()
-            && options.config["hindsight"]["enabled"] == true
+            && hindsight_enabled(options.config)
             && let Ok(counts) = memory_submissions.lock()
             && state
                 .checkpoint_memory(id, MemoryCheckpoint::Reviewer(*counts))
@@ -2599,8 +2577,7 @@ async fn review_pinned(
         && !partial
         && !static_pending
         && !options.cancel.is_cancelled()
-        && options.config["hindsight"]["enabled"] == true
-        && options.config["memory"]["provider"] == "hindsight"
+        && hindsight_enabled(options.config)
     {
         let counts = Box::pin(crate::memory::retention::drain_pr_retention(
             options.config,

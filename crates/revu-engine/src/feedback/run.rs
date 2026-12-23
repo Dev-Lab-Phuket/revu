@@ -29,8 +29,9 @@ use crate::{
     },
     memory::{
         file::FileMemory,
+        hindsight_enabled,
         learnings::{AddLearning, LearningStore},
-        retention::{Batch, Delivery, OutcomeMemory, OutcomeProjection, retention_enabled},
+        retention::{Batch, Delivery, OutcomeMemory, OutcomeProjection},
     },
     providers::build_memory_provider,
     runner::{
@@ -180,7 +181,7 @@ pub async fn run_feedback(opts: FeedbackOptions<'_>) -> Result<FeedbackResult, P
     if let Ok(Some(head)) = &sync
         && !result.partial
         && !context.opts.cancel.is_cancelled()
-        && retention_enabled(context.opts.config)
+        && hindsight_enabled(context.opts.config)
     {
         result.retention = Some(Box::pin(context.retain(head, &receipts)).await);
     }
@@ -431,7 +432,7 @@ impl Context<'_> {
             run_id: None,
             warn: &warn,
         };
-        let retention = retention_enabled(self.opts.config);
+        let retention = hindsight_enabled(self.opts.config);
         // The CLI's own account can author both roots and acknowledgements,
         // including the ones this sync is about to post.
         let current_user = if retention
@@ -725,7 +726,6 @@ impl Context<'_> {
             FileMemory::new(self.opts.store.clone()),
             self.lease.repo,
             None,
-            None,
             |message| result.note(message),
         );
         if memory.name() == "file" {
@@ -817,7 +817,7 @@ impl Context<'_> {
                 explicit_retention(&trusted, cursor, classification.outcome)
             && feedback_retention_target(thread, &record, retention_actor)
             && feedback_retention_target(target, &record, retention_actor)
-            && let Some(root) = target.comments.first()
+            && let Some(root) = thread.comments.first()
             && let evidence = (Evidence {
                 thread: thread.id.clone(),
                 root: root.clone(),
@@ -861,7 +861,11 @@ impl Context<'_> {
                     file: &record.file,
                     line: finding.line,
                     rule_id: record.rule_id.as_deref(),
+                    title: &finding.title,
+                    body: &finding.body,
+                    kind: finding.kind,
                     outcome,
+                    note: Some(classification.note.as_str()).filter(|note| !note.is_empty()),
                     directive: directive.as_ref().map(|(statement, _)| statement.as_str()),
                 }),
                 evidence,

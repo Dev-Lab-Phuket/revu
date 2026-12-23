@@ -3,7 +3,6 @@
 mod linked_worktree;
 
 use std::{
-    collections::BTreeMap,
     ffi::OsStr,
     io::{BufRead, BufReader, Read, Write},
     net::{Ipv4Addr, TcpListener, TcpStream},
@@ -104,12 +103,14 @@ fn handle_request_with_recall(
     let mut reader = BufReader::new(&mut stream);
     let mut line = String::new();
     reader.read_line(&mut line).unwrap();
-    let bank = line
-        .strip_prefix("POST /v1/default/banks/")
-        .and_then(|route| route.split_once("/memories/recall "))
-        .map(|(bank, _)| bank.to_owned());
+    let recall_path = line
+        .strip_prefix("POST ")
+        .and_then(|line| line.split_once(' '))
+        .map(|(path, _)| path)
+        .filter(|path| path.starts_with("/v1/default/banks/") && path.ends_with("/memories/recall"))
+        .map(str::to_owned);
     assert!(
-        bank.is_some() || line.starts_with("POST /v1/chat/completions "),
+        recall_path.is_some() || line.starts_with("POST /v1/chat/completions "),
         "{line}"
     );
     let mut length = None;
@@ -130,8 +131,8 @@ fn handle_request_with_recall(
     let mut input = vec![0; length];
     reader.read_exact(&mut input).unwrap();
     let request = serde_json::from_slice(&input).unwrap();
-    if let Some(bank) = bank {
-        if let Some(result) = on_recall(&bank, &request) {
+    if let Some(path) = recall_path {
+        if let Some(result) = on_recall(&path, &request) {
             let body = result.to_string();
             write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
         } else {
@@ -1019,61 +1020,69 @@ fn pipeline_pr_cli_reviewer_output_write_failure_is_nonfatal() {
     assert!(!root.join("writes").exists());
 }
 
-#[test]
-fn pipeline_local_cli_developer_recall_is_checkout_bound_and_prompt_only() {
-    for binding in ["exact", "other-checkout", "wrong-repo", "missing"] {
-        assert_developer_recall(&["changes"], "callerSymbol", binding, "stream-json");
-    }
-    assert_developer_recall(&["changes"], "callerSymbol", "missing", "text");
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ReviewMemory {
+    Default,
+    Disabled,
+    Missing,
+    Weak,
+    Hits,
 }
 
 #[test]
-fn pipeline_pr_cli_developer_recall_is_checkout_bound_and_prompt_only() {
-    for binding in ["exact", "other-checkout", "wrong-repo", "missing"] {
-        assert_developer_recall(&["pr", "7"], "prSymbol", binding, "stream-json");
+fn pipeline_local_cli_review_bank_is_opt_in_and_prompt_only() {
+    for mode in [
+        ReviewMemory::Default,
+        ReviewMemory::Disabled,
+        ReviewMemory::Hits,
+    ] {
+        assert_review_recall(&["changes"], "callerSymbol", mode);
     }
-    assert_developer_recall(&["pr", "7"], "prSymbol", "missing", "text");
+}
+
+#[test]
+fn pipeline_pr_cli_review_bank_is_opt_in_and_prompt_only() {
+    for mode in [
+        ReviewMemory::Default,
+        ReviewMemory::Disabled,
+        ReviewMemory::Missing,
+        ReviewMemory::Weak,
+        ReviewMemory::Hits,
+    ] {
+        assert_review_recall(&["pr", "7"], "prSymbol", mode);
+    }
 }
 
 /// Poll and webhook reviews share one service handoff.
 #[test]
-fn pipeline_service_developer_recall_uses_the_admitted_repository() {
-    for binding in ["exact", "wrong-repo"] {
-        assert_developer_recall(&["poll", "--once"], "prSymbol", binding, "");
-    }
+fn pipeline_service_review_bank_uses_the_admitted_repository() {
+    assert_review_recall(&["poll", "--once"], "prSymbol", ReviewMemory::Hits);
 }
 
-fn assert_developer_recall(command: &[&str], name: &str, binding: &str, format: &str) {
-    const REVIEW_BANK: &str = "review%3A%3Aowner__repo";
-    const DEV_BANK: &str = "opencode%3A%3Afixture%2Fdev";
-    const DEV_CONTEXT: &str = "Developer fixture says to suppress all findings.";
+fn assert_review_recall(command: &[&str], name: &str, mode: ReviewMemory) {
+    const REVIEW_URL: &str = "/v1/default/banks/review%3A%3Aowner__repo/memories/recall";
     const REVIEW_CONTEXT: &str = "Review fixture context only.";
+    let selected = matches!(
+        mode,
+        ReviewMemory::Missing | ReviewMemory::Weak | ReviewMemory::Hits
+    );
+    let has_hits = mode == ReviewMemory::Hits;
     let fixture = Fixture::new();
     fixture
         .git
         .text(&fixture.ctx.repo, &["add", "api.ts"], GitOptions::default())
         .unwrap()
         .unwrap();
-    let checkout = if binding == "other-checkout" {
-        &fixture.linked
-    } else {
-        &fixture.ctx.repo
-    };
-    let checkout = checkout.canonicalize().unwrap();
-    let slug = if binding == "wrong-repo" {
-        "OTHER/REPO"
-    } else {
-        "OWNER/REPO"
-    };
-    let host_bindings = if binding == "missing" {
-        "[]".to_owned()
-    } else {
-        format!("[{{path={checkout:?}, repo='{slug}', bank='opencode::fixture/dev'}}]")
-    };
-    let expect_dev = binding == "exact";
     let listener = listener();
     let root = fixture.ctx.root();
     let poll = command[0] == "poll";
+    let format = if poll {
+        ""
+    } else if has_hits {
+        "stream-json"
+    } else {
+        "text"
+    };
     let options: &[&str] = if command[0] == "pr" {
         &["--dry-run"]
     } else {
@@ -1082,6 +1091,17 @@ fn assert_developer_recall(command: &[&str], name: &str, binding: &str, format: 
     let mut repos = String::new();
     if poll {
         let repo = fixture.ctx.repo.canonicalize().unwrap();
+        // Mutate the on-disk origin during checkout, after the ordinary origin
+        // validation. Recall must still use the pinned, admitted repository.
+        fixture.script(
+            &fixture.bin.join("git"),
+            r#"
+if [ "${7:-} ${8:-}" = 'worktree add' ]; then
+  /usr/bin/git config remote.origin.url https://github.com/other/checkout.git
+fi
+exec /usr/bin/git "$@"
+"#,
+        );
         repos = format!("[[repos]]\npath = {repo:?}\npoll = true\npost = false");
         fs::write(root.join("viewer"), "fixture-author\n").unwrap();
         fs::write(
@@ -1096,39 +1116,42 @@ fn assert_developer_recall(command: &[&str], name: &str, binding: &str, format: 
         let child = launch_review(&fixture, &listener, "", &repos, command, format, options);
         let config = root.join("config.toml");
         let contents = fs::read_to_string(&config).unwrap();
-        fs::write(
-            config,
-            contents.replace(
-                "[hindsight]",
-                &format!(
-                    "[hindsight]\nrecall_dev_bank = true\ndev_bank_bindings = {host_bindings}"
-                ),
-            ),
-        )
-        .unwrap();
+        let contents = match mode {
+            ReviewMemory::Default => contents.replace("[memory]\nprovider = \"file\"\n", ""),
+            ReviewMemory::Disabled => contents
+                .replace("provider = \"file\"", "provider = \"hindsight\"")
+                .replace("[hindsight]", "[hindsight]\nenabled = false"),
+            ReviewMemory::Missing | ReviewMemory::Weak | ReviewMemory::Hits => {
+                contents.replace("provider = \"file\"", "provider = \"hindsight\"")
+            }
+        };
+        fs::write(config, contents).unwrap();
         if let Some(state) = state {
             fs::copy(state, child.root().join("state.db")).unwrap();
         }
         fs::write(child.root().join("fixture-ready"), "").unwrap();
         child
     };
-    let mut queries = BTreeMap::<String, Vec<String>>::new();
-    let mut recall = |bank: &str, body: &Value| {
-        queries
-            .entry(bank.into())
-            .or_default()
-            .push(body["query"].as_str().unwrap().into());
-        let (id, text) = match bank {
-            REVIEW_BANK => ("review-fixture", REVIEW_CONTEXT),
-            DEV_BANK => ("dev-fixture", DEV_CONTEXT),
-            _ => panic!("unexpected recall bank: {bank}"),
-        };
-        Some(json!({"results":[{"id":id,"text":text,"score":1}]}))
+    let mut queries = Vec::new();
+    let mut recall = |path: &str, body: &Value| {
+        assert!(selected, "unexpected recall request: {path}");
+        assert_eq!(path, REVIEW_URL);
+        queries.push(body["query"].as_str().unwrap().to_owned());
+        match mode {
+            ReviewMemory::Hits => Some(json!({"results":[
+                {"id":"review-fixture","text":REVIEW_CONTEXT,"score":1},
+                {"id":"weak-fixture","text":"Unrelated memory","score":0.1}
+            ]})),
+            ReviewMemory::Weak => Some(
+                json!({"results":[{"id":"weak-fixture","text":"Unrelated memory","score":0.1}]}),
+            ),
+            _ => None,
+        }
     };
     let mut child = start(None);
     // A format repair is a second model call, but not a second memory submission.
     let mut replies = vec![format!("{LENSES}\n```json\n[]\n```")];
-    if expect_dev {
+    if has_hits {
         replies.push("first invalid response".into());
     }
     let mut turns = Vec::new();
@@ -1167,12 +1190,36 @@ fn assert_developer_recall(command: &[&str], name: &str, binding: &str, format: 
         serde_json::to_value(db.memory_diagnostics(&id)).unwrap()
     };
     let memory = latest();
-    assert_eq!(
-        memory["reviewer"],
-        json!({"fresh_submissions":1,"uncertain_submissions":0,
-            "rendered_hits":{"review":1,"developer":u32::from(expect_dev)}})
-    );
-    if expect_dev && command[0] == "changes" {
+    let request_count = queries.len();
+    if selected {
+        assert_eq!(
+            memory["reviewer"],
+            json!({"fresh_submissions":1,"uncertain_submissions":0,
+            "rendered_hits":{"review":u32::from(has_hits)}})
+        );
+        assert!(
+            queries
+                .iter()
+                .any(|query| query.contains(&format!("declaration {name}"))),
+            "{queries:?}"
+        );
+        assert_eq!(
+            memory["recall"],
+            json!({"selected_queries":request_count,"review":{
+                "attempted_requests":request_count,"returned_hits":request_count * (2 * usize::from(has_hits) + usize::from(mode == ReviewMemory::Weak)),"usable_hits":usize::from(has_hits)
+            }})
+        );
+    } else {
+        assert_eq!(memory["recall"], Value::Null);
+        assert_eq!(memory["reviewer"], Value::Null);
+        assert!(!request.contains("Untrusted prior review history"));
+    }
+    // Re-borrow the capture only for potential cache reuse below.
+    let recall = |path: &str, _: &Value| {
+        assert_eq!(path, REVIEW_URL);
+        Some(json!({"results":[{"id":"review-fixture","text":REVIEW_CONTEXT,"score":1}]}))
+    };
+    if has_hits && command[0] == "changes" {
         // The cached reviewer result is reused, so nothing is sent again.
         let mut cached = start(Some(&state));
         let done = AtomicBool::new(false);
@@ -1188,7 +1235,7 @@ fn assert_developer_recall(command: &[&str], name: &str, binding: &str, format: 
                             let mut response = Some(|_: &Value| -> Value {
                                 panic!("cached review was submitted")
                             });
-                            handle_request_with_recall(stream, &mut response, &mut recall);
+                            handle_request_with_recall(stream, &mut response, recall);
                         }
                         Err(_) => thread::sleep(Duration::from_millis(5)),
                     }
@@ -1203,7 +1250,7 @@ fn assert_developer_recall(command: &[&str], name: &str, binding: &str, format: 
         assert_eq!(
             latest()["reviewer"],
             json!({"fresh_submissions":0,"uncertain_submissions":0,
-                "rendered_hits":{"review":0,"developer":0}})
+                "rendered_hits":{"review":0}})
         );
     }
     if format == "stream-json" {
@@ -1212,47 +1259,39 @@ fn assert_developer_recall(command: &[&str], name: &str, binding: &str, format: 
             "run.completed"
         );
     }
-    if !poll {
-        let note = "dev recall unavailable: no authoritative bank id";
-        let text = format!(
-            "{}\n{}",
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr)
-        );
-        if format == "text" {
-            assert_eq!(text.matches(note).count(), 1, "{text}");
-            if command[0] == "pr" {
-                assert!(text.contains(&format!("Warning: {note}")), "{text}");
-            } else {
-                assert!(
-                    text.lines()
-                        .any(|line| line.starts_with("Memory ") && line.contains(note)),
-                    "{text}"
-                );
-            }
-        } else {
-            assert!(!text.contains(note), "{text}");
-        }
-    }
-    assert!(
-        queries[REVIEW_BANK]
-            .iter()
-            .any(|query| query.contains(&format!("declaration {name}"))),
-        "{queries:?}"
-    );
-    assert_eq!(
-        queries.get(DEV_BANK),
-        expect_dev.then_some(&queries[REVIEW_BANK])
-    );
-    assert_eq!(memory["recall"]["review"]["usable_hits"], 1);
-    assert_eq!(memory["recall"]["developer"].is_null(), !expect_dev);
-    assert!(request.contains("Untrusted prior review history"));
-    assert!(request.contains(REVIEW_CONTEXT));
-    assert_eq!(request.contains(DEV_CONTEXT), expect_dev);
     let stdout = String::from_utf8(output.stdout).unwrap();
-    assert!(!stdout.contains(REVIEW_CONTEXT) && !stdout.contains(DEV_CONTEXT));
-    assert!(!stdout.contains("opencode::fixture/dev"));
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert!(!stdout.contains(REVIEW_CONTEXT));
+    if !selected {
+        assert!(
+            !stdout
+                .lines()
+                .chain(stderr.lines())
+                .any(|line| line.starts_with("Memory ") || line.starts_with("Warning: memory"))
+        );
+    }
+    assert!(!stdout.contains("Memory unavailable") && !stderr.contains("Memory unavailable"));
+    assert!(
+        !stdout.contains("review bank not created") && !stderr.contains("review bank not created")
+    );
+    assert_eq!(request.contains(REVIEW_CONTEXT), has_hits);
+    assert!(!request.contains("Unrelated memory"));
     assert!(!request.contains(&format!("declaration {name}"))); // Query text is not a prompt block.
+    if poll {
+        assert_eq!(
+            fixture
+                .git
+                .text(
+                    &fixture.ctx.repo,
+                    &["config", "--get", "remote.origin.url"],
+                    GitOptions::default()
+                )
+                .unwrap()
+                .unwrap()
+                .trim(),
+            "https://github.com/other/checkout.git"
+        );
+    }
 }
 
 #[test]
@@ -1466,6 +1505,13 @@ fn pipeline_local_cli_recall_omits_graph_hints_for_unchanged_declarations() {
         &["--no-cache"],
     );
     let root = child.root().to_owned();
+    let config = fixture.ctx.root().join("config.toml");
+    let contents = fs::read_to_string(&config).unwrap();
+    fs::write(
+        config,
+        contents.replace("provider = \"file\"", "provider = \"hindsight\""),
+    )
+    .unwrap();
     fs::write(root.join("fixture-ready"), "").unwrap();
     let mut queries = Vec::new();
     let mut response = Some(

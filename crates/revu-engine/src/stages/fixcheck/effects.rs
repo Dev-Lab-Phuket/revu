@@ -292,10 +292,10 @@ async fn fixed(
         return Ok(false);
     };
     if resolved
-        && decision.verified_fixed
         && pending.is_none()
         && !input.cancel.is_cancelled()
         && let Some(acknowledgement) = acknowledgement
+        && let Some(text) = decision.verified_fixed.take()
     {
         decision.retention = Some(FixedReceipt {
             head: input.head.into(),
@@ -313,6 +313,7 @@ async fn fixed(
                 .line
                 .unwrap_or_else(|| u64::try_from(decision.snapshot.line).unwrap_or_default()),
             rule_id: decision.snapshot.rule_id.clone(),
+            text,
             thread_id: thread.id.clone(),
             seen: thread.comments.clone(),
             expected_bot: input.expected_bot.map(str::to_owned),

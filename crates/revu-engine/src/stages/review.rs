@@ -626,16 +626,13 @@ impl crate::state::memory_diagnostics::ReviewerMemoryCounts {
 #[cfg(test)]
 mod memory_submission_tests {
     use super::*;
-    use crate::{
-        memory::RecallSource,
-        state::memory_diagnostics::{ReviewerMemoryCounts, SourceCounts},
-    };
+    use crate::state::memory_diagnostics::{ReviewerMemoryCounts, SourceCounts};
 
     #[test]
     fn initial_memory_submission_requires_dispatch_evidence() {
         let mut memory = ReviewerMemoryCounts::default();
         let mut rendered = SourceCounts::default();
-        rendered.add(&RecallSource::Dev, 2);
+        rendered.review.add(2);
         let mut attempt = ReviewAttempt {
             ordinal: 1,
             outcome: ReviewAttemptOutcome::Failed(RunError::Authority),
@@ -657,7 +654,7 @@ mod memory_submission_tests {
     #[test]
     fn only_known_post_response_protocol_error_proves_dispatch() {
         let mut rendered = SourceCounts::default();
-        rendered.add(&RecallSource::Dev, 1);
+        rendered.review.add(1);
         for (message, submitted) in [
             ("malformed chat completion response", true),
             ("incomplete Anthropic message response", true),
@@ -696,7 +693,7 @@ mod memory_submission_tests {
 
         let mut memory = ReviewerMemoryCounts::default();
         let mut rendered = SourceCounts::default();
-        rendered.add(&RecallSource::Dev, 1);
+        rendered.review.add(1);
         let attempt = ReviewAttempt {
             ordinal: 1,
             outcome: ReviewAttemptOutcome::Failed(RunError::CodexExhausted(Classification::Known)),
@@ -727,7 +724,7 @@ mod memory_submission_tests {
         assert!(result.cancelled);
         assert_eq!(attempt.provenance().outcome, AttemptOutcome::Cancelled);
         let mut rendered = SourceCounts::default();
-        rendered.add(&RecallSource::Dev, 1);
+        rendered.review.add(1);
         let mut memory = ReviewerMemoryCounts::default();
         memory.record_initial(attempt, rendered);
         assert_eq!(u32::from(memory.uncertain_submissions), 1);

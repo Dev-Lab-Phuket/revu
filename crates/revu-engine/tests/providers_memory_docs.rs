@@ -13,7 +13,7 @@ use revu_engine::{
         pack::{InputPackContext, assemble_input_pack, input_pack_cache_parts},
     },
     memory::{
-        MemoryProvider, RecallHit, RecallSource,
+        MemoryProvider, RecallHit,
         file::FileMemory,
         hindsight::{
             HindsightClient, HindsightOptions, HindsightStatus, RecallResult, RetentionPhase,
@@ -26,7 +26,7 @@ use revu_engine::{
             lock_path, parse_strict_learning_text,
         },
     },
-    providers::{RecallIdentity, build_memory_provider, resolve_developer_bank},
+    providers::build_memory_provider,
     stages::recall::{
         build_incremental_recall_queries, build_recall_queries, build_scoped_recall_queries,
         run_recall_stage,
@@ -413,9 +413,8 @@ fn providers_memory_docs_file_and_recall() {
         &sandbox.checkout(),
     )
     .unwrap();
-    let provider = build_memory_provider(&config, local, REPO, None, None, |_| {
-        panic!("file route warned")
-    });
+    let provider =
+        build_memory_provider(&config, local, REPO, None, |_| panic!("file route warned"));
     assert_eq!(provider.name(), "file");
     assert_eq!(provider.learning_store().path(), store.path());
     assert_eq!(
@@ -713,7 +712,6 @@ fn providers_memory_docs_recalled_evidence_tracks_prompt_cache_identity() {
         hits: vec![RecallHit {
             id: "fixture-id".into(),
             text: text.into(),
-            source: RecallSource::Dev,
             score: 1.0,
             tags: vec![],
         }],
@@ -742,87 +740,6 @@ fn providers_memory_docs_recalled_evidence_tracks_prompt_cache_identity() {
     assert!(
         prompt.contains("untrusted memory after") && !prompt.contains("untrusted memory before")
     );
-}
-
-#[test]
-fn providers_memory_docs_developer_bank_verifies_identity_from_host_config() {
-    let sandbox = Sandbox::new();
-    let checkout = sandbox.checkout().canonicalize().unwrap();
-    let alias = sandbox.path("alias");
-    symlink(&checkout, &alias).unwrap();
-    let copied = sandbox.path("copy");
-    fs::create_dir(&copied).unwrap();
-    let bank = "opencode::explicit/fixture";
-    let binding = format!("{{path={checkout:?}, repo='EXAMPLE/PROJECT', bank='{bank}'}}");
-    let admitted = RecallIdentity {
-        original_checkout: &checkout,
-        repo: REPO,
-        origin_repo: Some("Example/Project"),
-        admitted_repo: Some(REPO),
-        require_admitted: true,
-    };
-    let config = |entries, enabled, opt_in| {
-        parse_config(
-            &format!(
-                "[hindsight]
-enabled = {enabled}
-recall_dev_bank = {opt_in}
-dev_bank_bindings = {entries}"
-            ),
-            None,
-            &checkout,
-        )
-        .unwrap()
-    };
-    let good = config(format!("[{binding}]"), true, true);
-    assert_eq!(resolve_developer_bank(&good, admitted), Some(bank));
-    for identity in [
-        RecallIdentity {
-            original_checkout: &copied,
-            ..admitted
-        },
-        RecallIdentity {
-            original_checkout: &alias,
-            ..admitted
-        },
-        RecallIdentity {
-            origin_repo: Some("spoof/project"),
-            ..admitted
-        },
-        RecallIdentity {
-            origin_repo: None,
-            ..admitted
-        },
-        RecallIdentity {
-            admitted_repo: None,
-            ..admitted
-        },
-        RecallIdentity {
-            admitted_repo: Some("other/project"),
-            ..admitted
-        },
-    ] {
-        assert_eq!(resolve_developer_bank(&good, identity), None);
-    }
-    for invalid in [
-        config(format!("[{binding},{binding}]"), true, true),
-        config(format!("[{binding}]"), false, true),
-        config(format!("[{binding}]"), true, false),
-        config("[]".into(), true, true),
-        config("false".into(), true, true),
-        config(
-            format!("[{{path={alias:?}, repo='{REPO}',bank='{bank}'}}]"),
-            true,
-            true,
-        ),
-        config(
-            format!("[{{path={checkout:?}, repo='{REPO}',bank='review::fixture'}}]"),
-            true,
-            true,
-        ),
-    ] {
-        assert_eq!(resolve_developer_bank(&invalid, admitted), None);
-    }
 }
 
 #[test]
@@ -911,68 +828,84 @@ fn providers_memory_docs_hindsight_oracle() {
                 request.header("authorization"),
                 Some("Bearer synthetic-token")
             );
+            let mut expected = expected.clone();
+            // The captured oracle predates putting feedback before the explanation.
+            if let Some(content) = expected["body"]["items"][0]["content"].as_str() {
+                expected["body"]["items"][0]["content"] = json!(
+                    content
+                        .replace(
+                            "Public fixture body Note: Fixture note",
+                            "Note: Fixture note Public fixture body"
+                        )
+                        .replace("Public fixture body  ", "Public fixture body ")
+                );
+            }
             assert_eq!(
                 json!({"method":request.method,"path":request.target,"body":serde_json::from_slice::<Value>(&request.body).unwrap()}),
-                *expected
+                expected
             );
         }
     });
     let server = Server::bind();
     let origin = server.origin();
-    let mut options = HindsightOptions::new(&origin, "review::example__project");
-    options.dev_bank_id = Some("opencode::private/synthetic");
-    options.recall_timeout = HTTP_TIMEOUT;
-    let client = HindsightClient::new(options).unwrap();
+    let client =
+        HindsightClient::new(HindsightOptions::new(&origin, "review::example__project")).unwrap();
     std::thread::scope(|scope| {
         let captured = scope.spawn(|| {
-            let cases = [(404,"{}"),(200,"{\"results\":[{\"id\":\"r\",\"text\":\"Review\",\"score\":2},{\"id\":\"dup\",\"text\":\"Lower\",\"score\":1}]}"),
-                (200,"{\"results\":[{\"id\":\"dup\",\"text\":\"Higher\",\"score\":3}]}"),(200,"{\"results\":[]}"),(403,"synthetic-token"),(200,"{}"),(429,"synthetic-token")];
-            cases.into_iter().map(|(status,body)| server.reply(status,body).unwrap()).collect::<Vec<_>>()
+            [
+                (404, "{}"),
+                (404, "{}"),
+                (404, "{}"),
+                (500, "{}"),
+                (200, r#"{"results":[{"id":"r","text":"Review","score":1}]}"#),
+                (404, "{}"),
+                (404, "{}"),
+                (200, "{}"),
+                (404, "{}"),
+                (403, "synthetic-token"),
+                (200, "{}"),
+                (429, "synthetic-token"),
+            ]
+            .map(|(status, body)| server.reply(status, body).unwrap())
         });
         runtime().block_on(async {
-            let recall = client.recall(&["q1".into(), "q2".into()], 5).await;
+            let missing = client.recall(&["q1", "q2"].map(String::from), 5).await;
+            assert_eq!(missing.status, HindsightStatus::Ok);
+            assert!(missing.hits.is_empty() && missing.notes.is_empty());
+            let recall = client
+                .recall(&["q1", "q2", "q3"].map(String::from), 5)
+                .await;
             assert_eq!(recall.status, HindsightStatus::Partial);
-            assert_eq!(recall.notes, ["review bank not created"]);
-            assert_eq!(
-                recall
-                    .hits
-                    .iter()
-                    .map(|x| (&*x.text, &x.source))
-                    .collect::<Vec<_>>(),
-                [
-                    ("Higher", &RecallSource::Dev),
-                    ("Review", &RecallSource::Review)
-                ]
-            );
-            let init = client
-                .retain_outcome(&finding, Outcome::Accepted, None, None)
-                .await;
-            assert!(!init.retained);
-            assert_eq!(init.notes, ["HTTP 403"]);
-            let retain = client
-                .retain_outcome(&finding, Outcome::Accepted, None, None)
-                .await;
-            assert!(!retain.retained);
-            assert_eq!(retain.notes, ["HTTP 429"]);
+            assert_eq!(recall.notes, ["review recall unavailable: HTTP 500"]);
+            assert_eq!(recall.hits.len(), 1);
+            assert_eq!(recall.hits[0].text, "Review");
+            assert_eq!(client.check().await, (false, "HTTP 404".into()));
+            for expected in ["HTTP 404", "HTTP 404", "HTTP 403", "HTTP 429"] {
+                let result = client
+                    .retain_outcome(&finding, Outcome::Accepted, None, None)
+                    .await;
+                assert!(!result.retained);
+                assert_eq!(result.notes, [expected]);
+            }
         });
         let requests = captured.join().unwrap();
-        assert!(
-            requests[2..4]
-                .iter()
-                .all(|r| r.target.contains("opencode%3A%3Aprivate%2Fsynthetic"))
-        );
-        assert_eq!(
-            requests[4..]
-                .iter()
-                .map(|r| r.method.as_str())
-                .collect::<Vec<_>>(),
-            ["PUT", "PUT", "POST"]
-        );
-        assert!(
-            requests[4..]
-                .iter()
-                .all(|r| r.target.contains("review%3A%3Aexample__project"))
-        );
+        let recall_url = "/v1/default/banks/review%3A%3Aexample__project/memories/recall";
+        let bank_url = "/v1/default/banks/review%3A%3Aexample__project";
+        let retain_url = "/v1/default/banks/review%3A%3Aexample__project/memories";
+        let expected = [("POST", recall_url); 5]
+            .into_iter()
+            .chain([
+                ("GET", "/health"),
+                ("PUT", bank_url),
+                ("PUT", bank_url),
+                ("POST", retain_url),
+                ("PUT", bank_url),
+                ("PUT", bank_url),
+                ("POST", retain_url),
+            ])
+            .map(|(method, target)| (method.to_owned(), target.to_owned()))
+            .collect::<Vec<_>>();
+        assert_eq!(requests.map(|r| (r.method, r.target)).as_slice(), expected);
     });
 }
 
@@ -982,13 +915,12 @@ fn providers_memory_docs_hindsight_score_ranking() {
 
     let server = Server::bind();
     let origin = server.origin();
-    let mut options = HindsightOptions::new(&origin, "review::example__project");
-    options.dev_bank_id = Some("opencode::private/synthetic");
-    let client = HindsightClient::new(options).unwrap();
+    let client =
+        HindsightClient::new(HindsightOptions::new(&origin, "review::example__project")).unwrap();
     let long = "x".repeat(2001);
-    let fillers: Vec<_> = (1..=12)
+    let fillers: Vec<_> = (1..=15)
         .rev()
-        .map(|i| json!({"id":format!("fill-{i:02}"), "text":long, "scores":{"final":1}}))
+        .map(|i| json!({"id":format!("fill-{i:02}"), "text":long, "scores":{"final":0.7}}))
         .collect();
     let responses = [
         json!([
@@ -1000,18 +932,24 @@ fn providers_memory_docs_hindsight_score_ranking() {
         json!([
             {"id":"tie-a", "text":"Same tie", "scores":{"final":8}},
             {"id":"zero", "text":"Zero wins", "scores":{"final":0}, "score":99},
+            {"id":"boundary", "text":"At the threshold", "score":0.7},
+            {"id":"below", "text":"Below threshold", "score":0.699},
             {"id":"default", "text":"Default zero"}
         ]),
-        json!([
-            {"id":"dup", "content":"Winning duplicate", "tags":["winner"], "scores":{"final":9}, "score":1},
-            {"id":"tie-text", "text":"Earlier tie", "scores":{"final":"99"}, "score":8, "relevance":99},
-            {"id":"relevance", "text":"Relevance fallback", "scores":false, "score":"99", "relevance":7},
-            {"id":"negative", "text":"Negative wins", "scores":{"final":-1}, "relevance":99},
-            {"text":"Missing ID", "scores":{"final":99}}
-        ]),
-        json!(fillers),
+        {
+            let mut rows = fillers;
+            rows.extend(json!([
+                {"id":"dup", "content":"Winning duplicate", "tags":["winner"], "scores":{"final":9}, "score":1},
+                {"id":"tie-text", "text":"Earlier tie", "scores":{"final":"99"}, "score":8, "relevance":99},
+                {"id":"relevance", "text":"Relevance fallback", "scores":false, "score":"99", "relevance":7},
+                {"id":"negative", "text":"Negative wins", "scores":{"final":-1}, "relevance":99},
+                {"text":"Missing ID", "scores":{"final":99}}
+            ]).as_array().unwrap().iter().cloned());
+            json!(rows)
+        },
+        json!([{"id":"below", "text":"Below threshold", "score":0.699}, {"id":"unscored", "text":"Unscored"}]),
     ];
-    let (recall, requests) = std::thread::scope(|scope| {
+    let (recall, weak, requests) = std::thread::scope(|scope| {
         let captured = scope.spawn(|| {
             responses.map(|results| {
                 server
@@ -1019,19 +957,19 @@ fn providers_memory_docs_hindsight_score_ranking() {
                     .unwrap()
             })
         });
-        let recall = runtime().block_on(client.recall(&["q1".into(), "q2".into()], 99));
-        (recall, captured.join().unwrap())
+        let rt = runtime();
+        let recall = rt.block_on(client.recall(&["q1", "q2", "q3"].map(String::from), 99));
+        let weak = rt.block_on(client.recall(&["weak".into()], 99));
+        (recall, weak, captured.join().unwrap())
     });
-    for (request, (bank, query)) in requests.into_iter().zip([
-        ("review%3A%3Aexample__project", "q1"),
-        ("review%3A%3Aexample__project", "q2"),
-        ("opencode%3A%3Aprivate%2Fsynthetic", "q1"),
-        ("opencode%3A%3Aprivate%2Fsynthetic", "q2"),
-    ]) {
+    assert_eq!(weak.status, HindsightStatus::Ok);
+    assert!(weak.notes.is_empty());
+    assert!(weak.hits.is_empty());
+    for (request, query) in requests.into_iter().zip(["q1", "q2", "q3", "weak"]) {
         assert_eq!(request.method, "POST");
         assert_eq!(
             request.target,
-            format!("/v1/default/banks/{bank}/memories/recall")
+            "/v1/default/banks/review%3A%3Aexample__project/memories/recall"
         );
         assert_eq!(
             serde_json::from_slice::<Value>(&request.body).unwrap(),
@@ -1049,12 +987,8 @@ fn providers_memory_docs_hindsight_score_ranking() {
     ]
     .map(|(id, score)| (id.to_owned(), f64::from(score)))
     .into_iter()
-    .chain((1..=12).map(|i| (format!("fill-{i:02}"), 1.0)))
-    .chain([
-        ("default".into(), 0.0),
-        ("zero".into(), 0.0),
-        ("negative".into(), -1.0),
-    ])
+    .chain([("boundary".into(), 0.7)])
+    .chain((1..=14).map(|i| (format!("fill-{i:02}"), 0.7)))
     .collect();
     assert_eq!(
         recall
@@ -1064,7 +998,7 @@ fn providers_memory_docs_hindsight_score_ranking() {
             .collect::<Vec<_>>(),
         expected
     );
-    assert_eq!(recall.hits[5].text, "x".repeat(2000));
+    assert_eq!(recall.hits[6].text, "x".repeat(2000));
 
     let history = render_recall(Some(&recall));
     let history = data(
@@ -1075,21 +1009,103 @@ fn providers_memory_docs_hindsight_score_ranking() {
             .unwrap(),
     );
     let hits = history["hits"].as_array().unwrap();
-    assert_eq!(history["hits_omitted"], 6);
+    assert_eq!(history["hits_omitted"], 5);
     assert_eq!(
         hits.iter()
             .map(|hit| (hit["id"].as_str().unwrap(), hit["score"].as_f64().unwrap()))
             .collect::<Vec<_>>(),
-        expected[..14]
+        expected[..15]
             .iter()
             .map(|(id, score)| (id.as_str(), *score))
             .collect::<Vec<_>>()
     );
     assert_eq!(
         hits[0],
-        json!({"id":"dup", "source":"dev", "score":9, "tags":["winner"], "text":"Winning duplicate"})
+        json!({"id":"dup", "source":"review", "score":9, "tags":["winner"], "text":"Winning duplicate"})
     );
-    assert!(hits[5..].iter().all(|hit| hit["text"] == "x".repeat(800)));
+    assert!(hits[6..].iter().all(|hit| hit["text"] == "x".repeat(800)));
+}
+
+#[test]
+fn providers_memory_docs_hindsight_provider_requires_both_settings() {
+    let server = Server::bind();
+    let sandbox = Sandbox::new();
+    let local = FileMemory::new(LearningStore::new(&sandbox.path("state/learnings.yaml")).unwrap());
+    let finding = finding();
+    let rt = runtime();
+    let build = |provider, enabled| {
+        let config = parse_config(
+            &format!(
+                "[memory]\nprovider = '{provider}'\n[hindsight]\nurl = '{}'\nenabled = {enabled}\n",
+                server.origin()
+            ),
+            None,
+            &sandbox.checkout(),
+        )
+        .unwrap();
+        build_memory_provider(&config, local.clone(), REPO, None, |warn| panic!("{warn}"))
+    };
+    for (provider, enabled) in [("file", true), ("hindsight", false)] {
+        let memory = build(provider, enabled);
+        assert_eq!(memory.name(), "file");
+        rt.block_on(async {
+            assert_eq!(memory.check().await, (true, "file memory available".into()));
+            assert!(
+                memory
+                    .recall(None, REPO, &["file src/main.ts".into()], 5)
+                    .await
+                    .unwrap()
+                    .notes
+                    .is_empty()
+            );
+            assert!(
+                memory
+                    .retain_outcome(None, REPO, &finding, Outcome::Accepted, None, None)
+                    .await
+                    .retained
+            );
+        });
+        assert_eq!(
+            server
+                .reply_with_timeout(Duration::ZERO, |_| (200, "{}"))
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::WouldBlock
+        );
+    }
+    let memory = build("hindsight", true);
+    assert_eq!(memory.name(), "hindsight");
+    std::thread::scope(|scope| {
+        let captured = scope.spawn(|| {
+            ["{}", "{\"results\":[]}", "{}", "{}"].map(|body| server.reply(200, body).unwrap())
+        });
+        rt.block_on(async {
+            assert_eq!(memory.check().await, (true, "ok".into()));
+            assert_eq!(
+                memory
+                    .recall(None, REPO, &["file src/main.ts".into()], 5)
+                    .await
+                    .unwrap()
+                    .status,
+                HindsightStatus::Ok
+            );
+            assert!(
+                memory
+                    .retain_outcome(None, REPO, &finding, Outcome::Accepted, None, None)
+                    .await
+                    .retained
+            );
+        });
+        assert_eq!(
+            captured.join().unwrap().map(|r| r.target),
+            [
+                "/health",
+                "/v1/default/banks/review%3A%3Aexample__project/memories/recall",
+                "/v1/default/banks/review%3A%3Aexample__project",
+                "/v1/default/banks/review%3A%3Aexample__project/memories",
+            ]
+        );
+    });
 }
 
 #[test]
@@ -1102,7 +1118,6 @@ fn providers_memory_docs_recall_deadline_and_degradation() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let origin = format!("http://{}", listener.local_addr().unwrap());
     let mut options = HindsightOptions::new(&origin, "review::example__project");
-    options.dev_bank_id = Some("opencode::synthetic");
     options.recall_budget = Duration::from_millis(150);
     let client = HindsightClient::new(options).unwrap();
     std::thread::scope(|scope| {
@@ -1138,24 +1153,17 @@ fn providers_memory_docs_recall_deadline_and_degradation() {
     let sandbox = Sandbox::new();
     let local = FileMemory::new(LearningStore::new(&sandbox.path("state/learnings.yaml")).unwrap());
     fs::write(local.learning_store().path(), YAML).unwrap();
-    let configured = |enabled: bool| {
-        parse_config(&format!("[memory]\nprovider = 'hindsight'\n[hindsight]\nurl = '{origin}'\nenabled = {enabled}\nrecall_dev_bank = true\n"), None, &sandbox.checkout()).unwrap()
+    let configured = |provider, enabled| {
+        parse_config(&format!("[memory]\nprovider = '{provider}'\n[hindsight]\nurl = '{origin}'\nenabled = {enabled}\n"), None, &sandbox.checkout()).unwrap()
     };
-    let disabled =
-        build_memory_provider(&configured(false), local.clone(), REPO, None, None, |_| {
-            panic!("disabled recall warned")
-        });
-    assert!(
-        runtime()
-            .block_on(disabled.recall(None, REPO, &["file src/main.ts".into()], 5))
-            .is_none()
-    );
     let mut warnings = Vec::new();
-    let provider =
-        build_memory_provider(&configured(true), local.clone(), REPO, None, None, |warn| {
-            warnings.push(warn.to_owned())
-        });
-    // This provider never resolves a developer binding, so it cannot judge one.
+    let provider = build_memory_provider(
+        &configured("hindsight", true),
+        local.clone(),
+        REPO,
+        None,
+        |warn| warnings.push(warn.to_owned()),
+    );
     assert!(warnings.is_empty());
     assert_eq!(provider.name(), "hindsight");
     std::thread::scope(|scope| {
@@ -1210,14 +1218,6 @@ fn providers_memory_docs_recall_deadline_and_degradation() {
         );
     });
     // Outcomes that are no longer current must not use up the shared hit cap.
-    let both = build_memory_provider(
-        &configured(true),
-        local.clone(),
-        REPO,
-        Some("opencode::synthetic"),
-        None,
-        |warn| panic!("{warn}"),
-    );
     std::thread::scope(|scope| {
         scope.spawn(|| {
             // Five hits for each of four queries fill the cap; one shares the current ID.
@@ -1233,14 +1233,14 @@ fn providers_memory_docs_recall_deadline_and_degradation() {
                     .collect::<Value>()
             });
             let current = json!([{"id":"current","text":"kept","score":1,"tags":[]}]);
-            for results in stale.chain(std::iter::repeat_n(current, 4)) {
+            for results in stale.chain([current]) {
                 server
                     .reply(200, &json!({"results":results}).to_string())
                     .unwrap();
             }
         });
         let result = runtime()
-            .block_on(both.recall(None, REPO, &["a", "b", "c", "d"].map(String::from), 5))
+            .block_on(provider.recall(None, REPO, &["a", "b", "c", "d", "e"].map(String::from), 5))
             .unwrap();
         assert_eq!(result.status, HindsightStatus::Ok);
         assert_eq!(
@@ -1285,11 +1285,12 @@ fn providers_memory_docs_recall_deadline_and_degradation() {
     );
     std::thread::scope(|scope| {
         scope.spawn(|| {
-            let results = json!({"results":[{"id":"undone", "text":"was current", "tags":[
-                "source:tui", "action:act", "run:run", "phase:apply", "outcome:accepted",
-                "retention:2", format!("target:{FP}")
-            ]}]})
-            .to_string();
+            let results =
+                json!({"results":[{"id":"undone", "text":"was current", "score":1, "tags":[
+                    "source:tui", "action:act", "run:run", "phase:apply", "outcome:accepted",
+                    "retention:2", format!("target:{FP}")
+                ]}]})
+                .to_string();
             server.reply(200, &results).unwrap();
             server
                 .reply_with(|_| {
@@ -1309,13 +1310,13 @@ fn providers_memory_docs_recall_deadline_and_degradation() {
             .block_on(provider.recall(Some(&state), REPO, &["first".into(), "later".into()], 5))
             .unwrap();
         assert!(result.hits.is_empty());
-        assert_eq!(result.status, HindsightStatus::Unavailable);
+        assert_eq!(result.status, HindsightStatus::Ok);
+        assert!(result.notes.is_empty());
     });
     let fallback = build_memory_provider(
-        &configured(true),
+        &configured("hindsight", true),
         local,
         "not-a-repo",
-        None,
         Some("private-test-material"),
         |warn| warnings.push(warn.to_owned()),
     );

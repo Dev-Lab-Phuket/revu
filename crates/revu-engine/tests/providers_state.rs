@@ -2,7 +2,7 @@ mod providers_support;
 
 use providers_support::Sandbox;
 use revu_core::types::{Finding, FindingKind, FindingSource, Outcome, Severity, Verdict};
-use revu_engine::memory::{RecallHit, RecallSource};
+use revu_engine::memory::RecallHit;
 use revu_engine::providers::build_tui_hit_filter;
 use revu_engine::state::db::providers::TuiProjection;
 use revu_engine::state::db::{SCHEMA_VERSION, StateDb};
@@ -104,7 +104,10 @@ fn providers_memory_docs_state_recall_and_authoritative_projection() {
             db.retain_outcome(REPO, &input, Outcome::Accepted).unwrap();
         }
         let queries = ["fixture-rule".to_owned()];
-        let expected: serde_json::Value = serde_json::from_str(TS_RECALL).unwrap();
+        let mut expected: serde_json::Value = serde_json::from_str(TS_RECALL).unwrap();
+        for hit in expected.as_array_mut().unwrap() {
+            hit.as_object_mut().unwrap().remove("source");
+        }
         let recall = |db: &StateDb| {
             serde_json::to_value(db.recall_outcomes("Example/Project", &queries, 1).unwrap())
                 .unwrap()
@@ -158,7 +161,6 @@ fn providers_memory_docs_state_recall_and_authoritative_projection() {
             text: "ordinary recall".into(),
             score: 1.0,
             tags: Vec::new(),
-            source: RecallSource::Review,
         };
         let mut current = plain.clone();
         current.id = "current".into();

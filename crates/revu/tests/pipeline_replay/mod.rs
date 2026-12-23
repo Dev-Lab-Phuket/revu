@@ -482,10 +482,23 @@ pub(super) fn run(name: &str, pr: bool) -> Result<()> {
         LOCAL
     })?;
     let mut matching = cases.into_iter().filter(|case| case.name == name);
-    let case = matching
+    let mut case = matching
         .next()
         .with_context(|| format!("missing capture {name}"))?;
     ensure!(matching.next().is_none(), "duplicate case {name}");
+    if pr && !enabled {
+        // Historical capture includes accidental recall requests and warning in file mode.
+        case.requests.retain(|stage| stage != "recall");
+        // The absent recall block also changes the normalized reviewer prompt digest.
+        case.stdout = case.stdout.replace(
+            r#""application_prompt":{"bytes":9353,"sha256":"9656e714d4fafd3ab2023936468e1772acb09ef81e1052852686ac69d437d866"}"#,
+            r#""application_prompt":{"bytes":8941,"sha256":"eaafaa864c82397b48863cf5a4e40ae94d0a020cd045ac93a9e8193697923dad"}"#,
+        );
+        case.sticky = case.sticky.replace(
+            r"### Memory\n\nStatus: unavailable\nHits: 0\n- review bank not created\n- Memory context may be incomplete; this is not a suppression or zero-history signal.\n\n",
+            "",
+        );
+    }
     let ctx = TestContext::new()?;
     let walkthrough_enabled = case.requests.iter().any(|stage| stage == "walkthrough");
     let mut server = Server::start(

@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::json;
 
 use super::{StateDb, db::events::EventStorageError};
-use crate::{memory::RecallSource, output::protocol::valid_run_id};
+use crate::output::protocol::valid_run_id;
 
 // All cumulative counts saturate rather than overflowing or leaking arbitrary metadata.
 const MAX_COUNT: u32 = 1_000_000;
@@ -46,20 +46,11 @@ impl From<Count> for u32 {
 #[serde(deny_unknown_fields)]
 pub struct SourceCounts {
     pub review: Count,
-    pub developer: Count,
 }
 
 impl SourceCounts {
-    pub(crate) fn add(&mut self, source: &RecallSource, n: usize) {
-        match source {
-            RecallSource::Review => self.review.add(n),
-            RecallSource::Dev => self.developer.add(n),
-        }
-    }
-
     pub(crate) fn merge(&mut self, other: Self) {
         self.review.add(other.review.0 as usize);
-        self.developer.add(other.developer.0 as usize);
     }
 }
 
@@ -67,7 +58,7 @@ impl SourceCounts {
 #[serde(deny_unknown_fields)]
 pub struct RecallSourceCounts {
     pub attempted_requests: Count,
-    /// Raw rows in recognizable successful envelopes, before parsing and ranking.
+    /// Raw rows before parsing and ranking; a missing bank returns zero.
     pub returned_hits: Option<Count>,
     /// Hits surviving transport and current-TUI filtering, before prompt rendering.
     pub usable_hits: Option<Count>,
@@ -78,16 +69,6 @@ pub struct RecallSourceCounts {
 pub struct RecallCounts {
     pub selected_queries: Count,
     pub review: Option<RecallSourceCounts>,
-    pub developer: Option<RecallSourceCounts>,
-}
-
-impl RecallCounts {
-    pub(crate) fn source_mut(&mut self, source: &RecallSource) -> &mut Option<RecallSourceCounts> {
-        match source {
-            RecallSource::Review => &mut self.review,
-            RecallSource::Dev => &mut self.developer,
-        }
-    }
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -330,7 +311,6 @@ mod tests {
                 returned_hits: Some(count),
                 usable_hits: Some(Count(0)),
             }),
-            developer: None,
         };
         db.checkpoint_memory("first", MemoryCheckpoint::Recall(recall))
             .unwrap();
@@ -343,8 +323,8 @@ mod tests {
         assert_eq!(
             serde_json::to_value(db.memory_diagnostics("first")).unwrap(),
             json!({
-                "recall": {"selected_queries":1,"review":{"attempted_requests":1,"returned_hits":MAX_COUNT,"usable_hits":0},"developer":null},
-                "reviewer": {"fresh_submissions":0,"uncertain_submissions":0,"rendered_hits":{"review":0,"developer":0}},
+                "recall": {"selected_queries":1,"review":{"attempted_requests":1,"returned_hits":MAX_COUNT,"usable_hits":0}},
+                "reviewer": {"fresh_submissions":0,"uncertain_submissions":0,"rendered_hits":{"review":0}},
                 "retention": null
             })
         );
