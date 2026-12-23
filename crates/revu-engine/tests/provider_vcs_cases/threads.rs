@@ -64,8 +64,40 @@ fn providers_vcs_thread_views_preserve_markers_replies_and_root_anchors() {
     assert_eq!(found.line, Some(8));
     assert!(found.resolved);
     assert_eq!(found.comments[1].id, "reply");
+    assert_eq!(result.head_sha.as_deref(), Some(h.as_str()));
     assert_eq!(request(&fake, 2)["variables"]["after"], "next-thread");
     assert_eq!(fake.calls().lines().count(), 2);
+
+    // A thread repeated across pages, or a push between them, is not a settled view.
+    for (head, id, listed, notes) in [
+        (&h, "other", 2, vec![]),
+        (&h, "marked", 1, vec!["threads changed while listing"]),
+        (&b, "other", 2, vec!["head changed"]),
+    ] {
+        let fake = scripted();
+        let marked = |id| thread(id, root.clone(), end());
+        respond(&fake, 1, page(&h, &b, vec![marked("marked")], more("next")));
+        let mut next = marked(id);
+        if id == "marked" {
+            // An overlapping copy must not even be considered for comment caps.
+            next["comments"]["pageInfo"] = more("ignored");
+        }
+        respond(&fake, 2, page(head, &b, vec![next], end()));
+        let result = run(fake.gh.list_threads(&reference())).unwrap();
+        assert_eq!(
+            result.status,
+            if notes.is_empty() { "ok" } else { "partial" }
+        );
+        assert_eq!(result.head_sha.as_deref(), Some(h.as_str()));
+        assert_eq!(result.threads.len(), listed);
+        assert_eq!(result.notes, notes);
+        assert!(
+            request(&fake, 1)["query"]
+                .as_str()
+                .unwrap()
+                .contains("headRefOid")
+        );
+    }
 
     let fake = scripted();
     respond(

@@ -538,7 +538,7 @@ fn read_finding(
     let (_, pr, _) = run
         .filter(|(key, pr, mode)| key == repo && (!local || *pr == 0 && local_mode(mode.as_str())))
         .ok_or_else(|| invalid("not an authoritative saved local review"))?;
-    let mut statement = conn.prepare("SELECT event_json FROM run_events WHERE run_id=?1 AND json_extract(event_json,'$.type') IN ('run.started','finding.added') ORDER BY sequence LIMIT 10001")?;
+    let mut statement = conn.prepare("SELECT event_json FROM run_events WHERE run_id=?1 AND sequence>0 AND json_extract(event_json,'$.type') IN ('run.started','finding.added') ORDER BY sequence LIMIT 10001")?;
     let mut rows = statement.query([run_id])?;
     let mut count = 0;
     let mut started = false;

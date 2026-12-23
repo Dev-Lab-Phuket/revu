@@ -245,6 +245,63 @@ fn admin_state() {
     golden_harness::run_group("admin_state").unwrap_or_else(|e| panic!("{e:#}"));
 }
 
+#[test]
+fn admin_state_inspect_memory_diagnostics() {
+    use revu_core::test_support::{ChildLimits, TestContext};
+    use revu_engine::state::StateDb;
+    use serde_json::{Value, json};
+    use std::ffi::OsStr;
+
+    let ctx = TestContext::new().unwrap();
+    let stamp = "2099-01-02T00:00:00.000Z";
+    let reviewer = json!({"fresh_submissions":2,"uncertain_submissions":1,
+        "rendered_hits":{"review":3,"developer":1}});
+    {
+        let state = StateDb::open(&ctx.state).unwrap();
+        let db = state.connection();
+        db.execute("INSERT INTO runs(id, repo, mode, started_at) VALUES ('run-memory', 'o/r', 'branch', ?)", [stamp]).unwrap();
+        let event = json!({"type":"memory.checkpoint",
+            "stage":"memory-diagnostics:reviewer","counts":reviewer,
+            "receipt":"private-receipt-sentinel"});
+        db.execute(
+            "INSERT INTO run_events VALUES ('run-memory', 0, ?)",
+            [event.to_string()],
+        )
+        .unwrap();
+    }
+    let argv = [
+        OsStr::new("-c"),
+        OsStr::new(r#"export REVU_STATE_PATH="$1"; shift; exec "$@""#),
+        OsStr::new("inspect-memory-golden"),
+        ctx.state.as_os_str(),
+        OsStr::new(env!("CARGO_BIN_EXE_revu")),
+        OsStr::new("runs"),
+        OsStr::new("inspect"),
+        OsStr::new("run-memory"),
+    ];
+    let output = ctx
+        .spawn("/bin/sh", &argv, ChildLimits::default())
+        .unwrap()
+        .wait_output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(0));
+    assert!(output.stderr.is_empty());
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    assert!(!stdout.contains("private-receipt-sentinel"));
+    let result: Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(result["schema"], 1);
+    assert_eq!(
+        result["memory_diagnostics"],
+        json!({
+            "recall":null,"reviewer":reviewer,"retention":null
+        })
+    );
+    assert_eq!(
+        result["events"],
+        json!({"status":"available","capped":false,"rows":[]})
+    );
+}
+
 fn vector(group: &str) -> serde_json::Value {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("tests/golden")

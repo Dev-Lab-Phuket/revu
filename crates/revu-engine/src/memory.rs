@@ -8,6 +8,7 @@ pub mod learning_promotion;
 pub mod learning_proposal;
 pub mod learnings;
 pub mod provider;
+pub(crate) mod retention;
 
 pub use provider::MemoryProvider;
 

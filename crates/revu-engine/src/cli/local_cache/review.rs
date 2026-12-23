@@ -8,6 +8,7 @@ use super::{
 };
 use crate::{
     cli::local_cache_fresh::{BuildFreshCacheGroups, FreshCacheGroups, build_fresh_cache_groups},
+    context::qmd::QmdInclusion,
     runner::{
         admission::AdmittedRunner, contracts::Runner, direct::DirectRunner, routing::RouteError,
     },
@@ -64,7 +65,7 @@ pub(crate) async fn run_cached_reviews_with_qmd(
     cache: &LocalCachePlan<'_, '_>,
     runner: &AdmittedRunner<'_, DirectRunner>,
     options: &ReviewRunOptions<'_>,
-    qmd_included: Option<&std::cell::Cell<(usize, usize)>>,
+    qmd_included: Option<&std::cell::RefCell<QmdInclusion>>,
 ) -> Result<ReviewStageResult, CachedReviewError> {
     let fresh = cache
         .planned

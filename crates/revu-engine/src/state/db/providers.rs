@@ -1,11 +1,12 @@
 //! Provider operations on the existing TypeScript-compatible SQLite schema.
 
 use super::{StateDb, transactions::now};
-use crate::input::git::is_git_object_id;
 use crate::memory::{RecallHit, RecallSource};
+use crate::{input::git::is_git_object_id, stages::fixcheck::FixedReceipt};
 use revu_core::state::{IdentityError, normalize_identity_path, normalize_repo};
 use revu_core::types::{Finding, Outcome, Severity};
 use rusqlite::{OptionalExtension, TransactionBehavior, params};
+use std::time::Duration;
 
 #[derive(Debug, thiserror::Error)]
 pub enum ProviderStateError {
@@ -25,7 +26,97 @@ pub struct TuiProjection<'a> {
     pub outcome: Outcome,
 }
 
+pub(crate) struct FeedbackRetentionKey<'a> {
+    pub lease: super::fixcheck::PullLease<'a>,
+    pub fingerprint: &'a str,
+    pub revision: i64,
+    pub cursor: &'a str,
+    pub outcome: Outcome,
+    pub learning: Option<&'a str>,
+}
+
 impl StateDb {
+    pub(crate) fn claim_fixed_retention(&self, proof: &FixedReceipt) -> rusqlite::Result<bool> {
+        self.without_retention_busy_wait(|| {
+            self.conn.execute(
+                "INSERT INTO command_effects(repo, pr, comment_id, effect, started_at)
+             SELECT f.repo, f.pr, f.fingerprint, 'memory-fixed:v1', ?6
+             FROM findings f JOIN prs p ON p.repo=f.repo AND p.number=f.pr
+             JOIN runs r ON r.repo=f.repo AND r.pr=f.pr AND r.id=?4
+             WHERE f.repo=?1 AND f.pr=?2 AND f.fingerprint=?3 AND f.outcome_revision=?7
+               AND f.comment_id IS NOT NULL AND f.outcome='fixed' AND f.outcome_source IS NULL
+               AND f.fix_pending_effect IS NULL AND p.last_reviewed_sha=?5
+               AND NOT EXISTS (SELECT 1 FROM tui_actions a WHERE a.repo=f.repo AND a.pr=f.pr
+                               AND a.fingerprint=f.fingerprint AND a.phase IN ('prepared','undoing'))
+               AND p.summary_comment_id IS NOT NULL AND COALESCE(p.static_pending,0)=0
+               AND r.mode='pr' AND r.status='completed' AND r.finished_at IS NOT NULL
+             ON CONFLICT(repo,pr,comment_id,effect) DO NOTHING",
+                params![
+                    proof.repo,
+                    proof.pr,
+                    proof.fingerprint,
+                    proof.run_id,
+                    proof.head,
+                    now(),
+                    proof.revision
+                ],
+            )
+        })
+        .map(|changed| changed == 1)
+    }
+
+    pub(crate) fn claim_feedback_retention(
+        &self,
+        key: FeedbackRetentionKey<'_>,
+    ) -> rusqlite::Result<bool> {
+        let Ok(repo) = normalize_repo(key.lease.repo) else {
+            return Ok(false);
+        };
+        if !matches!(key.lease.kind, super::fixcheck::LeaseKind::Feedback) {
+            return Ok(false);
+        }
+        self.without_retention_busy_wait(|| {
+            self.conn.execute(
+                "INSERT INTO command_effects(repo, pr, comment_id, effect, started_at)
+             SELECT f.repo, f.pr, f.last_seen_comment_id, 'memory-feedback:v1:' || f.fingerprint, ?8
+             FROM findings f JOIN feedback_claims c ON c.repo=f.repo AND c.pr=f.pr AND c.owner=?4
+             WHERE f.repo=?1 AND f.pr=?2 AND f.fingerprint=?3 AND f.outcome_revision=?5
+               AND f.last_seen_comment_id=?6 AND f.outcome=?7 AND f.outcome_source='reply_explicit'
+               AND NOT EXISTS (SELECT 1 FROM tui_actions a WHERE a.repo=f.repo AND a.pr=f.pr
+                               AND a.fingerprint=f.fingerprint AND a.phase IN ('prepared','undoing'))
+               AND (?7 <> 'instruction' OR (?9 IS NOT NULL AND f.learning_id=?9))
+             ON CONFLICT(repo,pr,comment_id,effect) DO NOTHING",
+                params![
+                    repo,
+                    key.lease.pr,
+                    key.fingerprint,
+                    key.lease.owner,
+                    key.revision,
+                    key.cursor,
+                    outcome_name(key.outcome),
+                    now(),
+                    key.learning
+                ],
+            )
+        })
+        .map(|changed| changed == 1)
+    }
+
+    // Do not let a contested SQLite write consume the whole optional delivery budget.
+    // This synchronous section restores the connection's normal timeout before any await.
+    fn without_retention_busy_wait<T>(
+        &self,
+        f: impl FnOnce() -> rusqlite::Result<T>,
+    ) -> rusqlite::Result<T> {
+        let previous: u64 = self
+            .conn
+            .query_row("PRAGMA busy_timeout", [], |row| row.get(0))?;
+        self.conn.busy_timeout(Duration::ZERO)?;
+        let result = f();
+        let restored = self.conn.busy_timeout(Duration::from_millis(previous));
+        result.and_then(|value| restored.map(|()| value))
+    }
+
     pub fn get_repo_installation(&self, repo: &str) -> Result<Option<u64>, ProviderStateError> {
         Ok(self
             .conn

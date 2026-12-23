@@ -1695,7 +1695,10 @@ fn stages_pack_review_specific_mode_and_framing_diagnostics() {
             "model-controlled-sentinel ```json []```",
             "surrounding prose",
         ),
-        ("```json []", "unclosed JSON fence"),
+        (r#"```json [{"title":"cut off"#, "unclosed JSON fence"),
+        ("```json []``", "unclosed JSON fence"),
+        (r#"```json [{"details":[]"#, "malformed JSON"),
+        ("```json [] []", "malformed JSON"),
         ("[model-controlled-sentinel]", "malformed JSON"),
         (
             "```json {\"model-controlled-sentinel\": 1}```",
@@ -1712,6 +1715,35 @@ fn stages_pack_review_specific_mode_and_framing_diagnostics() {
         assert!(message.contains(expected), "{message}");
         assert!(!message.contains("model-controlled-sentinel"));
     }
+}
+
+#[test]
+fn stages_pack_review_accepts_complete_arrays_without_closing_fence() {
+    use FindingSource::*;
+    let count = |source, prefix: &str, payload: &str| {
+        parse_findings(
+            &format!("{prefix}```json\n{payload}\n"),
+            source,
+            false,
+            false,
+        )
+        .map(|findings| findings.len())
+        .map_err(|error| error.to_string())
+    };
+    let lenses = wrapper("");
+    assert_eq!(
+        [
+            count(Guidelines, "", "[]"),
+            count(Guidelines, "", &row("src/example.ts", "guidelines", "bug")),
+            count(Correctness, &lenses, "[]"),
+            count(
+                Correctness,
+                &lenses,
+                &row("src/example.ts", "correctness", "bug")
+            ),
+        ],
+        [Ok(0), Ok(1), Ok(0), Ok(1)],
+    );
 }
 
 #[tokio::test]

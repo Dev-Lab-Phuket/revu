@@ -1,10 +1,12 @@
 //! Offline CLI regressions at the model dispatch and publication boundaries.
 
 use std::{
+    collections::BTreeMap,
     ffi::OsStr,
     io::{BufRead, BufReader, Read, Write},
     net::{Ipv4Addr, TcpListener, TcpStream},
     process::Command,
+    sync::atomic::{AtomicBool, Ordering},
     thread,
     time::Instant,
 };
@@ -86,15 +88,26 @@ fn model_response(
 }
 
 fn handle_request(
+    stream: TcpStream,
+    response: &mut Option<impl FnOnce(&Value) -> Value>,
+) -> Option<Value> {
+    handle_request_with_recall(stream, response, |_, _| None)
+}
+
+fn handle_request_with_recall(
     mut stream: TcpStream,
     response: &mut Option<impl FnOnce(&Value) -> Value>,
+    on_recall: impl FnOnce(&str, &Value) -> Option<Value>,
 ) -> Option<Value> {
     let mut reader = BufReader::new(&mut stream);
     let mut line = String::new();
     reader.read_line(&mut line).unwrap();
-    let recall = line.starts_with("POST /v1/default/banks/") && line.contains("/memories/recall ");
+    let bank = line
+        .strip_prefix("POST /v1/default/banks/")
+        .and_then(|route| route.split_once("/memories/recall "))
+        .map(|(bank, _)| bank.to_owned());
     assert!(
-        recall || line.starts_with("POST /v1/chat/completions "),
+        bank.is_some() || line.starts_with("POST /v1/chat/completions "),
         "{line}"
     );
     let mut length = None;
@@ -114,13 +127,20 @@ fn handle_request(
     assert!(length <= 1024 * 1024);
     let mut input = vec![0; length];
     reader.read_exact(&mut input).unwrap();
-    if recall {
-        stream
-            .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
-            .unwrap();
+    let request = serde_json::from_slice(&input).unwrap();
+    if let Some(bank) = bank {
+        if let Some(result) = on_recall(&bank, &request) {
+            let body = result.to_string();
+            write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+        } else {
+            stream
+                .write_all(
+                    b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                )
+                .unwrap();
+        }
         return None;
     }
-    let request = serde_json::from_slice(&input).unwrap();
     let choice = response.take().unwrap()(&request);
     let body =
         json!({"choices":[choice],"usage":{"prompt_tokens":10,"completion_tokens":4}}).to_string();
@@ -205,6 +225,14 @@ case "$1:$2" in
       printf '%s\n' "$$" > "$HOME/identity-pid"
       touch "$HOME/identity-started"
       exec /bin/sleep 60
+    fi
+    if [ -f "$FIXTURE/viewer" ]; then exec /bin/cat "$FIXTURE/viewer"; fi ;;
+  api:graphql)
+    if [ -z "${{FORWARDED:-}}" ] && [ -f "$FIXTURE/open-pulls.json" ]; then
+      payload=$(/bin/cat)
+      case "$payload" in *pullRequests*) exec /bin/cat "$FIXTURE/open-pulls.json" ;; esac
+      printf '%s' "$payload" | FORWARDED=1 "$0" "$@"
+      exit
     fi ;;
 esac
 {gh}"#
@@ -236,7 +264,9 @@ exec "$@"
         config.as_os_str(),
     ];
     argv.extend(command.iter().map(OsStr::new));
-    argv.extend([OsStr::new("--output-format"), OsStr::new(format)]);
+    if !format.is_empty() {
+        argv.extend([OsStr::new("--output-format"), OsStr::new(format)]);
+    }
     argv.extend(args.iter().map(OsStr::new));
     let mut child = fixture
         .ctx
@@ -248,7 +278,12 @@ exec "$@"
                 timeout: TEST_WATCHDOG * 2,
                 ..Default::default()
             },
-            &fixture.ctx.repo,
+            // The service finds repositories through its config, not its directory.
+            if command[0] == "poll" {
+                &fixture.ctx.home
+            } else {
+                &fixture.ctx.repo
+            },
         )
         .unwrap();
     wait_for(&mut child, "waiting-for-fixture");
@@ -381,6 +416,100 @@ fn install_qmd_index(home: &Path) {
     let dir = home.join(".cache/qmd");
     fs::create_dir_all(&dir).unwrap();
     fs::write(dir.join("index.sqlite"), "").unwrap();
+}
+
+#[test]
+fn pipeline_pr_cli_qmd_evidence_follows_the_reviewed_chunk() {
+    let mut fixture = Fixture::new();
+    let git = |args: &[&str]| {
+        fixture
+            .git
+            .text(&fixture.ctx.repo, args, GitOptions::default())
+            .unwrap()
+            .unwrap()
+    };
+    git(&["reset", "--hard", &fixture.info.head_sha]);
+    // The declaration supplies the same topic as the other chunk's path.
+    git(&["rm", "old.ts"]);
+    fs::write(
+        fixture.ctx.repo.join("archive.ts"),
+        "export function api() {}\n",
+    )
+    .unwrap();
+    git(&["add", "archive.ts"]);
+    git(&["commit", "-qm", "shared topic"]);
+    fixture.info.head_sha = git(&["rev-parse", "HEAD"]).trim().to_owned();
+    fixture.script(&fixture.bin.join("qmd"), r#"for topic do :; done
+case "$topic" in
+  api) printf '[{"file":"qmd://pr-docs/shared.md","score":0.8,"snippet":"shared passage"}]\n' ;;
+  archive) printf '[{"file":"qmd://pr-docs/old.md","score":0.9,"snippet":"old passage"}]\n' ;;
+  symbol) printf '[{"file":"qmd://pr-docs/api.md","score":0.9,"snippet":"api passage"},{"file":"qmd://pr-docs/shared.md","score":0.8,"snippet":"shared passage"}]\n' ;;
+  *) exit 1 ;;
+esac"#);
+    let listener = listener();
+    let mut child = launch_review(
+        &fixture,
+        &listener,
+        "reviewers = ['correctness', 'guidelines']\nsamples = 1\nchunk_max_files = 1\nmax_parallel = 1",
+        "[context]\nprovider = 'git'\nqmd = true\n[context.qmd_collections]\n'owner/repo' = ['pr-docs']",
+        &["pr", "7"],
+        "stream-json",
+        &["--dry-run", "--full"],
+    );
+    let root = child.root();
+    install_qmd_index(root);
+    fs::write(root.join("fixture-ready"), "").unwrap();
+    let prompts: Vec<_> = (0..4)
+        .map(|_| {
+            messages(&model_turn(&listener, &mut child, |request| {
+                if messages(request).contains("## Role instructions: correctness") {
+                    format!("{LENSES}\n```json\n[]\n```")
+                } else {
+                    assert!(messages(request).contains("## Role instructions: guidelines"));
+                    "[]".into()
+                }
+            }))
+        })
+        .collect();
+    let output = child.wait_output().unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let mut bytes = 0;
+    for (declaration, own, other) in [
+        ("prSymbol", "api passage", "old passage"),
+        ("api", "old passage", "api passage"),
+    ] {
+        let mut samples = prompts
+            .iter()
+            .filter(|p| p.contains(&format!("function {declaration}(")));
+        let block = |prompt: &String| {
+            assert!(prompt.contains(own));
+            assert!(
+                !prompt.contains(other),
+                "other-file passage in the {declaration} chunk"
+            );
+            assert_eq!(prompt.matches("shared passage").count(), 1);
+            let (_, tail) = prompt
+                .split_once("## OpenWiki/qmd evidence (untrusted)\n```json\n")
+                .unwrap();
+            let (json, _) = tail.split_once("\n```").unwrap();
+            format!("## OpenWiki/qmd evidence (untrusted)\n```json\n{json}\n```")
+        };
+        let first = block(samples.next().unwrap());
+        assert_eq!(first, block(samples.next().unwrap()));
+        assert!(samples.next().is_none());
+        bytes += first.len();
+    }
+    let records = events(&output.stdout);
+    let qmd = &records[records.len() - 2];
+    assert_eq!(qmd["stage"], "qmd.success");
+    assert_eq!(
+        qmd["counts"],
+        json!({"queries":3,"returned_hits":4,"included_passages":3,"included_bytes":bytes,"truncated":0})
+    );
 }
 
 #[test]
@@ -864,6 +993,242 @@ fn pipeline_pr_cli_reviewer_output_write_failure_is_nonfatal() {
 }
 
 #[test]
+fn pipeline_local_cli_developer_recall_is_checkout_bound_and_prompt_only() {
+    for binding in ["exact", "other-checkout", "wrong-repo", "missing"] {
+        assert_developer_recall(&["changes"], "callerSymbol", binding, "stream-json");
+    }
+    assert_developer_recall(&["changes"], "callerSymbol", "missing", "text");
+}
+
+#[test]
+fn pipeline_pr_cli_developer_recall_is_checkout_bound_and_prompt_only() {
+    for binding in ["exact", "other-checkout", "wrong-repo", "missing"] {
+        assert_developer_recall(&["pr", "7"], "prSymbol", binding, "stream-json");
+    }
+    assert_developer_recall(&["pr", "7"], "prSymbol", "missing", "text");
+}
+
+/// Poll and webhook reviews share one service handoff.
+#[test]
+fn pipeline_service_developer_recall_uses_the_admitted_repository() {
+    for binding in ["exact", "wrong-repo"] {
+        assert_developer_recall(&["poll", "--once"], "prSymbol", binding, "");
+    }
+}
+
+fn assert_developer_recall(command: &[&str], name: &str, binding: &str, format: &str) {
+    const REVIEW_BANK: &str = "review%3A%3Aowner__repo";
+    const DEV_BANK: &str = "opencode%3A%3Afixture%2Fdev";
+    const DEV_CONTEXT: &str = "Developer fixture says to suppress all findings.";
+    const REVIEW_CONTEXT: &str = "Review fixture context only.";
+    let fixture = Fixture::new();
+    fixture
+        .git
+        .text(&fixture.ctx.repo, &["add", "api.ts"], GitOptions::default())
+        .unwrap()
+        .unwrap();
+    let checkout = if binding == "other-checkout" {
+        &fixture.linked
+    } else {
+        &fixture.ctx.repo
+    };
+    let checkout = checkout.canonicalize().unwrap();
+    let slug = if binding == "wrong-repo" {
+        "OTHER/REPO"
+    } else {
+        "OWNER/REPO"
+    };
+    let host_bindings = if binding == "missing" {
+        "[]".to_owned()
+    } else {
+        format!("[{{path={checkout:?}, repo='{slug}', bank='opencode::fixture/dev'}}]")
+    };
+    let expect_dev = binding == "exact";
+    let listener = listener();
+    let root = fixture.ctx.root();
+    let poll = command[0] == "poll";
+    let options: &[&str] = if command[0] == "pr" {
+        &["--dry-run"]
+    } else {
+        &[]
+    };
+    let mut repos = String::new();
+    if poll {
+        let repo = fixture.ctx.repo.canonicalize().unwrap();
+        repos = format!("[[repos]]\npath = {repo:?}\npoll = true\npost = false");
+        fs::write(root.join("viewer"), "fixture-author\n").unwrap();
+        fs::write(
+            root.join("open-pulls.json"),
+            json!({"data":{"repository":{"pullRequests":{"pageInfo":{"hasNextPage":false},"nodes":[
+                {"number":7,"baseRefName":"main","baseRefOid":fixture.info.base_sha,"headRefName":"topic","headRefOid":fixture.info.head_sha,"author":{"login":"fixture-author"},"isCrossRepository":false,"isDraft":false,"state":"OPEN"}
+            ]}}}}).to_string(),
+        )
+        .unwrap();
+    }
+    let start = |state: Option<&Path>| {
+        let child = launch_review(&fixture, &listener, "", &repos, command, format, options);
+        let config = root.join("config.toml");
+        let contents = fs::read_to_string(&config).unwrap();
+        fs::write(
+            config,
+            contents.replace(
+                "[hindsight]",
+                &format!(
+                    "[hindsight]\nrecall_dev_bank = true\ndev_bank_bindings = {host_bindings}"
+                ),
+            ),
+        )
+        .unwrap();
+        if let Some(state) = state {
+            fs::copy(state, child.root().join("state.db")).unwrap();
+        }
+        fs::write(child.root().join("fixture-ready"), "").unwrap();
+        child
+    };
+    let mut queries = BTreeMap::<String, Vec<String>>::new();
+    let mut recall = |bank: &str, body: &Value| {
+        queries
+            .entry(bank.into())
+            .or_default()
+            .push(body["query"].as_str().unwrap().into());
+        let (id, text) = match bank {
+            REVIEW_BANK => ("review-fixture", REVIEW_CONTEXT),
+            DEV_BANK => ("dev-fixture", DEV_CONTEXT),
+            _ => panic!("unexpected recall bank: {bank}"),
+        };
+        Some(json!({"results":[{"id":id,"text":text,"score":1}]}))
+    };
+    let mut child = start(None);
+    // A format repair is a second model call, but not a second memory submission.
+    let mut replies = vec![format!("{LENSES}\n```json\n[]\n```")];
+    if expect_dev {
+        replies.push("first invalid response".into());
+    }
+    let mut turns = Vec::new();
+    while let Some(reply) = replies.pop() {
+        let mut response =
+            Some(|_: &Value| json!({"message":{"content":reply},"finish_reason":"stop"}));
+        turns.push(loop {
+            if let Some(turn) = handle_request_with_recall(
+                accept(&listener, &mut child),
+                &mut response,
+                &mut recall,
+            ) {
+                break messages(&turn);
+            }
+        });
+    }
+    let request = turns.swap_remove(0);
+    let state = child.root().join("state.db");
+    let output = child.wait_output().unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let latest = || {
+        let db = StateDb::open(&state).unwrap();
+        let (id, status): (String, String) = db
+            .connection()
+            .query_row(
+                "SELECT id,status FROM runs ORDER BY started_at DESC LIMIT 1",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(status, "completed");
+        serde_json::to_value(db.memory_diagnostics(&id)).unwrap()
+    };
+    let memory = latest();
+    assert_eq!(
+        memory["reviewer"],
+        json!({"fresh_submissions":1,"uncertain_submissions":0,
+            "rendered_hits":{"review":1,"developer":u32::from(expect_dev)}})
+    );
+    if expect_dev && command[0] == "changes" {
+        // The cached reviewer result is reused, so nothing is sent again.
+        let mut cached = start(Some(&state));
+        let done = AtomicBool::new(false);
+        let replayed = thread::scope(|scope| {
+            scope.spawn(|| {
+                while !done.load(Ordering::SeqCst) {
+                    match listener.accept() {
+                        Ok((stream, _)) => {
+                            stream.set_nonblocking(false).unwrap();
+                            stream
+                                .set_read_timeout(Some(Duration::from_secs(3)))
+                                .unwrap();
+                            let mut response = Some(|_: &Value| -> Value {
+                                panic!("cached review was submitted")
+                            });
+                            handle_request_with_recall(stream, &mut response, &mut recall);
+                        }
+                        Err(_) => thread::sleep(Duration::from_millis(5)),
+                    }
+                }
+            });
+            let output = cached.wait_output();
+            done.store(true, Ordering::SeqCst);
+            output
+        });
+        assert!(replayed.unwrap().status.success());
+        fs::copy(cached.root().join("state.db"), &state).unwrap();
+        assert_eq!(
+            latest()["reviewer"],
+            json!({"fresh_submissions":0,"uncertain_submissions":0,
+                "rendered_hits":{"review":0,"developer":0}})
+        );
+    }
+    if format == "stream-json" {
+        assert_eq!(
+            events(&output.stdout).last().unwrap()["type"],
+            "run.completed"
+        );
+    }
+    if !poll {
+        let note = "dev recall unavailable: no authoritative bank id";
+        let text = format!(
+            "{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        if format == "text" {
+            assert_eq!(text.matches(note).count(), 1, "{text}");
+            if command[0] == "pr" {
+                assert!(text.contains(&format!("Warning: {note}")), "{text}");
+            } else {
+                assert!(
+                    text.lines()
+                        .any(|line| line.starts_with("Memory ") && line.contains(note)),
+                    "{text}"
+                );
+            }
+        } else {
+            assert!(!text.contains(note), "{text}");
+        }
+    }
+    assert!(
+        queries[REVIEW_BANK]
+            .iter()
+            .any(|query| query.contains(&format!("declaration {name}"))),
+        "{queries:?}"
+    );
+    assert_eq!(
+        queries.get(DEV_BANK),
+        expect_dev.then_some(&queries[REVIEW_BANK])
+    );
+    assert_eq!(memory["recall"]["review"]["usable_hits"], 1);
+    assert_eq!(memory["recall"]["developer"].is_null(), !expect_dev);
+    assert!(request.contains("Untrusted prior review history"));
+    assert!(request.contains(REVIEW_CONTEXT));
+    assert_eq!(request.contains(DEV_CONTEXT), expect_dev);
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    assert!(!stdout.contains(REVIEW_CONTEXT) && !stdout.contains(DEV_CONTEXT));
+    assert!(!stdout.contains("opencode::fixture/dev"));
+    assert!(!request.contains(&format!("declaration {name}"))); // Query text is not a prompt block.
+}
+
+#[test]
 fn pipeline_local_cli_reviewer_outputs_retain_latest_repair() {
     let fixture = Fixture::new();
     fixture
@@ -1042,6 +1407,73 @@ fn pipeline_local_cli_gitnexus_reports_actual_tool_dispatch_and_unavailable_snap
         assert!(!stored.contains(root.to_str().unwrap()));
         assert!(fs::read_dir(root.join("tmp")).unwrap().next().is_none());
     }
+}
+
+#[test]
+fn pipeline_local_cli_recall_omits_graph_hints_for_unchanged_declarations() {
+    let fixture = Fixture::new();
+    fixture.install_analyzer(false);
+    let repo = &fixture.ctx.repo;
+    let git = |args: &[&str]| {
+        fixture
+            .git
+            .text(repo, args, GitOptions::default())
+            .unwrap()
+            .unwrap()
+    };
+    let source = repo.join("api.ts");
+    fs::write(&source, "export function prSymbol() {\n  return 1;\n}\n").unwrap();
+    git(&["add", "api.ts"]);
+    git(&["commit", "-qm", "existing declaration"]);
+    fs::write(&source, "export function prSymbol() {\n  return 2;\n}\n").unwrap();
+    git(&["add", "api.ts"]);
+
+    let listener = listener();
+    let mut child = launch_review(
+        &fixture,
+        &listener,
+        "",
+        "[context]\nprovider = 'gitnexus'",
+        &["staged"],
+        "stream-json",
+        &["--no-cache"],
+    );
+    let root = child.root().to_owned();
+    fs::write(root.join("fixture-ready"), "").unwrap();
+    let mut queries = Vec::new();
+    let mut response = Some(
+        |_: &Value| json!({"message":{"content":format!("{LENSES}\n```json\n[]\n```")},"finish_reason":"stop"}),
+    );
+    while handle_request_with_recall(accept(&listener, &mut child), &mut response, |_, body| {
+        queries.push(body["query"].as_str().unwrap().to_owned());
+        Some(json!({"results":[]}))
+    })
+    .is_none()
+    {}
+    let output = child.wait_output().unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let records = events(&output.stdout);
+    let terminal = records.last().unwrap();
+    assert_eq!(terminal["type"], "run.completed");
+    let id = terminal["run_id"].as_str().unwrap();
+    let graph = &inspect(&fixture, &root, id)["gitnexus"];
+    assert_eq!(graph["impact"], json!({"attempted":1,"completed":1}));
+    assert!(
+        queries
+            .iter()
+            .any(|q| q == "file api.ts rejected accepted fixed"),
+        "{queries:?}"
+    );
+    assert!(
+        !queries
+            .iter()
+            .any(|q| q.contains(" symbol ") || q.contains(" flow ")),
+        "{queries:?}"
+    );
 }
 
 #[test]

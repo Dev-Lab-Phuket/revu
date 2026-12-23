@@ -130,6 +130,7 @@ fn finding(index: usize, body: String) -> (FeedbackState, ReviewThread) {
             viewer_can_resolve: None,
             comments: vec![ThreadComment {
                 id: index.to_string(),
+                database_id: None,
                 body,
                 author: "revu[bot]".into(),
                 author_type: "Bot".into(),

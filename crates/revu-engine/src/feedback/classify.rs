@@ -243,6 +243,89 @@ pub fn regex_classify(body: &str) -> Option<Classification> {
         })
 }
 
+/// An outcome, plus the statement and scope of a durable directive.
+pub(super) type Disposition = (Outcome, Option<(String, LearningScope)>);
+
+/// External memory is stricter than the legacy thread classifier. Only an
+/// unambiguous explicit disposition, or an exact durable directive, qualifies.
+pub(super) fn retention_disposition(body: &str) -> Option<Disposition> {
+    use Outcome::{Accepted, Instruction, Rejected};
+    let exact = body.trim_matches(js_whitespace);
+    let mut lines = exact.lines();
+    let first = lines.next()?;
+    if let Some(captures) = LEARN.captures(first)
+        && captures.get(0)?.start() == 0
+    {
+        // One optional scope line; two would make the directive ambiguous.
+        let mut rest = lines.map(str::trim).filter(|line| !line.is_empty());
+        let scope = match rest.next() {
+            Some(line) if SCOPE.find(line)?.as_str() == line => directive_scope(line)?,
+            Some(_) => return None,
+            None => LearningScope::File,
+        };
+        let statement = captures[1].trim_matches(js_whitespace);
+        // A second directive on the same line would be stored as part of this one.
+        let exact = rest.next().is_none()
+            && !statement.is_empty()
+            && !statement.to_ascii_lowercase().contains("@revu");
+        return exact.then(|| (Instruction, Some((statement.to_owned(), scope))));
+    }
+    if let Some(reason) = exact.to_ascii_lowercase().strip_prefix("@revu ignore:")
+        && exact.lines().count() == 1
+        && !reason.contains("@revu")
+    {
+        return Some((Rejected, None));
+    }
+    match exact.trim_end_matches(['.', '!']).to_lowercase().as_str() {
+        "agree" | "agreed" | "accepted" | "good catch" | "will fix" | "👍" => {
+            Some((Accepted, None))
+        }
+        "false positive" | "not a bug" | "won't fix" | "won’t fix" | "wontfix" | "wont fix"
+        | "intentional" | "👎" => Some((Rejected, None)),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn verified_retention_disposition_rejects_ambiguous_legacy_matches() {
+    assert_eq!(
+        retention_disposition("Good catch!"),
+        Some((Outcome::Accepted, None))
+    );
+    assert_eq!(
+        retention_disposition("Not a bug."),
+        Some((Outcome::Rejected, None))
+    );
+    assert_eq!(
+        retention_disposition("@revu learn: Avoid partial writes\n@revu scope: file"),
+        Some((
+            Outcome::Instruction,
+            Some(("Avoid partial writes".into(), LearningScope::File))
+        ))
+    );
+    assert_ne!(
+        retention_disposition("@revu learn: Avoid partial writes\n@revu scope: repo"),
+        retention_disposition("@revu learn: Avoid partial writes")
+    );
+    for body in [
+        "I disagree",
+        "not accepted",
+        "not fixed",
+        "fixed",
+        "false positive?",
+        "good catch, not a bug",
+        "> @revu learn: quoted",
+        "@revu learn:",
+        "@revu learn: one\n@revu learn: two",
+        "@revu learn: one\n@revu scope: repo\n@revu scope: file",
+        "@revu learn: Prefer X @revu learn: Avoid X",
+        "@revu ignore: @revu learn: Avoid X",
+    ] {
+        assert_eq!(retention_disposition(body), None, "{body}");
+    }
+}
+
 pub fn directive_scope(body: &str) -> Option<LearningScope> {
     match SCOPE.captures(body)?[1].to_ascii_lowercase().as_str() {
         "repo" => Some(LearningScope::Repo),
@@ -278,8 +361,12 @@ fn latest_learning(comments: &[ThreadComment]) -> Option<LearningCandidate> {
     }
     Some(LearningCandidate {
         scope: directive_scope(body),
-        ..LearningCandidate::preference(clip_utf16(&sanitize(statement), 300))
+        ..LearningCandidate::preference(durable_directive_statement(statement))
     })
+}
+
+pub(super) fn durable_directive_statement(statement: &str) -> String {
+    clip_utf16(&sanitize(statement), 300)
 }
 
 fn normalize_candidate(

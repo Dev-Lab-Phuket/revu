@@ -3,7 +3,7 @@ use std::{collections::BTreeMap, ffi::OsStr, io, path::Path, sync::Arc};
 
 use revu_core::{
     child_env::ChildEnv,
-    types::{QmdReport, QmdStatus, ReviewInput, RiskReport},
+    types::{QmdStatus, ReviewInput, RiskReport},
 };
 use serde_json::Value;
 use tokio_util::sync::CancellationToken;
@@ -74,13 +74,9 @@ pub(crate) async fn qmd(
 }
 
 fn qmd_without_evidence(status: QmdStatus) -> QmdRetrieval {
-    QmdRetrieval {
-        evidence: None,
-        report: QmdReport {
-            status,
-            ..Default::default()
-        },
-    }
+    let mut retrieval = QmdRetrieval::default();
+    retrieval.report.status = status;
+    retrieval
 }
 
 pub(crate) async fn risk(
