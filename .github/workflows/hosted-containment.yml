@@ -1,0 +1,66 @@
+name: Hosted containment
+
+on:
+  pull_request:
+    paths:
+      - 'crates/revu-engine/src/hosted/**'
+      - 'crates/revu-worker/**'
+      - 'crates/revu-hosted-protocol/**'
+      - 'packaging/hosted-worker/**'
+      - 'ci/hosted-containment.sh'
+      - 'Cargo.lock'
+      - 'Cargo.toml'
+      - 'rust-toolchain.toml'
+      - '.github/workflows/hosted-containment.yml'
+  push:
+    branches: [main]
+    paths:
+      - 'crates/revu-engine/src/hosted/**'
+      - 'crates/revu-worker/**'
+      - 'crates/revu-hosted-protocol/**'
+      - 'packaging/hosted-worker/**'
+      - 'ci/hosted-containment.sh'
+      - 'Cargo.lock'
+      - 'Cargo.toml'
+      - 'rust-toolchain.toml'
+      - '.github/workflows/hosted-containment.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  containment:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Log runner Docker configuration
+        run: |
+          uname -a
+          docker version
+          docker info
+          if sudo test -f /etc/docker/daemon.json; then
+            sudo cat /etc/docker/daemon.json
+          else
+            printf '%s\n' '/etc/docker/daemon.json is absent'
+          fi
+      - name: Configure dedicated Docker daemon
+        run: |
+          # Use Docker defaults rather than runner-specific cgroup settings.
+          printf '%s\n' '{"features":{"containerd-snapshotter":true}}' | sudo tee /etc/docker/daemon.json
+          sudo systemctl restart docker
+          docker info
+      - run: rustup target add x86_64-unknown-linux-musl
+      - run: cargo fetch --locked
+      - run: sh packaging/hosted-worker/build.sh
+      - name: Qualify containment with local image digest
+        run: |
+          image=$(docker image inspect --format '{{if .RepoDigests}}{{index .RepoDigests 0}}{{end}}' revu-worker:local)
+          if [[ "$image" != *@sha256:* ]]; then
+            printf '%s\n' 'Missing repository digest in RepoDigests for revu-worker:local' >&2
+            exit 1
+          fi
+          sh ci/hosted-containment.sh "$image"
