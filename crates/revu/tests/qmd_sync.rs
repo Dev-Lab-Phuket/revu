@@ -1,11 +1,17 @@
 use std::{
     ffi::OsStr,
     fs,
+    io::{Read, Write},
     os::unix::fs::{PermissionsExt, symlink},
     path::{Path, PathBuf},
     process::Output,
+    sync::{Arc, Mutex},
+    thread,
+    time::{Duration, Instant},
 };
 
+use anyhow::{Context, Result, ensure};
+use portable_pty::{CommandBuilder, PtySize, native_pty_system};
 use revu_core::test_support::{ChildLimits, TestContext, shell_fixture};
 
 struct Fixture {
@@ -242,6 +248,119 @@ fn qmd_sync_preserves_manual_mappings_format_mode_and_explicit_opt_out() {
         fs::metadata(&f.config).unwrap().permissions().mode() & 0o777,
         0o640
     );
+}
+
+#[test]
+fn qmd_sync_interactive_confirmation_controls_config_write() -> Result<()> {
+    let f = Fixture::new();
+    let repo = &f.ctx.repo;
+    f.repo(repo, "https://github.com/owner/repo.git");
+    f.inventory(&[("docs", Some(repo))]);
+    let original = b"# keep this comment\n[context]\nprovider = 'git'\n";
+    fs::write(&f.config, original)?;
+
+    let run = |answer: &[u8]| -> Result<()> {
+        let pair = native_pty_system().openpty(PtySize {
+            rows: 24,
+            cols: 100,
+            pixel_width: 0,
+            pixel_height: 0,
+        })?;
+        let mut reader = pair.master.try_clone_reader()?;
+        let mut writer = pair.master.take_writer()?;
+        let mut command = CommandBuilder::new(env!("CARGO_BIN_EXE_revu"));
+        command.args(["qmd", "sync"]);
+        command.cwd(repo);
+        command.env_clear();
+        command.env(
+            "PATH",
+            format!("{}/bin:/usr/bin:/bin", f.ctx.root().display()),
+        );
+        command.env("HOME", &f.ctx.home);
+        command.env("XDG_CONFIG_HOME", f.ctx.root());
+        command.env("XDG_CACHE_HOME", f.ctx.root().join("cache"));
+        command.env("XDG_DATA_HOME", &f.ctx.xdg_data);
+        command.env("XDG_STATE_HOME", &f.ctx.xdg_data);
+        command.env("REVU_STATE_PATH", &f.ctx.state);
+        command.env("TMPDIR", f.ctx.root());
+        command.env("INDEX_PATH", f.ctx.root().join("wrong-index"));
+        command.env("GIT_CONFIG_NOSYSTEM", "1");
+        command.env("GIT_CONFIG_GLOBAL", "/dev/null");
+        command.env("GIT_CONFIG_SYSTEM", "/dev/null");
+        command.env("GIT_TERMINAL_PROMPT", "0");
+        command.env("GIT_ALLOW_PROTOCOL", "");
+        command.env("TOKIO_WORKER_THREADS", "2");
+        let mut child = pair.slave.spawn_command(command)?;
+        drop(pair.slave);
+
+        let output = Arc::new(Mutex::new(Vec::new()));
+        let captured = output.clone();
+        let drain = thread::spawn(move || {
+            let mut buf = [0; 4096];
+            while let Ok(n) = reader.read(&mut buf) {
+                if n == 0 {
+                    break;
+                }
+                let mut output = captured.lock().unwrap();
+                let remaining = (1024 * 1024usize).saturating_sub(output.len());
+                output.extend_from_slice(&buf[..n.min(remaining)]);
+            }
+        });
+        let result = (|| -> Result<()> {
+            let deadline = Instant::now() + Duration::from_secs(120);
+            let mut sent = false;
+            loop {
+                const PROMPT: &[u8] = b"write QMD collection mappings? [y/N]";
+                if !sent
+                    && output
+                        .lock()
+                        .unwrap()
+                        .windows(PROMPT.len())
+                        .any(|w| w == PROMPT)
+                {
+                    writer.write_all(answer)?;
+                    sent = true;
+                }
+                if let Some(status) = child.try_wait()? {
+                    ensure!(sent, "child exited before answering the prompt");
+                    ensure!(status.exit_code() == 0, "child exited with {status:?}");
+                    return Ok(());
+                }
+                ensure!(
+                    Instant::now() < deadline,
+                    "PTY timed out (answer sent: {sent})"
+                );
+                thread::sleep(Duration::from_millis(10));
+            }
+        })();
+        if result.is_err() {
+            if let Some(group) = child
+                .process_id()
+                .and_then(|id| i32::try_from(id).ok())
+                .and_then(rustix::process::Pid::from_raw)
+            {
+                let _ = rustix::process::kill_process_group(group, rustix::process::Signal::KILL);
+            }
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        drop(writer);
+        drop(pair.master);
+        drain.join().expect("PTY reader thread");
+        result.with_context(|| String::from_utf8_lossy(&output.lock().unwrap()).into_owned())
+    };
+
+    run(b"n\n")?;
+    assert_eq!(fs::read(&f.config)?, original);
+    run(b"y\n")?;
+    let text = fs::read_to_string(&f.config)?;
+    let config = revu_core::config::parse_config(&text, None, repo)?;
+    assert_eq!(config["context"]["qmd"], true);
+    assert_eq!(
+        config["context"]["qmd_collections"],
+        serde_json::json!({"owner/repo": ["docs"]})
+    );
+    Ok(())
 }
 
 #[test]
