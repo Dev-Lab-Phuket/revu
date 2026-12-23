@@ -4,6 +4,7 @@ on:
   pull_request:
     paths:
       - 'crates/revu-engine/src/hosted/**'
+      - 'crates/revu-engine/Cargo.toml'
       - 'crates/revu-worker/**'
       - 'crates/revu-hosted-protocol/**'
       - 'packaging/hosted-worker/**'
@@ -16,6 +17,7 @@ on:
     branches: [main]
     paths:
       - 'crates/revu-engine/src/hosted/**'
+      - 'crates/revu-engine/Cargo.toml'
       - 'crates/revu-worker/**'
       - 'crates/revu-hosted-protocol/**'
       - 'packaging/hosted-worker/**'
