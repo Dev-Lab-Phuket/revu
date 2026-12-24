@@ -66,6 +66,12 @@ pub(super) fn decisions(
         });
         // An unavailable sibling does not erase a checked claim's bound assessment.
         row.checked |= record.kind == Kind::External && record.complete;
+        // Only an unavailable sibling must yield to an earlier rejection.
+        if matches!(reason, Reason::Lookup(status) if status.unavailable())
+            && matches!(row.reason, Reason::Lookup(status) if !status.unavailable())
+        {
+            continue;
+        }
         if matches!(row.reason, Reason::RepositoryOnly) || matches!(reason, Reason::Lookup(_)) {
             row.reason = reason;
         }

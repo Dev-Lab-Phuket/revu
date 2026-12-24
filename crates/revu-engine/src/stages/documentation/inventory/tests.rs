@@ -210,10 +210,8 @@ fn library_claims_only_unavailable_packages_can_bypass_lookup() {
     }
 }
 
-fn publication(status: Lookup, verdict: Verdict, corrupt: bool) -> bool {
-    let mut candidates = candidates(&[contributor()]);
-    let lookups = HashMap::from([(candidates[0].group_id.clone(), status)]);
-    let mut assessed = candidates[0].finding.clone();
+fn live_receipt(record: &Candidate, verdict: Verdict) -> VerifyStageResult {
+    let mut assessed = record.finding.clone();
     assessed.verdict = verdict;
     assessed.verifier_reason = Some("The caller ignores the error.".into());
     let mut verified = VerifyStageResult::default();
@@ -235,13 +233,20 @@ fn publication(status: Lookup, verdict: Verdict, corrupt: bool) -> bool {
             cache_eligible: true,
         },
     );
-    let record = &candidates[0];
     verified.documentation.candidates.push(Candidate {
         finding: assessed.clone(),
         digest: documentation_candidate_digest(&assessed),
         receipt_digest: documentation_receipt_digest(&assessed),
         ..record.clone()
     });
+    verified
+}
+
+fn publication(status: Lookup, verdict: Verdict, corrupt: bool) -> bool {
+    let mut candidates = candidates(&[contributor()]);
+    let lookups = HashMap::from([(candidates[0].group_id.clone(), status)]);
+    let verified = live_receipt(&candidates[0], verdict);
+    let assessed = &verified.findings[0];
     if corrupt {
         candidates[0].canonical_finding_id = "another".into();
     }
@@ -252,7 +257,7 @@ fn publication(status: Lookup, verdict: Verdict, corrupt: bool) -> bool {
         "fix checks stay strict"
     );
     if status == Lookup::Disabled && verdict == Verdict::Real && !corrupt {
-        mixed_rejected(&input, &lookups, &assessed);
+        mixed_rejected(&input, &lookups, assessed);
     }
     let mut findings = verified.findings.clone();
     let report = crate::pipeline::documentation::QualifiedDocumentation::new(
@@ -264,7 +269,7 @@ fn publication(status: Lookup, verdict: Verdict, corrupt: bool) -> bool {
         &verified,
     );
     if status == Lookup::ClassificationUnavailable && verdict == Verdict::Real && !corrupt {
-        check_output(&report, &assessed, &findings);
+        check_output(&report, assessed, &findings);
     }
     !findings.is_empty()
 }
@@ -292,6 +297,47 @@ fn library_claims_unknown_docs_do_not_change_a_verifier_batch() {
     .unwrap();
     assert_eq!(parsed[0].verdict, Verdict::Real);
     assert_eq!(parsed[1].verdict, Verdict::False);
+}
+
+#[test]
+fn library_claims_invalid_version_wins_over_unapproved_sibling() {
+    let mut other = contributor();
+    other.canonical_finding = Some(other.finding.clone());
+    other.finding.id = "second".into();
+    other.raw_id = Some(other.finding.id.clone());
+    other.finding.body.push_str(" Another occurrence.");
+    let records = candidates(&[contributor(), other]);
+    assert_eq!(records.len(), 2);
+    let published = live_receipt(&records[1], Verdict::Real);
+    let finding = &published.findings[0];
+    let lookups = HashMap::from([
+        (records[0].group_id.clone(), Lookup::InvalidVersion),
+        (records[1].group_id.clone(), Lookup::UnapprovedPackage),
+    ]);
+    let mut input = inventory(records);
+    bind_receipts(&mut input, &published, &lookups);
+    assert!(!input.candidates[0].complete);
+    assert!(input.candidates[1].complete);
+    for _ in 0..2 {
+        let mut findings = vec![finding.clone()];
+        let report = crate::pipeline::documentation::QualifiedDocumentation::new(
+            Some(input.clone()),
+            vec![],
+            true,
+            &mut findings,
+            &lookups,
+            &published,
+        );
+        assert!(findings.is_empty());
+        let rows = std::cell::RefCell::new(Vec::<Value>::new());
+        report.record(&|_, text, _| rows.borrow_mut().push(serde_json::from_str(text).unwrap()));
+        let rows = rows.into_inner();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["id"], finding.id);
+        assert_eq!(rows[0]["outcome"], "removed");
+        assert_eq!(rows[0]["reason"], "invalid_version");
+        input.candidates.reverse();
+    }
 }
 
 fn mixed_rejected(
@@ -346,6 +392,56 @@ fn mixed_rejected(
             result: assessment,
         }];
         assert!(qualify_review(&mixed, &lookups).findings.is_empty());
+    }
+
+    // Valid linked evidence for one occurrence cannot remove the other occurrence's warning.
+    use crate::output::documentation::{DocumentationEvidence, DocumentationLink};
+    let mut accepted = mixed.clone();
+    let mut partial = lookups.clone();
+    partial.insert(
+        accepted.candidates[0].group_id.clone(),
+        Lookup::UnapprovedPackage,
+    );
+    let evidence = DocumentationEvidence {
+        evidence_id: "linked".into(),
+        source_id: "fixture".into(),
+        library_id: "lunar-orchard".into(),
+        version: "1.2.3".into(),
+        excerpt: "The call returns an error.".into(),
+        content_sha256: "a".repeat(64),
+        retrieved_at: "2026-01-01T00:00:00Z".into(),
+    };
+    accepted.assessments[0].result = DocumentationDisposition::Affirmative {
+        evidence_id: evidence.evidence_id.clone(),
+        excerpt: evidence.excerpt.clone(),
+    };
+    accepted.links.push(DocumentationLink {
+        claim_id: id,
+        evidence_id: evidence.evidence_id.clone(),
+    });
+    accepted.evidence.push(evidence);
+    for _ in 0..2 {
+        let mut findings = vec![assessed.clone()];
+        let report = crate::pipeline::documentation::QualifiedDocumentation::new(
+            Some(accepted.clone()),
+            vec![],
+            true,
+            &mut findings,
+            &partial,
+            &VerifyStageResult::default(),
+        );
+        assert_eq!(findings.len(), 1);
+        assert!(
+            report.for_output(&findings)[0]
+                .body
+                .contains("Library behaviour")
+        );
+        let row = std::cell::RefCell::new(Value::Null);
+        report.record(&|_, text, _| *row.borrow_mut() = serde_json::from_str(text).unwrap());
+        let row = row.into_inner();
+        assert_eq!(row["outcome"], "kept_without_lookup");
+        assert_eq!(row["reason"], "unapproved_package");
+        accepted.candidates.reverse();
     }
 
     // Within one group, the unapproved claim leaves the approved assessment intact.

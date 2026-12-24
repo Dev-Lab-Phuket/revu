@@ -1031,6 +1031,28 @@ async fn local_state_cache_empty_selection_and_force_are_distinct_from_input_fai
 
 #[tokio::test]
 async fn library_claims_repeat_review_and_inspect_decisions() {
+    repeat_library_review(Replay::Identical).await;
+}
+
+#[tokio::test]
+async fn library_claims_mixed_chunk_replay() {
+    repeat_library_review(Replay::Mixed).await;
+}
+
+#[tokio::test]
+async fn library_claims_verifier_memo_replay() {
+    repeat_library_review(Replay::Memo).await;
+}
+
+#[derive(Clone, Copy)]
+enum Replay {
+    Identical,
+    Mixed,
+    Memo,
+}
+
+async fn repeat_library_review(replay: Replay) {
+    let mixed = !matches!(replay, Replay::Identical);
     let f = Fixture::new();
     fs::write(
         f.context.repo.join("second.ts"),
@@ -1039,7 +1061,7 @@ async fn library_claims_repeat_review_and_inspect_decisions() {
     .unwrap();
     fs::write(f.context.repo.join("sample.test.ts"), "// fixture test\n").unwrap();
     f.git_write(&["add", "second.ts", "sample.test.ts"]);
-    let endpoint = Endpoint::responding(false, |_, request| {
+    let endpoint = Endpoint::responding(false, move |_, request| {
         let payload: Value = serde_json::from_str(request).unwrap();
         let prompt = payload["messages"].as_array().unwrap().last().unwrap()["content"]
             .as_str()
@@ -1047,8 +1069,19 @@ async fn library_claims_repeat_review_and_inspect_decisions() {
         let mut response: Value = serde_json::from_str(RESPONSE).unwrap();
         let content = &mut response["choices"][0]["message"]["content"];
         let rows = if prompt.contains("# Documentation inventory") {
-            json!([1, 2].map(|n| json!({"candidate_id":format!("documentation-{n}"),"classification":"external",
-                "claims":[{"field":"title","start":0,"end":7,"assertion":"Missing","library":"lunar-orchard","api":"open"}]})))
+            let roster: Vec<Value> = serde_json::from_str(
+                prompt
+                    .lines()
+                    .find(|line| line.starts_with("[{\"candidate_id\":\"documentation-"))
+                    .unwrap(),
+            )
+            .unwrap();
+            Value::Array(roster.iter().map(|f| if f["title"] == "Local guard" {
+                json!({"candidate_id":f["candidate_id"],"classification":"repository_only","claims":[]})
+            } else {
+                json!({"candidate_id":f["candidate_id"],"classification":"external",
+                "claims":[{"field":"title","start":0,"end":7,"assertion":"Missing","library":"lunar-orchard","api":"open"}]})
+            }).collect())
         } else if prompt.contains("# Verify findings") {
             let candidates: Value = serde_json::from_str(
                 prompt
@@ -1061,39 +1094,84 @@ async fn library_claims_repeat_review_and_inspect_decisions() {
                     .trim(),
             )
             .unwrap();
-            Value::Array(candidates.as_array().unwrap().iter().map(|f| json!({
-                "id":f["id"],"verdict":if f["title"] == "Missing Bearer token" {"real"} else {"false"},
+            let evidence = prompt.split_once("## Untrusted documentation").unwrap().1;
+            let docs: Vec<Value> =
+                serde_json::Deserializer::from_str(evidence.split_once('\n').unwrap().1)
+                    .into_iter()
+                    .next()
+                    .unwrap()
+                    .unwrap();
+            Value::Array(candidates.as_array().unwrap().iter().map(|f| {
+                let mut row = json!({
+                "id":f["id"],"verdict":if f["title"] == "Missing fallback" {"false"} else {"real"},
                 "line":1,"reason":"Checked against the synthetic fixture."
-            })).collect())
+            });
+                if f["title"] == "Local guard" {
+                    let d = docs.iter().find(|d| d["id"] == f["id"]).unwrap();
+                    row["documentation"] = json!({"candidate_id":d["candidate_id"],"group_id":d["group_id"],"reason_source":"repository","evidence_claims":[],"claims":[]});
+                }
+                row
+            }).collect())
         } else {
             let make = |id: &str, title: &str, file: &str| {
                 json!({"id":id,"source":"correctness","kind":"bug","severity":"high",
                 "file":file,"line":1,"title":title,"body":"Lunar Orchard discards the input.","confidence":0.99,"verdict":"n/a"})
             };
-            let findings = json!([
+            let mut findings = vec![
                 make(
                     "01234567-89ab-4cde-8012-3456789abcde",
                     "Missing Bearer token",
-                    "sample.ts"
+                    "sample.ts",
                 ),
                 make(
                     "11111111-2222-4333-8444-555555555555",
                     "Missing fallback",
-                    "second.ts"
-                )
-            ]);
+                    "second.ts",
+                ),
+            ];
+            if mixed {
+                findings.push(make(
+                    "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee",
+                    "Local guard",
+                    "sample.test.ts",
+                ));
+                // Other chunks also occur in the context, after the current file.
+                let file = prompt
+                    .split_once("\"file\": \"")
+                    .unwrap()
+                    .1
+                    .split('"')
+                    .next()
+                    .unwrap();
+                findings.retain(|f| f["file"] == file);
+            }
             *content = json!(
                 content
                     .as_str()
                     .unwrap()
-                    .replace("[]", &findings.to_string())
+                    .replace("[]", &json!(findings).to_string())
             );
             return response.to_string();
         };
         *content = json!(format!("```json\n{rows}\n```"));
         response.to_string()
     });
-    let config = f.config(endpoint.port);
+    let config = if mixed {
+        parse_config(
+            &format!(
+                "{}\n[review]\nchunk_max_files = 1\nmax_parallel = 1",
+                CONFIG.replace(
+                    "@ENDPOINT@",
+                    &format!("http://127.0.0.1:{}/v1", endpoint.port)
+                )
+            ),
+            Some(&f.context.home),
+            &f.context.repo,
+        )
+        .unwrap()
+    } else {
+        f.config(endpoint.port)
+    };
     let overrides = ModelStats::new();
     let opts = f.options(&config, &overrides, Mode::Changes);
     let mut state = StateDb::open(&f.context.state).unwrap();
@@ -1114,9 +1192,17 @@ async fn library_claims_repeat_review_and_inspect_decisions() {
         .unwrap();
         assert_eq!(result.exit_code, 0);
         let events = stream(&out);
-        assert_eq!(result.findings.len(), 1, "{:?}", result.findings);
-        assert_eq!(result.findings[0].title, "Missing Bearer token");
-        let finding = &result.findings[0];
+        assert_eq!(
+            result.findings.len(),
+            1 + usize::from(mixed),
+            "{:?}",
+            result.findings
+        );
+        let finding = result
+            .findings
+            .iter()
+            .find(|r| r.title == "Missing Bearer token")
+            .unwrap();
         let report = fs::read_to_string(result.report_path.unwrap()).unwrap();
         assert_eq!(report.matches("Library behaviour").count(), 1, "{report}");
         let inspect = |private| {
@@ -1130,19 +1216,41 @@ async fn library_claims_repeat_review_and_inspect_decisions() {
         let private = inspect(true);
         assert_eq!(private["counts"], public["counts"]);
         let rows = private["rows"].as_array().unwrap();
-        assert_eq!(rows.len(), 2);
+        assert_eq!(rows.len(), 2 + usize::from(mixed));
         let published = rows.iter().find(|r| r["id"] == finding.id).unwrap();
         assert_eq!(published["title"], "Missing Bearer [REDACTED]");
         assert_eq!(published["outcome"], "kept_without_lookup");
         assert_eq!(published["verdict"], "real");
-        let removed = rows.iter().find(|r| r["id"] != finding.id).unwrap();
+        let removed = rows
+            .iter()
+            .find(|r| r["title"] == "Missing fallback")
+            .unwrap();
         assert_eq!(removed["outcome"], "removed");
         assert_eq!(removed["verdict"], "false");
-        assert_eq!(removed["title"], "Missing fallback");
-        assert_eq!(events.last().unwrap()["stats"]["tasks_reused"], 0);
+        if mixed {
+            let local = rows.iter().find(|r| r["title"] == "Local guard").unwrap();
+            assert_eq!(local["outcome"], "repository_only");
+        }
+        let stats = &events.last().unwrap()["stats"];
+        let warm = id == "unchecked-warm";
+        assert_eq!(
+            stats["tasks_reused"],
+            usize::from(warm && matches!(replay, Replay::Mixed))
+        );
         assert_eq!(published["reason"], "disabled");
         assert_eq!(removed["reason"], "verifier_false");
-        assert_eq!(events.last().unwrap()["stats"]["cache"]["written"], 0);
+        if !opts.no_cache {
+            assert_eq!(stats["cache"]["written"], usize::from(mixed && !warm));
+            assert_eq!(stats["cache"]["rejected"], if mixed { 2 } else { 1 });
+        }
+        assert_eq!(
+            stats["verifier_reused"],
+            usize::from(warm && matches!(replay, Replay::Memo))
+        );
+        // The only possible memo is the repository-only control, never either library verdict.
+        let memo = state.verdict_accounting("fixture/local-review").unwrap();
+        assert_eq!(memo.count, u64::from(mixed));
+        assert_eq!(memo.false_count, 0);
         (
             finding.fingerprint.clone().unwrap(),
             finding.body.clone(),
@@ -1150,7 +1258,10 @@ async fn library_claims_repeat_review_and_inspect_decisions() {
         )
     };
     let cold = run(&opts, &mut state, "unchecked-cold").await;
-    assert_eq!(cold, run(&opts, &mut state, "unchecked-warm").await);
+    // In the memo case, bypass chunks so the repository-only control reaches verification.
+    let mut warm = opts;
+    warm.no_cache = matches!(replay, Replay::Memo);
+    assert_eq!(cold, run(&warm, &mut state, "unchecked-warm").await);
     let requests = endpoint.finish();
     for stage in ["# Documentation inventory", "# Verify findings"] {
         let calls = requests
