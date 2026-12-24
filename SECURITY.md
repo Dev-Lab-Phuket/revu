@@ -45,6 +45,8 @@ with `HOME` set to `/tmp/home`. Install dependencies outside both paths, since
 their original contents are hidden. The archive is limited to 1 GiB and 100,000
 entries. Docker checks time out after 120 seconds; fixer verification uses the
 configured timeout (up to 30 minutes).
+Within one Revu process, sandboxed commands run one at a time, and each command's
+time limit starts when its turn begins.
 Output is bounded and untrusted. Verification cannot publish files created or
 modified inside the container; only a normal zero exit with confirmed container
 removal permits publication when verification is configured.

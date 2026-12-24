@@ -241,12 +241,20 @@ async fn execute(
     // Retain the identity under the process-wide permit before making a Docker
     // request: the daemon can finish create after a client timeout or failure.
     let container = pending.insert(PendingRemoval { name, id: None });
-    container.id = docker
-        .text(&args)
-        .await
-        .ok()
-        .map(|id| id.trim().to_owned())
-        .filter(|id| docker::hex_id(id));
+    container.id = match docker.output(&args).await {
+        Err(crate::tools::process::ProcessError::Spawn) => {
+            // The client never started, so no create request reached the daemon.
+            *pending = None;
+            return SandboxResult::unavailable(
+                "could not start Docker client for container create",
+            );
+        }
+        Ok(output) if !output.truncated && output.exit_code == 0 => {
+            let id = output.stdout.trim();
+            docker::hex_id(id).then(|| id.to_owned())
+        }
+        _ => None,
+    };
     let created = container.id.is_some();
     let mut result = if let Some(outcome) = stopped(cancel, deadline) {
         SandboxResult::new(outcome)

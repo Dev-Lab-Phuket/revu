@@ -1025,31 +1025,41 @@ async fn stages_static_docker_child() {
         assert!(row.findings.is_empty());
         assert!(!bin.join("docker-name").exists());
     }
-    let messages = vec![json!({"line": 1, "message":"finding"}); 510];
-    fs::write(
-        bin.join("docker-report"),
-        json!([
-            {"filePath":"/app/fabricated.ts","messages":messages},
-            {"filePath":"/app/filtered.ts","messages":messages}
-        ])
-        .to_string(),
-    )
-    .unwrap();
-    let row = process::run_configured_process(
-        &docker,
-        &pr,
-        &settings,
-        &tokio_util::sync::CancellationToken::new(),
-    )
-    .await;
-    assert_eq!(row.status, StaticStatus::Ok);
-    assert_eq!(
-        row.detail.as_deref(),
-        Some("exited 1; static finding limit exceeded")
-    );
-    assert_eq!(row.findings.len(), 500);
-    assert!(row.findings.iter().all(|f| f.file == "filtered.ts"));
-    assert!(!bin.join("docker-name").exists());
+    for (count, status) in [(500, StaticStatus::Ok), (501, StaticStatus::Failed)] {
+        let messages = vec![json!({"line": 1, "message":"finding"}); count];
+        fs::write(
+            bin.join("docker-report"),
+            json!([
+                {"filePath":"/app/fabricated.ts","messages":messages},
+                {"filePath":"/app/filtered.ts","messages":messages}
+            ])
+            .to_string(),
+        )
+        .unwrap();
+        let row = process::run_configured_process(
+            &docker,
+            &pr,
+            &settings,
+            &tokio_util::sync::CancellationToken::new(),
+        )
+        .await;
+        assert_eq!(row.status, status);
+        assert_eq!(row.findings.len(), 500);
+        assert!(row.findings.iter().all(|f| f.file == "filtered.ts"));
+        for mode in [ReviewMode::Pr, ReviewMode::Branch] {
+            let notes =
+                execution_notes(&tools, std::slice::from_ref(&row), mode).collect::<Vec<_>>();
+            if count == 500 {
+                assert!(notes.is_empty());
+            } else {
+                assert_eq!(
+                    notes,
+                    ["Static check docker: exited 1; static finding limit exceeded"]
+                );
+            }
+        }
+        assert!(!bin.join("docker-name").exists());
+    }
     let calls = fs::read_to_string(bin.join("docker-calls")).unwrap();
     assert_eq!(
         calls
@@ -1063,7 +1073,7 @@ async fn stages_static_docker_child() {
             .lines()
             .filter(|line| line.starts_with("container start "))
             .count(),
-        fixture()["formats"].as_array().unwrap().len() + 5
+        fixture()["formats"].as_array().unwrap().len() + 6
     );
     assert!(calls.contains("check quoted argument -- filtered.ts"));
 }

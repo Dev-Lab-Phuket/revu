@@ -11,7 +11,7 @@ use serde::Deserialize;
 use tokio::process::Command;
 use tokio_util::sync::CancellationToken;
 
-use crate::tools::process::{ProcessOptions, run_command};
+use crate::tools::process::{ProcessError, ProcessOptions, ProcessResult, run_command};
 
 pub(super) const LABEL: &str = "io.revu.sandbox=1";
 const ENV_KEYS: &[&str] = &[
@@ -87,10 +87,10 @@ impl Docker {
         command
     }
 
-    pub(super) async fn text(&self, args: &[&str]) -> Result<String, String> {
+    pub(super) async fn output(&self, args: &[&str]) -> Result<ProcessResult, ProcessError> {
         let mut command = self.command();
         command.args(args);
-        let result = run_command(
+        run_command(
             command,
             ProcessOptions {
                 cwd: Path::new("/"),
@@ -101,7 +101,13 @@ impl Docker {
             },
         )
         .await
-        .map_err(|_| "Docker client did not complete")?;
+    }
+
+    async fn text(&self, args: &[&str]) -> Result<String, String> {
+        let result = self
+            .output(args)
+            .await
+            .map_err(|_| "Docker client did not complete")?;
         if result.truncated {
             return Err("Docker client output exceeded its limit".into());
         }

@@ -20,6 +20,7 @@ pub struct ProcessResult {
 pub enum ProcessError {
     Aborted,
     Timeout,
+    Spawn,
     Io,
 }
 
@@ -140,7 +141,7 @@ where
     if cancel.is_cancelled() {
         return Err(ProcessError::Aborted);
     }
-    let mut child = command.spawn().map_err(|_| ProcessError::Io)?;
+    let mut child = command.spawn().map_err(|_| ProcessError::Spawn)?;
     let dropped = CancellationToken::new();
     let _guard = dropped.clone().drop_guard();
     let cancel = cancel.clone();

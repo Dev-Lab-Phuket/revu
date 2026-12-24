@@ -256,6 +256,37 @@ async fn unconfirmed_removal_blocks_creation_until_cleanup_succeeds() {
 }
 
 #[tokio::test]
+async fn create_spawn_failure_does_not_block_the_next_run() {
+    let f = Fixture::new();
+    let cancel = CancellationToken::new();
+    let timeout = Duration::from_secs(5);
+    let mut pending = None;
+    // Only create receives argv. An embedded NUL makes spawning the client fail.
+    let result = execute(
+        &f.docker("normal"),
+        2,
+        "image".into(),
+        vec!["tool".into(), "invalid\0argument".into()],
+        f.source.path().canonicalize().unwrap(),
+        Instant::now() + timeout,
+        100,
+        &cancel,
+        &mut pending,
+    )
+    .await;
+    assert_eq!(
+        result.outcome,
+        SandboxOutcome::Unavailable("could not start Docker client for container create".into())
+    );
+    assert!(result.removal_confirmed && pending.is_none());
+    assert!(!f.dir.path().join("creates").exists());
+
+    let result = f.run("normal", timeout, 100, &cancel, &mut pending).await;
+    assert_eq!(result.outcome, SandboxOutcome::Finished);
+    assert!(result.removal_confirmed && pending.is_none());
+}
+
+#[tokio::test]
 async fn ambiguous_create_is_not_cleared_by_a_missing_name() {
     let f = Fixture::new();
     let cancel = CancellationToken::new();

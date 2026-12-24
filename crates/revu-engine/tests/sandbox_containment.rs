@@ -676,8 +676,8 @@ fn created(label: bool) -> (OwnedContainer, DateTime<Utc>) {
 #[tokio::test]
 #[ignore = "requires real Docker"]
 async fn stale_recovery_uses_age_and_label() {
-    let (old, created_at) = created(true);
     let (unlabelled, _) = created(false);
+    let (old, created_at) = created(true);
     tokio::time::sleep(Duration::from_secs(3)).await;
     let (young, _) = created(true);
     assert!(names().contains(&old.0));

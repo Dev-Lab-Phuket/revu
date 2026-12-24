@@ -119,6 +119,8 @@ and excludes `.git`; nothing is copied back. `/tmp` starts empty and writable,
 with `HOME` set to `/tmp/home`. Install image dependencies outside `/app` and
 `/tmp`, because their original contents are hidden.
 
+Within one Revu process, sandboxed commands run one at a time, and each command's
+time limit starts when its turn begins.
 Docker checks have a 120-second limit. A nonempty `fix_verify` requires
 `fix_verify_image` in host configuration, not repository rules. Verification uses
 the configured `fix.verify_timeout_ms` (up to 30 minutes); publication requires

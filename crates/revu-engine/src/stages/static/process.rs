@@ -182,7 +182,9 @@ pub async fn run_configured_process(
                 Some(match error {
                     ProcessError::Timeout => "timed out",
                     ProcessError::Aborted => "aborted",
-                    ProcessError::Io => "static command failed to start or read output",
+                    ProcessError::Spawn | ProcessError::Io => {
+                        "static command failed to start or read output"
+                    }
                 }),
                 vec![],
             );
@@ -281,12 +283,20 @@ async fn run_docker(
         // Never surface arbitrary stderr/stdout as an operational explanation.
         return failed(&exit);
     }
-    let detail = if limited {
-        Some(format!("{exit}; static finding limit exceeded"))
-    } else {
-        (code != 0).then_some(exit)
-    };
-    result(&tool.name, StaticStatus::Ok, detail.as_deref(), findings)
+    if limited {
+        return result(
+            &tool.name,
+            StaticStatus::Failed,
+            Some(&format!("{exit}; static finding limit exceeded")),
+            findings,
+        );
+    }
+    result(
+        &tool.name,
+        StaticStatus::Ok,
+        (code != 0).then_some(exit.as_str()),
+        findings,
+    )
 }
 
 fn reviewed_file(root: &Path, file: &str) -> bool {
