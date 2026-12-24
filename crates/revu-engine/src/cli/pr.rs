@@ -72,7 +72,7 @@ use crate::{
         },
         debug_artifacts::{ApplicationPrompt, DebugArtifactSink},
         documentation::documentation_output,
-        fix_prompt::{FixPromptInput, render_terminal_fix_prompt},
+        fix_prompt::{FixPromptInput, render_terminal_fix_prompt, terminal_line},
         protocol::{
             CompletionStatus, FinalJsonOutput, JsonEventSink, OutputPlan, OutputProfile, OutputRun,
             OutputRunMode, write_final_json,
@@ -2974,9 +2974,9 @@ fn dry_run_text(findings: &[Finding], inline: usize, overflow: usize, verify: bo
         format!(
             "{} {}:{} {}{}",
             enum_text(finding.severity),
-            crate::output::report::safe_cell(&finding.file),
+            terminal_line(&finding.file),
             finding.line,
-            crate::output::report::safe_cell(&finding.title),
+            terminal_line(&finding.title),
             render_verifier_uncertainty(finding)
         )
     }));
@@ -3220,22 +3220,23 @@ mod terminal_tests {
         let finding: Finding = serde_json::from_value(json!({
             "id":"fixture", "source":"correctness", "kind":"bug", "severity":"high",
             "file":"src/a<b>|`\n\t\u{1b}[2J.rs", "line":3,
-            "title":"bad\r\u{07}\u{9b}title|`<>", "body":"body", "confidence":1.0, "verdict":"real"
+            "title":"bad\r\u{07}\u{9b}title|`<>", "body":"expected\ractual\r\nnext", "suggestion":"first\rsecond", "confidence":1.0, "verdict":"real"
         }))
         .unwrap();
         let before = serde_json::to_value(&finding).unwrap();
         let text = dry_run_text(std::slice::from_ref(&finding), 1, 0, true);
         assert_eq!(
             text,
-            "Dry run: 1 findings (1 inline, 0 summary).\nhigh src/ab  [2J.rs:3 bad   title"
+            "Dry run: 1 findings (1 inline, 0 summary).\nhigh src/a<b>|`[U+000A][U+0009][U+001B][2J.rs:3 bad[U+000D][U+0007][U+009B]title|`<>"
         );
-        let prompt = render_terminal_fix_prompt(&FixPromptInput {
+        let input = FixPromptInput {
             repo: "owner/repo",
             base: "base",
             head: "head",
             findings: std::slice::from_ref(&finding),
             outcomes: None,
-        });
+        };
+        let prompt = render_terminal_fix_prompt(&input);
         assert!(
             prompt.contains(
                 "Review comment at @src/a<b>|`[U+000A][U+0009][U+001B][2J.rs around lines 3 - 3:"
@@ -3243,10 +3244,20 @@ mod terminal_tests {
             "{prompt}"
         );
         assert!(
-            prompt.contains("\nbad[U+000D][U+0007][U+009B]title|`<>\n"),
+            prompt.contains("\nbad[U+000D][U+0007][U+009B]title|`<>\n[Title: control or malformed Unicode characters"),
+            "{prompt}"
+        );
+        assert!(
+            prompt.contains("expected[U+000D]actual\nnext\n[Body:"),
+            "{prompt}"
+        );
+        assert!(
+            prompt.contains("first[U+000D]second\n[Suggestion:"),
             "{prompt}"
         );
         assert!(!prompt.chars().any(|c| c.is_control() && c != '\n'));
+        let plain = crate::output::fix_prompt::render_fix_prompt(&input);
+        assert!(plain.contains("expected\ractual\r\nnext\nfirst\rsecond\n"));
         assert_eq!(serde_json::to_value(&finding).unwrap(), before);
     }
 }

@@ -307,7 +307,7 @@ fn cached_run(f: &Finding, cache: Option<&FindingCacheRuns>) -> String {
             format!(" (cached, run {})", utf16_prefix(id, 8))
         })
 }
-pub(crate) fn safe_cell(s: &str) -> String {
+fn safe_cell(s: &str) -> String {
     one_line(s).replace(['|', '`', '<', '>'], "")
 }
 fn one_line(s: &str) -> String {

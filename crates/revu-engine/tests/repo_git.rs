@@ -1107,9 +1107,12 @@ fn repo_git_pr_fetch_preserves_url_rewriting_without_network() {
             .unwrap();
     }
     let config_before = fs::read(target.join(".git/config")).unwrap();
+    let fetch_head = target.join(".git/FETCH_HEAD");
+    fs::write(&fetch_head, "previous fetch\n").unwrap();
     assert!(git.resolve_commit(&target, &base, opts).is_err());
     ensure_base_commit(git, &target, &base, "main", TEST_WATCHDOG, opts).unwrap();
     assert_eq!(git.resolve_commit(&target, &base, opts).unwrap(), base);
+    assert_eq!(fs::read_to_string(fetch_head).unwrap(), "previous fetch\n");
     assert_eq!(fs::read(target.join(".git/config")).unwrap(), config_before);
 
     git.bytes(
@@ -1345,7 +1348,7 @@ esac"#
             "main",
             format!("{missing}\nmain\n"),
             Some(
-                "git fetch --no-tags --quiet origin main failed (exit 5): fallback fetch failed"
+                "git fetch --no-tags --no-write-fetch-head --quiet origin main failed (exit 5): fallback fetch failed"
                     .into(),
             ),
         ),

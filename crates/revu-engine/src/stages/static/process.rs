@@ -297,10 +297,10 @@ fn parse_artifact_zip(
             return failed("artifact ZIP corrupt or unsupported");
         };
         if let Some(path) = regular_path(&entry) {
-            files.insert(
-                path.to_string_lossy().encode_utf16().collect::<Vec<_>>(),
-                (index, entry.size()),
-            );
+            let key = path.to_string_lossy().encode_utf16().collect::<Vec<_>>();
+            if files.insert(key, (index, entry.size())).is_some() {
+                return failed("artifact ZIP refused: duplicate entry names");
+            }
         }
     }
     if files.is_empty() {
