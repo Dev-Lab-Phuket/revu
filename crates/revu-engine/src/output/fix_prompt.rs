@@ -184,12 +184,12 @@ pub fn compare_findings(a: &Finding, b: &Finding) -> Ordering {
         .then_with(|| locale_cmp(&a.title, &b.title))
 }
 fn clean(value: &str, limit: usize, label: &str, layout: Layout) -> String {
-    let text = visible(value, layout);
+    let (text, labeled) = visible(value, layout);
     if text.len() > limit {
         format!(
             "[{label} omitted: exceeds {limit} UTF-8 bytes; inspect the original review comment. No partial code is shown.]"
         )
-    } else if text != value {
+    } else if labeled {
         format!(
             "{text}\n[{label}: control or malformed Unicode characters are shown as U+ labels, not exact replacement code.]"
         )
@@ -198,11 +198,12 @@ fn clean(value: &str, limit: usize, label: &str, layout: Layout) -> String {
     }
 }
 pub(crate) fn terminal_line(value: &str) -> String {
-    visible(value, Layout::SingleLine)
+    visible(value, Layout::SingleLine).0
 }
 
-fn visible(value: &str, layout: Layout) -> String {
+fn visible(value: &str, layout: Layout) -> (String, bool) {
     let mut out = String::new();
+    let mut labeled = false;
     let mut chars = value.chars().peekable();
     while let Some(c) = chars.next() {
         if matches!(layout, Layout::Terminal) && c == '\r' && chars.peek() == Some(&'\n') {
@@ -217,9 +218,10 @@ fn visible(value: &str, layout: Layout) -> String {
             || matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' | '\u{061c}' | '\u{200e}' | '\u{200f}')
         {
             out.push_str(&format!("[U+{:04X}]", c as u32));
+            labeled = true;
         } else {
             out.push(c);
         }
     }
-    out
+    (out, labeled)
 }

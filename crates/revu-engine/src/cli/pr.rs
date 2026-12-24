@@ -3259,5 +3259,21 @@ mod terminal_tests {
         let plain = crate::output::fix_prompt::render_fix_prompt(&input);
         assert!(plain.contains("expected\ractual\r\nnext\nfirst\rsecond\n"));
         assert_eq!(serde_json::to_value(&finding).unwrap(), before);
+
+        let crlf = Finding {
+            body: "expected\r\nactual".into(),
+            suggestion: Some("first\r\nsecond".into()),
+            ..finding.clone()
+        };
+        let prompt = render_terminal_fix_prompt(&FixPromptInput {
+            findings: &[crlf],
+            ..input
+        });
+        assert!(
+            prompt.contains("expected\nactual\nfirst\nsecond\n"),
+            "{prompt}"
+        );
+        assert!(!prompt.contains("[Body:"), "{prompt}");
+        assert!(!prompt.contains("[Suggestion:"), "{prompt}");
     }
 }
