@@ -338,10 +338,9 @@ impl VcsProvider for Gh {
         })
     }
 
-    fn checkout_worktree(
+    fn fetch_head(
         &self,
         info: &PrInfo,
-        cwd: &Path,
         repo: &Path,
         git: &Git,
         options: GitOptions<'_>,
@@ -389,7 +388,23 @@ impl VcsProvider for Gh {
                 return Err(GhError::Failed("pinned PR head is unavailable").into());
             }
         }
-        crate::input::worktree::populate_pr_worktree(&git, repo, cwd, &revision, options)?;
+        Ok(())
+    }
+
+    fn checkout_worktree(
+        &self,
+        info: &PrInfo,
+        cwd: &Path,
+        repo: &Path,
+        git: &Git,
+        options: GitOptions<'_>,
+    ) -> Result<(), ProviderError> {
+        let revision = sha(&info.head_sha)?;
+        let options = GitOptions {
+            timeout: Some(options.timeout.unwrap_or(GIT_TIMEOUT)),
+            ..options
+        };
+        crate::input::worktree::populate_pr_worktree(git, repo, cwd, &revision, options)?;
         Ok(())
     }
 }

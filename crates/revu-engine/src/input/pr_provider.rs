@@ -23,6 +23,18 @@ pub type ProviderError = Box<dyn std::error::Error + Send + Sync>;
 pub trait VcsProvider {
     fn pr_info(&self, reference: &PrRef) -> Result<PrInfo, ProviderError>;
 
+    /// Fetch the pinned head's objects into the trusted source repository.
+    /// Providers with objects already present may leave this as a no-op.
+    fn fetch_head(
+        &self,
+        _info: &PrInfo,
+        _repo: &Path,
+        _git: &Git,
+        _options: GitOptions<'_>,
+    ) -> Result<(), ProviderError> {
+        Ok(())
+    }
+
     /// Materialize a checkout at the exact path allocated by the preparer.
     fn checkout_worktree(
         &self,
