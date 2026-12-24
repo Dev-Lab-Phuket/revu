@@ -40,7 +40,7 @@ pub(crate) async fn qmd(
     let (git, root, repo) = (origin.0.clone(), origin.1.to_owned(), origin.2.to_owned());
     let result = super::cancellation::context_worker(cancel, move |token| {
         let cancelled = || token.is_cancelled();
-        let Some(scope) = QmdScope::resolve(
+        let scope = match QmdScope::resolve(
             &host_context,
             &git,
             &root,
@@ -50,8 +50,10 @@ pub(crate) async fn qmd(
                 timeout: Some(QMD_TIMEOUT),
                 ..Default::default()
             },
-        ) else {
-            return Ok(qmd_without_evidence(QmdStatus::Unmapped));
+            &env,
+        ) {
+            Ok(scope) => scope,
+            Err(error) => return Ok(qmd_without_evidence(error.status)),
         };
         qmd_retrieve(
             &input,

@@ -113,6 +113,45 @@ pub(crate) fn qmd_repo_identity(git: &Git, cwd: &Path, options: GitOptions<'_>) 
     parse_github_origin(origin).ok()
 }
 
+/// Linked worktrees share the main checkout's index, not the reviewed branch's files.
+pub(crate) fn qmd_main_root(
+    git: &Git,
+    cwd: &Path,
+    options: GitOptions<'_>,
+) -> Result<Option<PathBuf>, GitError> {
+    let output = git
+        .bytes(
+            cwd,
+            &[
+                "rev-parse",
+                "--path-format=absolute",
+                "--show-toplevel",
+                "--git-dir",
+                "--git-common-dir",
+            ],
+            with_identity_limits(options),
+        )?
+        .ok_or(GitError::OutputLimit("rev-parse QMD root"))?;
+    let text = std::str::from_utf8(&output).map_err(io::Error::other)?;
+    let mut lines = text.split_terminator('\n');
+    let (Some(top), Some(dir), Some(common), None) =
+        (lines.next(), lines.next(), lines.next(), lines.next())
+    else {
+        return Err(io::Error::other("invalid Git directory output").into());
+    };
+    let common = Path::new(common);
+    let root = if Path::new(dir) == common {
+        Path::new(top)
+    } else if common.ends_with(".git") {
+        common
+            .parent()
+            .ok_or_else(|| io::Error::other("missing Git parent"))?
+    } else {
+        return Ok(None);
+    };
+    Ok(Some(root.canonicalize()?))
+}
+
 fn identity_error(error: GitError) -> GitError {
     if error.is_cancelled() {
         error

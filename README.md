@@ -322,26 +322,25 @@ See [the current specification](docs/plans/missed-finding-feedback.md).
 
 ## Opt-in QMD wiki context
 
-Use an existing host QMD index for lexical review evidence. In the trusted Revu
-`config.toml` (not `.revu.yaml`), enable QMD and bind each repository explicitly:
+Set `qmd = true` under `[context]` in the trusted Revu `config.toml`, not
+`.revu.yaml`. Keep `.qmd/` out of Git. At the repository root, run `qmd init`,
+`qmd collection add docs --name docs` and `qmd update`. Revu uses that project
+index without a mapping. Linked worktrees use the main checkout. A nested
+repository never inherits its parent's index.
 
-```toml
-[context]
-qmd = true
+Revu ignores a tracked `.qmd`. Without a project index, use `revu qmd sync`
+to map home collections in `[context.qmd_collections]`. Run `revu doctor` to
+see the selected index and collections. A broken project index is `unavailable`;
+no matching collection is `unmapped`. Neither triggers a home search.
 
-[context.qmd_collections]
-"owner/repo" = ["team-docs", "api-notes"]
-```
-
-If you previously used `qmd = true` alone, add a mapping or turn it off: there is
-no unscoped fallback. Run `revu doctor` from the checkout or linked worktree to
-check the mapped collections. See [setup and migration](docs/qmd-context.md).
+The review model may receive passages from anything QMD indexed under a selected
+folder. Revu does not index files. QMD itself may write model defaults or metadata
+at startup. See [QMD setup and scope](docs/qmd-context.md).
 
 With QMD enabled, local and PR reviews show a QMD summary in text and in the TUI.
 `--output-format stream-json` emits a `stage.completed` event named `qmd.<status>`
 (`skipped`, `unmapped`, `unavailable`, `timeout`, `no_hits`, or `success`).
-`unmapped` means Revu found no trusted repository identity or no mapping for it. The
-summary distinguishes hits returned by QMD from passages and bytes actually
+The summary distinguishes hits returned by QMD from passages and bytes actually
 included in reviewer input, counting shared evidence once. It reports elapsed
 time, query count and truncation (`0` or `1` in the event), without exposing
 queries, excerpts, or collection and document names.

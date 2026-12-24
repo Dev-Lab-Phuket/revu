@@ -1,6 +1,6 @@
 use std::{ffi::OsStr, path::Path};
 
-use revu_core::child_env::ChildEnv;
+use revu_core::{child_env::ChildEnv, types::QmdStatus};
 use revu_engine::{
     cli::local_repo::safe_repo_key,
     context::qmd::{QMD_TIMEOUT, QmdCollectionHealth, QmdOptions, QmdScope, collection_health},
@@ -24,16 +24,39 @@ fn check(output: &mut CheckOutput, context: &Value, cwd: &Path, env: &ChildEnv) 
         ..Default::default()
     };
     let scope = safe_repo_key(&git, cwd, git_options)
-        .ok()
-        .and_then(|repo| QmdScope::resolve(context, &git, cwd, Some(&repo), git_options));
-    let Some(scope) = scope else {
-        output.check(
-            "warn",
-            "qmd",
-            "no trusted repository collection binding; check remote.origin.url and run revu qmd sync",
-        );
-        return;
+        .map_err(|_| QmdStatus::Unmapped.into())
+        .and_then(|repo| QmdScope::resolve(context, &git, cwd, Some(&repo), git_options, env));
+    let scope = match scope {
+        Ok(scope) => scope,
+        Err(error) => {
+            if let Some(dir) = error.project {
+                let advice = if error.status == QmdStatus::Unmapped {
+                    "no matching collections; check collection paths"
+                } else {
+                    "unavailable; check the project config and index.sqlite"
+                };
+                output.check(
+                    "warn",
+                    "qmd",
+                    format_args!("project index {}: {advice}", dir.display()),
+                );
+            } else if error.status == QmdStatus::Unavailable {
+                output.check("warn", "qmd", "cannot locate the main checkout; check Git");
+            } else {
+                output.check("warn", "qmd", "no trusted repository collection binding; check remote.origin.url and run revu qmd sync");
+            }
+            return;
+        }
     };
+    if let Some(dir) = scope.project() {
+        output.check(
+            "pass",
+            "qmd",
+            format_args!("project index {}", dir.display()),
+        );
+    } else {
+        output.check("pass", "qmd", "home index");
+    }
     let options = QmdOptions {
         scope: &scope,
         executable: OsStr::new("qmd"),
@@ -58,7 +81,11 @@ fn check(output: &mut CheckOutput, context: &Value, cwd: &Path, env: &ChildEnv) 
                 output.check(
                     "warn",
                     label,
-                    "unavailable; check the QMD CLI and host index, then run revu qmd sync",
+                    if scope.project().is_some() {
+                        "unavailable; check the QMD CLI and project index"
+                    } else {
+                        "unavailable; check the QMD CLI and host index, then run revu qmd sync"
+                    },
                 );
             }
         }

@@ -1796,7 +1796,15 @@ fn providers_context_qmd_resolves_only_checkout_local_identity() {
     }});
     let runner = Git::new(&env(&sandbox));
     let resolve = |cwd: &Path, expected: Option<&str>| {
-        QmdScope::resolve(context, &runner, cwd, expected, Default::default())
+        QmdScope::resolve(
+            context,
+            &runner,
+            cwd,
+            expected,
+            Default::default(),
+            &env(&sandbox),
+        )
+        .ok()
     };
     assert!(resolve(&root, None).is_none());
     git(
@@ -1873,6 +1881,192 @@ fn providers_context_qmd_resolves_only_checkout_local_identity() {
         ],
     );
     assert!(resolve(&root, None).is_none());
+}
+
+#[test]
+fn providers_context_qmd_project_scope_follows_main_checkout_and_filters_folders() {
+    let sandbox = Sandbox::new();
+    let root = sandbox.checkout();
+    init(&sandbox, &root);
+    fs::write(root.join("README.md"), "fixture").unwrap();
+    commit(&sandbox, &root, "base");
+    let nested = root.join("nested");
+    init(&sandbox, &nested);
+    for repo in [&root, &nested] {
+        git(
+            &sandbox,
+            repo,
+            &[
+                "remote",
+                "add",
+                "origin",
+                "https://github.com/owner/repo.git",
+            ],
+        );
+    }
+    let linked = root.join("linked");
+    git(
+        &sandbox,
+        &root,
+        &[
+            "worktree",
+            "add",
+            "--detach",
+            linked.to_str().unwrap(),
+            "HEAD",
+        ],
+    );
+    let dir = root.join(".qmd");
+    fs::create_dir(&dir).unwrap();
+    fs::create_dir(root.join("docs")).unwrap();
+    fs::write(dir.join("index.sqlite"), "").unwrap();
+    fs::write(dir.join("index.yml"), "collections: {wrong: {path: .}}").unwrap();
+    fs::write(
+        dir.join("index.yaml"),
+        "collections:
+  wiki: {path: docs}
+  outside: {path: ..}
+  nested: {path: nested}
+  worktree: {path: linked}
+  missing: {path: nowhere}
+  bad.name: {path: .}",
+    )
+    .unwrap();
+    let mut env = env(&sandbox);
+    let runner = Git::new(&env);
+    env.insert("INDEX_PATH".into(), "other".into());
+    env.insert("QMD_CONFIG_DIR".into(), "other".into());
+    env.insert(
+        "PROJECT".into(),
+        dir.canonicalize().unwrap().into_os_string(),
+    );
+    let resolve = |cwd: &Path, expected: &str| {
+        QmdScope::resolve(
+            &json!({"qmd":true}),
+            &runner,
+            cwd,
+            Some(expected),
+            Default::default(),
+            &env,
+        )
+    };
+    assert_eq!(
+        resolve(&root, "owner/repo").unwrap().collections(),
+        ["wiki"]
+    );
+    assert_eq!(
+        resolve(&nested, "owner/repo").unwrap_err().status,
+        QmdStatus::Unmapped
+    );
+    assert_eq!(
+        resolve(&linked, "fork/repo").unwrap_err().status,
+        QmdStatus::Unmapped
+    );
+    let scope = resolve(&linked, "owner/repo").unwrap();
+    assert_eq!(scope.collections(), ["wiki"]);
+    let exe = sandbox.fake("qmd", r#"
+[ "$(pwd -P)" = "$PROJECT" ]
+[ "${INDEX_PATH+x}${QMD_CONFIG_DIR+x}" = "" ]
+[ "$*" = 'search --json -n 5 -c wiki -- qmd' ]
+printf '%s\n' '[{"file":"qmd://outside/a.md","score":1,"snippet":"foreign"},{"file":"qmd://wiki/b.md","score":0.9,"snippet":"local"}]'
+"#);
+    let options = QmdOptions {
+        scope: &scope,
+        executable: exe.as_os_str(),
+        env: &env,
+        timeout: QMD_TEST_TIMEOUT,
+        cancelled: None,
+    };
+    let review = input(&linked, "", "", &["src/qmd.rs"]);
+    let evidence = qmd_evidence(&review, options, |warning| panic!("{warning}"))
+        .unwrap()
+        .unwrap();
+    assert_eq!(evidence.hits.len(), 1);
+    assert_eq!(evidence.hits[0].snippet, "local");
+}
+
+#[test]
+fn providers_context_qmd_project_never_falls_back_unless_tracked() {
+    let sandbox = Sandbox::new();
+    let root = sandbox.path("repo\r");
+    let sibling = sandbox.path("repo");
+    init(&sandbox, &sibling);
+    init(&sandbox, &root);
+    git(
+        &sandbox,
+        &root,
+        &[
+            "remote",
+            "add",
+            "origin",
+            "https://github.com/owner/repo.git",
+        ],
+    );
+    let runner = Git::new(&env(&sandbox));
+    let context = json!({"qmd":true, "qmd_collections":{"owner/repo":["home"]}});
+    let resolve = || {
+        QmdScope::resolve(
+            &context,
+            &runner,
+            &root,
+            None,
+            Default::default(),
+            &env(&sandbox),
+        )
+    };
+    let dir = root.join(".qmd");
+    fs::write(&dir, "not a directory").unwrap();
+    assert_eq!(resolve().unwrap().collections(), ["home"]);
+    fs::remove_file(&dir).unwrap();
+    fs::create_dir(&dir).unwrap();
+    let config = dir.join("index.yml");
+    fs::write(&config, "collections: {docs: {path: .}}").unwrap();
+    assert_eq!(resolve().unwrap_err().status, QmdStatus::Unavailable);
+    let db = dir.join("index.sqlite");
+    assert!(!db.exists());
+    fs::write(&db, "").unwrap();
+    let scope = resolve().unwrap();
+    assert_eq!(scope.collections(), ["docs"]);
+
+    let other = sibling.join(".qmd/index.sqlite");
+    fs::create_dir(sibling.join(".qmd")).unwrap();
+    fs::rename(&db, &other).unwrap();
+    symlink(&other, &db).unwrap();
+    assert_eq!(resolve().unwrap_err().status, QmdStatus::Unavailable);
+    let exe = sandbox.fake("qmd", "exit 1");
+    let result = qmd_evidence_observing_spawn(
+        &input(&root, "", "", &["src/qmd.rs"]),
+        QmdOptions {
+            scope: &scope,
+            executable: exe.as_os_str(),
+            env: &env(&sandbox),
+            timeout: QMD_TEST_TIMEOUT,
+            cancelled: None,
+        },
+        |_| {},
+        |_| panic!("launched qmd with a symlinked index"),
+    );
+    assert!(result.unwrap().is_none());
+    fs::remove_file(&db).unwrap();
+    fs::write(&db, "").unwrap();
+    fs::write(&config, "collections: [").unwrap();
+    assert_eq!(resolve().unwrap_err().status, QmdStatus::Unavailable);
+    fs::write(&config, "collections: {outside: {path: ..}}").unwrap();
+    assert_eq!(resolve().unwrap_err().status, QmdStatus::Unmapped);
+    let many = (0..=revu_core::config::MAX_QMD_COLLECTIONS)
+        .map(|n| format!("  docs{n}: {{path: .}}\n"))
+        .collect::<String>();
+    fs::write(&config, format!("collections:\n{many}")).unwrap();
+    assert_eq!(resolve().unwrap_err().status, QmdStatus::Unavailable);
+    git(&sandbox, &root, &["add", ".qmd/index.yml"]);
+    assert_eq!(resolve().unwrap().collections(), ["home"]);
+    git(&sandbox, &root, &["mv", ".qmd", "intermediate"]);
+    git(&sandbox, &root, &["mv", "intermediate", ".QmD"]);
+    if !dir.exists() {
+        fs::create_dir(&dir).unwrap();
+        fs::write(&config, "collections: [").unwrap();
+    }
+    assert_eq!(resolve().unwrap().collections(), ["home"]);
 }
 
 #[test]
