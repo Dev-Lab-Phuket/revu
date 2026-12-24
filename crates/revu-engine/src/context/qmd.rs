@@ -144,14 +144,14 @@ impl QmdScope {
         let args = ["ls-files", "-z", "--", ":(top,icase,literal).qmd"];
         let limits = GitOptions {
             stdout_limit: Some(16_384),
+            stderr_limit: None, // Only stdout overflow proves there are tracked paths.
             timeout: options.timeout.or(Some(QMD_TIMEOUT)),
             ..options
         };
-        let Ok(Some(tracked)) = git.bytes(root, &args, limits) else {
-            return Err(error(QmdStatus::Unavailable));
-        };
-        if !tracked.is_empty() {
-            return Ok(None);
+        match git.bytes(root, &args, limits) {
+            Ok(Some(tracked)) if tracked.is_empty() => {}
+            Ok(_) => return Ok(None),
+            Err(_) => return Err(error(QmdStatus::Unavailable)),
         }
         let home = env.get(OsStr::new("HOME")).map(Path::new);
         let names = project_collections(root, &dir, file, home).map_err(error)?;

@@ -2060,6 +2060,14 @@ fn providers_context_qmd_project_never_falls_back_unless_tracked() {
     assert_eq!(resolve().unwrap_err().status, QmdStatus::Unavailable);
     git(&sandbox, &root, &["add", ".qmd/index.yml"]);
     assert_eq!(resolve().unwrap().collections(), ["home"]);
+
+    // Exceed the 16 KiB ls-files limit with tracked paths alone.
+    for n in 0..80 {
+        fs::write(dir.join(format!("{n:0210}")), "").unwrap();
+    }
+    git(&sandbox, &root, &["add", ".qmd"]);
+    assert_eq!(resolve().unwrap().collections(), ["home"]);
+
     git(&sandbox, &root, &["mv", ".qmd", "intermediate"]);
     git(&sandbox, &root, &["mv", "intermediate", ".QmD"]);
     if !dir.exists() {
