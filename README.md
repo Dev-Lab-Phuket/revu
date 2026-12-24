@@ -4,6 +4,8 @@ Local code review for GitHub pull requests and uncommitted work. Revu combines r
 
 Revu runs as a local CLI; inference runs at the endpoints you configure. DirectRunner supports OpenAI-compatible and native Anthropic APIs, plus optional owner-local OpenAI Codex subscription transport. No global agent configuration is required.
 
+Fresh reviews check documentation for approved public npm packages with a supported lockfile. When lookup is off (the default) or impossible, Revu keeps a finding only if its verifier says **real** and notes the missing check in the explanation. This also covers missing or invalid classifications when lookup is off or no package is approved. A failed lookup, an unresolved approved version in a supported lockfile, or insufficient evidence for any checked claim removes the finding. Use `revu runs inspect <id> --include-output` for retained, redacted decisions, including removals; omit the flag for counts.
+
 ## Get started
 
 Revu is a standalone Rust binary for macOS and Linux. Use Git and a configured model endpoint for reviews. Install the GitHub CLI (`gh`) for the `revu init` auth check, and authenticate it for pull-request workflows. To build from source, install Rust through rustup and use the toolchain pinned in `rust-toolchain.toml`:

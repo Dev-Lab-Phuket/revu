@@ -187,6 +187,14 @@ pub struct DocumentationSuppression {
 }
 
 pub fn qualify_documentation(input: &DocumentationInventoryResult) -> DocumentationQualification {
+    qualify_for_review(input, &|_| false)
+}
+
+/// Only fresh reviews can supply host decisions. Fix checks and wire validation stay strict.
+pub(crate) fn qualify_for_review(
+    input: &DocumentationInventoryResult,
+    unavailable: &dyn Fn(&DocumentationCandidateRecord) -> bool,
+) -> DocumentationQualification {
     let index = QualificationIndex::build(input);
     let mut groups: Vec<Vec<&DocumentationCandidateRecord>> = Vec::new();
     let mut indexes = HashMap::new();
@@ -204,7 +212,7 @@ pub fn qualify_documentation(input: &DocumentationInventoryResult) -> Documentat
         let validated = index.as_ref().map_err(|reason| *reason).and_then(|index| {
             group
                 .iter()
-                .find_map(|candidate| candidate_reason(candidate, index))
+                .find_map(|candidate| candidate_reason(candidate, index, unavailable(candidate)))
                 .map_or(Ok(index), Err)
         });
         match validated {
@@ -222,6 +230,7 @@ pub fn qualify_documentation(input: &DocumentationInventoryResult) -> Documentat
                 result.sidecars.extend(
                     group
                         .into_iter()
+                        .filter(|candidate| candidate.kind != DocumentationCandidateKind::Unknown)
                         .map(|candidate| publication_sidecar(candidate, input)),
                 );
             }
@@ -352,6 +361,7 @@ fn span_matches(span: &DocumentationSpan, finding: &Finding) -> bool {
 fn candidate_reason<'a>(
     candidate: &'a DocumentationCandidateRecord,
     index: &QualificationIndex<'_>,
+    unavailable: bool,
 ) -> Option<&'a str> {
     if candidate.occurrences.iter().any(|occurrence| {
         occurrence.raw_id.as_deref().is_none_or(str::is_empty)
@@ -368,6 +378,16 @@ fn candidate_reason<'a>(
                 .or(candidate.suppression_reason.as_deref())
                 .unwrap_or("documentation assessment incomplete"),
         );
+    }
+    if unavailable
+        && candidate.kind == DocumentationCandidateKind::Unknown
+        && candidate.claims.is_empty()
+        && candidate.receipt_digest.is_some()
+        && candidate.finding.verdict == Verdict::Real
+        && candidate.finding.id == candidate.canonical_finding_id
+        && !candidate.occurrences.is_empty()
+    {
+        return None;
     }
     if candidate.kind == DocumentationCandidateKind::RepositoryOnly {
         return (!candidate.claims.is_empty()).then_some("repository-only claim overflow");

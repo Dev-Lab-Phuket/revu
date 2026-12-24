@@ -33,6 +33,18 @@ fn stages_pack_review_reference_prompts_and_pack_bytes() {
         ("walkthrough", prompts::WALKTHROUGH),
     ];
     for (name, contents) in assets {
+        // The parity tree captures the old policy; pin the approved addition separately.
+        let legacy;
+        let contents = if name == "verify-batch" {
+            assert_eq!(
+                revu_core::digest::lower_hex(&Sha256::digest(contents)),
+                "1a7c74e44f019ae1e78b1c7543d223d6601c5692ff136f2396e0178e4c3d133a"
+            );
+            legacy = contents.replace("When a finding depends on library, language or platform behaviour, test that premise against what you can read locally, including repository usage, pinned versions, vendored or installed source, types and tests. Answer \"unsure\" if the premise is doubtful and \"false\" if it is contradicted, but do not answer \"unsure\" just because documentation is unavailable.\n\n", "");
+            legacy.as_str()
+        } else {
+            contents
+        };
         assert_eq!(
             revu_core::digest::lower_hex(&Sha256::digest(contents)),
             fixture["prompts"][name],

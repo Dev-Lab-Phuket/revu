@@ -36,6 +36,9 @@ use crate::{
 pub use revu_core::plan_guard::DOCUMENTATION_BATCH_SIZE;
 const MAX_CLAIMS: usize = 3;
 
+#[cfg(test)]
+mod tests;
+
 #[derive(Clone, Debug)]
 pub struct InventoryContributor {
     pub task_id: String,
@@ -83,6 +86,8 @@ pub struct InventoryRun {
     pub inventory: DocumentationInventoryResult,
     pub accounting: StageAccounting,
     pub batches: Vec<InventoryBatch>,
+    // Host decisions keyed by group, which survives candidate-ID rebasing. Never serialized.
+    pub(crate) lookup: HashMap<String, Lookup>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -93,14 +98,51 @@ pub struct InventoryFailure {
     pub cause: RunFailure,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum Lookup {
+    Check,
+    Disabled,
+    NoApprovedPackages,
+    UnapprovedPackage,
+    UnsupportedLockfile,
+    ClassificationUnavailable,
+    InvalidVersion,
+    InvalidAttribution,
+    InvalidClassification,
+}
+
+impl Lookup {
+    /// A bad reply never changes whether a version could have been checked.
+    fn classification_failure(review: Option<Self>) -> Self {
+        match review {
+            Some(Self::Disabled | Self::NoApprovedPackages) => Self::ClassificationUnavailable,
+            _ => Self::InvalidClassification,
+        }
+    }
+
+    pub(crate) fn unavailable(self) -> bool {
+        use Lookup::*;
+        matches!(
+            self,
+            Disabled
+                | NoApprovedPackages
+                | UnapprovedPackage
+                | UnsupportedLockfile
+                | ClassificationUnavailable
+        )
+    }
+}
+
 struct Record {
+    attributed: bool,
     candidate: Candidate,
     tasks: Vec<String>,
 }
 
 pub fn documentation_policy_digest() -> String {
     json_sha256(
-        &json!({ "policy": "documentation-inventory-v1", "prompt": DOCUMENTATION_INVENTORY,
+        &json!({ "policy": "documentation-inventory-v2", "prompt": DOCUMENTATION_INVENTORY,
         "retryPrompt": DOCUMENTATION_INVENTORY_RETRY }),
     )
 }
@@ -154,7 +196,7 @@ fn roster(input: &[InventoryContributor], prefix: &str) -> Vec<Record> {
             .flatten()
             .map(|s| s.encode_utf16().count())
             .sum();
-            let reason = if items
+            let attribution_error = if items
                 .iter()
                 .any(|item| item.ineligible || item.raw_id.as_ref() != Some(&item.finding.id))
             {
@@ -163,12 +205,13 @@ fn roster(input: &[InventoryContributor], prefix: &str) -> Vec<Record> {
                 Some("missing task attribution")
             } else if items.iter().any(|item| canonical_id(item) != id) {
                 Some("ambiguous canonical attribution")
-            } else if text_size > 12_000 {
-                Some("candidate oversized")
             } else {
                 None
             };
+            let reason =
+                attribution_error.or_else(|| (text_size > 12_000).then_some("candidate oversized"));
             Record {
+                attributed: attribution_error.is_none() && !id.is_empty() && id == finding.id,
                 tasks,
                 candidate: Candidate {
                     candidate_id: String::new(),
@@ -217,13 +260,14 @@ pub async fn run_documentation_inventory(
     runner: &mut dyn Runner,
     options: &InventoryOptions<'_>,
 ) -> Result<InventoryRun, InventoryFailure> {
-    run_documentation_inventory_with_failures(runner, options, |_| {}).await
+    run_documentation_inventory_with_failures(runner, options, None, |_| {}).await
 }
 
 /// Report one optional diagnostic for each completed batch, including partial runs.
 pub(crate) async fn run_documentation_inventory_with_failures(
     runner: &mut dyn Runner,
     options: &InventoryOptions<'_>,
+    review: Option<Lookup>,
     mut record_failure: impl FnMut(Option<InventoryBatchFailure>) + Send,
 ) -> Result<InventoryRun, InventoryFailure> {
     let records = roster(options.contributors, options.candidate_prefix);
@@ -233,7 +277,18 @@ pub(crate) async fn run_documentation_inventory_with_failures(
         .filter_map(|(i, r)| r.candidate.suppression_reason.is_none().then_some(i))
         .collect();
     let packages = collect_public_packages(options.root, options.approved_packages);
+    let fallback = |r: &Record| {
+        if r.attributed {
+            Lookup::classification_failure(review)
+        } else {
+            Lookup::InvalidAttribution
+        }
+    };
     let mut output = InventoryRun {
+        lookup: records
+            .iter()
+            .map(|r| (r.candidate.group_id.clone(), fallback(r)))
+            .collect(),
         inventory: DocumentationInventoryResult {
             candidates: records.iter().map(|r| r.candidate.clone()).collect(),
             claims: Vec::new(),
@@ -320,7 +375,13 @@ pub(crate) async fn run_documentation_inventory_with_failures(
                         execution_failed = true;
                         break;
                     }
-                    let next = parse(&result.text, &batch, &packages, options.approved_packages);
+                    let next = parse(
+                        &result.text,
+                        &batch,
+                        &packages,
+                        options.approved_packages,
+                        review,
+                    );
                     failure =
                         validation_code(&next).map(|code| InventoryBatchFailure::Validation {
                             code,
@@ -384,6 +445,11 @@ pub(crate) async fn run_documentation_inventory_with_failures(
         match parsed {
             Ok(parsed) => {
                 for (&index, item) in indexes.iter().zip(parsed) {
+                    if records[index].attributed {
+                        output
+                            .lookup
+                            .insert(item.record.group_id.clone(), item.lookup);
+                    }
                     output.inventory.candidates[index] = item.record;
                 }
             }
@@ -488,6 +554,7 @@ fn render(batch: &[&Record]) -> String {
 }
 
 struct Parsed {
+    lookup: Lookup,
     record: Candidate,
     invalid: bool,
 }
@@ -540,6 +607,7 @@ fn parse(
     batch: &[&Record],
     packages: &PackageInventory,
     approved: &HashSet<String>,
+    review: Option<Lookup>,
 ) -> BatchReply {
     let value: Value = serde_json::from_str(
         extract_fenced_json(text, false, true)
@@ -570,6 +638,7 @@ fn parse(
                 by_id[r.candidate.candidate_id.as_str()],
                 packages,
                 approved,
+                review,
             )
         })
         .collect())
@@ -580,25 +649,33 @@ fn classify(
     row: &Value,
     packages: &PackageInventory,
     approved: &HashSet<String>,
+    review: Option<Lookup>,
 ) -> Parsed {
-    let unknown = |reason: &str, invalid, unapproved: bool| {
+    let fallback = Lookup::classification_failure(review);
+    let unknown = |reason: &str, invalid, unapproved: bool, lookup| {
         let mut record = base.clone();
         record.suppression_reason = Some(reason.into());
         record.suppression_diagnostic_reason = unapproved.then(|| "package not approved".into());
-        Parsed { record, invalid }
+        Parsed {
+            record,
+            invalid,
+            lookup,
+        }
     };
+    let invalid = |reason| unknown(reason, true, false, fallback);
     let Some(claims) = row["claims"].as_array() else {
-        return unknown("invalid inventory candidate schema", true, false);
+        return invalid("invalid inventory candidate schema");
     };
     let mut record = base.clone();
+    let mut lookup = Lookup::Check;
     match row["classification"].as_str() {
         Some("unknown") if claims.is_empty() => {
-            return unknown("model classified candidate unknown", false, false);
+            return unknown("model classified candidate unknown", false, false, fallback);
         }
-        Some("unknown") => return unknown("unknown candidate has claims", true, false),
+        Some("unknown") => return invalid("unknown candidate has claims"),
         Some("repository_only") if claims.is_empty() => record.kind = Kind::RepositoryOnly,
         Some("repository_only") => {
-            return unknown("repository-only candidate has claims", true, false);
+            return invalid("repository-only candidate has claims");
         }
         Some("external") if (1..=MAX_CLAIMS).contains(&claims.len()) => {
             let Some(spans) = claims
@@ -606,7 +683,7 @@ fn classify(
                 .map(|raw| span(raw, &record.finding))
                 .collect::<Option<Vec<_>>>()
             else {
-                return unknown("invalid inventory claim schema", true, false);
+                return invalid("invalid inventory claim schema");
             };
             let mut ids = HashSet::new();
             let mut unresolved = None;
@@ -614,7 +691,7 @@ fn classify(
             for span in spans {
                 let claim_id = documentation_claim_id(&record.group_id, &span);
                 if !ids.insert(claim_id.clone()) {
-                    return unknown("duplicate inventory claim", true, false);
+                    return invalid("duplicate inventory claim");
                 }
                 if packages
                     .resolve(&span.library, Some(&span.version))
@@ -625,7 +702,14 @@ fn classify(
                     } else {
                         "package version unresolved"
                     });
-                    unapproved |= !approved.contains(&span.library);
+                    if !approved.contains(&span.library) {
+                        unapproved = true;
+                        lookup = Lookup::UnapprovedPackage;
+                    } else if packages.status == super::InventoryStatus::Unavailable {
+                        lookup = Lookup::UnsupportedLockfile;
+                    } else if review == Some(Lookup::Check) {
+                        return unknown("unresolved version", false, false, Lookup::InvalidVersion);
+                    }
                     continue;
                 };
                 record.claims.push(DocumentationClaimRecord {
@@ -640,17 +724,24 @@ fn classify(
                     resolved_version: None,
                 });
             }
-            if let Some(reason) = unresolved {
-                return unknown(reason, false, unapproved);
+            if let Some(global) = review.filter(|s| s.unavailable()) {
+                return unknown("lookup unavailable", false, unapproved, global);
             }
+            if let Some(reason) = unresolved
+                && (review.is_none() || record.claims.is_empty())
+            {
+                return unknown(reason, false, unapproved, lookup);
+            }
+            // Only resolved spans are passed to the unchanged lookup and evidence gates.
             record.kind = Kind::External;
         }
-        _ => return unknown("invalid inventory candidate schema", true, false),
+        _ => return invalid("invalid inventory candidate schema"),
     }
     record.complete = true;
     Parsed {
         record,
         invalid: false,
+        lookup,
     }
 }
 

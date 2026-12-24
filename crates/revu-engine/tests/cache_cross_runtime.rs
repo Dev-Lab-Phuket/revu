@@ -108,7 +108,7 @@ fn cache_cross_runtime_v2_bytes_and_freshness() {
 use serde::Deserialize;
 
 #[tokio::test]
-async fn cache_cross_runtime_production_key_reuses_ts_group_without_dispatch() {
+async fn cache_cross_runtime_old_policy_misses_then_current_group_skips_dispatch() {
     let (ctx, state) = seeded(PROD_DB);
     let (reference_key, reference_components): (String, String) = state
         .connection()
@@ -135,13 +135,40 @@ async fn cache_cross_runtime_production_key_reuses_ts_group_without_dispatch() {
     assert_eq!(cache.groups.len(), 1);
     let expected = serde_json::from_str::<serde_json::Value>(&reference_components).unwrap();
     let actual = serde_json::to_value(&cache.groups[0].key_components).unwrap();
-    for part in ["policy_parts", "policy_extras"] {
-        for (key, value) in expected[part].as_object().unwrap() {
-            assert_eq!(&actual[part][key], value, "{part}.{key}");
-        }
-    }
-    assert_eq!(actual, expected);
-    assert_eq!(cache.groups[0].key, reference_key);
+    assert_eq!(actual["policy_parts"], expected["policy_parts"]);
+    assert_ne!(
+        actual["policy_extras"]["documentation_policy"],
+        expected["policy_extras"]["documentation_policy"]
+    );
+    assert_ne!(
+        actual["policy_extras"]["verifier_prompt"],
+        expected["policy_extras"]["verifier_prompt"]
+    );
+    assert_ne!(cache.groups[0].key, reference_key);
+    assert!(cache.hits.is_empty());
+    assert_eq!(cache.accounting.tasks_reused, 0);
+    // Keep the capture untouched. Rebind only the owned test copy to verify
+    // unchanged anchor reconstruction and no dispatch under today's policy.
+    let mut current = state
+        .get_chunk_result("owner/repo", &reference_key, now())
+        .unwrap()
+        .unwrap();
+    current.chunk_key.clone_from(&cache.groups[0].key);
+    current.key_components = Some(cache.groups[0].key_components.clone());
+    let digest = revu_engine::stages::documentation::documentation_policy_digest();
+    current
+        .group
+        .documentation
+        .policy_digest
+        .clone_from(&digest);
+    current.group.documentation.inventory_prompt_digest = digest;
+    state.put_verified_chunk_result(&current).unwrap();
+    let cache = prepare_local_cache(
+        &plan,
+        &args(&input, &rules, &profile, &state, &cancel),
+        |warning| panic!("{warning}"),
+    )
+    .unwrap();
     assert_eq!(cache.hits.len(), 1);
     assert_eq!(cache.accounting.tasks_reused, 1);
     let hit = &cache.hits[0];

@@ -153,11 +153,15 @@ impl ReviewPipeline<'_> {
         cache: &LocalCachePlan<'_, '_>,
         review: &ReviewStageResult,
         verified: &mut VerifyStageResult,
-        inventory: Option<crate::output::documentation::DocumentationInventoryResult>,
+        inventory: Option<(
+            crate::output::documentation::DocumentationInventoryResult,
+            documentation::Lookups,
+        )>,
         require_fresh: bool,
     ) -> (MergedFindings, super::documentation::QualifiedDocumentation) {
-        let fresh =
-            inventory.map(|inventory| documentation::verified_inventory(inventory, verified));
+        let (inventory, lookups) = inventory.unzip();
+        let lookups = lookups.unwrap_or_default();
+        let fresh = inventory.map(|run| documentation::verified_inventory(run, verified, &lookups));
         let mut merged = merge_findings(
             cache,
             review,
@@ -169,6 +173,8 @@ impl ReviewPipeline<'_> {
             std::mem::take(&mut merged.documentation),
             require_fresh,
             &mut merged.findings,
+            &lookups,
+            verified,
         );
         (merged, qualified)
     }

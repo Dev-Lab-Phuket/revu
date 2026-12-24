@@ -307,6 +307,10 @@ fn bind_seed(
     mut hit: ChunkResult,
     plan: &revu_engine::cli::local_cache::LocalCacheGroup<'_, '_>,
 ) -> ChunkResult {
+    // These tests exercise independent cache invariants using a current-policy row.
+    let policy = revu_engine::stages::documentation::documentation_policy_digest();
+    hit.group.documentation.policy_digest.clone_from(&policy);
+    hit.group.documentation.inventory_prompt_digest = policy;
     hit.chunk_key.clone_from(&plan.key);
     hit.group.documentation.task_ids = vec![plan.task.task_id.clone()];
     for record in &mut hit.group.documentation.candidates {
@@ -891,6 +895,18 @@ async fn cache_failures_fresh_winner_and_qualifying_negative_disposition_overrid
     let decision = DecisionCancellation::default();
     let cancel = CancellationToken::new();
     let planned = tasks(&chunks, &profile, &routing, &decision).await;
+    let plan = prepare_local_cache(
+        &planned,
+        &args(&input, &rules, &profile, &state, &cancel),
+        |_| panic!(),
+    )
+    .unwrap();
+    assert!(
+        plan.hits.is_empty(),
+        "historical policy cannot supply a winner"
+    );
+    let seed = bind_seed(seed, &plan.groups[0]);
+    state.put_verified_chunk_result(&seed).unwrap();
     let plan = prepare_local_cache(
         &planned,
         &args(&input, &rules, &profile, &state, &cancel),

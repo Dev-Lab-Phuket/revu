@@ -180,7 +180,12 @@ fn doc_options<'a>(
 async fn stages_documentation_equivalence_inventory_roster_and_attempts() {
     let fixture = read_json(DOCS);
     let contributors = contributors(&fixture);
-    assert_eq!(documentation_policy_digest(), fixture["policy_digest"]);
+    // The retired capture predates the real-only no-lookup rule.
+    assert_ne!(documentation_policy_digest(), fixture["policy_digest"]);
+    assert_eq!(
+        documentation_policy_digest(),
+        "d7c7dd7367496c85e73bb9db96bdde977a1752b0bc944211a6a2bd4b04e61951"
+    );
     let root = tempdir().unwrap();
     let cancel = CancellationToken::new();
     let approved = HashSet::new();
@@ -1168,6 +1173,30 @@ mod integration {
                 .find(|s| s.receipt.claims.is_empty())
                 .unwrap()
         );
+        // A valid receipt from the old policy must miss, even with an identical finding.
+        let current = memo.0.lock().unwrap()[0].clone();
+        memo.0.lock().unwrap()[0].documentation_policy_digest =
+            Some(read_json(DOCS)["policy_digest"].as_str().unwrap().into());
+        let mut old_policy = Fake::default();
+        for i in [1, 2] {
+            old_policy.add(move |_| {
+                Ok(RunResult {
+                    text: "[]".into(),
+                    meta: metadata(i, None),
+                })
+            });
+        }
+        let miss = run_verify_stage(
+            &review,
+            std::slice::from_ref(repository),
+            &mut [&mut old_policy],
+            &verify,
+        )
+        .await
+        .unwrap();
+        assert_eq!(miss.reused, 0);
+        assert_eq!(old_policy.calls.len(), 2);
+        memo.0.lock().unwrap()[0] = current;
         memo.0.lock().unwrap()[0].final_receipt_digest = Some("0".repeat(64));
         for i in [1, 2] {
             no_runner.add(move |_| {

@@ -1483,14 +1483,14 @@ pub(super) async fn review(
                 (opts.format, &human),
             );
         }
-        if after_review.inventory_runs != Some(0) {
+        if require_fresh_docs {
             let (inventory, failures) = docs::inventory(
                 &mut runner.fork().map_err(review_error)?,
                 &doc_settings,
                 &followups.contributors,
                 prepared.cwd(),
                 &post_review,
-                "documentation",
+                docs::Scope::Review,
             )
             .await;
             let attempted = inventory.as_ref().unwrap_or_else(|error| &error.partial);
@@ -1665,7 +1665,7 @@ pub(super) async fn review(
         || (None, StageAccounting::default(), TaskCounts::default()),
         |run| {
             let counts = run.inventory.task_counts.clone();
-            (Some(run.inventory), run.accounting, counts)
+            (Some((run.inventory, run.lookup)), run.accounting, counts)
         },
     );
     let mut cache_accounting = cache.accounting.clone();
@@ -1676,6 +1676,7 @@ pub(super) async fn review(
     let (mut findings, qualified) = if let Some(review) = &review {
         let (merged, qualified) =
             ReviewPipeline::qualify(&cache, review, &mut verified, inventory, require_fresh_docs);
+        qualified.record(&observe);
         eligibility = merged.equivalence;
         cache_runs = merged.cache_runs;
         attributions = merged.attributions;
@@ -2003,9 +2004,11 @@ pub(super) async fn review(
         .as_ref()
         .and_then(|r| r.rows.as_deref())
         .unwrap_or_default();
+    let display = qualified.for_output(&filtered.findings);
+    let display_nits = qualified.for_output(&filtered.nitpicks);
     let report_options = ReportOptions {
         footer: Some(&footer),
-        nitpicks: &filtered.nitpicks,
+        nitpicks: &display_nits,
         cache_runs: Some(&cache_runs),
         documentation: Some(&documentation),
         static_checks: &static_checks,
@@ -2049,7 +2052,7 @@ pub(super) async fn review(
             repo: run.repo,
             base: &input.base_sha,
             head: &input.head_sha,
-            findings: &filtered.findings,
+            findings: &display,
             outcomes: None,
         })
     });
@@ -2070,13 +2073,13 @@ pub(super) async fn review(
     let report = write_markdown_report(
         opts.repo,
         input,
-        &filtered.findings,
+        &display,
         extra.as_deref(),
         &report_options,
         super::wire::utc_now(),
     )
     .map_err(|error| report_error(opts.repo, error))?;
-    let result = ResultReport {
+    let mut result = ResultReport {
         exit_code: exit,
         report_path: Some(report.path.clone()),
         findings: filtered.findings,
@@ -2116,7 +2119,10 @@ pub(super) async fn review(
             Stage::OptionalPostReview(&equivalent),
         ])
         .collect();
+    // Keep the original explanations for callbacks, events and scan persistence.
+    let original = std::mem::replace(&mut result.findings, display);
     let document = output.result_document(opts.format, &stats, &result);
+    result.findings = original;
     events.finalize_run(
         run,
         FinishRun {
