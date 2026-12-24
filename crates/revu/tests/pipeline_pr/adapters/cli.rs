@@ -253,9 +253,15 @@ case "$1:$2" in
     fi
     if [ -f "$FIXTURE/viewer" ]; then exec /bin/cat "$FIXTURE/viewer"; fi ;;
   api:graphql)
-    if [ -z "${{FORWARDED:-}}" ] && [ -f "$FIXTURE/open-pulls.json" ]; then
+    if [ -z "${{FORWARDED:-}}" ] && {{ [ -f "$FIXTURE/open-pulls.json" ] || [ -f "$HOME/visibility.json" ]; }}; then
       payload=$(/bin/cat)
-      case "$payload" in *pullRequests*) exec /bin/cat "$FIXTURE/open-pulls.json" ;; esac
+      case "$payload" in
+        *RevuRepositoryVisibility*)
+          touch "$HOME/visibility-requested"
+          if [ -f "$HOME/block-visibility" ]; then exec /bin/sleep 60; fi
+          exec /bin/cat "$HOME/visibility.json" ;;
+        *pullRequests*) exec /bin/cat "$FIXTURE/open-pulls.json" ;;
+      esac
       printf '%s' "$payload" | FORWARDED=1 "$0" "$@"
       exit
     fi ;;
@@ -534,6 +540,140 @@ esac"#);
         qmd["counts"],
         json!({"queries":3,"returned_hits":4,"included_passages":3,"included_bytes":bytes,"truncated":0})
     );
+}
+
+#[test]
+fn pipeline_pr_posting_private_evidence_requires_private_same_repository() {
+    for (visibility, is_private, fork, dry_run, configured_post, allowed) in [
+        ("PRIVATE", true, false, false, false, true),
+        ("PUBLIC", false, false, false, false, false),
+        ("INTERNAL", true, false, false, true, false),
+        ("PRIVATE", true, true, false, false, false),
+        ("ERROR", true, false, false, false, false),
+        ("PUBLIC", false, true, true, true, true),
+    ] {
+        let fixture = Fixture::new();
+        // Keep the configured GitHub identity, but any fetch can only reach an owned local origin.
+        let origin = fixture.ctx.root().join("origin.git");
+        let git = |args: &[&str]| {
+            fixture
+                .git
+                .text(&fixture.ctx.repo, args, GitOptions::default())
+                .unwrap()
+                .unwrap()
+        };
+        git(&["clone", "--bare", ".", origin.to_str().unwrap()]);
+        git(&[
+            "config",
+            &format!("url.{}.insteadOf", origin.display()),
+            "https://github.com/owner/repo.git",
+        ]);
+        fixture.script(&fixture.bin.join("qmd"), r#"
+            touch "$HOME/qmd-opened"
+            printf '%s\n' '[{"file":"qmd://pr-docs/fixture.md","score":0.9,"snippet":"fixture-private-qmd"}]'
+        "#);
+        fixture.script(
+            &fixture.bin.join("rg"),
+            r#"
+            case "$PWD" in */linked)
+                touch "$HOME/linked-opened"
+                printf './consumer.ts:1:prSymbol()\n' ;;
+            *) exit 1 ;;
+            esac
+        "#,
+        );
+        let listener = listener();
+        let mut child = launch_review(
+            &fixture,
+            &listener,
+            "reviewers = ['correctness']\nsamples = 1\nmax_parallel = 1",
+            &format!(
+                "[context]\nprovider = 'git'\nqmd = true\n[context.qmd_collections]\n'owner/repo' = ['pr-docs']\n[[repos]]\npath = {repo:?}\nlinked = [{linked:?}]\npost = {configured_post}\n[[repos]]\npath = {linked:?}",
+                repo = fixture.ctx.repo.to_str().unwrap(),
+                linked = fixture.linked.to_str().unwrap(),
+            ),
+            &["pr", "7"],
+            "stream-json",
+            if dry_run {
+                &["--dry-run", "--no-cache"]
+            } else if configured_post {
+                &["--no-cache"]
+            } else {
+                &["--post", "--no-cache"]
+            },
+        );
+        let root = child.root().to_owned();
+        let config = fixture.ctx.root().join("config.toml");
+        let contents = fs::read_to_string(&config)
+            .unwrap()
+            .replace("provider = \"file\"", "provider = \"hindsight\"");
+        fs::write(config, contents).unwrap();
+        let metadata = root.join("pr.json");
+        let mut pr: Value = serde_json::from_slice(&fs::read(&metadata).unwrap()).unwrap();
+        let owner = if fork { "fork" } else { "owner" };
+        pr["headRepository"] = json!({"name":"repo","nameWithOwner":format!("{owner}/repo")});
+        pr["headRepositoryOwner"] = json!({"login":owner});
+        pr["isCrossRepository"] = json!(fork);
+        fs::write(metadata, pr.to_string()).unwrap();
+        let visibility_response = if visibility == "ERROR" {
+            json!({"data":{"repository":{"nameWithOwner":REPO,"visibility":"PRIVATE","isPrivate":true}},"errors":[{"message":"fixture error"}]})
+        } else {
+            json!({"data":{"repository":{"nameWithOwner":REPO,"visibility":visibility,"isPrivate":is_private}}})
+        };
+        fs::write(
+            root.join("visibility.json"),
+            visibility_response.to_string(),
+        )
+        .unwrap();
+        fs::write(root.join("allow-post"), "").unwrap();
+        install_qmd_index(&root);
+        fs::write(root.join("fixture-ready"), "").unwrap();
+        let mut recall_requests = 0;
+        let mut response = Some(
+            |_: &Value| json!({"message":{"content":format!("{LENSES}\n```json\n[]\n```")},"finish_reason":"stop"}),
+        );
+        let request = loop {
+            if let Some(request) = handle_request_with_recall(
+                accept(&listener, &mut child),
+                &mut response,
+                |_, _| {
+                    recall_requests += 1;
+                    Some(
+                        json!({"results":[{"id":"fixture-memory","text":"fixture-private-memory","score":1}]}),
+                    )
+                },
+            ) {
+                break request;
+            }
+        };
+        let prompt = messages(&request);
+        assert_eq!(
+            prompt.contains("fixture-private-qmd"),
+            allowed,
+            "{visibility}, fork={fork}, dry={dry_run}"
+        );
+        assert_eq!(prompt.contains("fixture-private-memory"), allowed);
+        assert_eq!(recall_requests > 0, allowed);
+        if dry_run || !fork {
+            assert_eq!(root.join("visibility-requested").exists(), !dry_run);
+        }
+        let output = child.wait_output().unwrap();
+        assert_eq!(root.join("qmd-opened").exists(), allowed);
+        assert_eq!(root.join("linked-opened").exists(), allowed);
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        if !allowed {
+            let text = String::from_utf8_lossy(&output.stderr);
+            assert!(
+                text.contains("Private supplemental evidence was left out"),
+                "{text}"
+            );
+        }
+        assert_eq!(root.join("writes").exists(), !dry_run);
+    }
 }
 
 #[test]
@@ -1096,9 +1236,9 @@ fn assert_review_recall(command: &[&str], name: &str, mode: ReviewMemory) {
         fixture.script(
             &fixture.bin.join("git"),
             r#"
-if [ "${7:-} ${8:-}" = 'worktree add' ]; then
-  /usr/bin/git config remote.origin.url https://github.com/other/checkout.git
-fi
+case " $* " in
+  *' worktree add '*) /usr/bin/git config remote.origin.url https://github.com/other/checkout.git ;;
+esac
 exec /usr/bin/git "$@"
 "#,
         );
@@ -1934,6 +2074,53 @@ exec /usr/bin/git "$@"
             .count(),
         1
     );
+    assert_eq!(
+        listener.accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+}
+
+#[test]
+fn pipeline_pr_cli_cancel_during_evidence_lookup_on_unchanged_head() {
+    let fixture = Fixture::new();
+    let listener = listener();
+    let mut child = launch(&fixture, &listener, "", &["--post"]);
+    let root = child.root().to_owned();
+    seed_review_at(&fixture, &root, &fixture.info.head_sha);
+    fs::write(root.join("visibility.json"), "{}").unwrap();
+    fs::write(root.join("block-visibility"), "").unwrap();
+    fs::write(root.join("fixture-ready"), "").unwrap();
+    wait_for(&mut child, "visibility-requested");
+    assert!(
+        Command::new("/bin/kill")
+            .args(["-INT", &child.id().to_string()])
+            .status()
+            .unwrap()
+            .success()
+    );
+    let output = child.wait_output().unwrap();
+    assert_eq!(
+        output.status.code(),
+        Some(1), // Non-TTY CLI maps engine abort (130) to 1.
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let db = StateDb::open(root.join("state.db")).unwrap();
+    let id: String = db
+        .connection()
+        .query_row(
+            "SELECT id FROM runs WHERE id != 'earlier-review'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(db.get_run(&id).unwrap().unwrap().status, "aborted");
+    assert!(
+        !events(&output.stdout)
+            .iter()
+            .any(|event| event["type"] == "run.completed")
+    );
+    assert!(!root.join("writes").exists());
     assert_eq!(
         listener.accept().unwrap_err().kind(),
         std::io::ErrorKind::WouldBlock

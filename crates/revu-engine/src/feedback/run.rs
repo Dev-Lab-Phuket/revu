@@ -175,7 +175,7 @@ pub async fn run_feedback(opts: FeedbackOptions<'_>) -> Result<FeedbackResult, P
     };
     let mut receipts = Batch::default();
     let sync = context.sync(&mut result, &mut receipts).await;
-    if let Some(worktree) = context.worktree.take() {
+    if let Some((worktree, _)) = context.worktree.take() {
         worktree.cleanup_after_failure(&context.git, |message| result.partial(message));
     }
     if let Ok(Some(head)) = &sync
@@ -196,7 +196,7 @@ struct Context<'a> {
     lease: PullLease<'a>,
     git: Git,
     opts: FeedbackOptions<'a>,
-    worktree: std::cell::OnceCell<Worktree>,
+    worktree: std::cell::OnceCell<(Worktree, String)>,
 }
 
 struct FeedbackReceipt {
@@ -346,17 +346,21 @@ impl Context<'_> {
                 },
                 diagnostic: &|text| eprintln!("{text}"),
             };
-            let (_, worktree) = with_pinned_pr(
+            let (base, worktree) = with_pinned_pr(
                 context,
                 self.opts.checkout,
                 PrRequest::Ref(self.opts.reference),
                 self.opts.provider,
                 None,
-                |_, _, _, _, _, _| Ok(()),
+                |_, _, info, _, _, _| Ok(info.base_sha),
             )?;
-            let _ = self.worktree.set(worktree);
+            let _ = self.worktree.set((worktree, base));
         }
-        Ok(self.worktree.get().expect("prepared worktree").cwd())
+        Ok(self.worktree.get().expect("prepared worktree").0.cwd())
+    }
+
+    fn prepared(&self) -> &(Worktree, String) {
+        self.worktree.get().expect("prepared worktree")
     }
 
     async fn sync(
@@ -880,9 +884,11 @@ impl Context<'_> {
             routing::TrustedRoutes,
         };
 
+        let cwd = self.cwd()?;
+        let (tree, base) = self.prepared();
         let mut runner = create_runner(
             self.opts.config,
-            ToolWorktree::bind(self.cwd()?)?,
+            ToolWorktree::bind_pr(cwd, tree.git(), tree.head(), base)?,
             ToolPolicy::new(&[], None),
             None,
             Box::new(|key| std::env::var(key).ok()),
@@ -928,7 +934,7 @@ impl Context<'_> {
             return false;
         };
         self.cwd()
-            .is_ok_and(|cwd| line_touched(&self.git, cwd, sha, path, line, end))
+            .is_ok_and(|cwd| line_touched(self.prepared().0.git(), cwd, sha, path, line, end))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -956,7 +962,7 @@ impl Context<'_> {
                     sha,
                     path,
                     line: usize::try_from(line)?,
-                    checkout: Some((&self.git, cwd)),
+                    checkout: Some((self.prepared().0.git(), cwd)),
                     radius: None,
                 },
             )

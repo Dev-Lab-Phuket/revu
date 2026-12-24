@@ -15,6 +15,7 @@ pub fn ensure_base_commit(
     timeout: Duration,
     options: GitOptions<'_>,
 ) -> Result<(), PrepareError> {
+    let git = &git.for_pull_request();
     let oid = oid.to_ascii_lowercase();
     if !is_git_object_id(&oid) {
         return Err(GitError::InvalidObjectId.into());
@@ -25,7 +26,14 @@ pub fn ensure_base_commit(
     let fetch = |target| {
         git.bytes(
             cwd,
-            &["fetch", "--no-tags", "--quiet", "origin", target],
+            &[
+                "fetch",
+                "--no-tags",
+                "--no-write-fetch-head",
+                "--quiet",
+                "origin",
+                target,
+            ],
             GitOptions {
                 timeout: Some(timeout),
                 ..options

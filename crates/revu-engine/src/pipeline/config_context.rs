@@ -108,7 +108,11 @@ pub(crate) async fn callers(
     risk_report: Option<&RiskReport>,
     cancel: &CancellationToken,
 ) -> Result<BTreeMap<String, PackCallerEvidence>, GitError> {
-    let git = git.clone();
+    let git = if prepared.git().is_pull_request() {
+        prepared.git().clone()
+    } else {
+        git.clone()
+    };
     let input = input.clone();
     let reviewed_tree = prepared.reviewed_tree.clone();
     let provider = provider.cloned();

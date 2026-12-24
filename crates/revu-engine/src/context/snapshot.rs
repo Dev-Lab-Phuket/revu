@@ -7,8 +7,8 @@ use crate::{
     input::{
         chunk::sha256,
         git::{
-            Git, GitError, GitOptions, is_git_object_id, local::LocalComparison,
-            matches_git_blob_id,
+            Git, GitOptions, SAFE_OBJECT_ARGS, is_git_object_id, local::LocalComparison,
+            matches_git_blob_id, probe_no_lazy_fetch,
         },
         pr_provider::ProviderError,
     },
@@ -1019,17 +1019,8 @@ impl<'a> Budget<'a> {
     }
     fn probe_no_lazy_fetch(&self, git: &Git, cwd: &Path) -> Result<bool, &'static str> {
         self.check()?;
-        match git.bytes(
-            cwd,
-            &["--no-lazy-fetch", "--version"],
-            self.git_options(None, self.output),
-        ) {
-            Ok(Some(version)) if version.starts_with(b"git version ") => Ok(true),
-            Err(GitError::Exit {
-                code: 129, stderr, ..
-            }) if stderr.lines().next() == Some("unknown option: --no-lazy-fetch") => Ok(false),
-            _ => Err("snapshot Git capability check failed"),
-        }
+        probe_no_lazy_fetch(git, cwd, self.git_options(None, self.output))
+            .map_err(|_| "snapshot Git capability check failed")
     }
 
     fn reject_legacy_promisor(&mut self, git: &Git, cwd: &Path) -> Result<(), &'static str> {
@@ -1076,20 +1067,8 @@ impl<'a> Budget<'a> {
         stdout_limit: usize,
     ) -> Result<Vec<u8>, &'static str> {
         self.check()?;
-        let mut secure = vec![
-            "--no-optional-locks",
-            "--no-replace-objects",
-            "-c",
-            "core.hooksPath=/dev/null",
-            "-c",
-            "core.fsmonitor=false",
-            "-c",
-            "protocol.allow=never",
-            "-c",
-            "core.attributesFile=/dev/null",
-            "-c",
-            "credential.helper=",
-        ];
+        let mut secure = SAFE_OBJECT_ARGS.to_vec();
+        secure.extend(["-c", "protocol.allow=never", "-c", "credential.helper="]);
         if self.no_lazy_fetch {
             secure.push("--no-lazy-fetch");
         }

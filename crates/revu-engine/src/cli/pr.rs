@@ -1,5 +1,6 @@
 //! Pull request review orchestration shared by PR callers.
 
+mod evidence;
 mod publication;
 mod rerun;
 
@@ -35,7 +36,7 @@ use tokio_util::sync::CancellationToken;
 use crate::{
     cli::{
         local_cache::{
-            CachedReviewError, PrepareLocalCache, prepare_cache_for_runner,
+            CachedReviewError, PrepareLocalCache, prepare_cache_for_runner_with_evidence_policy,
             run_cached_reviews_with_qmd,
         },
         local_cache_fresh::BuildFreshCacheGroups,
@@ -71,7 +72,7 @@ use crate::{
         },
         debug_artifacts::{ApplicationPrompt, DebugArtifactSink},
         documentation::documentation_output,
-        fix_prompt::{FixPromptInput, render_fix_prompt},
+        fix_prompt::{FixPromptInput, render_terminal_fix_prompt, terminal_line},
         protocol::{
             CompletionStatus, FinalJsonOutput, JsonEventSink, OutputPlan, OutputProfile, OutputRun,
             OutputRunMode, write_final_json,
@@ -249,7 +250,7 @@ async fn run_pr_with_identity(
         return Err("pr --fix-prompt requires --dry-run".into());
     }
     let env = std::env::vars_os().collect();
-    let git = Git::new(&env);
+    let git = Git::new(&env).for_pull_request();
     let cancelled = || options.cancel.is_cancelled();
     let git_options = GitOptions {
         cancelled: Some(&cancelled),
@@ -271,8 +272,6 @@ async fn run_pr_with_identity(
         repo,
         number: options.number,
     };
-    let links =
-        linked_context::resolve_paths(&options.config["repos"], &root, &git, options.cancel);
     let configured = options.config["repos"]
         .as_array()
         .into_iter()
@@ -391,7 +390,8 @@ async fn run_pr_with_identity(
         if exact.is_none() {
             input.prepared.input.author_instructions = options.prompt.map(str::to_owned);
         }
-        let mut selected = select_review_input(&git, &input.prepared.input, selection());
+        let mut selected =
+            select_review_input(input.prepared.git(), &input.prepared.input, selection());
         if exact.is_some() {
             // Apply today's policy without ever substituting a different comparison.
             if selected.input.changed_files != input.prepared.input.changed_files
@@ -411,7 +411,7 @@ async fn run_pr_with_identity(
         let result = Box::pin(review_pinned(
             &options,
             &id,
-            &git,
+            input.prepared.git(),
             &env,
             &provider,
             &mut state,
@@ -419,7 +419,7 @@ async fn run_pr_with_identity(
             &input,
             selected,
             repository.as_ref(),
-            &links,
+            &root,
             prior,
             &mut events,
             &mut started,
@@ -535,7 +535,7 @@ async fn review_pinned(
     pinned: &PreparedPrInput,
     selected: crate::input::selection::SelectionResult,
     repository: Option<&Value>,
-    links: &linked_context::ResolvedLinks,
+    root: &Path,
     prior: Option<&crate::state::db::transactions::PrState>,
     events: &mut Events<'_>,
     started: &mut bool,
@@ -554,7 +554,33 @@ async fn review_pinned(
     if options.cancel.is_cancelled() {
         return Err(ABORTED.into());
     }
-    let qmd_enabled = options.config["context"]["qmd"] == true;
+    let repo_cfg = repository.unwrap_or(&Value::Null);
+    let should_post =
+        !options.dry_run && (options.post || repo_cfg["post"].as_bool().unwrap_or(false));
+    let evidence_policy = evidence::lookup(
+        should_post,
+        provider,
+        &pinned.reference,
+        &raw.head_sha,
+        &pinned.target_base_sha,
+        options.cancel,
+    )
+    .await;
+    if options.cancel.is_cancelled() {
+        return Err(ABORTED.into());
+    }
+    let links = if evidence_policy.restricted() {
+        warn(evidence::RESTRICTED_NOTE);
+        None
+    } else {
+        Some(linked_context::resolve_paths(
+            &options.config["repos"],
+            root,
+            git,
+            options.cancel,
+        ))
+    };
+    let qmd_enabled = !evidence_policy.restricted() && options.config["context"]["qmd"] == true;
     if qmd_enabled {
         events.enable_qmd_diagnostics();
     }
@@ -603,7 +629,9 @@ async fn review_pinned(
         );
         if options.format == OutputFormat::Text {
             warn(reason);
-            warn(&links.render_status(None, linked_context::skip_reason(input, false)));
+            if let Some(links) = &links {
+                warn(&links.render_status(None, linked_context::skip_reason(input, false)));
+            }
         }
         final_json(
             options,
@@ -630,7 +658,6 @@ async fn review_pinned(
     let trivial = detect_trivial_change(git, raw, None);
     let skipped = trivial_skip(trivial.reason, options.force);
     let review_cfg = &options.config["review"];
-    let repo_cfg = repository.unwrap_or(&Value::Null);
     let rules = match_rules_with_diagnostics(
         git,
         pinned.prepared.cwd(),
@@ -714,29 +741,33 @@ async fn review_pinned(
     if let Some(SnapshotPreparation::Unavailable(reason)) = &snapshot {
         warn(&format!("GitNexus snapshot unavailable: {reason}"));
     }
-    let linked = pinned
-        .collect_linked_context_with_outcomes(
-            input,
-            links.paths(),
-            snapshot_options.trivial || snapshot_options.admission_refused,
-            env,
-            options.cancel,
-        )
-        .await?;
-    if options.format == OutputFormat::Text
-        && (!snapshot_options.admission_refused || input.hunks.is_empty())
-    {
-        let status = links
-            .render_review_status(
+    let linked = if let Some(links) = &links {
+        let linked = pinned
+            .collect_linked_context_with_outcomes(
                 input,
-                linked.as_ref(),
-                snapshot_options.trivial,
+                links.paths(),
+                snapshot_options.trivial || snapshot_options.admission_refused,
+                env,
                 options.cancel,
             )
             .await?;
-        warn(&status);
-    }
-    let linked = linked.map(|collection| collection.evidence);
+        if options.format == OutputFormat::Text
+            && (!snapshot_options.admission_refused || input.hunks.is_empty())
+        {
+            let status = links
+                .render_review_status(
+                    input,
+                    linked.as_ref(),
+                    snapshot_options.trivial,
+                    options.cancel,
+                )
+                .await?;
+            warn(&status);
+        }
+        linked.map(|collection| collection.evidence)
+    } else {
+        None
+    };
     let profile = profile_for(
         options,
         repository,
@@ -787,7 +818,8 @@ async fn review_pinned(
         result.status == revu_core::types::StaticStatus::Pending
             && static_tools.iter().any(|tool| tool.name == result.tool)
     });
-    let recall = if skipped.is_none()
+    let recall = if !evidence_policy.restricted()
+        && skipped.is_none()
         && !snapshot_options.admission_refused
         && hindsight_enabled(options.config)
     {
@@ -1098,7 +1130,12 @@ async fn review_pinned(
     routes.dedup();
     let mut direct = create_runner(
         options.config,
-        Worktree::bind(pinned.prepared.cwd())?,
+        Worktree::bind_pr(
+            pinned.prepared.cwd(),
+            git,
+            &raw.head_sha,
+            &pinned.target_base_sha,
+        )?,
         policy,
         pinned_tools,
         Box::new(|key| std::env::var(key).ok()),
@@ -1392,7 +1429,13 @@ async fn review_pinned(
         no_cache: cache_args.no_cache || !graph_cache_authorized(),
         ..cache_args
     };
-    let cache = prepare_cache_for_runner(&planned, &cache_args_for_lookup(), &runner, warn)?;
+    let cache = prepare_cache_for_runner_with_evidence_policy(
+        &planned,
+        &cache_args_for_lookup(),
+        &runner,
+        evidence_policy.restricted(),
+        warn,
+    )?;
     let routed = route_admitted_samples(
         &plan_input,
         &planned,
@@ -1418,7 +1461,13 @@ async fn review_pinned(
     } else {
         drop(cache);
         apply_second_samples(&mut planned, routed);
-        prepare_cache_for_runner(&planned, &cache_args_for_lookup(), &runner, warn)?
+        prepare_cache_for_runner_with_evidence_policy(
+            &planned,
+            &cache_args_for_lookup(),
+            &runner,
+            evidence_policy.restricted(),
+            warn,
+        )?
     };
     if check_graph_cache && (graph_cache_invalid || !graph_cache_authorized()) {
         cache.accounting.cache.reason = Some("GitNexus graph unverified".into());
@@ -1572,8 +1621,6 @@ async fn review_pinned(
         timeout: task_timeout,
         cancel: options.cancel,
     };
-    let should_post =
-        !options.dry_run && (options.post || repo_cfg["post"].as_bool().unwrap_or(false));
     let mut fix = fixcheck::FixCheckResult::default();
     let fix_inventory = if fix_inventory_runs > 0 {
         let (inventory, failures) = docs::inventory(
@@ -1980,7 +2027,7 @@ async fn review_pinned(
                 learnings: &[],
                 tool_hints,
                 inventory: inventory_run.as_ref(),
-                memo: Some((state, repo)),
+                memo: (!evidence_policy.restricted()).then_some((state, repo)),
                 decision: planning_decision.as_ref(),
                 open_posted_fingerprints: Some(&open_posted),
             },
@@ -2618,7 +2665,7 @@ async fn review_pinned(
             text.push_str(&format!("\n\nVerifier memo reused: {}", verified.reused));
         }
         if options.fix_prompt {
-            let prompt = render_fix_prompt(&FixPromptInput {
+            let prompt = render_terminal_fix_prompt(&FixPromptInput {
                 repo,
                 base: &input.base_sha,
                 head: &input.head_sha,
@@ -2927,9 +2974,9 @@ fn dry_run_text(findings: &[Finding], inline: usize, overflow: usize, verify: bo
         format!(
             "{} {}:{} {}{}",
             enum_text(finding.severity),
-            finding.file,
+            terminal_line(&finding.file),
             finding.line,
-            finding.title,
+            terminal_line(&finding.title),
             render_verifier_uncertainty(finding)
         )
     }));
@@ -3161,5 +3208,72 @@ impl Accounting {
             let _ = metrics.set_cache_accounting(cache);
         }
         metrics
+    }
+}
+
+#[cfg(test)]
+mod terminal_tests {
+    use super::*;
+
+    #[test]
+    fn pr_terminal_sanitizes_findings_without_changing_wire_data() {
+        let finding: Finding = serde_json::from_value(json!({
+            "id":"fixture", "source":"correctness", "kind":"bug", "severity":"high",
+            "file":"src/a<b>|`\n\t\u{1b}[2J.rs", "line":3,
+            "title":"bad\r\u{07}\u{9b}title|`<>", "body":"expected\ractual\r\nnext", "suggestion":"first\rsecond", "confidence":1.0, "verdict":"real"
+        }))
+        .unwrap();
+        let before = serde_json::to_value(&finding).unwrap();
+        let text = dry_run_text(std::slice::from_ref(&finding), 1, 0, true);
+        assert_eq!(
+            text,
+            "Dry run: 1 findings (1 inline, 0 summary).\nhigh src/a<b>|`[U+000A][U+0009][U+001B][2J.rs:3 bad[U+000D][U+0007][U+009B]title|`<>"
+        );
+        let input = FixPromptInput {
+            repo: "owner/repo",
+            base: "base",
+            head: "head",
+            findings: std::slice::from_ref(&finding),
+            outcomes: None,
+        };
+        let prompt = render_terminal_fix_prompt(&input);
+        assert!(
+            prompt.contains(
+                "Review comment at @src/a<b>|`[U+000A][U+0009][U+001B][2J.rs around lines 3 - 3:"
+            ),
+            "{prompt}"
+        );
+        assert!(
+            prompt.contains("\nbad[U+000D][U+0007][U+009B]title|`<>\n[Title: control or malformed Unicode characters"),
+            "{prompt}"
+        );
+        assert!(
+            prompt.contains("expected[U+000D]actual\nnext\n[Body:"),
+            "{prompt}"
+        );
+        assert!(
+            prompt.contains("first[U+000D]second\n[Suggestion:"),
+            "{prompt}"
+        );
+        assert!(!prompt.chars().any(|c| c.is_control() && c != '\n'));
+        let plain = crate::output::fix_prompt::render_fix_prompt(&input);
+        assert!(plain.contains("expected\ractual\r\nnext\nfirst\rsecond\n"));
+        assert_eq!(serde_json::to_value(&finding).unwrap(), before);
+
+        let crlf = Finding {
+            body: "expected\r\nactual".into(),
+            suggestion: Some("first\r\nsecond".into()),
+            ..finding.clone()
+        };
+        let prompt = render_terminal_fix_prompt(&FixPromptInput {
+            findings: &[crlf],
+            ..input
+        });
+        assert!(
+            prompt.contains("expected\nactual\nfirst\nsecond\n"),
+            "{prompt}"
+        );
+        assert!(!prompt.contains("[Body:"), "{prompt}");
+        assert!(!prompt.contains("[Suggestion:"), "{prompt}");
     }
 }

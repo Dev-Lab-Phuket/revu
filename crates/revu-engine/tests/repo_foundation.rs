@@ -223,7 +223,7 @@ fn repo_git_worktree_lifecycle_and_cancellation() {
     let slow_git = script(
         &context,
         "slow-git",
-        "shift 6\nif [ \"$1:$2\" = worktree:add ]; then\n /usr/bin/git \"$@\" || exit $?\n printf '%s\\n' \"$4\" > \"$TMPDIR/allocated\"\n echo $$ > \"$TMPDIR/cancel-pid\"\n exec /bin/sleep 30\nfi\nexec /usr/bin/git \"$@\"",
+        "if [ \"$9:${10}\" = worktree:add ]; then\n /usr/bin/git \"$@\" || exit $?\n printf '%s\\n' \"${12}\" > \"$TMPDIR/allocated\"\n echo $$ > \"$TMPDIR/cancel-pid\"\n exec /bin/sleep 30\nfi\nexec /usr/bin/git \"$@\"",
     );
     let cancel_git = Git::new(&env(&context)).with_executable(slow_git);
     let cancel = || context.root().join("cancel-pid").exists();
@@ -292,7 +292,7 @@ fn repo_git_worktree_denial_preserves_primary_error_and_outside_path() {
     let denied = script(
         &context,
         "denied-git",
-        "shift 6\ncase \"$1:$2\" in\n worktree:add) printf '%s\\n' \"$4\" > \"$TMPDIR/denied-path\"; mkdir \"$4\"; printf primary >&2; exit 8;;\n worktree:list) printf cleanup >&2; exit 9;;\nesac\nexec /usr/bin/git \"$@\"",
+        "case \"$9:${10}\" in\n worktree:add) printf '%s\\n' \"${12}\" > \"$TMPDIR/denied-path\"; mkdir \"${12}\"; printf primary >&2; exit 8;;\n worktree:list) printf cleanup >&2; exit 9;;\nesac\nexec /usr/bin/git \"$@\"",
     );
     let diagnostics = RefCell::new(Vec::new());
     let failing_git = Git::new(&env(&context)).with_executable(denied);

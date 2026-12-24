@@ -181,7 +181,7 @@ impl Gh {
         Ok("gh ok")
     }
 
-    pub(super) async fn graphql<'op>(
+    pub(crate) async fn graphql<'op>(
         &self,
         repo: &str,
         query: &str,
@@ -227,7 +227,27 @@ impl Gh {
         self.exec(request).await
     }
 
-    pub(super) async fn exec(&self, request: Request<'_, '_>) -> Result<String, GhError> {
+    pub(super) fn exec(
+        &self,
+        request: Request<'_, '_>,
+    ) -> impl Future<Output = Result<String, GhError>> {
+        self.exec_with(request, |bytes| {
+            String::from_utf8(bytes).map_err(|_| GhError::Malformed("non-UTF-8 output"))
+        })
+    }
+
+    pub(super) fn exec_bytes(
+        &self,
+        request: Request<'_, '_>,
+    ) -> impl Future<Output = Result<Vec<u8>, GhError>> {
+        self.exec_with(request, Ok)
+    }
+
+    async fn exec_with<T>(
+        &self,
+        request: Request<'_, '_>,
+        decode: impl FnOnce(Vec<u8>) -> Result<T, GhError>,
+    ) -> Result<T, GhError> {
         let write = request.write.is_some();
         let options = request.write.unwrap_or_default();
         let cancel = options.cancellation.or(request.cancel);
@@ -350,7 +370,7 @@ impl Gh {
                         detail: redacted.chars().take(8_000).collect(),
                     });
                 }
-                String::from_utf8(stdout).map_err(|_| GhError::Malformed("non-UTF-8 output"))
+                Ok(stdout)
             })
             .await
             .map_err(|_| GhError::Timeout(self.timeout.as_millis()))?
@@ -359,7 +379,7 @@ impl Gh {
         group.stop();
         let _ = child.start_kill();
         let _ = child.wait().await;
-        result
+        result.and_then(decode)
     }
 }
 

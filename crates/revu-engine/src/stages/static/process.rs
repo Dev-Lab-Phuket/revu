@@ -3,9 +3,9 @@
 use std::{
     collections::BTreeMap,
     ffi::OsString,
-    fs,
+    fs::File,
     io::Read,
-    path::{Path, PathBuf},
+    path::{Component, Path, PathBuf},
     sync::LazyLock,
     time::Duration,
 };
@@ -15,10 +15,7 @@ use revu_core::types::{ReviewInput, StaticResult, StaticStatus};
 use tokio_util::sync::CancellationToken;
 
 use crate::{
-    tools::{
-        path::open_absolute_nofollow,
-        process::{ProcessError, ProcessOptions, run_command},
-    },
+    tools::process::{ProcessError, ProcessOptions, run_command},
     vcs::{ArtifactStatus, ProviderError},
 };
 
@@ -33,6 +30,7 @@ const OUTPUT_LIMIT: usize = 10_000_000;
 const ARTIFACT_FILE_LIMIT: u64 = 1_000_000;
 const ARTIFACT_TOTAL_LIMIT: u64 = 5_000_000;
 const ARTIFACT_COUNT_LIMIT: usize = 50;
+const ARTIFACT_ENTRY_LIMIT: usize = 5_000;
 const DOCKER_ROOT: &str = "/app";
 const ENV_KEYS: [&str; 5] = ["PATH", "HOME", "LANG", "LC_ALL", "TMPDIR"];
 
@@ -245,8 +243,9 @@ pub async fn parse_downloaded_artifact(
         Some(root) => builder.tempdir_in(root)?,
         None => builder.tempdir()?,
     };
+    let archive = temp.path().join("artifact.zip");
     match vcs
-        .download_artifact(repo, &input.head_sha, name, temp.path())
+        .download_artifact(repo, &input.head_sha, name, &archive)
         .await?
     {
         ArtifactStatus::Missing => {
@@ -267,48 +266,77 @@ pub async fn parse_downloaded_artifact(
         }
         ArtifactStatus::Ok => {}
     }
-    let files = regular_files(&temp.path().canonicalize()?)?;
+    Ok(parse_artifact_zip(tool, input, &archive))
+}
+
+fn parse_artifact_zip(
+    tool: &StaticToolConfig,
+    input: &ReviewInput,
+    archive: &Path,
+) -> StaticResult {
+    let failed = |detail| result(&tool.name, StaticStatus::Failed, Some(detail), vec![]);
+    let Ok(handle) = File::open(archive) else {
+        return failed("artifact ZIP unreadable");
+    };
+    let Ok(mut archive) = zip::ZipArchive::new(handle) else {
+        return failed("artifact ZIP corrupt or unsupported");
+    };
+    if archive.len() > ARTIFACT_ENTRY_LIMIT {
+        return failed("artifact ZIP exceeds 5000 entries");
+    }
+    // zip counts distinct names, so a duplicate-name archive cannot prove
+    // that its raw central directory entry count fits the limit.
+    if archive.has_duplicate_names() {
+        return failed("artifact ZIP refused: duplicate entry names");
+    }
+    // Enumerate before reading any payload, preserving the former on-disk
+    // UTF-16 path ordering and taking only the first 50 regular files.
+    let mut files = BTreeMap::new();
+    for index in 0..archive.len() {
+        let Ok(entry) = archive.by_index_data(index) else {
+            return failed("artifact ZIP corrupt or unsupported");
+        };
+        if let Some(path) = regular_path(&entry) {
+            let key = path.to_string_lossy().encode_utf16().collect::<Vec<_>>();
+            if files.insert(key, (index, entry.size())).is_some() {
+                return failed("artifact ZIP refused: duplicate entry names");
+            }
+        }
+    }
     if files.is_empty() {
-        return Ok(result(
-            &tool.name,
-            StaticStatus::Failed,
-            Some("artifact contained no regular files"),
-            vec![],
-        ));
+        return failed("artifact contained no regular files");
     }
     let mut findings = Vec::new();
     let mut errors = Vec::new();
     let mut total = 0_u64;
-    for file in files {
-        let read = (|| -> std::io::Result<Option<String>> {
-            let handle = open_absolute_nofollow(&file)?;
-            let stat = handle.metadata()?;
-            if !stat.is_file() {
-                return Err(std::io::Error::other("artifact is not a regular file"));
-            }
-            total = total.saturating_add(stat.len());
-            if stat.len() > ARTIFACT_FILE_LIMIT || total > ARTIFACT_TOTAL_LIMIT {
-                return Ok(None);
-            }
-            let available = ARTIFACT_TOTAL_LIMIT - (total - stat.len());
-            let cap = ARTIFACT_FILE_LIMIT.min(available);
-            let mut data = Vec::new();
-            handle.take(cap + 1).read_to_end(&mut data)?;
-            if data.len() as u64 > cap {
-                return Ok(None);
-            }
-            total = total - stat.len() + data.len() as u64;
-            Ok(Some(String::from_utf8_lossy(&data).into_owned()))
-        })();
-        match read {
-            Ok(Some(text)) => {
-                match parse_static_output(&tool.name, tool.format.as_deref(), &text, &input.cwd) {
-                    Ok(parsed) => findings.extend(parsed),
-                    Err(error) => errors.push(bound(&error.to_string())),
-                }
-            }
-            Ok(None) => errors.push("artifact byte cap exceeded".into()),
-            Err(_) => errors.push("artifact file unreadable".into()),
+    for (index, size) in files.into_values().take(ARTIFACT_COUNT_LIMIT) {
+        let cap = ARTIFACT_FILE_LIMIT.min(ARTIFACT_TOTAL_LIMIT.saturating_sub(total));
+        // Preserve the old selection and accounting for oversized files, but
+        // never trust the advertised size as the bound on decompression.
+        if size > cap || total > ARTIFACT_TOTAL_LIMIT {
+            total = total.saturating_add(size);
+            errors.push("artifact byte cap exceeded".into());
+            continue;
+        }
+        let Ok(entry) = archive.by_index(index) else {
+            return failed("artifact ZIP corrupt or unsupported");
+        };
+        let mut data = Vec::new();
+        if entry.take(cap + 1).read_to_end(&mut data).is_err() {
+            return failed("artifact ZIP corrupt or unsupported");
+        }
+        total = total.saturating_add(data.len() as u64);
+        if data.len() as u64 > cap {
+            errors.push("artifact byte cap exceeded".into());
+            continue;
+        }
+        if data.len() as u64 != size {
+            return failed("artifact ZIP corrupt or unsupported");
+        }
+        let text = String::from_utf8_lossy(&data);
+        match parse_static_output(&tool.name, tool.format.as_deref(), &text, &input.cwd) {
+            Ok(parsed) => findings.extend(parsed),
+            Err(error) => errors.push(bound(&error.to_string())),
         }
     }
     let status = if findings.is_empty() && !errors.is_empty() {
@@ -317,24 +345,30 @@ pub async fn parse_downloaded_artifact(
         StaticStatus::Ok
     };
     let detail = (!errors.is_empty()).then(|| errors.join("; "));
-    Ok(result(&tool.name, status, detail.as_deref(), findings))
+    result(&tool.name, status, detail.as_deref(), findings)
 }
 
-fn regular_files(root: &Path) -> std::io::Result<Vec<PathBuf>> {
-    let mut directories = vec![root.to_owned()];
-    let mut files = Vec::new();
-    while let Some(dir) = directories.pop() {
-        for entry in fs::read_dir(dir)? {
-            let entry = entry?;
-            let ty = entry.file_type()?;
-            if ty.is_dir() {
-                directories.push(entry.path());
-            } else if ty.is_file() {
-                files.push(entry.path());
-            }
+fn regular_path(entry: &zip::read::ZipFileEntry<'_>) -> Option<PathBuf> {
+    let name = entry.name().ok()?;
+    if !entry.is_file()
+        || entry
+            .unix_mode()
+            .is_some_and(|mode| !matches!(mode & 0o170000, 0 | 0o100000))
+        || name.starts_with('/')
+        || name.split('/').any(|part| part == "..")
+        || name.contains('\\')
+        || name.as_bytes().get(1) == Some(&b':') && name.as_bytes()[0].is_ascii_alphabetic()
+    {
+        return None;
+    }
+    let path = entry.enclosed_name()?;
+    let mut normalized = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::Normal(name) => normalized.push(name),
+            Component::CurDir => {}
+            _ => return None,
         }
     }
-    files.sort_by_cached_key(|path| path.to_string_lossy().encode_utf16().collect::<Vec<_>>());
-    files.truncate(ARTIFACT_COUNT_LIMIT);
-    Ok(files)
+    (!normalized.as_os_str().is_empty()).then_some(normalized)
 }

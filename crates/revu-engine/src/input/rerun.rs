@@ -255,6 +255,12 @@ pub fn materialize_recorded_input(
         stdin: None,
         ..options
     };
+    let pr_git = git.for_pull_request();
+    let git = if input.mode == ReviewMode::Pr {
+        &pr_git
+    } else {
+        git
+    };
     let worktree = add_worktree(
         git,
         checkout,
@@ -265,6 +271,7 @@ pub fn materialize_recorded_input(
         &mut diagnostic,
     )?;
     let outcome = (|| {
+        let git = worktree.git();
         let cwd = worktree.cwd();
         let actual = git.resolve_commit(cwd, "HEAD", options)?;
         if !actual.eq_ignore_ascii_case(revision) {

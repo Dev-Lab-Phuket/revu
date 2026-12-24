@@ -28,7 +28,7 @@ else
 fi
 git commit -qam head
 head=$(git rev-parse HEAD)
-printf '{"number":7,"baseRefName":"main","baseRefOid":"%s","headRefName":"topic","headRefOid":"%s","author":{"login":"fixture-author"},"isCrossRepository":false,"isDraft":false,"state":"OPEN"}\n' "$base" "$head" > "$HOME/pr.json"
+printf '{"number":7,"baseRefName":"main","baseRefOid":"%s","headRefName":"topic","headRefOid":"%s","author":{"login":"fixture-author"},"headRepository":{"name":"repo","nameWithOwner":"owner/repo"},"headRepositoryOwner":{"login":"owner"},"isCrossRepository":false,"isDraft":false,"state":"OPEN"}\n' "$base" "$head" > "$HOME/pr.json"
 printf '[{"model":"fixture-decision","question":"gate","options":["full","light","skip"],"instructions_version":"%s","temperature":1}]\n' "$3" > "$HOME/team/decisions/calibration.json"
 cat > "$HOME/team/config.toml" <<EOF
 [review]

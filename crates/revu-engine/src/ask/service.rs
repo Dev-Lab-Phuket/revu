@@ -276,6 +276,7 @@ struct AskInput {
     checkout: Checkout,
     comparison: ReviewInput,
     diff_omitted: bool,
+    target_base: String,
 }
 
 impl AskInput {
@@ -285,7 +286,7 @@ impl AskInput {
         reference: &PrRef,
         provider: &dyn VcsProvider,
     ) -> Result<Self, PrepareError> {
-        let ((comparison, diff_omitted), checkout) = with_pinned_pr(
+        let ((comparison, diff_omitted, target_base), checkout) = with_pinned_pr(
             context,
             cwd,
             PrRequest::Ref(reference),
@@ -293,7 +294,7 @@ impl AskInput {
             None,
             |repo, _, info, checkout, base, head| {
                 let cwd = checkout.cwd();
-                let git = context.git;
+                let git = checkout.git();
                 let bounded = GitOptions {
                     stdout_limit: Some(GIT_COMPARISON_MAX_BYTES),
                     ..context.options
@@ -323,13 +324,14 @@ impl AskInput {
                     paths.as_deref().map(changed_paths).unwrap_or_default(),
                 );
                 comparison.pr = Some(info.number);
-                Ok((comparison, diff_omitted))
+                Ok((comparison, diff_omitted, info.base_sha))
             },
         )?;
         Ok(Self {
             checkout,
             comparison,
             diff_omitted,
+            target_base,
         })
     }
 
@@ -563,7 +565,13 @@ impl AskRun {
             runner.run(task).await
         } else {
             let policy = ToolPolicy::from_config(options.config);
-            let tree = Worktree::bind(cwd).map_err(Failure::from_error)?;
+            let tree = Worktree::bind_pr(
+                cwd,
+                input.checkout.git(),
+                &comparison.head_sha,
+                &input.target_base,
+            )
+            .map_err(Failure::from_error)?;
             let env = options.env.clone();
             let mut direct = create_runner(
                 options.config,

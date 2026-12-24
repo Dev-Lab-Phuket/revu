@@ -144,6 +144,7 @@ impl PreparedPrInput {
         options: &PrSnapshotOptions<'_>,
     ) -> std::io::Result<Option<crate::stages::risk::RiskStageResult>> {
         pr_snapshot::risk(
+            self.prepared.git(),
             &self.context_input(&selected.input)?,
             &selected.classifications,
             snapshot,
@@ -231,6 +232,10 @@ pub fn prepare_pr_input(
         provider,
         options.fetch_timeout,
         |repo, origin, info, checkout, base, head| {
+            let context = PrepareContext {
+                git: checkout.git(),
+                ..context
+            };
             let cwd = checkout.cwd();
             let range = [base.as_str(), head.as_str()];
             let changes = comparison_changes(context, cwd, &range)?;
@@ -354,6 +359,11 @@ pub(crate) fn with_pinned_pr<T>(
     fetch_timeout: Option<Duration>,
     prepare: impl FnOnce(&Path, String, PrInfo, &Worktree, String, String) -> Result<T, PrepareError>,
 ) -> Result<(T, Worktree), PrepareError> {
+    let git = context.git.for_pull_request();
+    let context = PrepareContext {
+        git: &git,
+        ..context
+    };
     let repo = local_review_root(context.git, cwd, context.options)?;
     let origin = required(context.git.text(
         &repo,
@@ -386,7 +396,24 @@ pub(crate) fn with_pinned_pr<T>(
         )));
     }
     check_cancelled(context.options.cancelled)?;
-    let checkout = Worktree::create(&repo, context.tmp, WorktreeKind::Pr, &info.head_sha)?;
+    provider
+        .fetch_head(&info, &repo, context.git, context.options)
+        .map_err(PrepareError::Provider)?;
+    ensure_base_commit(
+        context.git,
+        &repo,
+        &info.base_sha,
+        &info.base_ref,
+        fetch_timeout.unwrap_or(FETCH_TIMEOUT),
+        context.options,
+    )?;
+    let checkout = Worktree::create(
+        context.git,
+        &repo,
+        context.tmp,
+        WorktreeKind::Pr,
+        &info.head_sha,
+    )?;
     let result = (|| {
         let cwd = checkout.cwd();
         provider
@@ -399,14 +426,6 @@ pub(crate) fn with_pinned_pr<T>(
                 info.head_sha
             )));
         }
-        ensure_base_commit(
-            context.git,
-            cwd,
-            &info.base_sha,
-            &info.base_ref,
-            fetch_timeout.unwrap_or(FETCH_TIMEOUT),
-            context.options,
-        )?;
         let base = context.git.merge_base(
             cwd,
             &info.base_sha.to_ascii_lowercase(),

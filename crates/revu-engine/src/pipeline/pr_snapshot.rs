@@ -252,6 +252,7 @@ impl GitNexusProvider for PinnedTools {
 }
 
 pub(crate) async fn risk(
+    git: &crate::input::git::Git,
     input: &ReviewInput,
     classifications: &BTreeMap<String, FileClassification>,
     snapshot: Option<&SnapshotPreparation>,
@@ -263,7 +264,7 @@ pub(crate) async fn risk(
     }
     let input = input.clone();
     let classifications = classifications.clone();
-    let local = GitContextProvider::new(options.env);
+    let local = GitContextProvider::new(options.env).with_git(git);
     let fan_in = options.config["review"]["escalate_fan_in"]
         .as_i64()
         .unwrap_or(5);

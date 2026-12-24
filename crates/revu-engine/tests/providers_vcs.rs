@@ -55,6 +55,90 @@ fn providers_vcs_gh_adapter() {
     provider_vcs_cases::gh_adapter();
 }
 
+#[test]
+fn providers_vcs_artifact_raw_bytes_and_download_cap() {
+    let fake = Fake::new(
+        r#"
+case "$*" in
+  'api repos/example/project/actions/runs?head_sha='*'&per_page=100 --paginate --slurp') /bin/cat workflow;;
+  'api repos/example/project/actions/runs/42/artifacts?per_page=100 --paginate --slurp') printf '%s' '[{"artifacts":[{"id":2,"name":"reports","expired":true},{"id":3,"name":"ignored","expired":false}]},{"artifacts":[{"id":4,"name":"reports","expired":false,"archive_download_url":"https://invalid.example/never-use"}]}]';;
+  'api repos/example/project/actions/artifacts/4/zip') /bin/cat archive;;
+  *) exit 90;;
+esac"#,
+    );
+    let commit = "a".repeat(40);
+    fs::write(
+        fake.path("workflow"),
+        json!([{"total_count":1,"workflow_runs":[{"id":42,"head_sha":commit}]}]).to_string(),
+    )
+    .unwrap();
+    let archive = fake.path("archive");
+    let destination = fake.path("download.zip");
+    let mut writer = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+    writer
+        .start_file("report.json", zip::write::SimpleFileOptions::default())
+        .unwrap();
+    std::io::Write::write_all(&mut writer, &[0xff, 0xfe, 0x1b]).unwrap();
+    let bytes = writer.finish().unwrap().into_inner();
+    fs::write(&archive, &bytes).unwrap();
+    assert_eq!(
+        run(fake
+            .gh
+            .download_artifact("example/project", &commit, "reports", &destination))
+        .unwrap(),
+        ArtifactStatus::Ok
+    );
+    assert_eq!(fs::read(&destination).unwrap(), bytes);
+    fs::remove_file(&destination).unwrap();
+    fs::File::create(&archive)
+        .unwrap()
+        .set_len(50 * 1024 * 1024 + 1)
+        .unwrap();
+    assert!(
+        run(fake
+            .gh
+            .download_artifact("example/project", &commit, "reports", &destination))
+        .unwrap_err()
+        .to_string()
+        .contains("50 MiB")
+    );
+    assert!(!destination.exists());
+    assert_eq!(fake.calls().matches("/actions/artifacts/4/zip").count(), 2);
+    assert!(!fake.calls().contains("invalid.example"));
+    assert!(!fake.calls().contains("run download"));
+}
+
+#[test]
+fn providers_vcs_artifact_disappears_before_download() {
+    let fake = Fake::new(
+        r#"
+case "$2" in
+  */actions/runs'?head_sha='*) /bin/cat workflow;;
+  */runs/42/artifacts*) printf '%s' '[{"artifacts":[{"id":4,"name":"reports","expired":false}]}]';;
+  */runs/43/artifacts*) printf '%s' '[{"artifacts":[{"id":5,"name":"reports","expired":false}]}]';;
+  */artifacts/4/zip) printf 'gh: Gone (HTTP 410)' >&2; exit 1;;
+  */artifacts/5/zip) printf 'report';;
+  *) exit 90;;
+esac"#,
+    );
+    let commit = "a".repeat(40);
+    fs::write(
+        fake.path("workflow"),
+        json!([{"total_count":2,"workflow_runs":[{"id":42,"head_sha":commit},{"id":43,"head_sha":commit}]}]).to_string(),
+    )
+    .unwrap();
+    let destination = fake.path("download.zip");
+    assert_eq!(
+        run(fake
+            .gh
+            .download_artifact("example/project", &commit, "reports", &destination))
+        .unwrap(),
+        ArtifactStatus::Ok
+    );
+    assert!(fake.calls().contains("/actions/artifacts/4/zip"));
+    assert_eq!(fs::read(destination).unwrap(), b"report");
+}
+
 fn reference() -> PrRef {
     PrRef {
         repo: "example/project".into(),

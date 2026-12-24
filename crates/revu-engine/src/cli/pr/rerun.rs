@@ -68,6 +68,10 @@ pub(super) fn prepare(
         context.diagnostic,
     )?;
     let pinned = (|| -> Result<_> {
+        let context = PrepareContext {
+            git: materialized.worktree.git(),
+            ..context
+        };
         let cwd = materialized.worktree.cwd();
         let input = &materialized.input;
         let range = [input.base_sha.as_str(), input.head_sha.as_str()];

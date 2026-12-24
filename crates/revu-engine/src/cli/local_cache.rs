@@ -12,7 +12,9 @@ pub use review::{
 
 pub use merge::{MergedFindings, merge_findings};
 pub use persist::{PersistLocalCache, persist_local_cache};
-pub(crate) use review::run_cached_reviews_with_qmd;
+pub(crate) use review::{
+    prepare_cache_for_runner_with_evidence_policy, run_cached_reviews_with_qmd,
+};
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -128,6 +130,15 @@ pub fn prepare_local_cache<'p, 'a>(
     args: &PrepareLocalCache<'_>,
     warn: impl FnOnce(&str),
 ) -> Result<LocalCachePlan<'p, 'a>, CacheCancelled> {
+    prepare_local_cache_with_evidence_policy(plan, args, false, warn)
+}
+
+fn prepare_local_cache_with_evidence_policy<'p, 'a>(
+    plan: &'p PlannedReviews<'a>,
+    args: &PrepareLocalCache<'_>,
+    restricted_evidence: bool,
+    warn: impl FnOnce(&str),
+) -> Result<LocalCachePlan<'p, 'a>, CacheCancelled> {
     check_cancel(args.cancel)?;
     let runnable: Vec<_> = plan
         .tasks
@@ -181,7 +192,14 @@ pub fn prepare_local_cache<'p, 'a>(
         return Ok(inactive("no cacheable reviewer tasks", None));
     }
     let state = args.state.expect("checked above");
-    let prepared = prepare_active(plan, &eligible, args, state, runnable.len() as u64);
+    let prepared = prepare_active(
+        plan,
+        &eligible,
+        args,
+        state,
+        runnable.len() as u64,
+        restricted_evidence,
+    );
     check_cancel(args.cancel)?;
     match prepared {
         Ok(plan) => Ok(plan),
@@ -201,6 +219,7 @@ fn prepare_active<'p, 'a>(
     args: &PrepareLocalCache<'_>,
     state: &dyn CacheState,
     runnable_count: u64,
+    restricted_evidence: bool,
 ) -> Result<LocalCachePlan<'p, 'a>, PreparationFailure> {
     let signature = args
         .signature_for
@@ -230,8 +249,12 @@ fn prepare_active<'p, 'a>(
         let engine = cache_signature(signature, task.config.model, args.verifier_model)
             .map_err(|e| PreparationFailure::backend(CacheFailurePhase::Signature, e.cause()))?
             .ok_or_else(|| PreparationFailure::unavailable("backend signature unavailable"))?;
-        plan.groups
-            .push(identity::planned_group(task, args, engine)?);
+        plan.groups.push(identity::planned_group(
+            task,
+            args,
+            engine,
+            restricted_evidence,
+        )?);
     }
     if args.fresh {
         return Ok(plan);

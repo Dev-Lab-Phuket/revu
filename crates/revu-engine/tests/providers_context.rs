@@ -549,9 +549,19 @@ fn providers_context_git_risk_keeps_known_files_when_probe_fails() {
         .hunks
         .push(hunk("api.ts", "+export function changed() {}", 1));
     let rg = sandbox.fake("rg-none", "exit 1");
-    let failed = sandbox.fake("git-failed", "printf 'private diagnostic' >&2; exit 2");
-    let unexpected = sandbox.fake("git-unexpected", "printf 'private output'");
-    let overflow = sandbox.fake("git-overflow", "printf '%65s' x");
+    // Let the real Git answer the shared PR policy's capability/config queries;
+    // inject failures into the actual repository probe, not into policy preparation.
+    let prelude =
+        "case \" $* \" in *' --version '*|*' config '*) exec /usr/bin/git \"$@\";; esac\n";
+    let failed = sandbox.fake(
+        "git-failed",
+        &format!("{prelude}printf 'private diagnostic' >&2; exit 2"),
+    );
+    let unexpected = sandbox.fake(
+        "git-unexpected",
+        &format!("{prelude}printf 'private output'"),
+    );
+    let overflow = sandbox.fake("git-overflow", &format!("{prelude}printf '%65s' x"));
     for (git, note) in [
         (failed, "git probe unsuccessful exit"),
         (sandbox.path("missing-git"), "git probe execution failed"),

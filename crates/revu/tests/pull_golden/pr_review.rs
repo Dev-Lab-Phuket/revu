@@ -416,6 +416,203 @@ fn pr_review_fix_check_writes_only_before_late_cost_refusal() {
     }
 }
 
+const PRIVATE_MARKER: &str = "fixture-unrelated-history-secret-7291";
+
+#[test]
+fn pr_review_hostile_git_end_to_end() {
+    let spec = json!({"name":"hostile","scenario":"hostile","args":["7","--post","--output-format","stream-json"],"writes":"review\nsticky\n"});
+    let (output, requests) = run(&spec);
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_hostile_requests(&requests);
+    let terminal: Value = serde_json::from_str(
+        std::str::from_utf8(&output.stdout)
+            .unwrap()
+            .lines()
+            .last()
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(terminal["type"], "run.completed");
+    assert_eq!(terminal["exit_code"], 0);
+    assert_ne!(terminal["status"], "partial");
+    assert_ne!(terminal["nothing_reviewed"], true);
+}
+
+#[test]
+fn pr_ask_hostile_git_end_to_end() {
+    let spec = json!({"name":"hostile-ask","scenario":"hostile-ask","args":["7","What changes are in the pull request?"],"writes":""});
+    let (output, requests) = run(&spec);
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_hostile_requests(&requests);
+    assert!(String::from_utf8_lossy(&output.stdout).contains("Reviewed the pinned changes"));
+}
+
+fn hostile_calls(root: &Path) -> Value {
+    // Check the materialized checkout while the real reviewer/ask runner is live,
+    // not just the diff computed from Git objects.
+    let checkouts: Vec<_> = fs::read_dir(root.join("tmp"))
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| {
+            path.file_name()
+                .unwrap()
+                .to_string_lossy()
+                .starts_with("revu-pr-")
+        })
+        .collect();
+    assert_eq!(checkouts.len(), 1);
+    let checkout = checkouts[0].join("repo");
+    assert_eq!(
+        fs::read_to_string(checkout.join("source.txt")).unwrap(),
+        "first line\nvalue: 7\nlast line\n"
+    );
+    for file in [
+        "pointer.lfs",
+        "process.lfs",
+        "binary.bin",
+        "package.json",
+        ".gitattributes",
+    ] {
+        assert_eq!(
+            fs::read(checkout.join(file)).unwrap(),
+            fs::read(root.join("attacker").join(file)).unwrap(),
+            "{file}"
+        );
+    }
+    assert!(!checkout.join("private.txt").exists());
+    let metadata: Value = serde_json::from_slice(&fs::read(root.join("pr.json")).unwrap()).unwrap();
+    let range = format!(
+        "{}..{}",
+        metadata["baseRefOid"].as_str().unwrap(),
+        metadata["headRefOid"].as_str().unwrap()
+    );
+    let private_sha = fs::read_to_string(root.join("private-sha")).unwrap();
+    let private_sha = private_sha.trim();
+    let private_start = format!(
+        "{private_sha}..{}",
+        metadata["headRefOid"].as_str().unwrap()
+    );
+    let private_end = format!(
+        "{}..{private_sha}",
+        metadata["baseRefOid"].as_str().unwrap()
+    );
+    let calls = [
+        ("show", "show", vec![]),
+        ("diff", "diff", vec![range.as_str()]),
+        ("log", "log", vec!["-n", "1"]),
+        ("blame", "blame", vec!["--", "source.txt"]),
+        ("private-ref", "show", vec!["private-history"]),
+        ("private-sha", "show", vec![private_sha]),
+        ("private-start", "diff", vec![&private_start]),
+        ("private-end", "log", vec![&private_end]),
+    ];
+    json!(calls.into_iter().map(|(id, command, args)| json!({
+        "id":id,"type":"function","function":{"name":"git","arguments":json!({"subcommand":command,"args":args}).to_string()}
+    })).collect::<Vec<_>>())
+}
+
+fn assert_hostile_requests(requests: &[Value]) {
+    assert_eq!(requests.len(), 2, "expected a tool turn and a final answer");
+    for request in requests {
+        assert!(!request.to_string().contains(PRIVATE_MARKER));
+    }
+    let prompt = user_prompt(&requests[0]);
+    assert!(prompt.contains("value: 7"), "{prompt}");
+    assert!(prompt.contains("package.json"), "{prompt}");
+    let messages = requests[1]["messages"].as_array().unwrap();
+    let result = |id: &str| -> Value {
+        let message = messages
+            .iter()
+            .find(|message| message["role"] == "tool" && message["tool_call_id"] == id)
+            .unwrap_or_else(|| panic!("missing tool result {id}: {messages:?}"));
+        serde_json::from_str(message["content"].as_str().unwrap()).unwrap()
+    };
+    for (id, expected) in [
+        ("show", "value: 7"),
+        ("diff", "value: 7"),
+        ("log", "hostile reviewed head"),
+        ("blame", "value: 7"),
+    ] {
+        let value = result(id);
+        assert_eq!(value["ok"], true, "{id}: {value}");
+        assert!(
+            value["output"].as_str().unwrap().contains(expected),
+            "{id}: {value}"
+        );
+    }
+    let diff = result("diff");
+    assert!(
+        diff["output"].as_str().unwrap().contains("Binary files"),
+        "{diff}"
+    );
+    assert!(
+        diff["output"]
+            .as_str()
+            .unwrap()
+            .contains("version https://git-lfs.github.com/spec/v1"),
+        "{diff}"
+    );
+    for id in ["private-ref", "private-sha", "private-start", "private-end"] {
+        assert_eq!(
+            result(id),
+            json!({"ok":false,"error":"git failed"}),
+            "{id} must be refused by Git policy, not by the tool budget"
+        );
+    }
+}
+
+fn assert_hostile_cleanup(root: &Path, repo: &Path, requests: &[Value]) {
+    assert!(
+        root.join("hostile-control").is_file(),
+        "plain Git positive control did not pass"
+    );
+    for helper in ["hook", "clean", "smudge", "process", "textconv"] {
+        assert!(
+            !root.join(format!("{helper}-canary")).exists(),
+            "{helper} ran during Revu"
+        );
+    }
+    let worktrees = repo.join(".git/worktrees");
+    assert!(!worktrees.exists() || fs::read_dir(worktrees).unwrap().next().is_none());
+    assert!(fs::read_dir(root.join("tmp")).unwrap().all(|entry| {
+        !entry
+            .unwrap()
+            .file_name()
+            .to_string_lossy()
+            .starts_with("revu-pr-")
+    }));
+    for request in requests {
+        assert!(!request.to_string().contains(PRIVATE_MARKER));
+    }
+    let github = fs::read_to_string(root.join("github-requests")).unwrap();
+    assert!(github.contains("pr view 7"));
+    assert!(
+        !github.contains("pr checkout"),
+        "the PR must use the real Git checkout"
+    );
+    assert!(!github.contains(PRIVATE_MARKER));
+    if root.join("allow-post").exists() {
+        let review = fs::read_to_string(root.join("review-request")).unwrap();
+        let sticky = fs::read_to_string(root.join("sticky-request")).unwrap();
+        assert!(!review.contains(PRIVATE_MARKER));
+        assert!(!sticky.contains(PRIVATE_MARKER));
+        let review: Value = serde_json::from_str(&review).unwrap();
+        let metadata: Value =
+            serde_json::from_slice(&fs::read(root.join("pr.json")).unwrap()).unwrap();
+        assert_eq!(review["commit_id"], metadata["headRefOid"]);
+    }
+}
+
 fn user_prompt(request: &Value) -> &str {
     request["messages"]
         .as_array()
@@ -657,7 +854,22 @@ fn run(spec: &Value) -> (std::process::Output, Vec<Value>) {
                 .unwrap();
                 assert_eq!(first["type"], "run.started");
             }
+            if matches!(scenario.as_str(), "hostile" | "hostile-ask") {
+                assert!(
+                    !requests
+                        .last()
+                        .unwrap()
+                        .to_string()
+                        .contains(PRIVATE_MARKER)
+                );
+                if requests.len() == 1 {
+                    let body = json!({"choices":[{"message":{"content":null,"tool_calls":hostile_calls(&root)},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":10,"completion_tokens":4}}).to_string();
+                    write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+                    continue;
+                }
+            }
             let response = match scenario.as_str() {
+                "hostile-ask" => json!({"answer":"Reviewed the pinned changes", "citations":[{"path":"source.txt","line":2}]}).to_string(),
                 "late-fix-refusal" if requests.len() == 1 => {
                     json!([{"candidate_id":"fix-documentation-1","classification":"repository_only","claims":[]}]).to_string()
                 }
@@ -724,7 +936,11 @@ fn run(spec: &Value) -> (std::process::Output, Vec<Value>) {
         OsStr::new(spec["scenario"].as_str().unwrap()),
         OsStr::new(env!("CARGO_BIN_EXE_revu")),
         OsStr::new("rust"),
-        OsStr::new("pr"),
+        OsStr::new(if spec["scenario"] == "hostile-ask" {
+            "ask"
+        } else {
+            "pr"
+        }),
     ];
     args.extend(
         spec["args"]
@@ -1000,6 +1216,15 @@ fn run(spec: &Value) -> (std::process::Output, Vec<Value>) {
             capture["head_sha"].as_str()
         );
         assert_eq!(state.summary_comment_id.as_deref(), Some("101"));
+    }
+    if matches!(spec["scenario"].as_str(), Some("hostile" | "hostile-ask")) {
+        assert_eq!(
+            output.status.code(),
+            Some(0),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_hostile_cleanup(&root, &fixture.repo, &requests);
     }
     assert_eq!(
         fs::read_to_string(fixture.repo.join("source.txt")).unwrap(),

@@ -106,9 +106,17 @@ impl PreparedInput {
         self.checkout.cleanup(git)
     }
 
+    pub fn git(&self) -> &Git {
+        self.checkout.git()
+    }
+
     pub fn base_reader<'a>(&'a self, git: &'a Git) -> BaseTreeReader<'a> {
         BaseTreeReader {
-            git,
+            git: if self.git().is_pull_request() {
+                self.git()
+            } else {
+                git
+            },
             cwd: self.cwd(),
             tree: &self.input.base_sha,
         }
@@ -116,7 +124,11 @@ impl PreparedInput {
 
     pub fn source_reader<'a>(&'a self, git: &'a Git) -> BaseTreeReader<'a> {
         BaseTreeReader {
-            git,
+            git: if self.git().is_pull_request() {
+                self.git()
+            } else {
+                git
+            },
             cwd: self.cwd(),
             tree: &self.reviewed_tree,
         }
@@ -173,7 +185,12 @@ fn prepare_committed(
     base: String,
     head: String,
 ) -> Result<PreparedInput, PrepareError> {
-    in_worktree(context, repo, &head, |cwd| {
+    in_worktree(context, repo, &head, |checkout| {
+        let cwd = checkout.cwd();
+        let context = PrepareContext {
+            git: checkout.git(),
+            ..context
+        };
         let range = [base.as_str(), head.as_str()];
         let hunks = comparison_hunks(context, cwd, &range)?;
         let prepared = comparison_changes(context, cwd, &range)?;
@@ -232,7 +249,12 @@ fn prepare_patch(
             PrepareError::NoTrackedChanges
         });
     }
-    in_worktree(context, &repo, &head, |cwd| {
+    in_worktree(context, &repo, &head, |checkout| {
+        let cwd = checkout.cwd();
+        let context = PrepareContext {
+            git: checkout.git(),
+            ..context
+        };
         required(context.git.bytes(
             cwd,
             &["apply", "--index", "--binary"],
@@ -291,7 +313,7 @@ fn in_worktree(
     context: PrepareContext<'_>,
     repo: &Path,
     head: &str,
-    build: impl FnOnce(&Path) -> Result<PreparedParts, PrepareError>,
+    build: impl FnOnce(&Worktree) -> Result<PreparedParts, PrepareError>,
 ) -> Result<PreparedInput, PrepareError> {
     let checkout = add_worktree(
         context.git,
@@ -302,7 +324,7 @@ fn in_worktree(
         context.options,
         context.diagnostic,
     )?;
-    match build(checkout.cwd()).and_then(|parts| {
+    match build(&checkout).and_then(|parts| {
         check_cancelled(context.options.cancelled)?;
         Ok(parts)
     }) {

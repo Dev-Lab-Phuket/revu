@@ -2,6 +2,8 @@ use super::{Gh, GhError, json, repo_name, rest_id, sha, slurp, transport::Reques
 use serde::Deserialize;
 use std::path::Path;
 
+const ARTIFACT_ZIP_LIMIT: usize = 50 * 1024 * 1024;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CheckStatus {
     Ok,
@@ -109,6 +111,7 @@ impl Gh {
         })
     }
 
+    /// Download the matching non-expired artifact as a ZIP to a caller-owned file.
     pub async fn download_artifact(
         &self,
         repo: &str,
@@ -118,9 +121,6 @@ impl Gh {
     ) -> Result<ArtifactStatus, GhError> {
         let repo = repo_name(repo)?;
         sha(commit)?;
-        let dest = destination
-            .to_str()
-            .ok_or(GhError::Invalid("artifact destination"))?;
         let raw = self
             .exec(Request::new(
                 &[
@@ -152,20 +152,63 @@ impl Gh {
                     .is_some_and(|head| head.eq_ignore_ascii_case(commit))
             }) {
                 let id = rest_id(&run["id"])?;
-                let args = ["run", "download", &id, "-R", &repo, "-n", name, "-D", dest];
-                let mut request = Request::new(&args, Some(&repo));
-                request.output_limit = Some(8_000);
-                match self.exec(request).await {
-                    Ok(_) => return Ok(ArtifactStatus::Ok),
-                    Err(GhError::Exit { detail, .. })
-                        if ["not found", "no artifact", "no valid artifacts found"]
-                            .iter()
-                            .any(|needle| detail.to_ascii_lowercase().contains(needle)) =>
-                    {
-                        missing = true
-                    }
+                let raw = match self
+                    .exec(Request::new(
+                        &[
+                            "api",
+                            &format!("repos/{repo}/actions/runs/{id}/artifacts?per_page=100"),
+                            "--paginate",
+                            "--slurp",
+                        ],
+                        Some(&repo),
+                    ))
+                    .await
+                {
+                    Ok(raw) => raw,
                     Err(_) => return Ok(ArtifactStatus::Pending),
+                };
+                for page in slurp(&raw)? {
+                    let artifacts = page["artifacts"]
+                        .as_array()
+                        .ok_or(GhError::Malformed("workflow artifacts"))?;
+                    for artifact in artifacts.iter().filter(|artifact| {
+                        artifact["name"].as_str() == Some(name)
+                            && artifact["expired"].as_bool() == Some(false)
+                    }) {
+                        let id = rest_id(&artifact["id"])?;
+                        // gh api follows the storage redirect without forwarding its
+                        // auth header to the storage host, and streams binary stdout.
+                        // Build the endpoint from the validated ID, not a URL from CI.
+                        let endpoint = format!("repos/{repo}/actions/artifacts/{id}/zip");
+                        let args = ["api", &endpoint];
+                        let mut request = Request::new(&args, Some(&repo));
+                        request.output_limit = Some(ARTIFACT_ZIP_LIMIT);
+                        let bytes = match self.exec_bytes(request).await {
+                            Ok(bytes) => bytes,
+                            Err(GhError::Exit { detail, .. })
+                                if detail.lines().any(|line| {
+                                    matches!(line, "HTTP 404" | "HTTP 410")
+                                        || line.ends_with("(HTTP 404)")
+                                        || line.ends_with("(HTTP 410)")
+                                }) =>
+                            {
+                                continue;
+                            }
+                            Err(GhError::OutputLimit) => {
+                                return Err(GhError::Failed("artifact ZIP exceeds 50 MiB"));
+                            }
+                            // A failed redirect may contain a signed storage URL.
+                            Err(GhError::Exit { .. }) => {
+                                return Err(GhError::Failed("artifact ZIP download failed"));
+                            }
+                            Err(other) => return Err(other),
+                        };
+                        std::fs::write(destination, bytes)
+                            .map_err(|_| GhError::Failed("could not save artifact ZIP"))?;
+                        return Ok(ArtifactStatus::Ok);
+                    }
                 }
+                missing = true;
             }
         }
         // GitHub can cap filtered run results; incomplete enumeration is not a miss.

@@ -53,17 +53,7 @@ impl VcsProvider for Fixture {
         git: &Git,
         opts: GitOptions<'_>,
     ) -> Result<(), ProviderError> {
-        git.text(
-            repo,
-            &[
-                "worktree",
-                "add",
-                "--detach",
-                cwd.to_str().unwrap(),
-                &info.head_sha,
-            ],
-            opts,
-        )?;
+        revu_engine::input::worktree::populate_pr_worktree(git, repo, cwd, &info.head_sha, opts)?;
         Ok(())
     }
 }
@@ -170,7 +160,7 @@ impl Fixture {
         )
         .unwrap();
         let selected = select_review_input(
-            &self.git,
+            pinned.prepared.git(),
             &pinned.prepared.input,
             SelectionOptions::default(),
         );

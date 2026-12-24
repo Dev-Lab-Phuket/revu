@@ -38,7 +38,7 @@ revu pr 123 --dry-run
 
 **A dry run prevents posting, not inference or charges.** Selected source context is sent to your configured providers. Obtain permission before reviewing private code, set run/cost limits, and inspect the review before enabling posting. Doctor does not perform model inference unless you explicitly request a probe.
 
-Revu uses `.revu.yaml` for writable repository rules and reads `.coderabbit.yaml` / `.coderabbit.yml` as read-only fallbacks. Optional context and memory services are not required for the basic workflow. Local and PR reviews can use [linked checkout evidence](docs/linked-reviews.md) configured on the host.
+Revu uses `.revu.yaml` for writable repository rules and reads `.coderabbit.yaml` / `.coderabbit.yml` as read-only fallbacks. Optional context and memory services are not required for the basic workflow. Local and PR reviews can use [linked checkout evidence](docs/linked-reviews.md) configured on the host. Posted PR reviews use linked repositories, QMD and Hindsight recall only for confirmed private, same-repository PRs; previews are unchanged. PR worktrees disable Git hooks, filters and other local Git helpers, while the explicit fetch retains normal authentication. Model Git tools are restricted to the pinned head and advertised base history.
 
 - [Contributing and acceptance checks](CONTRIBUTING.md)
 - [Security and sensitive data](SECURITY.md)
@@ -402,7 +402,7 @@ Trusted human PR conversation comments support:
 - `@revu review` — full standard review and resume automatic reviews.
 - `@revu ultrareview` — deep review with additional correctness sampling.
 - `@revu ignore` — pause automatic reviews.
-- `@revu fix` — fixer when enabled, otherwise a fix prompt.
+- `@revu fix` — fixer when enabled, otherwise a fix prompt. A nonempty configured verification command is refused until sandboxed verification is available; a fix prompt is returned instead.
 - `@revu ask <question>` or `@revu <multiword question>` — one read-only answer with sources pinned to the execution head.
 
 Put the mention at the beginning of the first nonempty line, outside quotes or code. Questions may span lines and are limited to 2,000 Unicode code points and 8,192 comment bytes; answers are bounded to 4,000 characters, 20 turns and 16 validated sources. A lone unknown word (such as `@revu reveiw`) and control commands with extra arguments (such as `@revu review please`) do nothing. Questions require review-level spend authorization and all configured budget/quota guards; bots and untrusted actors cannot trigger inference. Separate questions each get an answer without blocking a review. No conversation history, linked-repository context, web browsing, edits, findings or learning is created. CLI `revu ask` and TUI `A` remain local read-only alternatives.
