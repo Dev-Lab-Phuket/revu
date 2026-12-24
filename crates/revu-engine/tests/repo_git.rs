@@ -813,9 +813,10 @@ fn repo_git_pr_disables_helpers_but_local_checkout_keeps_filters() {
     );
     f.run(&["config", &condition, conditional_config.to_str().unwrap()]);
 
-    // The process canary deliberately rejects Git's filter protocol. The
-    // ordinary checkout must fail after starting it; the hardened one must
-    // succeed without starting it. Disable it only for the successful controls.
+    // Git can ignore an optional process filter's failed handshake. Require it
+    // so plain and local checkouts fail after starting it, while PRs must
+    // succeed without starting it.
+    f.run(&["config", "filter.process-canary.required", "true"]);
     let process_control = root.join("process-positive-control");
     assert!(
         f.git
@@ -833,7 +834,7 @@ fn repo_git_pr_disables_helpers_but_local_checkout_keeps_filters() {
             .is_err()
     );
     assert!(root.join("process").is_file());
-    f.run(&["config", "--unset", "filter.process-canary.process"]);
+    f.run(&["config", "--remove-section", "filter.process-canary"]);
     let _ = f.git.bytes(
         f.repo(),
         &[
@@ -883,6 +884,7 @@ fn repo_git_pr_disables_helpers_but_local_checkout_keeps_filters() {
         "filter.process-canary.process",
         root.join("process.sh").to_str().unwrap(),
     ]);
+    f.run(&["config", "filter.process-canary.required", "true"]);
 
     let provider = fake(&head, &base);
     let pr = prepare_pr_input(
@@ -979,7 +981,7 @@ fn repo_git_pr_disables_helpers_but_local_checkout_keeps_filters() {
         "local Git lost process filter"
     );
     assert!(!root.join("hook").exists());
-    f.run(&["config", "--unset", "filter.process-canary.process"]);
+    f.run(&["config", "--remove-section", "filter.process-canary"]);
     let local = prepare_branch_input(f.ctx(), f.repo(), Some(&base)).unwrap();
     for marker in ["smudge", "conditional", "textconv"] {
         assert!(root.join(marker).exists(), "local Git lost {marker}");
