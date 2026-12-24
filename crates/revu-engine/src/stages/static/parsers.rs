@@ -29,7 +29,7 @@ pub fn parse_static_output(
     text: &str,
     cwd: &str,
 ) -> Result<Vec<Finding>, ParseError> {
-    parse_output(tool, format, text, usize::MAX, |value| {
+    parse_output(tool, format, text, false, |value| {
         normalize_path(value, cwd)
     })
 }
@@ -42,22 +42,32 @@ pub(super) fn parse_docker_output(
 ) -> Result<Vec<Finding>, ParseError> {
     // Reuse the built-in static finding ceiling for hostile reports. Validate
     // a path before duplicating it into potentially many diagnostics.
-    parse_output(
-        tool,
-        format,
-        text,
-        super::builtin::FINDING_LIMIT + 1,
-        |value| Ok(value.and_then(docker_path).filter(|path| valid_file(path))),
-    )
+    parse_output(tool, format, text, true, |value| {
+        Ok(value.and_then(docker_path).filter(|path| valid_file(path)))
+    })
 }
 
 fn parse_output(
     tool: &str,
     format: Option<&str>,
     text: &str,
-    limit: usize,
+    docker: bool,
     normalize: impl Fn(Option<&str>) -> Result<Option<String>, ParseError>,
 ) -> Result<Vec<Finding>, ParseError> {
+    let limit = if docker {
+        super::builtin::FINDING_LIMIT + 1
+    } else {
+        usize::MAX
+    };
+    let make_finding = |index, file: &str, location, code: &str, message: &str, severity| {
+        if docker {
+            let code = clean_report_text(code, 200, usize::MAX);
+            let message = clean_report_text(message, usize::MAX, 4096);
+            diagnostic(tool, index, file, location, &code, &message, severity)
+        } else {
+            diagnostic(tool, index, file, location, code, message, severity)
+        }
+    };
     let format = format.ok_or(ParseError::MissingFormat)?;
     if !matches!(
         format,
@@ -112,8 +122,7 @@ fn parse_output(
                             map_severity(string(&row["severity"])),
                         )
                     };
-                    out.push(diagnostic(
-                        tool,
+                    out.push(make_finding(
                         i + j,
                         &path,
                         location(line, end),
@@ -133,8 +142,7 @@ fn parse_output(
                 let Some(path) = normalize(string(&loc["path"]))? else {
                     continue;
                 };
-                out.push(diagnostic(
-                    tool,
+                out.push(make_finding(
                     i,
                     &path,
                     location(&loc["span"]["startLine"], &loc["span"]["endLine"]),
@@ -154,8 +162,7 @@ fn parse_output(
                     let Some(path) = normalize(string(&loc["artifactLocation"]["uri"]))? else {
                         continue;
                     };
-                    out.push(diagnostic(
-                        tool,
+                    out.push(make_finding(
                         i + j,
                         &path,
                         location(&loc["region"]["startLine"], &loc["region"]["endLine"]),
@@ -172,6 +179,18 @@ fn parse_output(
         _ => unreachable!(),
     }
     Ok(out)
+}
+
+fn clean_report_text(text: &str, max_chars: usize, max_bytes: usize) -> String {
+    let mut bytes = 0;
+    text.chars()
+        .filter(|c| !c.is_control())
+        .take(max_chars)
+        .take_while(|c| {
+            bytes += c.len_utf8();
+            bytes <= max_bytes
+        })
+        .collect()
 }
 
 pub fn parse_check_run_annotations(

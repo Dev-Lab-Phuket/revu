@@ -275,8 +275,6 @@ async fn run_docker(
         if let Some(rule) = &mut finding.rule_id {
             rule.retain(|c| !c.is_control());
         }
-        clean_message(&mut finding.title);
-        clean_message(&mut finding.body);
     }
     let exit = format!("exited {code}");
     if code != 0 && findings.is_empty() {
@@ -313,15 +311,6 @@ fn reviewed_file(root: &Path, file: &str) -> bool {
         }
     }
     false
-}
-
-fn clean_message(message: &mut String) {
-    message.retain(|c| !c.is_control());
-    let mut end = message.len().min(4096);
-    while !message.is_char_boundary(end) {
-        end -= 1;
-    }
-    message.truncate(end);
 }
 
 pub async fn parse_downloaded_artifact(

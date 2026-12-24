@@ -57,6 +57,10 @@ pub(crate) fn canonical_trailing_marker(body: &str) -> Option<usize> {
     trailing(&CANONICAL, body)
 }
 
+pub(super) fn escape_comment_openers(text: &str) -> String {
+    text.replace("<!--", "&lt;!--")
+}
+
 pub(crate) fn fence(text: &str, language: &str) -> String {
     let fence = fence_for(text);
     format!("{fence}{language}\n{text}\n{fence}")

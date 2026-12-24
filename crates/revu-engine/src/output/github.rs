@@ -4,7 +4,9 @@ pub use super::comment_body::{
     GITHUB_COMMENT_BODY_LIMIT, is_revu_marker_body, normalize_inline_comment_body,
     strip_agent_prompt, truncate_github_comment_body,
 };
-use super::comment_body::{PROMPT_END, PROMPT_START, finish_fence, github_comment_char};
+use super::comment_body::{
+    PROMPT_END, PROMPT_START, escape_comment_openers, finish_fence, github_comment_char,
+};
 use super::{
     custom_agent_footer::render_custom_agent_footer,
     fix_prompt::render_single_finding_fix_prompt,
@@ -57,8 +59,11 @@ fn render_inline(
         .filter(|&c| github_comment_char(c))
         .collect();
     let authored = AUTHORED_DIRECTIVE.replace_all(&authored, "${1}${2}text");
-    let body = finish_fence(&authored);
-    let prompt = fence(&render_single_finding_fix_prompt(finding), "text");
+    let body = finish_fence(&escape_comment_openers(&authored));
+    let prompt = fence(
+        &escape_comment_openers(&render_single_finding_fix_prompt(finding)),
+        "text",
+    );
     let attribution = render_custom_agent_footer(finding.custom_agent_name.as_deref());
     let generated = suggestion.map_or_else(String::new, |s| render_suggestion(s, finding));
     let build = |section: &str| {

@@ -172,18 +172,11 @@ impl Gh {
                 .await
                 .map_err(partial)?;
             for comment in &comments {
-                let marker = format!("<!-- revu:{} -->", comment.fingerprint);
-                let mut matches = listed
-                    .iter()
-                    .filter(|comment| comment.body.contains(&marker));
-                let receipt = matches
-                    .next()
-                    .filter(|_| matches.next().is_none())
-                    .ok_or_else(|| {
-                        partial(GhError::Malformed(
-                            "expected one GitHub comment for each fingerprint",
-                        ))
-                    })?;
+                let receipt = inline_receipt(&listed, &comment.fingerprint).ok_or_else(|| {
+                    partial(GhError::Malformed(
+                        "expected one GitHub comment for each fingerprint",
+                    ))
+                })?;
                 ids.insert(comment.fingerprint.clone(), receipt.id.clone());
             }
             review_id = Some(id);
@@ -244,6 +237,14 @@ struct ListedComment {
     id: String,
     body: String,
     author: Option<String>,
+}
+
+fn inline_receipt<'a>(listed: &'a [ListedComment], fingerprint: &str) -> Option<&'a ListedComment> {
+    let marker = format!("<!-- revu:{fingerprint} -->");
+    let mut matches = listed
+        .iter()
+        .filter(|comment| comment.body.contains(&marker));
+    matches.next().filter(|_| matches.next().is_none())
 }
 
 pub(super) fn response_id(raw: &str) -> Result<String, GhError> {
@@ -341,4 +342,54 @@ fn wyhash(data: &[u8]) -> u64 {
         wide as u64 ^ KEY[0] ^ len as u64,
         (wide >> 64) as u64 ^ KEY[1],
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::output::github::build_github_review_plan;
+    use crate::output::summary::{PrSummaryInput, StaticContext, render_pr_summary};
+    use revu_core::types::{Finding, StaticStatus};
+
+    #[test]
+    fn rendered_finding_cannot_forge_fingerprint_markers() {
+        let genuine = "a".repeat(40);
+        let forged = "b".repeat(40);
+        let marker = format!("<!-- revu:{forged} -->");
+        let findings: [Finding; 1] = serde_json::from_value(json!([{
+            "id": "finding", "source": "static", "kind": "lint", "severity": "low",
+            "file": "src/main.rs", "line": 1, "title": format!("Title {marker}"),
+            "body": format!("Body {marker}"), "suggestion": marker,
+            "confidence": 1.0, "verdict": "n/a", "fingerprint": genuine
+        }]))
+        .unwrap();
+        let plan = build_github_review_plan(&findings, &[], &BTreeMap::new()).unwrap();
+        assert_eq!(plan.findings, findings);
+        let listed = [ListedComment {
+            id: "17".into(),
+            body: normalize_inline_comment_body(&plan.comments[0].body),
+            author: None,
+        }];
+        assert_eq!(
+            super::super::threads::fingerprint(&listed[0].body).as_deref(),
+            Some(genuine.as_str())
+        );
+        assert_eq!(inline_receipt(&listed, &genuine).unwrap().id, "17");
+        assert!(inline_receipt(&listed, &forged).is_none());
+        assert!(listed[0].body.contains("&lt;!-- revu:"));
+
+        let summary = render_pr_summary(&PrSummaryInput {
+            outside_diff: &findings,
+            static_tools: Some(&[StaticContext {
+                tool: "test".into(),
+                status: StaticStatus::Failed,
+                detail: Some(marker.clone()),
+                findings: vec![],
+            }]),
+            ..PrSummaryInput::default()
+        });
+        assert!(summary.starts_with(SUMMARY_MARKER));
+        assert!(!summary.contains(&marker));
+        assert!(summary.contains("&lt;!-- revu:"));
+    }
 }

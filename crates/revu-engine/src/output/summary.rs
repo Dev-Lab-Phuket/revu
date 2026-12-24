@@ -432,10 +432,16 @@ fn collapsed(
             uncertainty(f),
         ));
         if let Some(s) = f.suggestion.as_deref().filter(|s| !s.is_empty()) {
+            // Escaped text is not the original patch; never offer it for application.
+            let opener = if s.contains("<!--") {
+                "```text"
+            } else {
+                "```suggestion"
+            };
             lines.extend([
                 String::new(),
-                "```suggestion".into(),
-                s.replace("```", "\\`\\`\\`"),
+                opener.into(),
+                super::comment_body::escape_comment_openers(s).replace("```", "\\`\\`\\`"),
                 "```".into(),
             ]);
         }

@@ -925,9 +925,10 @@ async fn stages_static_docker_child() {
             case["findings"]
         );
     }
-    let mut report = vec![
-        json!({"filePath":"/app/filtered.ts","messages":[{"line":1,"ruleId":"safe\u{1b}rule","message":format!("hello\u{1b}\u{85}{}", "界".repeat(2000))}]}),
-    ];
+    let mut report = vec![json!({"filePath":"/app/filtered.ts","messages":[
+        {"line":1,"ruleId":"safe\u{1b}rule","message":format!("hello\u{1b}\u{85}{}", "界".repeat(2000))},
+        {"line":2,"ruleId":"界".repeat(201),"message":"long rule"}
+    ]})];
     for path in [
         "/app/missing.ts",
         "/outside/../app/filtered.ts",
@@ -960,10 +961,15 @@ async fn stages_static_docker_child() {
     .unwrap();
     let rows = &rows[rows.len() - 3..];
     assert_eq!(rows[0].status, StaticStatus::Ok);
-    assert_eq!(rows[0].findings.len(), 1);
-    let finding = &rows[0].findings[0];
+    let [finding, long] = rows[0].findings.as_slice() else {
+        panic!("expected only the two findings for the reviewed file");
+    };
     assert_eq!(finding.file, "filtered.ts");
+    assert_eq!(finding.id, "docker:0:filtered.ts:1:saferule");
     assert_eq!(finding.rule_id.as_deref(), Some("static:docker:saferule"));
+    let bounded = "界".repeat(200);
+    assert_eq!(long.id, format!("docker:1:filtered.ts:2:{bounded}"));
+    assert_eq!(long.rule_id, Some(format!("static:docker:{bounded}")));
     assert!(finding.title.starts_with("hello界"));
     assert_eq!(finding.title, finding.body);
     assert!(finding.title.len() <= 4096 && finding.title.len() > 4092);

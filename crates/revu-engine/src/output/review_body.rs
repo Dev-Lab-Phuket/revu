@@ -1,5 +1,6 @@
 //! Aggregate only the actual submitted inline comment batch.
 use super::{
+    comment_body::escape_comment_openers,
     fix_prompt::contains_prose,
     github::{CommentSide, GITHUB_COMMENT_BODY_LIMIT, InlineReviewComment, fence},
 };
@@ -147,7 +148,7 @@ fn record(f: &Finding) -> Option<String> {
             }
         ));
     }
-    Some(lines.join("\n"))
+    Some(escape_comment_openers(&lines.join("\n")))
 }
 
 pub fn render_review_body(input: &ReviewBodyInput<'_>) -> String {

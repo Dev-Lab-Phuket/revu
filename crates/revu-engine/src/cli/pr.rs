@@ -106,8 +106,8 @@ use crate::{
         recall::{build_incremental_recall_queries, build_scoped_recall_queries},
         review::{ReviewConfig, ReviewPlanInput, ReviewRunOptions},
         r#static::{
-            StaticStageOptions, StaticToolConfig, has_failed_builtin, project_static_checks,
-            run_static_stage,
+            StaticStageOptions, StaticToolConfig, has_failed_builtin, prioritize_pr_checks,
+            project_static_checks, run_static_stage,
         },
     },
     state::{
@@ -780,7 +780,7 @@ async fn review_pinned(
         .unwrap_or_default();
     let checks = &options.config["checks"];
     let packages = strings(&checks["osv_packages"]);
-    let static_results = run_static_stage(
+    let mut static_results = run_static_stage(
         &static_tools,
         input,
         StaticStageOptions {
@@ -800,6 +800,7 @@ async fn review_pinned(
     {
         warn(&note);
     }
+    prioritize_pr_checks(&static_tools, &mut static_results);
     let static_checks = project_static_checks(&static_results);
     measured.static_checks.clone_from(&static_checks);
     let static_pending = static_results.iter().any(|result| {
