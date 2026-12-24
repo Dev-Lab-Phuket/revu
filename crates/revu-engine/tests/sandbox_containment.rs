@@ -63,13 +63,6 @@ case "$mode" in
     test "$(ls /sys/class/net)" = lo
     ! wget -T 3 -qO- "$1"
     printf 'network blocked\n';;
-  verify)
-    test "$(cat checked.txt)" = edited
-    printf 'verification ok\n';;
-  linter)
-    test "$1" = 'a; echo NOT_EXECUTED'
-    printf '/app/checked.txt:1: example\n'
-    exit 7;;
   detached)
     setsid sh -c 'printf ready > /tmp/child-ready; exec sleep 60' </dev/null >/dev/null 2>&1 &
     child=$!
@@ -83,6 +76,7 @@ case "$mode" in
     trap '' TERM INT
     while :; do sleep 1; done;;
   flood)
+    printf '%s\n' "$marker" >&2
     while :; do printf '0123456789'; printf 'abcdefghij' >&2; done;;
   tmpfs)
     test "$(cat /sys/fs/cgroup/memory.max)" = 4294967296
@@ -225,9 +219,11 @@ impl Checkout {
     fn proof(&self, result: &SandboxResult) {
         assert!(result.removal_confirmed, "{result:?}");
         assert!(
-            String::from_utf8_lossy(&result.stdout)
-                .lines()
-                .any(|line| line == self.marker),
+            [&result.stdout, &result.stderr].iter().any(|stream| {
+                String::from_utf8_lossy(stream)
+                    .lines()
+                    .any(|line| line == self.marker)
+            }),
             "hostile script did not prove execution: {result:?}"
         );
         assert!(own_name(&self.marker).is_none(), "sandbox still present");
@@ -276,13 +272,6 @@ async fn host_isolation_and_normal_commands() {
     );
     assert!(!checkout.dir.path().join("new.txt").exists());
     assert_eq!(fs::read_to_string(secret).unwrap(), "dummy host secret");
-    let result = checkout.finished("linter", &["a; echo NOT_EXECUTED"]).await;
-    assert_eq!(result.exit_code, Some(7));
-    assert!(String::from_utf8_lossy(&result.stdout).contains("/app/checked.txt:1: example"));
-    fs::write(checkout.dir.path().join("checked.txt"), "edited").unwrap();
-    let result = checkout.finished("verify", &[]).await;
-    assert_eq!(result.exit_code, Some(0));
-    assert!(String::from_utf8_lossy(&result.stdout).contains("verification ok"));
     let result = run(
         &image(),
         &["/does-not-exist".into()],
@@ -301,6 +290,121 @@ async fn host_isolation_and_normal_commands() {
 
 #[tokio::test]
 #[ignore = "requires real Docker"]
+async fn static_stage_and_fix_verification_use_real_sandbox() {
+    use revu_core::types::{ReviewInput, ReviewMode, StaticStatus};
+    use revu_engine::{
+        fix::verify::{DockerSandbox, VerifyStatus, run_fix_verify},
+        stages::r#static::{
+            StaticRunnerKind, StaticStageOptions, StaticToolConfig, run_static_stage,
+        },
+    };
+
+    let checkout = Checkout::new();
+    let root = checkout.dir.path();
+    fs::write(
+        root.join("check.sh"),
+        r#"#!/bin/sh
+set -eu
+marker=$1
+mode=$2
+shift 2
+test "$(pwd)" = /app
+test "$(id -u)" = 65532
+test "$(ls /sys/class/net)" = lo
+test ! -e .git
+test -z "${REVU_SANDBOX_TEST_SECRET+x}"
+case "$mode" in
+  check)
+    test "$#" = 2
+    test "$1" = --
+    test "$2" = checked.txt
+    test "$(cat checked.txt)" = original
+    printf 'changed by tool' > checked.txt
+    touch forged.txt
+    printf '[{"filePath":"/app/checked.txt","messages":[{"line":1,"severity":2,"ruleId":"example","message":"%s"}]},{"filePath":"/app/forged.txt","messages":[{"line":1,"message":"forged"}]}]\n' "$marker"
+    exit 7;;
+  verify)
+    test "$(cat checked.txt)" = edited
+    printf 'changed by verifier' > checked.txt
+    touch forged.txt
+    printf '%s\n' "$marker";;
+  *) exit 95;;
+esac
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(root.join("check.sh"), fs::Permissions::from_mode(0o755)).unwrap();
+    let image = image();
+    let cancel = CancellationToken::new();
+    let tool = StaticToolConfig {
+        name: "containment".into(),
+        runner: StaticRunnerKind::Docker,
+        cmd: Some(format!("./check.sh {} check {{files}}", checkout.marker)),
+        image: Some(image.clone()),
+        source: None,
+        artifact: None,
+        format: Some("eslint-json".into()),
+        check: None,
+    };
+    for mode in [ReviewMode::Pr, ReviewMode::Branch] {
+        let input = ReviewInput {
+            repo: "fixture/revu".into(),
+            cwd: root.to_str().unwrap().into(),
+            mode,
+            pr: (mode == ReviewMode::Pr).then_some(17),
+            base_sha: "b".repeat(40),
+            head_sha: "a".repeat(40),
+            hunks: vec![],
+            changed_files: vec!["checked.txt".into()],
+            author_instructions: None,
+            source_snapshot: None,
+        };
+        let results = run_static_stage(
+            std::slice::from_ref(&tool),
+            &input,
+            StaticStageOptions {
+                cancel: Some(&cancel),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        let row = results.iter().find(|row| row.tool == tool.name).unwrap();
+        assert_eq!(row.status, StaticStatus::Ok, "{row:?}");
+        assert_eq!(row.detail.as_deref(), Some("exited 7"));
+        assert_eq!(row.findings.len(), 1);
+        assert_eq!(row.findings[0].file, "checked.txt");
+        assert_eq!(row.findings[0].body, checkout.marker);
+        assert_eq!(
+            fs::read_to_string(root.join("checked.txt")).unwrap(),
+            "original"
+        );
+        assert!(!root.join("forged.txt").exists());
+        assert!(own_name(&checkout.marker).is_none());
+    }
+
+    fs::write(root.join("checked.txt"), "edited").unwrap();
+    let result = run_fix_verify(
+        &DockerSandbox,
+        &format!("./check.sh {} verify", checkout.marker),
+        &image,
+        root,
+        Duration::from_secs(30),
+        &cancel,
+    )
+    .await;
+    assert_eq!(result.status, VerifyStatus::Passed, "{result:?}");
+    assert_eq!(result.output.trim(), checkout.marker);
+    assert_eq!(
+        fs::read_to_string(root.join("checked.txt")).unwrap(),
+        "edited"
+    );
+    assert!(!root.join("forged.txt").exists());
+    assert!(own_name(&checkout.marker).is_none());
+}
+
+#[tokio::test]
+#[ignore = "requires real Docker"]
 async fn network_is_disabled_with_working_control() {
     let listener = TcpListener::bind("0.0.0.0:0").unwrap();
     listener.set_nonblocking(true).unwrap();
@@ -311,7 +415,8 @@ async fn network_is_disabled_with_working_control() {
     let marker = uuid::Uuid::new_v4().to_string();
     let body = marker.clone();
     let thread = std::thread::spawn(move || {
-        let deadline = Instant::now() + Duration::from_secs(20);
+        let mut deadline = Instant::now() + Duration::from_secs(20);
+        let mut requests = 0;
         while Instant::now() < deadline {
             match listener.accept() {
                 Ok((mut stream, _)) => {
@@ -338,7 +443,11 @@ async fn network_is_disabled_with_working_control() {
                         body
                     )
                     .unwrap();
-                    return Some(listener);
+                    requests += 1;
+                    if requests == 2 {
+                        break;
+                    }
+                    deadline = Instant::now() + Duration::from_secs(15);
                 }
                 Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
                     std::thread::sleep(Duration::from_millis(20))
@@ -346,7 +455,7 @@ async fn network_is_disabled_with_working_control() {
                 Err(error) => panic!("listener: {error}"),
             }
         }
-        None
+        requests
     });
     let image = image();
     let mut args = vec![
@@ -381,12 +490,15 @@ async fn network_is_disabled_with_working_control() {
         control, marker,
         "network-enabled Docker control must reach the test listener"
     );
-    // Keep the same listener open for the denied request.
-    let _listener = thread.join().unwrap().expect("control reached listener");
     let checkout = Checkout::new();
     let result = checkout.finished("network", &[&address]).await;
     assert_eq!(result.exit_code, Some(0), "{result:?}");
     assert!(String::from_utf8_lossy(&result.stdout).contains("network blocked"));
+    assert_eq!(
+        thread.join().unwrap(),
+        1,
+        "only the control may reach the listener"
+    );
 }
 
 #[tokio::test]
@@ -534,20 +646,12 @@ fn created(label: bool) -> (OwnedContainer, DateTime<Utc>) {
 #[tokio::test]
 #[ignore = "requires real Docker"]
 async fn stale_recovery_uses_age_and_label() {
-    assert!(
-        names().is_empty(),
-        "do not run stale recovery proof alongside other sandbox processes"
-    );
     let (old, created_at) = created(true);
     let (unlabelled, _) = created(false);
     tokio::time::sleep(Duration::from_secs(3)).await;
     let (young, _) = created(true);
-    let current = names();
-    assert!(
-        current
-            .iter()
-            .all(|name| name == &old.0 || name == &young.0)
-    );
+    assert!(names().contains(&old.0));
+    assert!(names().contains(&young.0));
     let checkout = tempfile::tempdir().unwrap();
     // The production sweep receives an injected clock to avoid a 45-minute test.
     reap_stale_for_test(

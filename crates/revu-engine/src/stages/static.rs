@@ -271,6 +271,30 @@ fn typescript_applicable(input: &ReviewInput) -> bool {
     })
 }
 
+/// Configured rows are returned in configuration order. Only sandbox and
+/// PR-host refusal reasons are host-authored operational diagnostics here.
+pub fn execution_notes<'a>(
+    configs: &'a [StaticToolConfig],
+    results: &'a [StaticResult],
+    mode: ReviewMode,
+) -> impl Iterator<Item = String> + 'a {
+    configs
+        .iter()
+        .zip(results.iter().filter(|row| !row.builtin))
+        .filter_map(move |(tool, row)| {
+            if (tool.runner == StaticRunnerKind::Docker
+                || (mode == ReviewMode::Pr && tool.runner != StaticRunnerKind::Ci))
+                && matches!(row.status, StaticStatus::Failed | StaticStatus::Skipped)
+            {
+                row.detail
+                    .as_ref()
+                    .map(|detail| format!("Static check {}: {detail}", row.tool))
+            } else {
+                None
+            }
+        })
+}
+
 pub fn has_failed_builtin(results: &[StaticResult]) -> bool {
     results
         .iter()

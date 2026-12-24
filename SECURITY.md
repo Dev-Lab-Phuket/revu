@@ -13,9 +13,43 @@ Revu sends selected repository context to the model endpoints configured by the 
 - Keep endpoint routing, API-key environment-variable names, tool policy, and credential paths in trusted host configuration, not in untrusted repositories. Never commit credentials.
 - Codex authentication is owner-local and interactive. Credentials must remain outside repositories in private host-owned storage. Do not use this path as a hosted or multi-user service.
 - All bundled agents except the fixer are read-only and sandboxed. Only the fixer may edit within its host-minted immutable scope. Model output is untrusted; inspect suggested changes before publication.
-- Pull request worktrees disable Git hooks, configured filters, diff/signature helpers, submodule recursion and lazy fetching. The explicit PR fetch still uses the owner's normal authentication and URL routing. Model Git tools can read only commit history reachable from the pinned head or advertised base. CI artifact ZIPs are read with entry, path and byte limits; local checks are not executed on PRs.
-- Posted PR reviews use linked repositories, QMD and Hindsight recall only when GitHub confirms a private base repository and a head in that same repository. Unpublished previews retain these sources. Configured fixer verification commands are refused until a sandbox exists; Revu returns a fix prompt instead.
+- Pull request worktrees disable Git hooks, configured filters, diff/signature helpers, submodule recursion and lazy fetching. The explicit PR fetch still uses the owner's normal authentication and URL routing. Model Git tools can read only commit history reachable from the pinned head or advertised base. CI artifact ZIPs are read with entry, path and byte limits.
+- Posted PR reviews use linked repositories, QMD and Hindsight recall only when GitHub confirms a private base repository and a head in that same repository. Unpublished previews retain these sources.
 - Reviews use temporary worktrees. Run and cost limits bound work, but a non-posting dry run can still send code to configured providers and incur charges. Do not bypass guards merely to complete a review.
 - Diagnostics and saved review data can contain sensitive repository material. Redaction is not exhaustive. Restrict access to the state directory and any backups. Explicit prompt artifacts require manual deletion; database pruning does not remove those files.
+
+## Repository code execution
+
+Only configured Docker check tools and automated fixer verification run PR code.
+PR reviews skip host and mise checks; local reviews retain those runners. Git,
+file reads, review inference, credentials, state, UI and publication remain on the
+host, as do built-in checks and CI result retrieval. There is no host execution
+fallback for a failed Docker run.
+
+The operator selects the locally installed image in trusted host configuration
+(`repos.static[].image` with `runner = "docker"`, and `repos[].fix_verify_image`
+with `fix_verify`). Pull or build it independently of untrusted PR code. The image
+needs a shell (`/bin/sh`), tar, tools and dependencies already installed; it must
+work as user 65532 without its own entry point or declared volumes. Revu uses the
+owner's Docker context and requires a Linux engine with resource limits and the
+built-in seccomp profile.
+
+Each run receives a disposable archive of the checkout, excluding `.git`, with
+symlinks preserved as links and no host mounts, Docker socket, host credentials
+or network. It runs without root or capabilities, with no new privileges, a
+read-only image, 4 GiB memory (no additional swap), at most two CPUs, 512 processes,
+64 MiB shared memory and bounded temporary space (2 GiB `/app` and 512 MiB `/tmp`).
+The archive is limited to 1 GiB and 100,000 entries. Docker checks timeout after
+120 seconds; fixer verification uses the configured timeout (up to 30 minutes).
+Output is bounded and untrusted. Verification cannot publish files created or
+modified inside the container; only a normal zero exit with confirmed container
+removal permits publication when verification is configured.
+
+This is container isolation, not a separate kernel: a Linux kernel bug could allow
+an escape. After a Revu crash, a container may remain within its limits until a
+later process's first sandbox use removes labelled containers older than 45
+minutes. Hostile checks can produce false results, and large repositories, heavy
+builds or services such as databases may exceed these limits. The operator must
+trust the selected image and Docker engine, including any remote context.
 
 See the README for credential setup, diagnostics, retention, and optional integrations. Never attach your real state database or authentication files to an issue.

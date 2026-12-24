@@ -3,11 +3,13 @@ use std::{path::Path, time::Duration};
 use revu_core::control::js_whitespace;
 use tokio_util::sync::CancellationToken;
 
-use crate::tools::process::ProcessRunner;
+use crate::{
+    runner::contracts::BoxFuture,
+    sandbox::{self, SandboxOutcome, SandboxResult},
+};
 
 pub const MAX_OUTPUT_BYTES: usize = 1_000_000;
-pub const SANDBOX_REQUIRED: &str =
-    "Automated fix verification needs a sandbox that Revu does not have yet.";
+pub const SANDBOX_REQUIRED: &str = "Automated fix verification needs a Docker sandbox image; configure fix_verify_image in the trusted host configuration.";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum VerifyStatus {
@@ -21,30 +23,147 @@ pub enum VerifyStatus {
 pub struct FixVerifyResult {
     pub status: VerifyStatus,
     pub output: String,
+    // Only host-authored diagnostics, never the verification command's output.
+    pub(super) reason: Option<String>,
+}
+
+/// Narrow execution seam for offline verification tests.
+pub trait SandboxRunner: Sync {
+    fn run<'a>(
+        &'a self,
+        image: &'a str,
+        argv: &'a [String],
+        cwd: &'a Path,
+        timeout: Duration,
+        output_limit: usize,
+        cancel: &'a CancellationToken,
+    ) -> BoxFuture<'a, SandboxResult>;
+}
+
+pub struct DockerSandbox;
+
+impl SandboxRunner for DockerSandbox {
+    fn run<'a>(
+        &'a self,
+        image: &'a str,
+        argv: &'a [String],
+        cwd: &'a Path,
+        timeout: Duration,
+        output_limit: usize,
+        cancel: &'a CancellationToken,
+    ) -> BoxFuture<'a, SandboxResult> {
+        Box::pin(sandbox::run(
+            image,
+            argv,
+            cwd,
+            timeout,
+            output_limit,
+            cancel,
+        ))
+    }
 }
 
 pub(super) fn verification_requested(command: &str) -> bool {
     !command.trim_matches(js_whitespace).is_empty()
 }
 
-/// Verification commands may use PR-controlled programs, even when the command
-/// itself is host-configured. Nothing here may dispatch a process on the host.
+/// Verification receives a disposable copy of the edited checkout via the
+/// sandbox launcher. Nothing from that copy is written back to the host.
 pub async fn run_fix_verify(
-    _process: &dyn ProcessRunner,
+    sandbox: &dyn SandboxRunner,
     command: &str,
-    _cwd: &Path,
-    _timeout: Duration,
-    _cancel: &CancellationToken,
+    image: &str,
+    cwd: &Path,
+    timeout: Duration,
+    cancel: &CancellationToken,
 ) -> FixVerifyResult {
-    if verification_requested(command) {
-        FixVerifyResult {
-            status: VerifyStatus::Failed,
-            output: SANDBOX_REQUIRED.into(),
-        }
-    } else {
-        FixVerifyResult {
-            status: VerifyStatus::Skipped,
-            output: String::new(),
-        }
+    use VerifyStatus::*;
+    let result = |status, output| FixVerifyResult {
+        status,
+        output,
+        reason: None,
+    };
+    let invalid = |reason: &str| FixVerifyResult {
+        status: Failed,
+        output: reason.into(),
+        reason: Some(reason.into()),
+    };
+    if !verification_requested(command) {
+        return result(Skipped, String::new());
     }
+    if !verification_requested(image) {
+        return invalid(SANDBOX_REQUIRED);
+    }
+    let Some(argv) = split_command(command) else {
+        return invalid("invalid verification command");
+    };
+    if argv.first().is_none_or(String::is_empty) {
+        return invalid("invalid verification command");
+    }
+    let run = sandbox
+        .run(image, &argv, cwd, timeout, MAX_OUTPUT_BYTES, cancel)
+        .await;
+    if !run.removal_confirmed {
+        return invalid("sandbox removal could not be confirmed");
+    }
+    match run.outcome {
+        SandboxOutcome::Finished => {
+            let mut bytes = run.stdout;
+            if !bytes.is_empty() && !run.stderr.is_empty() {
+                bytes.push(b'\n');
+            }
+            bytes.extend(run.stderr);
+            bytes.truncate(MAX_OUTPUT_BYTES);
+            let mut output = String::from_utf8_lossy(&bytes).into_owned();
+            output.truncate(output.floor_char_boundary(MAX_OUTPUT_BYTES));
+            result(
+                if run.exit_code == Some(0) {
+                    Passed
+                } else {
+                    Failed
+                },
+                output,
+            )
+        }
+        SandboxOutcome::TimedOut => result(Timeout, String::new()),
+        SandboxOutcome::Cancelled => invalid("verification cancelled"),
+        SandboxOutcome::OutputLimit => invalid("verification output limit exceeded"),
+        SandboxOutcome::OutOfMemory => invalid("verification ran out of memory"),
+        SandboxOutcome::Unavailable(reason) => invalid(&reason),
+    }
+}
+
+// Preserve the pre-sandbox verification argument syntax: quoting groups a
+// single argument, without shell expansion or backslash interpretation.
+fn split_command(command: &str) -> Option<Vec<String>> {
+    if command.bytes().any(|b| b.is_ascii_control()) {
+        return None;
+    }
+    let mut args = Vec::new();
+    let mut part = String::new();
+    let mut quote = None;
+    let mut started = false;
+    for ch in command.chars() {
+        match quote {
+            Some(open) if open == ch => quote = None,
+            Some(_) => part.push(ch),
+            None if matches!(ch, '\'' | '"') => quote = Some(ch),
+            None if js_whitespace(ch) => {
+                if started {
+                    args.push(std::mem::take(&mut part));
+                }
+                started = false;
+                continue;
+            }
+            None => part.push(ch),
+        }
+        started = true;
+    }
+    if quote.is_some() {
+        return None;
+    }
+    if started {
+        args.push(part);
+    }
+    Some(args)
 }

@@ -772,15 +772,12 @@ async fn review_pinned(
         risk.as_ref().map(|r| &r.report),
         intent,
     )?;
-    // A pinned PR checkout cannot authorize local static commands.
+    // The static stage permits only CI evidence and sandboxed Docker tools in PRs.
     let static_tools = serde_json::from_value::<Vec<StaticToolConfig>>(repo_cfg["static"].clone())
         .unwrap_or_default();
-    let (static_tools, local_tools): (Vec<_>, Vec<_>) = static_tools
-        .into_iter()
-        .partition(|tool| tool.runner == crate::stages::r#static::StaticRunnerKind::Ci);
     let checks = &options.config["checks"];
     let packages = strings(&checks["osv_packages"]);
-    let mut static_results = run_static_stage(
+    let static_results = run_static_stage(
         &static_tools,
         input,
         StaticStageOptions {
@@ -796,19 +793,10 @@ async fn review_pinned(
         },
     )
     .await?;
-    static_results.extend(
-        local_tools
-            .into_iter()
-            .map(|tool| revu_core::types::StaticResult {
-                tool: tool.name,
-                builtin: false,
-                status: revu_core::types::StaticStatus::Skipped,
-                detail: Some(
-                    "local execution disabled for untrusted PR checkouts; use CI evidence".into(),
-                ),
-                findings: Vec::new(),
-            }),
-    );
+    for note in crate::stages::r#static::execution_notes(&static_tools, &static_results, input.mode)
+    {
+        warn(&note);
+    }
     let static_checks = project_static_checks(&static_results);
     measured.static_checks.clone_from(&static_checks);
     let static_pending = static_results.iter().any(|result| {

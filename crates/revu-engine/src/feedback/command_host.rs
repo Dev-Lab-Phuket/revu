@@ -11,11 +11,12 @@ use crate::{
         command::{FixMode, handle_fix_comment, render_fix_result},
         publish::PublicationHost,
         run::{FixCommandInput, FixSettings, FixStatus},
+        verify::DockerSandbox,
     },
     input::git::{Git, local::PrepareContext},
     runner::admission::{AdmissionError, AdmissionGuards, DailyBudget},
     state::{StateDb, db::service::TerminalCommandStatus},
-    tools::{policy::ToolPolicy, process::SystemProcess},
+    tools::policy::ToolPolicy,
     vcs::{Gh, PrRef, ProviderError, PullRequest},
 };
 use revu_core::{
@@ -363,7 +364,7 @@ impl CommandHost<'_> {
                 bind_runner: &bind_runner,
                 tool_policy: ToolPolicy::from_config(self.config),
                 live_budget_open: &budget,
-                process: &SystemProcess,
+                sandbox: &DockerSandbox,
                 vcs: self.provider,
                 publication: auto.publication,
                 owns_write: auto.owns_write.clone(),

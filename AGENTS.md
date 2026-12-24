@@ -50,12 +50,12 @@ Preserve finding/fingerprint identities, filtered incremental scope, cache corre
 - Never read or write Hindsight banks named `opencode::*`. Revu uses
   `review::<repo>` only, via HTTP.
 - Reviews run in a throwaway worktree, never the dev checkout. Read tools enforce sandbox and ignore policy; Git commands use fixed read-only allowlists.
-- Static tools with a toolchain read CI results (GitHub Actions
-  artifacts/annotations). Do not add rbenv/nvm/bundle install steps.
-- `mise`/`docker` remain Stage 0 local host-style runners through
-  the static stage in `crates/revu-engine/src/stages/`; this is accepted today,
-  not a bug. The CI rule forbids setup steps, not available-tool invocation.
-  Revisit later if needed.
+- Static tools can read CI results (GitHub Actions artifacts/annotations).
+  Do not add rbenv/nvm/bundle install steps.
+- `host`/`mise` runners are local-review only. Docker static tools (PR and
+  local reviews) and automated fixer verification go through the bounded Docker
+  sandbox in `crates/revu-engine/src/sandbox/` with no host fallback, automatic
+  image pulls/builds or dependency installation.
 - `.coderabbit.yaml` files in target repos are read as a fallback, never
   written by anything. `.revu.yaml` is revu's own repo config (same
   schema plus a `revu:` block, §14t); it is written only by

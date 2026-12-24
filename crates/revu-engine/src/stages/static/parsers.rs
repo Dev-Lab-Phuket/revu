@@ -29,6 +29,35 @@ pub fn parse_static_output(
     text: &str,
     cwd: &str,
 ) -> Result<Vec<Finding>, ParseError> {
+    parse_output(tool, format, text, usize::MAX, |value| {
+        normalize_path(value, cwd)
+    })
+}
+
+pub(super) fn parse_docker_output(
+    tool: &str,
+    format: Option<&str>,
+    text: &str,
+    valid_file: impl Fn(&str) -> bool,
+) -> Result<Vec<Finding>, ParseError> {
+    // Reuse the built-in static finding ceiling for hostile reports. Validate
+    // a path before duplicating it into potentially many diagnostics.
+    parse_output(
+        tool,
+        format,
+        text,
+        super::builtin::FINDING_LIMIT + 1,
+        |value| Ok(value.and_then(docker_path).filter(|path| valid_file(path))),
+    )
+}
+
+fn parse_output(
+    tool: &str,
+    format: Option<&str>,
+    text: &str,
+    limit: usize,
+    normalize: impl Fn(Option<&str>) -> Result<Option<String>, ParseError>,
+) -> Result<Vec<Finding>, ParseError> {
     let format = format.ok_or(ParseError::MissingFormat)?;
     if !matches!(
         format,
@@ -62,7 +91,7 @@ pub fn parse_static_output(
                 )
             };
             for (i, file) in array(files).iter().enumerate() {
-                let Some(path) = normalize_path(string(&file[path_key]), cwd)? else {
+                let Some(path) = normalize(string(&file[path_key]))? else {
                     continue;
                 };
                 for (j, row) in array(&file[list]).iter().enumerate() {
@@ -92,13 +121,16 @@ pub fn parse_static_output(
                         string(&row["message"]).unwrap_or(default.1),
                         severity,
                     ));
+                    if out.len() >= limit {
+                        return Ok(out);
+                    }
                 }
             }
         }
         "biome-json" => {
             for (i, row) in array(&value["diagnostics"]).iter().enumerate() {
                 let loc = &row["location"];
-                let Some(path) = normalize_path(string(&loc["path"]), cwd)? else {
+                let Some(path) = normalize(string(&loc["path"]))? else {
                     continue;
                 };
                 out.push(diagnostic(
@@ -110,14 +142,16 @@ pub fn parse_static_output(
                     string(&row["description"]).unwrap_or("Biome diagnostic"),
                     map_severity(string(&row["severity"])),
                 ));
+                if out.len() >= limit {
+                    return Ok(out);
+                }
             }
         }
         "sarif" => {
             for (i, run) in array(&value["runs"]).iter().enumerate() {
                 for (j, row) in array(&run["results"]).iter().enumerate() {
                     let loc = &row["locations"][0]["physicalLocation"];
-                    let Some(path) = normalize_path(string(&loc["artifactLocation"]["uri"]), cwd)?
-                    else {
+                    let Some(path) = normalize(string(&loc["artifactLocation"]["uri"]))? else {
                         continue;
                     };
                     out.push(diagnostic(
@@ -129,6 +163,9 @@ pub fn parse_static_output(
                         string(&row["message"]["text"]).unwrap_or("SARIF result"),
                         map_severity(string(&row["level"])),
                     ));
+                    if out.len() >= limit {
+                        return Ok(out);
+                    }
                 }
             }
         }
@@ -221,30 +258,66 @@ pub(super) fn relative_to_cwd(value: &str, cwd: &str) -> Option<String> {
     (!path.is_empty() && !path.starts_with("..") && !path.contains("../")).then(|| path.to_owned())
 }
 
+// Do not let the URL parser or lexical normalization erase an attacker-supplied
+// traversal or remote file URI before checking that it names the copied tree.
+fn docker_path(value: &str) -> Option<String> {
+    let decoded;
+    let value = if let Some(raw) = value.strip_prefix("file://") {
+        if !raw.starts_with('/') || raw.contains(['?', '#']) {
+            return None;
+        }
+        decoded = decode_uri_path(raw).ok()?;
+        decoded.as_str()
+    } else {
+        value
+    };
+    if value.chars().any(char::is_control) || value.contains('\\') {
+        return None;
+    }
+    let path = Path::new(value);
+    let path = if path.is_absolute() {
+        path.strip_prefix("/app").ok()?
+    } else {
+        path
+    };
+    let mut relative = std::path::PathBuf::new();
+    for part in path.components() {
+        match part {
+            std::path::Component::Normal(name) => relative.push(name),
+            std::path::Component::CurDir => {}
+            _ => return None,
+        }
+    }
+    (!relative.as_os_str().is_empty()).then(|| relative.to_string_lossy().into_owned())
+}
+
 fn normalize_path(value: Option<&str>, cwd: &str) -> Result<Option<String>, ParseError> {
     let Some(value) = value.filter(|s| !s.is_empty() && !has_ascii_control(s)) else {
         return Ok(None);
     };
     if let Some(uri) = value.strip_prefix("file://").map(|_| value) {
         let uri = url::Url::parse(uri).map_err(|_| ParseError::Uri)?;
-        let bytes = uri.path().as_bytes();
-        let mut decoded = Vec::with_capacity(bytes.len());
-        let mut i = 0;
-        while i < bytes.len() {
-            if bytes[i] == b'%' {
-                let hex = bytes
-                    .get(i + 1..i + 3)
-                    .and_then(|s| std::str::from_utf8(s).ok())
-                    .ok_or(ParseError::Uri)?;
-                decoded.push(u8::from_str_radix(hex, 16).map_err(|_| ParseError::Uri)?);
-                i += 3;
-            } else {
-                decoded.push(bytes[i]);
-                i += 1;
-            }
-        }
-        let path = std::str::from_utf8(&decoded).map_err(|_| ParseError::Uri)?;
-        return Ok(relative_to_cwd(path, cwd));
+        return Ok(relative_to_cwd(&decode_uri_path(uri.path())?, cwd));
     }
     Ok(relative_to_cwd(value, cwd))
+}
+
+fn decode_uri_path(path: &str) -> Result<String, ParseError> {
+    let bytes = path.as_bytes();
+    let mut decoded = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            let hex = bytes
+                .get(i + 1..i + 3)
+                .and_then(|s| std::str::from_utf8(s).ok())
+                .ok_or(ParseError::Uri)?;
+            decoded.push(u8::from_str_radix(hex, 16).map_err(|_| ParseError::Uri)?);
+            i += 3;
+        } else {
+            decoded.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(decoded).map_err(|_| ParseError::Uri)
 }

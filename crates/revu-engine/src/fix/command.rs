@@ -61,10 +61,11 @@ pub(super) fn verification_refusal(
     info: &PrInfo,
     findings: &[revu_core::types::Finding],
     verify_command: &str,
+    verify_image: &str,
 ) -> Option<FixCommandResult> {
     use super::verify::{SANDBOX_REQUIRED, verification_requested};
 
-    if !verification_requested(verify_command) {
+    if !verification_requested(verify_command) || verification_requested(verify_image) {
         return None;
     }
     let mut findings = findings.to_vec();

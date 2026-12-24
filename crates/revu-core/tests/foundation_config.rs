@@ -271,6 +271,50 @@ fn base_config_discovery_and_runtime_boundaries() {
 }
 
 #[test]
+fn fix_verify_image_is_host_only() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let config = parse_config(
+        "[[repos]]\npath='fixture'\nfix_verify='cargo test'\nfix_verify_image='checks:local'",
+        None,
+        root,
+    )
+    .unwrap();
+    let host = &config["repos"][0];
+    assert_eq!(host["fix_verify_image"], "checks:local");
+    let default = parse_config("[[repos]]\npath='fixture'", None, root).unwrap();
+    assert!(default["repos"][0].get("fix_verify_image").is_none());
+    assert!(
+        parse_config(
+            "[[repos]]\npath='fixture'\nfix_verify_image=true",
+            None,
+            root
+        )
+        .is_err()
+    );
+    for file in [".revu.yaml", ".revu.yml", ".coderabbit.yaml"] {
+        let runtime = repo_runtime_overrides_with(|name| {
+            Ok((name == file).then(|| {
+                "revu: {fix_verify: evil, fix_verify_image: 'evil:latest', fix_agent: true}".into()
+            }))
+        });
+        assert_eq!(runtime.overrides, json!({}), "{file}");
+        assert_eq!(
+            apply_repo_runtime_overrides(Some(host), root, &runtime.overrides)
+                .unwrap()
+                .unwrap(),
+            *host,
+            "{file}"
+        );
+        assert!(
+            apply_repo_runtime_overrides(None, root, &runtime.overrides)
+                .unwrap()
+                .is_none()
+        );
+    }
+}
+
+#[test]
 fn legacy_developer_bank_settings_are_ignored() {
     let dir = tempfile::tempdir().unwrap();
     let clean = "[memory]\nprovider = 'hindsight'\n[hindsight]\nenabled = true\n";

@@ -78,6 +78,66 @@ change the syntax exclusion. Oversized hand-written configs still fail the
 check as incomplete coverage, and the secrets scan still checks added diff
 text in generated files.
 
+## Docker sandbox for check tools and fix verification
+
+Revu runs configured `docker` check tools in isolated containers for PR and local
+reviews. PR reviews skip `host` and `mise` tools; use Docker or CI results instead.
+Local reviews can still use host or mise tools. Built-in checks and CI evidence
+retrieval do not start containers. The review itself, Git, file reads, model calls,
+credentials, state, UI and publication stay on the host.
+
+Use a Linux Docker engine on Linux or macOS (Intel or Apple Silicon, including
+OrbStack and Docker Desktop), with the normal Docker context configured by the
+owner. Prepare an image yourself, for example `docker build -t my-project-checks:local .`
+using a trusted Dockerfile outside the untrusted PR, or `docker pull` a trusted image.
+Revu never builds or pulls images or falls back to running these commands on the host.
+The image must already contain `/bin/sh`, `tar`, the tools and all their dependencies;
+it must work as user 65532, without its own entry point or declared volumes.
+
+In trusted host configuration, for example:
+
+```toml
+[[repos]]
+path = "~/projects/example"
+fix_agent = true
+fix_verify = "cargo test"
+fix_verify_image = "my-project-checks:local"
+
+[[repos.static]]
+name = "biome"
+runner = "docker"
+image = "my-project-checks:local"
+cmd = "biome check --reporter=json {files}"
+format = "biome-json"
+```
+
+Use the image's local tag, digest or ID. Commands run in `/app` on a fresh copy of
+the checkout without `.git`; nothing is copied back. Docker checks have a 120-second
+limit. A nonempty `fix_verify` requires `fix_verify_image` in host configuration,
+not repository rules. Verification uses the configured `fix.verify_timeout_ms`
+(up to 30 minutes); publication requires exit zero and confirmed container removal.
+An empty verification command leaves automated fixer behavior unchanged.
+
+Containers have no network, host mounts or host credentials. They run without
+root or capabilities, on a read-only image, with 4 GiB memory (no additional swap),
+at most two CPUs, 512 processes, 64 MiB shared memory, and limited writable tmpfs
+space (2 GiB `/app`, 512 MiB `/tmp`) charged to memory. Checkout archives are capped
+at 1 GiB and 100,000 entries. A missing image or sandbox failure is reported and
+checks continue; verification failures prevent publication.
+
+Containers share a Linux kernel, so a kernel bug could permit escape. A Revu crash
+can leave a container running within its limits until a later process's first
+sandbox use removes labelled containers older than 45 minutes. Hostile checks can
+lie about their results. Large repositories, heavy builds or services such as a
+database may not fit. See [SECURITY.md](SECURITY.md).
+
+The normal test suite does not require Docker. To run the opt-in containment proof,
+prepare the pinned BusyBox image yourself and run:
+
+```sh
+REVU_SANDBOX_TEST_IMAGE=busybox@sha256:73aaf090f3d85aa34ee199857f03fa3a95c8ede2ffd4cc2cdb5b94e566b11662 sh ci/sandbox-containment.sh
+```
+
 ## GitNexus review context
 
 With `context.provider = "gitnexus"`, Revu can build an isolated graph for PRs,
@@ -402,7 +462,7 @@ Trusted human PR conversation comments support:
 - `@revu review` — full standard review and resume automatic reviews.
 - `@revu ultrareview` — deep review with additional correctness sampling.
 - `@revu ignore` — pause automatic reviews.
-- `@revu fix` — fixer when enabled, otherwise a fix prompt. A nonempty configured verification command is refused until sandboxed verification is available; a fix prompt is returned instead.
+- `@revu fix` — fixer when enabled, otherwise a fix prompt. A nonempty verification command requires a trusted host-configured `fix_verify_image`; without one, Revu returns a fix prompt instead.
 - `@revu ask <question>` or `@revu <multiword question>` — one read-only answer with sources pinned to the execution head.
 
 Put the mention at the beginning of the first nonempty line, outside quotes or code. Questions may span lines and are limited to 2,000 Unicode code points and 8,192 comment bytes; answers are bounded to 4,000 characters, 20 turns and 16 validated sources. A lone unknown word (such as `@revu reveiw`) and control commands with extra arguments (such as `@revu review please`) do nothing. Questions require review-level spend authorization and all configured budget/quota guards; bots and untrusted actors cannot trigger inference. Separate questions each get an answer without blocking a review. No conversation history, linked-repository context, web browsing, edits, findings or learning is created. CLI `revu ask` and TUI `A` remain local read-only alternatives.

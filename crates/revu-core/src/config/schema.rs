@@ -584,6 +584,7 @@ pub(super) fn repo_rule() -> Rule {
         Field("fix_agent", d(Bool, json!(false))),
         Field("fix_branch_prefix", d(Text, json!("revu/fix"))),
         Field("fix_verify", d(Text, json!(""))),
+        Field("fix_verify_image", opt(Text)),
     ])
 }
 

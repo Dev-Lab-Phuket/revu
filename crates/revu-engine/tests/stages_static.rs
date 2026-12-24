@@ -669,7 +669,7 @@ fn fake(path: &Path, script: &str) {
 }
 
 #[tokio::test]
-async fn stages_static_host_mise_docker_child_path_and_filtered_files() {
+async fn stages_static_host_mise_child_path_and_filtered_files() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().join("worktree");
     let bin = temp.path().join("bin");
@@ -677,9 +677,9 @@ async fn stages_static_host_mise_docker_child_path_and_filtered_files() {
     fs::create_dir(&bin).unwrap();
     fs::write(root.join("filtered.ts"), "").unwrap();
     fs::write(root.join("hidden.json"), "{invalid").unwrap();
-    let raw = input(&root, ReviewMode::Pr, &["filtered.ts", "hidden.json"]);
-    let filtered = input(&root, ReviewMode::Pr, &["filtered.ts"]);
-    for exe in ["check", "mise", "docker"] {
+    let raw = input(&root, ReviewMode::Branch, &["filtered.ts", "hidden.json"]);
+    let filtered = input(&root, ReviewMode::Branch, &["filtered.ts"]);
+    for exe in ["check", "mise"] {
         fake(
             &bin.join(exe),
             "printf '%s\\n' \"${0##*/}\" \"$@\" > invocation\nprintf '%s\\n' \"$PATH\" \"$HOME\" \"$LANG\" \"${UNEXPECTED:-unset}\" > environment\n/bin/cat evidence\nexit 1",
@@ -696,18 +696,10 @@ async fn stages_static_host_mise_docker_child_path_and_filtered_files() {
         .into(),
         ..ProcessSettings::default()
     };
-    for runner in [
-        StaticRunnerKind::Host,
-        StaticRunnerKind::Mise,
-        StaticRunnerKind::Docker,
-    ] {
+    for runner in [StaticRunnerKind::Host, StaticRunnerKind::Mise] {
         for case in fixture()["formats"].as_array().unwrap() {
             let format = case["format"].as_str().unwrap();
-            let diagnostic_root = if runner == StaticRunnerKind::Docker {
-                "/app"
-            } else {
-                &filtered.cwd
-            };
+            let diagnostic_root = &filtered.cwd;
             let output = case["input"]
                 .to_string()
                 .replace("/fixture/worktree", diagnostic_root);
@@ -747,13 +739,7 @@ async fn stages_static_host_mise_docker_child_path_and_filtered_files() {
             let expected = match runner {
                 StaticRunnerKind::Host => suffix.into(),
                 StaticRunnerKind::Mise => format!("mise\nexec\n--\n{suffix}"),
-                StaticRunnerKind::Docker => format!(
-                    "docker\nrun\n--rm\n--network\nnone\n-u\n{}:{}\n-v\n{}:/app:ro\n-w\n/app\nfixture:tag\n{suffix}",
-                    rustix::process::getuid().as_raw(),
-                    rustix::process::getgid().as_raw(),
-                    filtered.cwd
-                ),
-                StaticRunnerKind::Ci => unreachable!(),
+                StaticRunnerKind::Docker | StaticRunnerKind::Ci => unreachable!(),
             };
             assert_eq!(
                 fs::read_to_string(root.join("invocation")).unwrap(),
@@ -791,6 +777,284 @@ async fn stages_static_host_mise_docker_child_path_and_filtered_files() {
     assert!(!root.join("invocation").exists());
 }
 
+#[test]
+fn stages_static_docker_in_isolated_child() {
+    use revu_core::test_support::{ChildLimits, TestContext};
+    use std::ffi::OsStr;
+
+    let ctx = TestContext::new().unwrap();
+    let bin = ctx.root().join("bin");
+    let missing = ctx.root().join("missing");
+    fs::create_dir(&bin).unwrap();
+    fs::create_dir(&missing).unwrap();
+    fake(
+        &bin.join("docker"),
+        include_str!("../../revu/tests/pipeline_pr/adapters/cli/static_docker.sh"),
+    );
+    for program in ["check", "mise"] {
+        fake(
+            &bin.join(program),
+            "printf 'unexpected host execution' > \"${0%/*}/host-started\"; exit 99",
+        );
+    }
+    let executable = std::env::current_exe().unwrap();
+    for path in [&bin, &missing] {
+        // The launcher resolves Docker from the process environment, so isolate
+        // the entire process rather than mutating PATH in a parallel test suite.
+        let child = ctx
+            .spawn(
+                "/bin/sh",
+                &[
+                    OsStr::new("-c"),
+                    OsStr::new(
+                        "export PATH=\"$1\" REVU_STATIC_TEST_ROOT=\"$2\"; shift 2; exec \"$@\"",
+                    ),
+                    OsStr::new("static-test"),
+                    path.as_os_str(),
+                    ctx.root().as_os_str(),
+                    executable.as_os_str(),
+                    OsStr::new("--exact"),
+                    OsStr::new("stages_static_docker_child"),
+                    OsStr::new("--ignored"),
+                ],
+                ChildLimits::default(),
+            )
+            .unwrap();
+        let output = child.output().unwrap();
+        assert!(
+            output.status.success(),
+            "{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"));
+    }
+    assert!(!bin.join("host-started").exists());
+}
+
+#[tokio::test]
+#[ignore = "spawned by the isolated PATH test"]
+async fn stages_static_docker_child() {
+    let fixture_root = PathBuf::from(std::env::var_os("REVU_STATIC_TEST_ROOT").unwrap());
+    let bin = fixture_root.join("bin");
+    let root = fixture_root.join("checkout");
+    fs::create_dir_all(root.join("src")).unwrap();
+    for file in [
+        "filtered.ts",
+        "src/example.ts",
+        "src/example.rb",
+        "src/example file.ts",
+        ".git",
+    ] {
+        fs::write(root.join(file), "").unwrap();
+    }
+    let external = fixture_root.join("external");
+    fs::create_dir_all(&external).unwrap();
+    fs::write(external.join("outside.ts"), "").unwrap();
+    if !root.join("link").exists() {
+        symlink(&external, root.join("link")).unwrap();
+        symlink(external.join("outside.ts"), root.join("symlink.ts")).unwrap();
+    }
+    let pr = input(&root, ReviewMode::Pr, &["filtered.ts"]);
+    let docker = StaticToolConfig {
+        cmd: Some("check 'quoted argument' {files}".into()),
+        image: Some("fixture:tag".into()),
+        format: Some("eslint-json".into()),
+        ..config("docker", StaticRunnerKind::Docker)
+    };
+    let host = StaticToolConfig {
+        cmd: Some("check {files}".into()),
+        ..config("host", StaticRunnerKind::Host)
+    };
+    let mise = StaticToolConfig {
+        cmd: Some("check {files}".into()),
+        ..config("mise", StaticRunnerKind::Mise)
+    };
+    let settings = ProcessSettings {
+        env: [("PATH", bin.clone().into_os_string())].into(),
+        ..Default::default()
+    };
+    let tools = [docker.clone(), host, mise];
+    let path = std::env::var_os("PATH").unwrap();
+    let missing = Path::new(&path) == fixture_root.join("missing");
+    if missing {
+        let rows = run_static_stage(
+            &tools,
+            &pr,
+            StaticStageOptions {
+                process: Some(&settings),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        let rows = &rows[rows.len() - 3..];
+        assert_eq!(rows[0].status, StaticStatus::Failed);
+        assert!(
+            rows[0]
+                .detail
+                .as_deref()
+                .unwrap()
+                .contains("Docker executable not found")
+        );
+        assert!(rows[1..].iter().all(|r| r.status == StaticStatus::Skipped));
+        return;
+    }
+    for case in fixture()["formats"].as_array().unwrap() {
+        let format = case["format"].as_str().unwrap();
+        fs::write(
+            bin.join("docker-report"),
+            case["input"]
+                .to_string()
+                .replace("/fixture/worktree", "/app"),
+        )
+        .unwrap();
+        let tool = StaticToolConfig {
+            name: format.into(),
+            format: Some(format.into()),
+            ..docker.clone()
+        };
+        let rows = run_static_stage(&[tool], &pr, Default::default())
+            .await
+            .unwrap();
+        let row = rows.last().unwrap();
+        assert_eq!(row.status, StaticStatus::Ok, "{:?}", row.detail);
+        assert_eq!(row.detail.as_deref(), Some("exited 1"));
+        assert_eq!(
+            serde_json::to_value(&row.findings).unwrap(),
+            case["findings"]
+        );
+    }
+    let mut report = vec![
+        json!({"filePath":"/app/filtered.ts","messages":[{"line":1,"ruleId":"safe\u{1b}rule","message":format!("hello\u{1b}\u{85}{}", "界".repeat(2000))}]}),
+    ];
+    for path in [
+        "/app/missing.ts",
+        "/outside/../app/filtered.ts",
+        "/app/../app/filtered.ts",
+        "../filtered.ts",
+        "file://remote/app/filtered.ts",
+        "file:///app/%2e%2e/app/filtered.ts",
+        "file:///app/filtered.ts%00",
+        "link/outside.ts",
+        "symlink.ts",
+        ".git",
+        "src",
+    ] {
+        report.push(json!({"filePath":path,"messages":[{"line":1,"message":"forged"}]}));
+    }
+    fs::write(
+        bin.join("docker-report"),
+        serde_json::to_vec(&report).unwrap(),
+    )
+    .unwrap();
+    let rows = run_static_stage(
+        &tools,
+        &pr,
+        StaticStageOptions {
+            process: Some(&settings),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    let rows = &rows[rows.len() - 3..];
+    assert_eq!(rows[0].status, StaticStatus::Ok);
+    assert_eq!(rows[0].findings.len(), 1);
+    let finding = &rows[0].findings[0];
+    assert_eq!(finding.file, "filtered.ts");
+    assert_eq!(finding.rule_id.as_deref(), Some("static:docker:saferule"));
+    assert!(finding.title.starts_with("hello界"));
+    assert_eq!(finding.title, finding.body);
+    assert!(finding.title.len() <= 4096 && finding.title.len() > 4092);
+    assert!(!finding.id.chars().any(char::is_control));
+    assert!(!finding.title.chars().any(char::is_control));
+    for row in &rows[1..] {
+        assert_eq!(row.status, StaticStatus::Skipped);
+        assert!(
+            row.detail
+                .as_deref()
+                .unwrap()
+                .contains("docker runner with an image or CI")
+        );
+    }
+    for (report, limit, expected) in [
+        (
+            "untrusted malformed report".into(),
+            settings.max_output_bytes,
+            "Docker sandbox returned an invalid static report",
+        ),
+        (
+            eslint_report("/app/fabricated.ts"),
+            settings.max_output_bytes,
+            "exited 1",
+        ),
+        (
+            "x".repeat(4096),
+            128,
+            "Docker sandbox output limit exceeded",
+        ),
+    ] {
+        fs::write(bin.join("docker-report"), report).unwrap();
+        let bounded = ProcessSettings {
+            max_output_bytes: limit,
+            ..ProcessSettings::default()
+        };
+        let row = process::run_configured_process(
+            &docker,
+            &pr,
+            &bounded,
+            &tokio_util::sync::CancellationToken::new(),
+        )
+        .await;
+        assert_eq!(row.status, StaticStatus::Failed);
+        assert_eq!(row.detail.as_deref(), Some(expected));
+        assert!(row.findings.is_empty());
+        assert!(!bin.join("docker-name").exists());
+    }
+    let messages = vec![json!({"line": 1, "message":"finding"}); 510];
+    fs::write(
+        bin.join("docker-report"),
+        json!([
+            {"filePath":"/app/fabricated.ts","messages":messages},
+            {"filePath":"/app/filtered.ts","messages":messages}
+        ])
+        .to_string(),
+    )
+    .unwrap();
+    let row = process::run_configured_process(
+        &docker,
+        &pr,
+        &settings,
+        &tokio_util::sync::CancellationToken::new(),
+    )
+    .await;
+    assert_eq!(row.status, StaticStatus::Ok);
+    assert_eq!(
+        row.detail.as_deref(),
+        Some("exited 1; static finding limit exceeded")
+    );
+    assert_eq!(row.findings.len(), 500);
+    assert!(row.findings.iter().all(|f| f.file == "filtered.ts"));
+    assert!(!bin.join("docker-name").exists());
+    let calls = fs::read_to_string(bin.join("docker-calls")).unwrap();
+    assert_eq!(
+        calls
+            .lines()
+            .filter(|line| line.starts_with("info "))
+            .count(),
+        1
+    );
+    assert_eq!(
+        calls
+            .lines()
+            .filter(|line| line.starts_with("container start "))
+            .count(),
+        fixture()["formats"].as_array().unwrap().len() + 5
+    );
+    assert!(calls.contains("check quoted argument -- filtered.ts"));
+}
+
 #[tokio::test]
 async fn stages_static_process_distinguishes_spawn_timeout_output_and_nonzero() {
     let temp = tempfile::tempdir().unwrap();
@@ -808,7 +1072,7 @@ async fn stages_static_process_distinguishes_spawn_timeout_output_and_nonzero() 
         &root.join("ordinary"),
         "printf 'fixture nonzero diagnostic' >&2\nexit 9",
     );
-    let input = input(root, ReviewMode::Pr, &["source.rs"]);
+    let input = input(root, ReviewMode::Branch, &["source.rs"]);
     let settings = ProcessSettings {
         timeout: Duration::from_secs(2),
         max_output_bytes: 128,

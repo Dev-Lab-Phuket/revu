@@ -960,6 +960,11 @@ pub(super) async fn review(
     )
     .await
     .map_err(|_| CallbackError::Cancelled)?;
+    for note in
+        crate::stages::r#static::execution_notes(&static_configs, &static_results, input.mode)
+    {
+        diagnostic(&note);
+    }
     let static_checks = project_static_checks(&static_results);
     progress("static", "end");
     events.stage("static", "completed", None)?;

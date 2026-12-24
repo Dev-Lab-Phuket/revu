@@ -162,16 +162,28 @@ case "$*" in
 esac
 "#).unwrap();
         let provider = Gh::new(bin, &ChildEnv::new());
-        let tools = [StaticToolConfig {
-            name: "lint".into(),
-            runner: StaticRunnerKind::Ci,
-            source: Some(CiSource::Annotations),
-            check: Some("lint".into()),
-            cmd: None,
-            image: None,
-            artifact: None,
-            format: None,
-        }];
+        let tools = [
+            StaticToolConfig {
+                name: "lint".into(),
+                runner: StaticRunnerKind::Ci,
+                source: Some(CiSource::Annotations),
+                check: Some("lint".into()),
+                cmd: None,
+                image: None,
+                artifact: None,
+                format: None,
+            },
+            StaticToolConfig {
+                name: "docker-lint".into(),
+                runner: StaticRunnerKind::Docker,
+                source: None,
+                check: None,
+                cmd: Some("check {files}".into()),
+                image: Some("fixture:tag".into()),
+                artifact: None,
+                format: Some("eslint-json".into()),
+            },
+        ];
         assert!(
             resync_static_summary(StaticResync {
                 checkout: &ctx.repo,
@@ -192,6 +204,10 @@ esac
         let body = patch["body"].as_str().unwrap();
         assert!(body.contains("Keep this review text."));
         assert!(body.contains("lint"));
+        assert!(
+            !body.contains("docker-lint"),
+            "CI refresh must not dispatch configured Docker tools"
+        );
         let stored = state.get_pr_state(&pr.repo, 1).unwrap().unwrap();
         assert_eq!(stored.summary_markdown.as_deref(), Some(body));
         assert!(!stored.static_pending);

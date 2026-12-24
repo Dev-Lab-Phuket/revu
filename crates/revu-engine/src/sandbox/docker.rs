@@ -31,7 +31,6 @@ const TMP_TMPFS: &str =
 pub(super) struct Docker {
     executable: PathBuf,
     env: Vec<(OsString, OsString)>,
-    pub(super) timeout: Duration,
 }
 
 impl Docker {
@@ -63,11 +62,7 @@ impl Docker {
             "PATH".into(),
             std::env::join_paths(dirs).map_err(|_| "invalid Docker PATH")?,
         ));
-        Ok(Self {
-            executable,
-            env,
-            timeout: Duration::from_secs(15),
-        })
+        Ok(Self { executable, env })
     }
 
     pub(super) fn safe_for(&self, checkout: &Path) -> bool {
@@ -100,7 +95,7 @@ impl Docker {
             ProcessOptions {
                 cwd: Path::new("/"),
                 git: false,
-                timeout: self.timeout,
+                timeout: Duration::from_secs(15),
                 max_output_bytes: 256 * 1024,
                 cancel: &CancellationToken::new(),
             },
@@ -111,24 +106,7 @@ impl Docker {
             return Err("Docker client output exceeded its limit".into());
         }
         if result.exit_code != 0 {
-            // Only host-authored descriptions escape the CLI boundary.
-            let reason = if result.stderr.contains("permission denied") {
-                "permission denied"
-            } else if result.stderr.contains("Cannot connect")
-                || result.stderr.contains("cannot connect")
-            {
-                "cannot connect to engine"
-            } else if result.stderr.contains("context") {
-                "Docker context unavailable"
-            } else if result.stderr.contains("template") {
-                "Docker response format unsupported"
-            } else {
-                "command failed"
-            };
-            return Err(format!(
-                "Docker client {reason} (exit {})",
-                result.exit_code
-            ));
+            return Err(format!("Docker client failed (exit {})", result.exit_code));
         }
         Ok(result.stdout)
     }
@@ -256,11 +234,7 @@ impl Docker {
 
     #[cfg(test)]
     pub(super) fn fixture(executable: PathBuf, env: Vec<(OsString, OsString)>) -> Self {
-        Self {
-            executable,
-            env,
-            timeout: Duration::from_millis(500),
-        }
+        Self { executable, env }
     }
 }
 

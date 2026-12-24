@@ -11,27 +11,28 @@ use std::{
 };
 
 use regex::Regex;
-use revu_core::types::{ReviewInput, StaticResult, StaticStatus};
+use revu_core::types::{ReviewInput, ReviewMode, StaticResult, StaticStatus};
 use tokio_util::sync::CancellationToken;
 
 use crate::{
+    sandbox::{self, SandboxOutcome},
     tools::process::{ProcessError, ProcessOptions, run_command},
     vcs::{ArtifactStatus, ProviderError},
 };
 
 use super::{
     StaticRunnerKind, StaticToolConfig, bound,
-    parsers::{parse_static_output, relative_to_cwd},
+    parsers::{parse_docker_output, parse_static_output, relative_to_cwd},
     result,
 };
 
 const PROCESS_TIMEOUT: Duration = Duration::from_secs(30);
+const DOCKER_TIMEOUT: Duration = Duration::from_secs(120);
 const OUTPUT_LIMIT: usize = 10_000_000;
 const ARTIFACT_FILE_LIMIT: u64 = 1_000_000;
 const ARTIFACT_TOTAL_LIMIT: u64 = 5_000_000;
 const ARTIFACT_COUNT_LIMIT: usize = 50;
 const ARTIFACT_ENTRY_LIMIT: usize = 5_000;
-const DOCKER_ROOT: &str = "/app";
 const ENV_KEYS: [&str; 5] = ["PATH", "HOME", "LANG", "LC_ALL", "TMPDIR"];
 
 pub struct ProcessSettings {
@@ -79,29 +80,8 @@ pub fn command_for(tool: &StaticToolConfig, input: &ReviewInput) -> Option<Vec<S
         StaticRunnerKind::Host => vec![],
         StaticRunnerKind::Mise => ["mise", "exec", "--"].map(str::to_owned).to_vec(),
         StaticRunnerKind::Docker => {
-            let image = tool.image.as_deref().filter(|s| !s.is_empty())?;
-            let ids = format!(
-                "{}:{}",
-                rustix::process::getuid().as_raw(),
-                rustix::process::getgid().as_raw()
-            );
-            let mount = format!("{}:{DOCKER_ROOT}:ro", input.cwd);
-            [
-                "docker",
-                "run",
-                "--rm",
-                "--network",
-                "none",
-                "-u",
-                &ids,
-                "-v",
-                &mount,
-                "-w",
-                DOCKER_ROOT,
-                image,
-            ]
-            .map(str::to_owned)
-            .to_vec()
+            tool.image.as_deref().filter(|s| !s.is_empty())?;
+            vec![]
         }
         StaticRunnerKind::Ci => return None,
     };
@@ -131,6 +111,18 @@ pub async fn run_configured_process(
     settings: &ProcessSettings,
     cancel: &CancellationToken,
 ) -> StaticResult {
+    if input.mode == ReviewMode::Pr
+        && matches!(tool.runner, StaticRunnerKind::Host | StaticRunnerKind::Mise)
+    {
+        return result(
+            &tool.name,
+            StaticStatus::Skipped,
+            Some(
+                "local execution disabled for untrusted PR checkouts; use the docker runner with an image or CI evidence",
+            ),
+            vec![],
+        );
+    }
     let Some(argv) = command_for(tool, input) else {
         return result(
             &tool.name,
@@ -139,6 +131,9 @@ pub async fn run_configured_process(
             vec![],
         );
     };
+    if tool.runner == StaticRunnerKind::Docker {
+        return run_docker(tool, input, &argv, settings, cancel).await;
+    }
     let cwd = Path::new(&input.cwd);
     let program = Path::new(&argv[0]);
     let program = if argv[0].contains('/') {
@@ -192,11 +187,7 @@ pub async fn run_configured_process(
             );
         }
     };
-    let diagnostic_root = if tool.runner == StaticRunnerKind::Docker {
-        DOCKER_ROOT
-    } else {
-        &input.cwd
-    };
+    let diagnostic_root = &input.cwd;
     match parse_static_output(
         &tool.name,
         tool.format.as_deref(),
@@ -227,6 +218,109 @@ pub async fn run_configured_process(
             vec![],
         ),
     }
+}
+
+async fn run_docker(
+    tool: &StaticToolConfig,
+    input: &ReviewInput,
+    argv: &[String],
+    settings: &ProcessSettings,
+    cancel: &CancellationToken,
+) -> StaticResult {
+    let failed = |detail: &str| result(&tool.name, StaticStatus::Failed, Some(detail), vec![]);
+    let Some(image) = tool.image.as_deref() else {
+        return failed("Docker image required");
+    };
+    let output = sandbox::run(
+        image,
+        argv,
+        Path::new(&input.cwd),
+        DOCKER_TIMEOUT,
+        settings.max_output_bytes.min(OUTPUT_LIMIT),
+        cancel,
+    )
+    .await;
+    if !output.removal_confirmed {
+        return failed("Docker sandbox removal could not be confirmed");
+    }
+    match output.outcome {
+        SandboxOutcome::Finished => {}
+        SandboxOutcome::TimedOut => return failed("Docker sandbox timed out"),
+        SandboxOutcome::Cancelled => return failed("Docker sandbox cancelled"),
+        SandboxOutcome::OutputLimit => return failed("Docker sandbox output limit exceeded"),
+        SandboxOutcome::OutOfMemory => return failed("Docker sandbox ran out of memory"),
+        SandboxOutcome::Unavailable(reason) => return failed(&reason),
+    }
+    let Some(code) = output.exit_code else {
+        return failed("Docker sandbox did not report an exit code");
+    };
+    // The tool can invent paths or create files in its private copy. Only
+    // accept reports about regular files in the original reviewed checkout.
+    let Ok(root) = Path::new(&input.cwd).canonicalize() else {
+        return failed("reviewed checkout unavailable");
+    };
+    let Ok(text) = std::str::from_utf8(&output.stdout) else {
+        return failed("Docker sandbox returned an invalid static report");
+    };
+    let Ok(mut findings) = parse_docker_output(&tool.name, tool.format.as_deref(), text, |file| {
+        reviewed_file(&root, file)
+    }) else {
+        return failed("Docker sandbox returned an invalid static report");
+    };
+    let limited = findings.len() > super::builtin::FINDING_LIMIT;
+    findings.truncate(super::builtin::FINDING_LIMIT);
+    for finding in &mut findings {
+        finding.id.retain(|c| !c.is_control());
+        if let Some(rule) = &mut finding.rule_id {
+            rule.retain(|c| !c.is_control());
+        }
+        clean_message(&mut finding.title);
+        clean_message(&mut finding.body);
+    }
+    let exit = format!("exited {code}");
+    if code != 0 && findings.is_empty() {
+        // Never surface arbitrary stderr/stdout as an operational explanation.
+        return failed(&exit);
+    }
+    let detail = if limited {
+        Some(format!("{exit}; static finding limit exceeded"))
+    } else {
+        (code != 0).then_some(exit)
+    };
+    result(&tool.name, StaticStatus::Ok, detail.as_deref(), findings)
+}
+
+fn reviewed_file(root: &Path, file: &str) -> bool {
+    if file.chars().any(char::is_control) {
+        return false;
+    }
+    let mut path = root.to_owned();
+    let mut components = Path::new(file).components().peekable();
+    while let Some(Component::Normal(name)) = components.next() {
+        if name.eq_ignore_ascii_case(".git") {
+            return false;
+        }
+        path.push(name);
+        let Ok(meta) = path.symlink_metadata() else {
+            return false;
+        };
+        if components.peek().is_none() {
+            return meta.is_file() && path.canonicalize().is_ok_and(|actual| actual == path);
+        }
+        if !meta.is_dir() {
+            return false;
+        }
+    }
+    false
+}
+
+fn clean_message(message: &mut String) {
+    message.retain(|c| !c.is_control());
+    let mut end = message.len().min(4096);
+    while !message.is_char_boundary(end) {
+        end -= 1;
+    }
+    message.truncate(end);
 }
 
 pub async fn parse_downloaded_artifact(

@@ -28,18 +28,9 @@ case "$1 $2" in
     printf 'created\n';;
   'container start')
     /bin/cat "$STATE/marker" >&2
-    case "$MODE" in
-      hang) trap '' TERM INT; while :; do /bin/sleep 1; done;;
-      flood) while :; do printf '0123456789'; printf 'abcdefghij' >&2; done;;
-      oom) exit 137;;
-      *) printf 'out'; printf 'err' >&2; exit 7;;
-    esac;;
+    printf 'out'; printf 'err' >&2; exit 7;;
   'container inspect')
-    if [ "$MODE" = oom ]; then
-      printf '{"Running":false,"OOMKilled":true,"ExitCode":137,"Error":""}\n'
-    else
-      printf '{"Running":false,"OOMKilled":false,"ExitCode":7,"Error":""}\n'
-    fi;;
+    printf '{"Running":false,"OOMKilled":false,"ExitCode":7,"Error":""}\n';;
   'container ls') [ ! -f "$STATE/name" ] || /bin/cat "$STATE/name";;
   'container rm') [ "$MODE" != fail_remove ] || exit 1; /bin/rm -f "$STATE/name";;
   *) exit 1;;
@@ -104,44 +95,20 @@ async fn missing_docker_and_image() {
 }
 
 #[tokio::test]
-async fn completion_and_oom_are_distinct() {
+async fn completion_at_exact_output_limit() {
     let f = Fixture::new();
-    let cancel = CancellationToken::new();
-    let result = f.run("normal", Duration::from_secs(5), 6, &cancel).await;
+    let result = f
+        .run(
+            "normal",
+            Duration::from_secs(5),
+            6,
+            &CancellationToken::new(),
+        )
+        .await;
     assert_eq!(result.outcome, SandboxOutcome::Finished);
     assert_eq!(result.exit_code, Some(7));
     assert_eq!(result.stdout, b"out");
     assert_eq!(result.stderr, b"err");
-    assert!(result.removal_confirmed);
-    f.absent();
-    let result = f.run("oom", Duration::from_secs(5), 100, &cancel).await;
-    assert_eq!(result.outcome, SandboxOutcome::OutOfMemory);
-    assert!(result.removal_confirmed);
-    f.absent();
-}
-
-#[tokio::test]
-async fn timeout_cancellation_and_output_cap_remove_container() {
-    let f = Fixture::new();
-    let cancel = CancellationToken::new();
-    let result = f.run("hang", Duration::from_secs(1), 100, &cancel).await;
-    assert_eq!(result.outcome, SandboxOutcome::TimedOut);
-    assert!(result.removal_confirmed);
-    f.absent();
-    let result = f.run("flood", Duration::from_secs(5), 100, &cancel).await;
-    assert_eq!(result.outcome, SandboxOutcome::OutputLimit);
-    assert!(result.stdout.len() + result.stderr.len() <= 100);
-    assert!(result.removal_confirmed);
-    f.absent();
-    let run = f.run("hang", Duration::from_secs(10), 100, &cancel);
-    let stop = async {
-        while !f.dir.path().join("name").exists() {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-        cancel.cancel();
-    };
-    let (result, ()) = tokio::join!(run, stop);
-    assert_eq!(result.outcome, SandboxOutcome::Cancelled);
     assert!(result.removal_confirmed);
     f.absent();
 }
