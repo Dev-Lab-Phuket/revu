@@ -654,13 +654,13 @@ fn pipeline_pr_posting_private_evidence_requires_private_same_repository() {
             "{visibility}, fork={fork}, dry={dry_run}"
         );
         assert_eq!(prompt.contains("fixture-private-memory"), allowed);
-        assert_eq!(root.join("qmd-opened").exists(), allowed);
-        assert_eq!(root.join("linked-opened").exists(), allowed);
         assert_eq!(recall_requests > 0, allowed);
         if dry_run || !fork {
             assert_eq!(root.join("visibility-requested").exists(), !dry_run);
         }
         let output = child.wait_output().unwrap();
+        assert_eq!(root.join("qmd-opened").exists(), allowed);
+        assert_eq!(root.join("linked-opened").exists(), allowed);
         assert!(
             output.status.success(),
             "{}",

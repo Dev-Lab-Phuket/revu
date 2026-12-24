@@ -443,6 +443,13 @@ async fn stages_static_artifact_refuses_corrupt_and_excess_entry_archives() {
     for (bytes, detail) in [
         (too_many, "artifact ZIP exceeds 5000 entries"),
         (duplicates, "artifact ZIP refused: duplicate entry names"),
+        (
+            zip_bytes(&[
+                ("reports/result.json", eslint_report("hit.ts")),
+                ("reports/./result.json", "[]".into()),
+            ]),
+            "artifact ZIP refused: duplicate entry names",
+        ),
         (corrupt, "artifact ZIP corrupt or unsupported"),
     ] {
         let vcs = Vcs::new(CheckStatus::Ok, Download::Archive(bytes));

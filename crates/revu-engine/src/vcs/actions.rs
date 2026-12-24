@@ -171,7 +171,7 @@ impl Gh {
                     let artifacts = page["artifacts"]
                         .as_array()
                         .ok_or(GhError::Malformed("workflow artifacts"))?;
-                    if let Some(artifact) = artifacts.iter().find(|artifact| {
+                    for artifact in artifacts.iter().filter(|artifact| {
                         artifact["name"].as_str() == Some(name)
                             && artifact["expired"].as_bool() == Some(false)
                     }) {
@@ -183,19 +183,26 @@ impl Gh {
                         let args = ["api", &endpoint];
                         let mut request = Request::new(&args, Some(&repo));
                         request.output_limit = Some(ARTIFACT_ZIP_LIMIT);
-                        let bytes =
-                            self.exec_bytes(request)
-                                .await
-                                .map_err(|error| match error {
-                                    GhError::OutputLimit => {
-                                        GhError::Failed("artifact ZIP exceeds 50 MiB")
-                                    }
-                                    // A failed redirect may contain a signed storage URL.
-                                    GhError::Exit { .. } => {
-                                        GhError::Failed("artifact ZIP download failed")
-                                    }
-                                    other => other,
-                                })?;
+                        let bytes = match self.exec_bytes(request).await {
+                            Ok(bytes) => bytes,
+                            Err(GhError::Exit { detail, .. })
+                                if detail.lines().any(|line| {
+                                    matches!(line, "HTTP 404" | "HTTP 410")
+                                        || line.ends_with("(HTTP 404)")
+                                        || line.ends_with("(HTTP 410)")
+                                }) =>
+                            {
+                                continue;
+                            }
+                            Err(GhError::OutputLimit) => {
+                                return Err(GhError::Failed("artifact ZIP exceeds 50 MiB"));
+                            }
+                            // A failed redirect may contain a signed storage URL.
+                            Err(GhError::Exit { .. }) => {
+                                return Err(GhError::Failed("artifact ZIP download failed"));
+                            }
+                            Err(other) => return Err(other),
+                        };
                         std::fs::write(destination, bytes)
                             .map_err(|_| GhError::Failed("could not save artifact ZIP"))?;
                         return Ok(ArtifactStatus::Ok);

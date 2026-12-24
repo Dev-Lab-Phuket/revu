@@ -108,6 +108,37 @@ esac"#,
     assert!(!fake.calls().contains("run download"));
 }
 
+#[test]
+fn providers_vcs_artifact_disappears_before_download() {
+    let fake = Fake::new(
+        r#"
+case "$2" in
+  */actions/runs'?head_sha='*) /bin/cat workflow;;
+  */runs/42/artifacts*) printf '%s' '[{"artifacts":[{"id":4,"name":"reports","expired":false}]}]';;
+  */runs/43/artifacts*) printf '%s' '[{"artifacts":[{"id":5,"name":"reports","expired":false}]}]';;
+  */artifacts/4/zip) printf 'gh: Gone (HTTP 410)' >&2; exit 1;;
+  */artifacts/5/zip) printf 'report';;
+  *) exit 90;;
+esac"#,
+    );
+    let commit = "a".repeat(40);
+    fs::write(
+        fake.path("workflow"),
+        json!([{"total_count":2,"workflow_runs":[{"id":42,"head_sha":commit},{"id":43,"head_sha":commit}]}]).to_string(),
+    )
+    .unwrap();
+    let destination = fake.path("download.zip");
+    assert_eq!(
+        run(fake
+            .gh
+            .download_artifact("example/project", &commit, "reports", &destination))
+        .unwrap(),
+        ArtifactStatus::Ok
+    );
+    assert!(fake.calls().contains("/actions/artifacts/4/zip"));
+    assert_eq!(fs::read(destination).unwrap(), b"report");
+}
+
 fn reference() -> PrRef {
     PrRef {
         repo: "example/project".into(),

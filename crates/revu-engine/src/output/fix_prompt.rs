@@ -26,18 +26,21 @@ pub struct FixPromptInput<'a> {
 
 /// Preserve finding text while making terminal layout controls visible.
 pub(crate) fn render_terminal_fix_prompt(input: &FixPromptInput<'_>) -> String {
-    let mut findings = input.findings.to_vec();
-    for finding in &mut findings {
-        finding.file = visible(&finding.file, true);
-        finding.title = visible(&finding.title, true);
-    }
-    render_fix_prompt(&FixPromptInput {
-        findings: &findings,
-        ..*input
-    })
+    render_prompt(input, Layout::Terminal)
 }
 
 pub fn render_fix_prompt(input: &FixPromptInput<'_>) -> String {
+    render_prompt(input, Layout::Multiline)
+}
+
+#[derive(Clone, Copy)]
+enum Layout {
+    Multiline,
+    Terminal,
+    SingleLine,
+}
+
+fn render_prompt(input: &FixPromptInput<'_>, layout: Layout) -> String {
     use FixPromptOutcome::*;
     let mut findings: Vec<_> = input
         .findings
@@ -62,9 +65,9 @@ pub fn render_fix_prompt(input: &FixPromptInput<'_>) -> String {
         String::new(),
         format!(
             "Repo: {}  Base: {}  Head: {}",
-            clean(input.repo, 240, "Text"),
-            clean(input.base, 80, "Text"),
-            clean(input.head, 80, "Text")
+            clean(input.repo, 240, "Text", layout),
+            clean(input.base, 80, "Text", layout),
+            clean(input.head, 80, "Text", layout)
         ),
         String::new(),
     ];
@@ -98,7 +101,7 @@ pub fn render_fix_prompt(input: &FixPromptInput<'_>) -> String {
         }
         out.extend([format!("{label}:"), String::new()]);
         for (f, _) in section {
-            out.extend(finding_lines(f));
+            out.extend(finding_lines(f, layout));
             out.push(String::new());
         }
     }
@@ -108,21 +111,26 @@ pub fn render_fix_prompt(input: &FixPromptInput<'_>) -> String {
 
 pub fn render_single_finding_fix_prompt(f: &Finding) -> String {
     let mut out = vec![PREAMBLE.into(), String::new()];
-    out.extend(finding_lines(f));
+    out.extend(finding_lines(f, Layout::Multiline));
     out.extend([String::new(), END.into()]);
     out.join("\n")
 }
-fn finding_lines(f: &Finding) -> Vec<String> {
-    let file = visible(&f.file, true);
+fn finding_lines(f: &Finding, layout: Layout) -> Vec<String> {
+    let file = terminal_line(&f.file);
     if file.len() > LIMIT {
         return vec!["[Finding omitted: file path exceeds 8192 UTF-8 bytes; inspect the original review comment.]".into()];
     }
-    let title = clean(&f.title, LIMIT, "Title");
-    let body = clean(&f.body, LIMIT, "Body");
+    let title_layout = match layout {
+        Layout::Terminal => Layout::SingleLine,
+        _ => layout,
+    };
+    let title = clean(&f.title, LIMIT, "Title", title_layout);
+    let body = clean(&f.body, LIMIT, "Body", layout);
     let suggestion = clean(
         f.suggestion.as_deref().unwrap_or_default(),
         LIMIT,
         "Suggestion",
+        layout,
     );
     let mut lines = vec![format!(
         "Review comment at @{file} around lines {} - {}:",
@@ -175,13 +183,13 @@ pub fn compare_findings(a: &Finding, b: &Finding) -> Ordering {
         })
         .then_with(|| locale_cmp(&a.title, &b.title))
 }
-fn clean(value: &str, limit: usize, label: &str) -> String {
-    let text = visible(value, false);
+fn clean(value: &str, limit: usize, label: &str, layout: Layout) -> String {
+    let (text, labeled) = visible(value, layout);
     if text.len() > limit {
         format!(
             "[{label} omitted: exceeds {limit} UTF-8 bytes; inspect the original review comment. No partial code is shown.]"
         )
-    } else if text != value {
+    } else if labeled {
         format!(
             "{text}\n[{label}: control or malformed Unicode characters are shown as U+ labels, not exact replacement code.]"
         )
@@ -189,18 +197,31 @@ fn clean(value: &str, limit: usize, label: &str) -> String {
         text
     }
 }
-fn visible(value: &str, single_line: bool) -> String {
+pub(crate) fn terminal_line(value: &str) -> String {
+    visible(value, Layout::SingleLine).0
+}
+
+fn visible(value: &str, layout: Layout) -> (String, bool) {
     let mut out = String::new();
-    for c in value.chars() {
-        let layout = matches!(c, '\t' | '\n' | '\r');
-        if (layout && single_line)
-            || (!layout && c.is_control())
+    let mut labeled = false;
+    let mut chars = value.chars().peekable();
+    while let Some(c) = chars.next() {
+        if matches!(layout, Layout::Terminal) && c == '\r' && chars.peek() == Some(&'\n') {
+            continue;
+        }
+        let allowed = match layout {
+            Layout::Multiline => matches!(c, '\t' | '\n' | '\r'),
+            Layout::Terminal => matches!(c, '\t' | '\n'),
+            Layout::SingleLine => false,
+        };
+        if (c.is_control() && !allowed)
             || matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' | '\u{061c}' | '\u{200e}' | '\u{200f}')
         {
             out.push_str(&format!("[U+{:04X}]", c as u32));
+            labeled = true;
         } else {
             out.push(c);
         }
     }
-    out
+    (out, labeled)
 }

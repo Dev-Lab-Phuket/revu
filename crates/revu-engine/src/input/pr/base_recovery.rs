@@ -26,7 +26,14 @@ pub fn ensure_base_commit(
     let fetch = |target| {
         git.bytes(
             cwd,
-            &["fetch", "--no-tags", "--quiet", "origin", target],
+            &[
+                "fetch",
+                "--no-tags",
+                "--no-write-fetch-head",
+                "--quiet",
+                "origin",
+                target,
+            ],
             GitOptions {
                 timeout: Some(timeout),
                 ..options
