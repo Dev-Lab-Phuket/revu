@@ -97,7 +97,10 @@ pub async fn run_fix_verify(
     let Some(argv) = split_command(command) else {
         return invalid("invalid verification command");
     };
-    if argv.first().is_none_or(String::is_empty) {
+    if !argv
+        .first()
+        .is_some_and(|name| sandbox::valid_executable(name))
+    {
         return invalid("invalid verification command");
     }
     let run = sandbox
@@ -166,4 +169,42 @@ fn split_command(command: &str) -> Option<Vec<String>> {
         args.push(part);
     }
     Some(args)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn rejects_option_as_verification_executable() {
+        struct MustNotRun;
+        impl SandboxRunner for MustNotRun {
+            fn run<'a>(
+                &'a self,
+                _: &'a str,
+                _: &'a [String],
+                _: &'a Path,
+                _: Duration,
+                _: usize,
+                _: &'a CancellationToken,
+            ) -> BoxFuture<'a, SandboxResult> {
+                panic!("invalid verification command reached the sandbox")
+            }
+        }
+
+        let result = run_fix_verify(
+            &MustNotRun,
+            "--",
+            "image",
+            Path::new("."),
+            Duration::from_secs(1),
+            &CancellationToken::new(),
+        )
+        .await;
+        assert_eq!(result.status, VerifyStatus::Failed);
+        assert_eq!(
+            result.reason.as_deref(),
+            Some("invalid verification command")
+        );
+    }
 }

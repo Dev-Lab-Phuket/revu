@@ -17,7 +17,12 @@ use tokio::{
 };
 use tokio_util::sync::CancellationToken;
 
-static SERIAL: Mutex<()> = Mutex::const_new(());
+struct PendingRemoval {
+    name: String,
+    id: Option<String>,
+}
+
+static SERIAL: Mutex<Option<PendingRemoval>> = Mutex::const_new(None);
 static READY: OnceCell<Result<(Docker, u32), String>> = OnceCell::const_new();
 // Leave a margin for creation and cleanup before another process may reap a run.
 const MAX_RUN: Duration = Duration::from_secs(40 * 60);
@@ -76,6 +81,9 @@ pub async fn run(
     if argv.is_empty() || argv[0].is_empty() || image.is_empty() {
         return SandboxResult::unavailable("Docker image and command are required");
     }
+    if !valid_executable(&argv[0]) {
+        return SandboxResult::unavailable("invalid sandbox executable name");
+    }
     if timeout > MAX_RUN {
         return SandboxResult::unavailable("sandbox time limit exceeds 40 minutes");
     }
@@ -85,7 +93,7 @@ pub async fn run(
     let argv = argv.to_owned();
     let checkout = checkout.to_owned();
     let task = tokio::spawn(async move {
-        let _permit = tokio::select! {
+        let mut pending = tokio::select! {
             biased;
             () = cancel.cancelled() => return SandboxResult::new(SandboxOutcome::Cancelled),
             permit = SERIAL.lock() => permit,
@@ -98,7 +106,6 @@ pub async fn run(
             .get_or_init(|| async {
                 let docker = Docker::resolve(&checkout)?;
                 let cpus = docker.ready().await?;
-                docker.reap_stale(chrono::Utc::now(), |_| true).await?;
                 Ok((docker, cpus))
             })
             .await;
@@ -118,6 +125,7 @@ pub async fn run(
             deadline,
             output_limit,
             &cancel,
+            &mut pending,
         )
         .await
     });
@@ -126,6 +134,10 @@ pub async fn run(
         result.removal_confirmed = false;
         result
     })
+}
+
+pub(crate) fn valid_executable(name: &str) -> bool {
+    !name.is_empty() && !name.starts_with('-')
 }
 
 fn stopped(cancel: &CancellationToken, deadline: Instant) -> Option<SandboxOutcome> {
@@ -148,7 +160,17 @@ async fn execute(
     deadline: Instant,
     output_limit: usize,
     cancel: &CancellationToken,
+    pending: &mut Option<PendingRemoval>,
 ) -> SandboxResult {
+    if let Some(previous) = pending.as_mut() {
+        if !docker.remove(&previous.name, &mut previous.id).await {
+            let mut result =
+                SandboxResult::unavailable("previous sandbox removal could not be confirmed");
+            result.removal_confirmed = false;
+            return result;
+        }
+        *pending = None;
+    }
     if let Some(outcome) = stopped(cancel, deadline) {
         return SandboxResult::new(outcome);
     }
@@ -177,33 +199,28 @@ async fn execute(
     let marker = format!("revu-started-{}", uuid::Uuid::new_v4());
     let args = docker::create_args(&name, &image_id, cpus, &marker, &argv);
     let args: Vec<_> = args.iter().map(String::as_str).collect();
-    // Don't interrupt create on cancellation: a request already received by the
-    // daemon can succeed after the Docker client is killed. Always remove by name.
-    let created = docker.text(&args).await;
+    // Retain the identity under the process-wide permit before making a Docker
+    // request: the daemon can finish create after a client timeout or failure.
+    let container = pending.insert(PendingRemoval { name, id: None });
+    container.id = docker
+        .text(&args)
+        .await
+        .ok()
+        .map(|id| id.trim().to_owned())
+        .filter(|id| docker::hex_id(id));
+    let created = container.id.is_some();
     let mut result = if let Some(outcome) = stopped(cancel, deadline) {
         SandboxResult::new(outcome)
-    } else if created.is_err() {
-        SandboxResult::unavailable("Docker could not create the sandbox")
+    } else if let Some(id) = &container.id {
+        attach(docker, id, &marker, archive, deadline, output_limit, cancel).await
     } else {
-        attach(
-            docker,
-            &name,
-            &marker,
-            archive,
-            deadline,
-            output_limit,
-            cancel,
-        )
-        .await
+        SandboxResult::unavailable("Docker could not create the sandbox")
     };
-    result.removal_confirmed = docker.remove(&name).await;
-    // A failed create can mean its daemon request is still in flight. Absence at
-    // this instant is not confirmation that no container will appear later.
-    if created.is_err() {
-        result.removal_confirmed = false;
-    }
-    if !result.removal_confirmed {
-        let reason = if created.is_err() {
+    result.removal_confirmed = docker.remove(&container.name, &mut container.id).await;
+    if result.removal_confirmed {
+        *pending = None;
+    } else {
+        let reason = if !created {
             "Docker could not create the sandbox; removal could not be confirmed"
         } else {
             "sandbox removal could not be confirmed"
@@ -216,7 +233,7 @@ async fn execute(
 
 async fn attach(
     docker: &Docker,
-    name: &str,
+    id: &str,
     marker: &str,
     archive: File,
     deadline: Instant,
@@ -225,14 +242,7 @@ async fn attach(
 ) -> SandboxResult {
     let mut command = docker.command();
     command
-        .args([
-            "container",
-            "start",
-            "--attach",
-            "--interactive",
-            "--",
-            name,
-        ])
+        .args(["container", "start", "--attach", "--interactive", "--", id])
         .stdin(Stdio::from(archive))
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -314,10 +324,13 @@ async fn attach(
         }
     }
     if out.outcome == SandboxOutcome::Finished {
-        out.outcome = match docker.state(name).await {
+        out.outcome = match docker.state(id).await {
             Ok(state) if state.oom_killed => SandboxOutcome::OutOfMemory,
+            // The marker precedes exec, so shell execution failures are
+            // indistinguishable from commands that themselves exit 126/127.
             Ok(state)
                 if started
+                    && !matches!(state.exit_code, 126 | 127)
                     && !state.running
                     && state.error.is_empty()
                     && out.exit_code == Some(state.exit_code) =>

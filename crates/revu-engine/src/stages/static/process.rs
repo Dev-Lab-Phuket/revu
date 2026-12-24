@@ -15,6 +15,7 @@ use revu_core::types::{ReviewInput, ReviewMode, StaticResult, StaticStatus};
 use tokio_util::sync::CancellationToken;
 
 use crate::{
+    diff::parse::safe_source_path,
     sandbox::{self, SandboxOutcome},
     tools::process::{ProcessError, ProcessOptions, run_command},
     vcs::{ArtifactStatus, ProviderError},
@@ -291,7 +292,7 @@ async fn run_docker(
 }
 
 fn reviewed_file(root: &Path, file: &str) -> bool {
-    if file.chars().any(char::is_control) {
+    if !safe_source_path(file) || file.chars().any(char::is_control) {
         return false;
     }
     let mut path = root.to_owned();

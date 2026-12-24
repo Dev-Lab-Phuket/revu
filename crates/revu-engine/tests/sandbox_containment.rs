@@ -272,20 +272,26 @@ async fn host_isolation_and_normal_commands() {
     );
     assert!(!checkout.dir.path().join("new.txt").exists());
     assert_eq!(fs::read_to_string(secret).unwrap(), "dummy host secret");
-    let result = run(
-        &image(),
-        &["/does-not-exist".into()],
-        checkout.dir.path(),
-        Duration::from_secs(10),
-        LIMIT,
-        &CancellationToken::new(),
-    )
-    .await;
-    assert!(
-        matches!(result.outcome, SandboxOutcome::Unavailable(_)),
-        "{result:?}"
-    );
-    assert!(result.removal_confirmed);
+    let broken = checkout.dir.path().join("broken.sh");
+    fs::write(&broken, "#!/no-such-interpreter\nexit 0\n").unwrap();
+    fs::set_permissions(&broken, fs::Permissions::from_mode(0o755)).unwrap();
+    for executable in ["/does-not-exist", "./broken.sh"] {
+        let result = run(
+            &image(),
+            &[executable.into()],
+            checkout.dir.path(),
+            Duration::from_secs(10),
+            LIMIT,
+            &CancellationToken::new(),
+        )
+        .await;
+        assert!(
+            matches!(result.outcome, SandboxOutcome::Unavailable(ref reason) if reason.contains("did not start")),
+            "{executable}: {result:?}"
+        );
+        assert_eq!(result.exit_code, None);
+        assert!(result.removal_confirmed);
+    }
 }
 
 #[tokio::test]
@@ -301,6 +307,7 @@ async fn static_stage_and_fix_verification_use_real_sandbox() {
 
     let checkout = Checkout::new();
     let root = checkout.dir.path();
+    fs::write(root.join("~lint.txt"), "real file with an unsupported path").unwrap();
     fs::write(
         root.join("check.sh"),
         r#"#!/bin/sh
@@ -321,7 +328,7 @@ case "$mode" in
     test "$(cat checked.txt)" = original
     printf 'changed by tool' > checked.txt
     touch forged.txt
-    printf '[{"filePath":"/app/checked.txt","messages":[{"line":1,"severity":2,"ruleId":"example","message":"%s"}]},{"filePath":"/app/forged.txt","messages":[{"line":1,"message":"forged"}]}]\n' "$marker"
+    printf '[{"filePath":"/app/checked.txt","messages":[{"line":1,"severity":2,"ruleId":"example","message":"%s"}]},{"filePath":"/app/forged.txt","messages":[{"line":1,"message":"forged"}]},{"filePath":"/app/~lint.txt","messages":[{"line":1,"message":"unsupported path"}]}]\n' "$marker"
     exit 7;;
   verify)
     test "$(cat checked.txt)" = edited

@@ -112,9 +112,17 @@ impl Docker {
     }
 
     pub(super) async fn ready(&self) -> Result<u32, String> {
-        let info = self.text(&["info", "--format", "{{.OSType}} {{.MemoryLimit}} {{.SwapLimit}} {{.PidsLimit}} {{.CPUCfsQuota}} {{.CPUCfsPeriod}} {{.NCPU}} {{json .SecurityOptions}}"])
+        let info = self.text(&["info", "--format", "{{.OSType}} {{.MemoryLimit}} {{.SwapLimit}} {{.PidsLimit}} {{.CPUCfsQuota}} {{.CPUCfsPeriod}} {{.NCPU}} {{json .SecurityOptions}}\n{{.SystemTime}}"])
             .await.map_err(|reason| format!("Docker engine is unavailable: {reason}"))?;
-        readiness(&info)
+        let (features, clock) = info
+            .split_once('\n')
+            .ok_or("Docker engine clock unavailable")?;
+        let cpus = readiness(features)?;
+        let now = DateTime::parse_from_rfc3339(clock.trim())
+            .map_err(|_| "Docker engine clock unavailable")?
+            .with_timezone(&Utc);
+        self.reap_stale(now, |_| true).await?;
+        Ok(cpus)
     }
 
     pub(super) async fn image(&self, image: &str) -> Result<String, String> {
@@ -139,7 +147,7 @@ impl Docker {
         Ok(format!("sha256:{id}"))
     }
 
-    async fn labelled(&self) -> Result<Vec<String>, String> {
+    async fn labelled(&self) -> Result<Vec<(String, String)>, String> {
         let list = self
             .text(&[
                 "container",
@@ -149,34 +157,58 @@ impl Docker {
                 "--filter",
                 &format!("label={LABEL}"),
                 "--format",
-                "{{.Names}}",
+                "{{.ID}} {{.Names}}",
             ])
             .await?;
-        Ok(list.lines().map(str::to_owned).collect())
+        list.lines()
+            .map(|line| {
+                line.split_once(' ')
+                    .filter(|(id, name)| hex_id(id) && !name.is_empty())
+                    .map(|(id, name)| (id.to_owned(), name.to_owned()))
+                    .ok_or_else(|| "invalid Docker container listing".into())
+            })
+            .collect()
     }
 
-    // Only a labelled container is eligible for removal, including recovery.
-    pub(super) async fn remove(&self, name: &str) -> bool {
-        let Ok(names) = self.labelled().await else {
+    pub(super) async fn remove(&self, name: &str, id: &mut Option<String>) -> bool {
+        let Ok(labelled) = self.labelled().await else {
             return false;
         };
-        if names.iter().any(|found| found == name) {
-            let _ = self
-                .text(&["container", "rm", "--force", "--volumes", "--", name])
-                .await;
+        let found = labelled
+            .into_iter()
+            .find(|(found, named)| id.as_ref().map_or(named == name, |id| found == id));
+        if let Some((found, _)) = found {
+            return self.remove_labelled(id.insert(found)).await;
         }
-        // A failed rm is harmless only if absence is confirmed independently.
+        // If create's result was ambiguous, missing by name isn't proof that
+        // the daemon won't finish creating it later.
+        match id {
+            Some(id) => self.absent(id).await,
+            None => false,
+        }
+    }
+
+    // The label is immutable for this ID, regardless of name reuse or renames.
+    async fn remove_labelled(&self, id: &str) -> bool {
+        let _ = self
+            .text(&["container", "rm", "--force", "--volumes", "--", id])
+            .await;
+        self.absent(id).await
+    }
+
+    async fn absent(&self, id: &str) -> bool {
         self.text(&[
             "container",
             "ls",
             "--all",
+            "--no-trunc",
             "--filter",
-            &format!("name=^/{name}$"),
+            &format!("id={id}"),
             "--format",
-            "{{.Names}}",
+            "{{.ID}}",
         ])
         .await
-        .is_ok_and(|names| !names.lines().any(|found| found == name))
+        .is_ok_and(|ids| !ids.lines().any(|found| found == id))
     }
 
     pub(super) async fn reap_stale(
@@ -184,33 +216,39 @@ impl Docker {
         now: DateTime<Utc>,
         in_scope: impl Fn(&str) -> bool,
     ) -> Result<(), String> {
-        for name in self
+        for (id, _) in self
             .labelled()
             .await?
             .into_iter()
-            .filter(|name| in_scope(name))
+            .filter(|(_, name)| in_scope(name))
         {
             let created = self
                 .text(&[
                     "container",
                     "inspect",
                     "--format",
-                    "{{.Created}}",
+                    "{{.Id}} {{.Created}}",
                     "--",
-                    &name,
+                    &id,
                 ])
                 .await;
             let Ok(created) = created else {
-                // A concurrent cleanup may have removed it since the listing.
-                if self.labelled().await?.contains(&name) {
+                if !self.absent(&id).await {
                     return Err("could not determine sandbox creation time".into());
                 }
                 continue;
             };
-            let created = DateTime::parse_from_rfc3339(created.trim())
+            let Some((_, timestamp)) = created
+                .trim()
+                .split_once(' ')
+                .filter(|(found, _)| *found == id)
+            else {
+                return Err("Docker could not confirm stale sandbox identity".into());
+            };
+            let created = DateTime::parse_from_rfc3339(timestamp)
                 .map_err(|_| "invalid Docker creation timestamp")?;
             if now.signed_duration_since(created) > chrono::Duration::minutes(45)
-                && !self.remove(&name).await
+                && !self.remove_labelled(&id).await
             {
                 return Err("stale sandbox removal could not be confirmed".into());
             }
@@ -261,7 +299,7 @@ fn readiness(info: &str) -> Result<u32, String> {
     Ok(cpus.min(2))
 }
 
-fn hex_id(id: &str) -> bool {
+pub(super) fn hex_id(id: &str) -> bool {
     id.len() == 64 && id.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
