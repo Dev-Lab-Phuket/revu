@@ -566,6 +566,9 @@ async fn review_pinned(
         options.cancel,
     )
     .await;
+    if options.cancel.is_cancelled() {
+        return Err(ABORTED.into());
+    }
     let links = if evidence_policy.restricted() {
         warn(evidence::RESTRICTED_NOTE);
         None
@@ -3204,15 +3207,15 @@ mod terminal_tests {
     fn pr_terminal_sanitizes_findings_without_changing_wire_data() {
         let finding: Finding = serde_json::from_value(json!({
             "id":"fixture", "source":"correctness", "kind":"bug", "severity":"high",
-            "file":"src/evil\n\t\u{1b}[2J.rs", "line":3,
-            "title":"bad\r\u{07}title|<>", "body":"body", "confidence":1.0, "verdict":"real"
+            "file":"src/a<b>|`\n\t\u{1b}[2J.rs", "line":3,
+            "title":"bad\r\u{07}\u{9b}title|`<>", "body":"body", "confidence":1.0, "verdict":"real"
         }))
         .unwrap();
         let before = serde_json::to_value(&finding).unwrap();
         let text = dry_run_text(std::slice::from_ref(&finding), 1, 0, true);
         assert_eq!(
             text,
-            "Dry run: 1 findings (1 inline, 0 summary).\nhigh src/evil  [2J.rs:3 bad  title"
+            "Dry run: 1 findings (1 inline, 0 summary).\nhigh src/ab  [2J.rs:3 bad   title"
         );
         let prompt = render_terminal_fix_prompt(&FixPromptInput {
             repo: "owner/repo",
@@ -3222,10 +3225,16 @@ mod terminal_tests {
             outcomes: None,
         });
         assert!(
-            prompt.contains("Review comment at @src/evil  [2J.rs around lines 3 - 3:"),
+            prompt.contains(
+                "Review comment at @src/a<b>|`[U+000A][U+0009][U+001B][2J.rs around lines 3 - 3:"
+            ),
             "{prompt}"
         );
-        assert!(prompt.contains("\nbad  title\n"), "{prompt}");
+        assert!(
+            prompt.contains("\nbad[U+000D][U+0007][U+009B]title|`<>\n"),
+            "{prompt}"
+        );
+        assert!(!prompt.chars().any(|c| c.is_control() && c != '\n'));
         assert_eq!(serde_json::to_value(&finding).unwrap(), before);
     }
 }

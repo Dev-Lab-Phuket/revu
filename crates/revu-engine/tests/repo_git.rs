@@ -726,7 +726,6 @@ impl VcsProvider for Fake {
 
 #[test]
 fn repo_git_pr_disables_helpers_but_local_checkout_keeps_filters() {
-    use std::os::unix::fs::PermissionsExt;
     let f = Fixture::new();
     f.write(".gitattributes", "clean.txt filter=clean-canary\nsmudge.txt filter=smudge-canary\nprocess.txt filter=process-canary\nconditional.txt filter=conditional-canary\nconverted.txt diff=conversion\nopaque.txt -diff\n");
     for file in [
@@ -772,8 +771,7 @@ fn repo_git_pr_disables_helpers_but_local_checkout_keeps_filters() {
     let command =
         |name: &str, action: &str| format!("printf x > '{}'; {action}", root.join(name).display());
     let hook = f.repo().join(".git/hooks/post-checkout");
-    fs::write(&hook, format!("#!/bin/sh\n{}\n", command("hook", "exit 0"))).unwrap();
-    fs::set_permissions(&hook, fs::Permissions::from_mode(0o700)).unwrap();
+    shell_fixture(&hook, command("hook", "exit 0")).unwrap();
     for (key, marker, action) in [
         ("filter.clean-canary.clean", "clean", "cat"),
         ("filter.smudge-canary.smudge", "smudge", "cat"),
@@ -784,8 +782,7 @@ fn repo_git_pr_disables_helpers_but_local_checkout_keeps_filters() {
     ] {
         // A standalone script also accepts Git's appended textconv argument.
         let script = root.join(format!("{marker}.sh"));
-        fs::write(&script, format!("#!/bin/sh\n{}\n", command(marker, action))).unwrap();
-        fs::set_permissions(&script, fs::Permissions::from_mode(0o700)).unwrap();
+        shell_fixture(&script, command(marker, action)).unwrap();
         if marker == "smudge" {
             fs::write(
                 f.test.home.join(".gitconfig"),
@@ -800,12 +797,7 @@ fn repo_git_pr_disables_helpers_but_local_checkout_keeps_filters() {
         }
     }
     let conditional_script = root.join("conditional.sh");
-    fs::write(
-        &conditional_script,
-        format!("#!/bin/sh\n{}\n", command("conditional", "cat")),
-    )
-    .unwrap();
-    fs::set_permissions(&conditional_script, fs::Permissions::from_mode(0o700)).unwrap();
+    shell_fixture(&conditional_script, command("conditional", "cat")).unwrap();
     let conditional_config = root.join("conditional.gitconfig");
     fs::write(
         &conditional_config,
@@ -1520,8 +1512,130 @@ esac"#,
             }
         );
         fs::remove_file(log).unwrap();
+        let registration = f.run(&[
+            "-C",
+            source.to_str().unwrap(),
+            "worktree",
+            "list",
+            "--porcelain",
+        ]);
+        assert_eq!(
+            registration
+                .lines()
+                .filter(|line| line.starts_with("worktree "))
+                .collect::<Vec<_>>(),
+            [format!("worktree {}", source.display())],
+            "{mode}: {registration}"
+        );
         f.assert_clean();
     }
+}
+
+#[test]
+fn repo_git_pr_base_arrives_with_pinned_head() {
+    let f = Fixture::new();
+    f.write("a.ts", "original\n");
+    let initial = f.commit("original");
+    f.run(&["switch", "-c", "topic"]);
+    f.write("a.ts", "advertised base\n");
+    let base = f.commit("advertised base");
+    f.write("a.ts", "pinned head\n");
+    let head = f.commit("PR");
+    let source = f.test.root().join("source");
+    f.git
+        .bytes(
+            f.repo(),
+            &[
+                "-c",
+                "protocol.file.allow=always",
+                "clone",
+                "--no-local",
+                "--single-branch",
+                "--branch",
+                "fixture",
+                ".",
+                source.to_str().unwrap(),
+            ],
+            f.ctx().options,
+        )
+        .unwrap()
+        .unwrap();
+    let source = source.canonicalize().unwrap();
+    let url = "https://github.com/owner/repo";
+    f.run(&[
+        "-C",
+        source.to_str().unwrap(),
+        "config",
+        "remote.origin.url",
+        url,
+    ]);
+    f.run(&[
+        "-C",
+        source.to_str().unwrap(),
+        "config",
+        &format!("url.file://{}.insteadOf", f.repo().display()),
+        url,
+    ]);
+    assert_eq!(
+        f.git
+            .resolve_commit(&source, "HEAD", f.ctx().options)
+            .unwrap(),
+        initial
+    );
+    for revision in [&base, &head] {
+        assert!(
+            f.git
+                .resolve_commit(&source, revision, f.ctx().options)
+                .is_err()
+        );
+    }
+    let git = wrapper(
+        &f,
+        &format!(
+            r#"
+case " $* " in
+  *' fetch '*)
+    test "$PWD" = '{}' || exit 2
+    for target in "$@"; do :; done
+    printf '%s\n' "$target" >> "$TMPDIR/attempts"
+    test "$target" = '{head}' || exit 1
+    exec /usr/bin/git -c protocol.file.allow=always "$@";;
+esac"#,
+            source.display()
+        ),
+    );
+    let gh = f.test.root().join("gh");
+    let metadata = serde_json::json!({
+        "number":7, "baseRefName":"moved", "baseRefOid":base,
+        "headRefName":"topic", "headRefOid":head, "author":{"login":"fixture"}
+    });
+    shell_fixture(&gh, format!("printf '%s\\n' '{}'", metadata)).unwrap();
+    let provider = revu_engine::vcs::Gh::new(gh, &ChildEnv::default());
+    let pr = prepare_pr_input(
+        PrepareContext {
+            git: &git,
+            ..f.ctx()
+        },
+        &source,
+        PrRequest::Number(7),
+        &provider,
+        &PreparePrOptions::default(),
+    )
+    .unwrap();
+    assert_eq!(pr.target_base_sha, base);
+    assert_eq!(pr.prepared.input.base_sha, base);
+    assert_eq!(pr.prepared.input.head_sha, head);
+    assert_eq!(pr.prepared.input.changed_files, ["a.ts"]);
+    assert_eq!(
+        fs::read_to_string(pr.prepared.cwd().join("a.ts")).unwrap(),
+        "pinned head\n"
+    );
+    assert_eq!(
+        fs::read_to_string(f.test.root().join("attempts")).unwrap(),
+        format!("{head}\n")
+    );
+    pr.prepared.cleanup(&f.git).unwrap();
+    f.assert_clean();
 }
 
 #[test]

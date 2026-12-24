@@ -259,6 +259,7 @@ case "$1:$2" in
       case "$payload" in
         *RevuRepositoryVisibility*)
           touch "$HOME/visibility-requested"
+          if [ -f "$HOME/block-visibility" ]; then exec /bin/sleep 60; fi
           exec /bin/cat "$HOME/visibility.json" ;;
         *pullRequests*) exec /bin/cat "$FIXTURE/open-pulls.json" ;;
       esac
@@ -2074,6 +2075,53 @@ exec /usr/bin/git "$@"
             .count(),
         1
     );
+    assert_eq!(
+        listener.accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+}
+
+#[test]
+fn pipeline_pr_cli_cancel_during_evidence_lookup_on_unchanged_head() {
+    let fixture = Fixture::new();
+    let listener = listener();
+    let mut child = launch(&fixture, &listener, "", &["--post"]);
+    let root = child.root().to_owned();
+    seed_review_at(&fixture, &root, &fixture.info.head_sha);
+    fs::write(root.join("visibility.json"), "{}").unwrap();
+    fs::write(root.join("block-visibility"), "").unwrap();
+    fs::write(root.join("fixture-ready"), "").unwrap();
+    wait_for(&mut child, "visibility-requested");
+    assert!(
+        Command::new("/bin/kill")
+            .args(["-INT", &child.id().to_string()])
+            .status()
+            .unwrap()
+            .success()
+    );
+    let output = child.wait_output().unwrap();
+    assert_eq!(
+        output.status.code(),
+        Some(1), // Non-TTY CLI maps engine abort (130) to 1.
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let db = StateDb::open(root.join("state.db")).unwrap();
+    let id: String = db
+        .connection()
+        .query_row(
+            "SELECT id FROM runs WHERE id != 'earlier-review'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(db.get_run(&id).unwrap().unwrap().status, "aborted");
+    assert!(
+        !events(&output.stdout)
+            .iter()
+            .any(|event| event["type"] == "run.completed")
+    );
+    assert!(!root.join("writes").exists());
     assert_eq!(
         listener.accept().unwrap_err().kind(),
         std::io::ErrorKind::WouldBlock

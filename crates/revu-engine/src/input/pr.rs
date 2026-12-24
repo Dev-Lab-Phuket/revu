@@ -396,6 +396,9 @@ pub(crate) fn with_pinned_pr<T>(
         )));
     }
     check_cancelled(context.options.cancelled)?;
+    provider
+        .fetch_head(&info, &repo, context.git, context.options)
+        .map_err(PrepareError::Provider)?;
     ensure_base_commit(
         context.git,
         &repo,
