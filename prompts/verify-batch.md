@@ -11,6 +11,8 @@ Repo: {{repo}}  Head: {{head_sha}}
 ## Static findings (already reported by linters)
 {{static_findings}}
 
+When a finding depends on library, language or platform behaviour, test that premise against what you can read locally, including repository usage, pinned versions, vendored or installed source, types and tests. Answer "unsure" if the premise is doubtful and "false" if it is contradicted, but do not answer "unsure" just because documentation is unavailable.
+
 ## Candidates
 {{findings_json}}
 

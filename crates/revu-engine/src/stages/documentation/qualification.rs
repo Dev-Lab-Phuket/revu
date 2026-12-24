@@ -8,8 +8,7 @@ use serde_json::Value;
 use crate::output::documentation::{
     DocumentationCandidateKind as Kind, DocumentationCandidateRecord as Candidate,
     DocumentationInventoryResult, DocumentationPublicationSidecar, DocumentationSuppression,
-    documentation_candidate_digest, documentation_receipt_digest,
-    qualify_documentation as qualify_wire,
+    documentation_candidate_digest, documentation_receipt_digest, qualify_for_review,
 };
 
 #[derive(Debug, Default)]
@@ -42,6 +41,13 @@ impl DocumentationQualification {
 /// Isolate canonical groups before applying the existing wire validator, so a malformed
 /// assessment on one finding does not disable publication of independent siblings.
 pub fn qualify_documentation(input: &DocumentationInventoryResult) -> DocumentationQualification {
+    qualify_review(input, &HashMap::new())
+}
+
+pub(crate) fn qualify_review(
+    input: &DocumentationInventoryResult,
+    lookup: &HashMap<String, super::Lookup>,
+) -> DocumentationQualification {
     let mut result = DocumentationQualification::default();
     let mut groups = Vec::<Vec<&Candidate>>::new();
     let mut by_id = HashMap::new();
@@ -138,7 +144,11 @@ pub fn qualify_documentation(input: &DocumentationInventoryResult) -> Documentat
                 record.suppression_reason = Some(reason.into());
             }
         }
-        let qualified = qualify_wire(&scoped);
+        let qualified = qualify_for_review(&scoped, &|record| {
+            lookup
+                .get(&record.group_id)
+                .is_some_and(|status| status.unavailable())
+        });
         result.findings.extend(qualified.findings);
         result.suppressed.extend(qualified.suppressed);
         result
@@ -161,6 +171,14 @@ pub fn apply_verifier_documentation(
     input: &mut DocumentationInventoryResult,
     verified: &crate::stages::verify::VerifyStageResult,
 ) {
+    bind_receipts(input, verified, &HashMap::new());
+}
+
+pub(crate) fn bind_receipts(
+    input: &mut DocumentationInventoryResult,
+    verified: &crate::stages::verify::VerifyStageResult,
+    lookup: &HashMap<String, super::Lookup>,
+) {
     use crate::stages::verify::VerifySource;
 
     let mut candidates: HashMap<&str, Option<&Candidate>> = HashMap::new();
@@ -176,7 +194,16 @@ pub fn apply_verifier_documentation(
     }
     const INCOMPLETE: &str = "documentation assessment incomplete";
     for original in &mut input.candidates {
-        if !original.complete || original.kind == Kind::Unknown {
+        let status = lookup
+            .get(&original.group_id)
+            .copied()
+            .unwrap_or(super::Lookup::Check);
+        let unavailable = status.unavailable();
+        if status != super::Lookup::Check && !unavailable {
+            original.complete = false;
+            continue;
+        }
+        if !unavailable && (!original.complete || original.kind == Kind::Unknown) {
             continue;
         }
         let update = (|| {
@@ -187,7 +214,8 @@ pub fn apply_verifier_documentation(
             let disposition = verified.dispositions.get(&original.canonical_finding_id)?;
             let finding = &candidate.finding;
             let receipt = candidate.receipt_digest.as_ref()?;
-            if !disposition.successful
+            if unavailable && finding.verdict != Verdict::Real
+                || !disposition.successful
                 || !matches!(
                     disposition.source,
                     VerifySource::Runner | VerifySource::Memo
@@ -243,6 +271,7 @@ pub fn apply_verifier_documentation(
             Some((candidate, new_assessments))
         })();
         if let Some((candidate, assessments)) = update {
+            original.complete = true;
             original.finding = candidate.finding.clone();
             original.digest.clone_from(&candidate.digest);
             original

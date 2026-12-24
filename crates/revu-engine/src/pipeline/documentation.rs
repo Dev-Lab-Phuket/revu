@@ -16,8 +16,8 @@ use crate::{
     stages::{
         documentation::{
             Context7Options, DocumentationProvider, InventoryBatchFailure, InventoryContributor,
-            InventoryFailure, InventoryOptions, InventoryRun, apply_verifier_documentation,
-            qualify_documentation, run_documentation_inventory_with_failures,
+            InventoryFailure, InventoryOptions, InventoryRun, Lookup, bind_receipts,
+            qualify_documentation, qualify_review, run_documentation_inventory_with_failures,
         },
         verify::VerifyStageResult,
     },
@@ -115,13 +115,18 @@ pub(crate) fn task_events<'a>(
     })
 }
 
+pub(crate) enum Scope {
+    Review,
+    FixCheck,
+}
+
 pub(crate) async fn inventory(
     runner: &mut dyn crate::runner::contracts::Runner,
     settings: &Settings,
     contributors: &[InventoryContributor],
     root: &std::path::Path,
     pipeline: &super::execute::ReviewPipeline<'_>,
-    candidate_prefix: &'static str,
+    scope: Scope,
 ) -> (
     Result<InventoryRun, InventoryFailure>,
     Vec<Option<InventoryBatchFailure>>,
@@ -135,7 +140,10 @@ pub(crate) async fn inventory(
             approved_packages: &settings.approved_packages,
             provider: settings.provider.as_ref(),
             model: pipeline.model,
-            candidate_prefix,
+            candidate_prefix: match scope {
+                Scope::Review => "documentation",
+                Scope::FixCheck => "fix-documentation",
+            },
             max_turns: None,
             tool_budget: None,
             timeout: pipeline.timeout,
@@ -144,13 +152,26 @@ pub(crate) async fn inventory(
             variant: None,
             cancel: pipeline.cancel,
         },
+        match scope {
+            Scope::FixCheck => None,
+            Scope::Review if !settings.enabled => Some(Lookup::Disabled),
+            Scope::Review if settings.approved_packages.is_empty() => {
+                Some(Lookup::NoApprovedPackages)
+            }
+            Scope::Review => Some(Lookup::Check),
+        },
         |failure| failures.push(failure),
     )
     .await;
     (result, failures)
 }
 
+mod decisions;
+use decisions::{Decision, decisions};
+pub(crate) type Lookups = std::collections::HashMap<String, Lookup>;
+
 pub(crate) struct QualifiedDocumentation {
+    decisions: std::collections::BTreeMap<String, Decision>,
     inventory: Option<Box<DocumentationInventoryResult>>,
     qualification: Option<DocumentationQualification>,
     pub diagnostic: Option<String>,
@@ -159,6 +180,7 @@ pub(crate) struct QualifiedDocumentation {
 impl QualifiedDocumentation {
     pub(crate) fn empty() -> Self {
         Self {
+            decisions: Default::default(),
             inventory: None,
             qualification: None,
             diagnostic: None,
@@ -172,7 +194,10 @@ impl QualifiedDocumentation {
         cached: Vec<DocumentationCandidateRecord>,
         require_fresh: bool,
         findings: &mut Vec<Finding>,
+        lookups: &Lookups,
+        verified: &VerifyStageResult,
     ) -> Self {
+        let mut decisions = decisions(fresh.as_ref(), &cached, lookups, verified);
         let cached = (!cached.is_empty()).then(|| DocumentationInventoryResult {
             candidates: cached,
             claims: vec![],
@@ -196,18 +221,25 @@ impl QualifiedDocumentation {
             } else {
                 None
             };
+            for row in decisions.values_mut() {
+                row.finish(false);
+            }
             return Self {
                 diagnostic,
+                decisions,
                 ..Self::empty()
             };
         };
-        let qualification = qualify_documentation(&inventory).wire_qualification();
+        let qualification = qualify_review(&inventory, lookups).wire_qualification();
         let qualified: HashSet<_> = qualification
             .findings
             .iter()
             .map(|finding| &finding.id)
             .collect();
         findings.retain(|finding| qualified.contains(&finding.id));
+        for (id, decision) in &mut decisions {
+            decision.finish(qualified.contains(id));
+        }
         let diagnostic = (!qualification.suppressed.is_empty()).then(|| {
             let reasons: BTreeSet<_> = qualification
                 .suppressed
@@ -221,10 +253,33 @@ impl QualifiedDocumentation {
             )
         });
         Self {
+            decisions,
             inventory: Some(inventory),
             qualification: Some(qualification),
             diagnostic,
         }
+    }
+
+    pub(crate) fn record(&self, observe: &dyn Fn(&str, &str, Option<usize>)) {
+        for (index, row) in self.decisions.values().enumerate() {
+            let task = format!("documentation-decision-{}-{index:04}", row.outcome);
+            observe(&task, &json!(row).to_string(), None);
+        }
+    }
+
+    pub(crate) fn for_output(&self, findings: &[Finding]) -> Vec<Finding> {
+        let mut output = findings.to_vec();
+        for f in &mut output {
+            if self
+                .decisions
+                .get(&f.id)
+                .is_some_and(|row| row.outcome == "kept_without_lookup")
+            {
+                f.body
+                    .push_str("\n\nLibrary behaviour was not checked against its documentation.");
+            }
+        }
+        output
     }
 
     pub(crate) fn output(&self, enabled: bool, findings: &[Finding]) -> DocumentationOutput {
@@ -265,8 +320,9 @@ impl QualifiedDocumentation {
 pub(crate) fn verified_inventory(
     mut inventory: DocumentationInventoryResult,
     verified: &mut VerifyStageResult,
+    lookups: &Lookups,
 ) -> DocumentationInventoryResult {
-    apply_verifier_documentation(&mut inventory, verified);
+    bind_receipts(&mut inventory, verified, lookups);
     verified
         .documentation
         .candidates

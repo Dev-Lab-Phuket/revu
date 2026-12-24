@@ -2,7 +2,7 @@
 
 mod chunks;
 mod events;
-mod redact;
+pub(super) mod redact;
 
 use rusqlite::{OptionalExtension, params};
 use serde_json::{Map, Value, json};
@@ -103,6 +103,40 @@ fn project(
     });
     if let Some(graph) = state.gitnexus_diagnostics(id) {
         result["gitnexus"] = json!(graph);
+    }
+    if let Ok(rows) = state.retained_outputs(id, Some(include_output))
+        && !rows.is_empty()
+    {
+        let mut counts = std::collections::BTreeMap::<&str, usize>::new();
+        let mut details = Vec::new();
+        for row in &rows {
+            let Some((outcome, _)) = row
+                .task_id
+                .strip_prefix("documentation-decision-")
+                .and_then(|id| id.split_once('-'))
+            else {
+                continue;
+            };
+            if !matches!(
+                outcome,
+                "repository_only" | "evidence_accepted" | "kept_without_lookup" | "removed"
+            ) {
+                continue;
+            }
+            *counts.entry(outcome).or_default() += 1;
+            if include_output && let Ok(value) = serde_json::from_str(&row.text) {
+                details.push(Value::Object(fields(
+                    &value,
+                    &[
+                        "id", "title", "file", "line", "verdict", "outcome", "reason",
+                    ],
+                )));
+            }
+        }
+        result["documentation_decisions"] = json!({"counts": counts});
+        if include_output {
+            result["documentation_decisions"]["rows"] = json!(details);
+        }
     }
     redact::projection(&mut result);
     Ok(result)

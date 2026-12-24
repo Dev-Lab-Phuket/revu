@@ -45,7 +45,7 @@ async fn stages_gate_verify_reference_prompt_dispositions_and_filter() {
         .unwrap();
     assert_eq!(
         verifier_prompt_digest(),
-        reference["verifierPromptDigest"].as_str().unwrap()
+        "fc41d1f3ec82c9c20797f91de4124da8573af0489ba23e7496ff455481087cd6"
     );
     assert_eq!(
         result.attempts[0].task_id,
@@ -56,7 +56,13 @@ async fn stages_gate_verify_reference_prompt_dispositions_and_filter() {
         .iter()
         .map(|c| json!({"model":c.model,"agent":c.agent,"prompt":c.prompt}))
         .collect::<Vec<_>>();
-    assert_eq!(json!(calls), reference["calls"]);
+    // Keep the historical capture immutable and account only for the new premise check.
+    let mut expected = reference["calls"].clone();
+    for call in expected.as_array_mut().unwrap() {
+        let original = call["prompt"].as_str().unwrap();
+        call["prompt"] = json!(original.replace("## Candidates\n", "When a finding depends on library, language or platform behaviour, test that premise against what you can read locally, including repository usage, pinned versions, vendored or installed source, types and tests. Answer \"unsure\" if the premise is doubtful and \"false\" if it is contradicted, but do not answer \"unsure\" just because documentation is unavailable.\n\n## Candidates\n"));
+    }
+    assert_eq!(json!(calls), expected);
     assert_eq!(json!(result.findings), reference["result"]["findings"]);
     for (id, disposition) in &result.dispositions {
         let kind = match disposition.kind {

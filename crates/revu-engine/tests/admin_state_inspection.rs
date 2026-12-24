@@ -11,6 +11,69 @@ fn review() -> (tempfile::TempDir, StateDb) {
 }
 
 #[test]
+fn documentation_decisions_are_private_and_optional() {
+    let (_root, state) = review();
+    assert!(
+        inspect_run(&state, "run", true)
+            .unwrap()
+            .unwrap()
+            .get("documentation_decisions")
+            .is_none()
+    );
+    for (index, outcome) in [
+        "repository_only",
+        "evidence_accepted",
+        "kept_without_lookup",
+        "removed",
+    ]
+    .iter()
+    .enumerate()
+    {
+        state.put_reviewer_output("run", &format!("documentation-decision-{outcome}-{index:08}"),
+            &json!({"id":index,"file":"private.rs","line":7,"title":"example premise","outcome":outcome,"verdict":"real","reason":"fixture"}).to_string(), None).unwrap();
+    }
+    assert!(state.list_reviewer_outputs("run").unwrap().is_empty());
+    let counts = inspect_run(&state, "run", false).unwrap().unwrap();
+    assert!(!counts.to_string().contains("private.rs"));
+    assert!(counts["documentation_decisions"].get("rows").is_none());
+    assert_eq!(counts["documentation_decisions"]["counts"]["removed"], 1);
+    let private = inspect_run(&state, "run", true).unwrap().unwrap();
+    let rows = private["documentation_decisions"]["rows"]
+        .as_array()
+        .unwrap();
+    assert_eq!(rows.len(), 4);
+    assert!(rows.iter().all(|r| r["file"] == "private.rs"));
+    assert_eq!(rows.iter().filter(|r| r["outcome"] == "removed").count(), 1);
+}
+
+#[test]
+fn oversized_documentation_decision_remains_inspectable() {
+    let (_root, state) = review();
+    let decision = json!({
+        "id": "finding-1", "file": "src/lib.rs", "line": 7, "title": "界".repeat(5500),
+        "verdict": "real", "outcome": "kept_without_lookup", "reason": "disabled"
+    });
+    state
+        .put_reviewer_output(
+            "run",
+            "documentation-decision-kept_without_lookup-0000",
+            &decision.to_string(),
+            None,
+        )
+        .unwrap();
+    let private = inspect_run(&state, "run", true).unwrap().unwrap();
+    let decisions = &private["documentation_decisions"];
+    assert_eq!(decisions["counts"]["kept_without_lookup"], 1);
+    let rows = decisions["rows"].as_array().unwrap();
+    assert_eq!(rows.len(), 1);
+    for key in ["id", "file", "line", "verdict", "outcome", "reason"] {
+        assert_eq!(rows[0][key], decision[key]);
+    }
+    assert!(rows[0]["title"].as_str().unwrap().starts_with('界'));
+    assert!(rows[0].to_string().len() <= 16384);
+}
+
+#[test]
 fn admin_state_inspection_corruption_does_not_leak_later_or_other_run_data() {
     let (_root, state) = review();
     let db = state.connection();

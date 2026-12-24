@@ -342,6 +342,145 @@ fn wait_for(child: &mut TestChild<'_>, marker: &str) {
     }
 }
 
+#[test]
+fn library_claims_incremental_pr_chunk_replay() {
+    let mut fixture = Fixture::new();
+    let root = fixture.ctx.root();
+    seed_previous_review(&fixture, root);
+    let shared = root.join("shared-state");
+    fs::rename(root.join("state.db"), &shared).unwrap();
+    let listener = listener();
+    let git = |args: &[&str]| {
+        fixture
+            .git
+            .text(&fixture.ctx.repo, args, GitOptions::default())
+            .unwrap()
+            .unwrap()
+    };
+    // The earlier commit is already reviewed. Both incremental ranges contain the same
+    // unchecked finding and a cacheable chunk; only the third file changes on the new head.
+    let repo = &fixture.ctx.repo;
+    fs::write(
+        repo.join("old.ts"),
+        git(&["show", &format!("{}:old.ts", fixture.prior)]),
+    )
+    .unwrap();
+    fs::write(
+        repo.join("api.ts"),
+        "export const result = orchard.open(input);\n",
+    )
+    .unwrap();
+    fs::write(repo.join("stable.ts"), "export const stable = 1;\n").unwrap();
+    for warm in [false, true] {
+        let value = if warm { 2 } else { 1 };
+        fs::write(
+            repo.join("changed.ts"),
+            format!("export const changed = {value};\n"),
+        )
+        .unwrap();
+        git(&["add", "api.ts", "stable.ts", "changed.ts", "old.ts"]);
+        git(&["commit", "-qm", "fixture head"]);
+        fixture.info.head_sha = git(&["rev-parse", "HEAD"]).trim().into();
+        let mut child = launch_review(
+            &fixture,
+            &listener,
+            "chunk_max_files = 1\nmax_parallel = 1",
+            "[context]\nprovider = 'git'",
+            &["pr", "7"],
+            "json",
+            &["--dry-run"],
+        );
+        fs::write(child.root().join("fixture-ready"), "").unwrap();
+        let mut expected = vec!["api.ts", "changed.ts"];
+        if !warm {
+            expected.push("stable.ts");
+        }
+        let mut reviewed = vec![];
+        for _ in &expected {
+            model_turn(&listener, &mut child, |request| {
+                let prompt = messages(request);
+                let file = prompt
+                    .split_once("\"file\": \"")
+                    .unwrap()
+                    .1
+                    .split('"')
+                    .next()
+                    .unwrap();
+                reviewed.push(file.to_owned());
+                let items = if file == "api.ts" {
+                    json!([{"id":"01234567-89ab-4cde-8012-3456789abcde","source":"correctness","kind":"bug","severity":"high",
+                "file":"api.ts","line":1,"title":"Missing validation","body":"Lunar Orchard discards the input.","confidence":0.99,"verdict":"n/a"}])
+                } else {
+                    json!([])
+                };
+                format!("{LENSES}\n```json\n{items}\n```")
+            });
+        }
+        reviewed.sort();
+        assert_eq!(reviewed, expected);
+        model_turn(&listener, &mut child, |request| {
+            assert!(messages(request).contains("# Documentation inventory"));
+            json!([{"candidate_id":"documentation-1","classification":"external",
+                "claims":[{"field":"title","start":0,"end":7,"assertion":"Missing","library":"lunar-orchard","api":"open"}]}]).to_string()
+        });
+        model_turn(&listener, &mut child, |request| {
+            let prompt = messages(request);
+            assert!(prompt.contains("# Verify findings"));
+            let candidates: Vec<Value> = serde_json::from_str(
+                prompt
+                    .split_once("## Candidates")
+                    .unwrap()
+                    .1
+                    .split_once("## Untrusted")
+                    .unwrap()
+                    .0
+                    .trim(),
+            )
+            .unwrap();
+            assert_eq!(candidates.len(), 1);
+            json!([{"id":candidates[0]["id"],"verdict":"real","line":1,"reason":"The fixture call discards its argument."}]).to_string()
+        });
+        let output = child.wait_output().unwrap();
+        assert!(output.status.success(), "{output:?}");
+        let result: Value = serde_json::from_slice(&output.stdout).unwrap();
+        let stats = &result["stats"];
+        assert_eq!(
+            stats["tasks_reused"],
+            usize::from(warm),
+            "{}",
+            stats["cache"]
+        );
+        let items = result["findings"].as_array().unwrap();
+        let finding = items
+            .iter()
+            .find(|f| f["title"] == "Missing validation")
+            .unwrap();
+        assert_eq!(finding["verdict"], "real");
+        assert_eq!(stats["verifier_reused"], 0);
+        assert!(
+            finding["body"]
+                .as_str()
+                .unwrap()
+                .contains("Library behaviour")
+        );
+        let state = StateDb::open(&shared).unwrap();
+        let inspected = revu_engine::state::run_inspection::inspect_run(
+            &state,
+            result["run"]["id"].as_str().unwrap(),
+            true,
+        )
+        .unwrap()
+        .unwrap();
+        let rows = inspected["documentation_decisions"]["rows"]
+            .as_array()
+            .unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["id"], finding["id"]);
+        assert_eq!(rows[0]["outcome"], "kept_without_lookup");
+        assert_eq!(rows[0]["reason"], "disabled");
+    }
+}
+
 fn seed_previous_review(fixture: &Fixture, root: &Path) {
     seed_review_at(fixture, root, &fixture.prior);
 }

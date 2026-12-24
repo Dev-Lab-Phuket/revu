@@ -1629,7 +1629,7 @@ async fn review_pinned(
             &fix_contributors,
             pinned.prepared.cwd(),
             &post_review,
-            "fix-documentation",
+            docs::Scope::FixCheck,
         )
         .await;
         let attempted = inventory.as_ref().unwrap_or_else(|error| &error.partial);
@@ -1960,14 +1960,14 @@ async fn review_pinned(
             warn,
         );
     }
-    let inventory_run = if after_review.inventory_runs != Some(0) {
+    let inventory_run = if !followups.contributors.is_empty() {
         let (inventory, failures) = docs::inventory(
             &mut runner.fork()?,
             &doc_settings,
             &followups.contributors,
             pinned.prepared.cwd(),
             &post_review,
-            "documentation",
+            docs::Scope::Review,
         )
         .await;
         let attempted = inventory.as_ref().unwrap_or_else(|error| &error.partial);
@@ -2098,9 +2098,12 @@ async fn review_pinned(
         &cache,
         &review,
         &mut verified,
-        inventory_run.as_ref().map(|run| run.inventory.clone()),
+        inventory_run
+            .as_ref()
+            .map(|run| (run.inventory.clone(), run.lookup.clone())),
         !followups.contributors.is_empty(),
     );
+    qualified.record(&observe);
     let accounting = if cache.active
         && review.complete
         && verified.complete
@@ -2477,6 +2480,7 @@ async fn review_pinned(
     if skipped.is_none() {
         events.emit(&json!({"type":"stage.started","stage":"post"}))?;
     }
+    let displayed = qualified.for_output(&filtered.findings);
     let posted_count = if should_post {
         guards.check()?;
         let scope = ScopeOptions {
@@ -2548,6 +2552,7 @@ async fn review_pinned(
                 .cloned()
                 .collect::<Vec<_>>()
         };
+        let comments = |items: &[Finding]| qualified.for_output(&routed(items));
         let unverified = filtered
             .findings
             .iter()
@@ -2570,14 +2575,14 @@ async fn review_pinned(
                 profile: &profile.name,
                 partial,
                 static_pending,
-                overflow: &routed(&filtered.overflow),
+                overflow: &comments(&filtered.overflow),
                 event_findings: &routed(&filtered.findings),
                 finish,
                 skipped_reason: skipped,
                 git,
                 summary: PrSummaryInput {
-                    findings: &filtered.findings,
-                    inline: &routed(&filtered.inline),
+                    findings: &displayed,
+                    inline: &comments(&filtered.inline),
                     nitpicks: &routed(&filtered.nitpicks),
                     outside_diff: &routed(&filtered.outside_diff),
                     inline_overflow: &routed(&filtered.inline_overflow),
@@ -2669,7 +2674,7 @@ async fn review_pinned(
                 repo,
                 base: &input.base_sha,
                 head: &input.head_sha,
-                findings: &filtered.findings,
+                findings: &displayed,
                 outcomes: None,
             });
             if !prompt.is_empty() {
@@ -2687,7 +2692,7 @@ async fn review_pinned(
         pinned,
         &profile,
         plan,
-        filtered.findings.clone(),
+        displayed,
         &measured.skipped,
         &stats,
         code,

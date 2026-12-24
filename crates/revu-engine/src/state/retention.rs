@@ -11,6 +11,40 @@ use thiserror::Error;
 use super::{StateDb, db::snapshot::StateSnapshot};
 use crate::runner::http::redact_secrets;
 
+const OUTPUT_BYTES: usize = 16 * 1024;
+
+// Project structured values before encoding so a bearer token cannot swallow JSON delimiters.
+fn redact_output(decision: bool, text: &str) -> (String, bool) {
+    if decision && let Ok(mut row) = serde_json::from_str::<serde_json::Value>(text) {
+        super::run_inspection::redact::projection(&mut row);
+        let mut encoded = row.to_string();
+        let truncated = encoded.len() > OUTPUT_BYTES;
+        // Clip free text, not JSON. Even fully escaped, three 512-byte prefixes
+        // leave room for the verdict, outcome and reason. Shorten the ID last.
+        for key in ["title", "file", "id"] {
+            if encoded.len() <= OUTPUT_BYTES {
+                break;
+            }
+            if let Some(serde_json::Value::String(value)) = row.get_mut(key)
+                && value.len() > 512
+            {
+                let excess = encoded.len() - OUTPUT_BYTES + '…'.len_utf8();
+                let keep = value.len().saturating_sub(excess).max(512);
+                value.truncate(value.floor_char_boundary(keep));
+                value.push('…');
+                encoded = row.to_string();
+            }
+        }
+        if encoded.len() <= OUTPUT_BYTES {
+            return (encoded, truncated);
+        }
+    }
+    let mut text = redact_secrets(text);
+    let truncated = text.len() > OUTPUT_BYTES;
+    text.truncate(text.floor_char_boundary(OUTPUT_BYTES));
+    (text, truncated)
+}
+
 const DAY: f64 = 86_400_000.0;
 const ROW_BUDGET: i64 = 100;
 const BYTE_BUDGET: i64 = 16 * 1024 * 1024;
@@ -203,9 +237,7 @@ impl StateDb {
         if !super::db::valid_provider_id(run_id) || !super::db::valid_provider_id(task_id) {
             return Err(RetentionError::InvalidReviewerOutputIdentity);
         }
-        let mut text = redact_secrets(text);
-        let truncated = text.len() > 16384;
-        text.truncate(text.floor_char_boundary(16384));
+        let (text, truncated) = redact_output(task_id.starts_with("documentation-decision-"), text);
         let tx = Transaction::new_unchecked(self.connection(), TransactionBehavior::Immediate)?;
         assert_artifact_available(&tx, run_id, Artifact::ReviewerOutputs)?;
         tx.execute(
@@ -222,13 +254,26 @@ impl StateDb {
         &self,
         run_id: &str,
     ) -> Result<Vec<ReviewerOutput>, RetentionError> {
+        self.retained_outputs(run_id, None)
+    }
+
+    // Reserved task IDs share redaction, expiration and bounds, but must not
+    // consume reviewer slots or enter reviewer feedback diagnostics.
+    pub(super) fn retained_outputs(
+        &self,
+        run_id: &str,
+        decisions: Option<bool>,
+    ) -> Result<Vec<ReviewerOutput>, RetentionError> {
         let c = self.connection();
         // Keep the tombstone lookup and payload read on the same SQLite snapshot.
         let tx = c.unchecked_transaction()?;
         assert_artifact_available(&tx, run_id, Artifact::ReviewerOutputs)?;
         let rows = {
-            let mut stmt = tx.prepare("SELECT task_id, substr(CAST(text AS BLOB),1,16384), candidate_count, length(CAST(text AS BLOB)) > 16384, truncated FROM reviewer_outputs WHERE run_id = ? ORDER BY task_id LIMIT 1001")?;
-            stmt.query_map([run_id], |r| {
+            let mut stmt = tx.prepare("SELECT task_id, CASE WHEN ?3 THEN substr(CAST(text AS BLOB),1,16384) ELSE x'' END,
+                 candidate_count, length(CAST(text AS BLOB)) > 16384, truncated FROM reviewer_outputs
+                 WHERE run_id = ?1 AND (task_id GLOB 'documentation-decision-*') = ?2 ORDER BY task_id LIMIT 1001")?;
+            let args = params![run_id, decisions.is_some(), decisions.unwrap_or(true)];
+            stmt.query_map(args, |r| {
                 let bytes: Vec<u8> = r.get(1)?;
                 let clipped: bool = r.get(3)?;
                 // BLOB slicing preserves embedded NULs but can split a UTF-8 code point.
@@ -240,9 +285,8 @@ impl StateDb {
                     }
                     Err(error) => return Err(rusqlite::Error::Utf8Error(1, error)),
                 };
-                let mut text = redact_secrets(stored);
-                let truncated = clipped || r.get::<_, bool>(4)? || text.len() > 16384;
-                text.truncate(text.floor_char_boundary(16384));
+                let (text, shortened) = redact_output(decisions.is_some(), stored);
+                let truncated = clipped || r.get::<_, bool>(4)? || shortened;
                 Ok(ReviewerOutput {
                     task_id: r.get(0)?,
                     text,

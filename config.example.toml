@@ -68,6 +68,13 @@ security    = "openai/gpt-5.5"
 verifier    = "openai/gpt-5.5"
 classifier  = "openai/gpt-5.4-mini"
 
+# [documentation]
+# enabled = false
+# packages = []  # Only approve public npm package names.
+# When lookup is impossible, only a real verdict can keep an external claim.
+# With lookup off or no approvals this also covers missing or invalid classifications.
+# A failed lookup or insufficient evidence for any checked claim removes the finding.
+
 [review]
 # Opt in to structural maintainability review (not enabled by any built-in profile).
 # reviewers = ["correctness", "guidelines", "maintainability"]
