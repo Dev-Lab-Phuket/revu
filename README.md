@@ -91,8 +91,11 @@ OrbStack and Docker Desktop), with the normal Docker context configured by the
 owner. Prepare an image yourself, for example `docker build -t my-project-checks:local .`
 using a trusted Dockerfile outside the untrusted PR, or `docker pull` a trusted image.
 Revu never builds or pulls images or falls back to running these commands on the host.
-The image must already contain `/bin/sh`, `tar`, the tools and all their dependencies;
-it must work as user 65532, without its own entry point or declared volumes.
+
+If you already use Docker check tools, your image must be installed locally and
+include `/bin/sh`, `tar` and the tools and their dependencies. Revu replaces the
+image's entry point with `/bin/sh`, which unpacks the checkout and starts the
+configured command directly as user 65532. Revu refuses images that declare volumes.
 
 In trusted host configuration, for example:
 
@@ -111,11 +114,15 @@ cmd = "biome check --reporter=json {files}"
 format = "biome-json"
 ```
 
-Use the image's local tag, digest or ID. Commands run in `/app` on a fresh copy of
-the checkout without `.git`; nothing is copied back. Docker checks have a 120-second
-limit. A nonempty `fix_verify` requires `fix_verify_image` in host configuration,
-not repository rules. Verification uses the configured `fix.verify_timeout_ms`
-(up to 30 minutes); publication requires exit zero and confirmed container removal.
+Use the image's local tag, digest or ID. The checkout replaces the image's `/app`
+and excludes `.git`; nothing is copied back. `/tmp` starts empty and writable,
+with `HOME` set to `/tmp/home`. Install image dependencies outside `/app` and
+`/tmp`, because their original contents are hidden.
+
+Docker checks have a 120-second limit. A nonempty `fix_verify` requires
+`fix_verify_image` in host configuration, not repository rules. Verification uses
+the configured `fix.verify_timeout_ms` (up to 30 minutes); publication requires
+exit zero and confirmed container removal.
 An empty verification command leaves automated fixer behavior unchanged.
 
 Containers have no network, host mounts or host credentials. They run without

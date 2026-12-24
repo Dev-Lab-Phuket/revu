@@ -4,6 +4,7 @@ mod docker;
 
 use std::{
     fs::File,
+    future::Future,
     path::{Path, PathBuf},
     process::Stdio,
     time::Duration,
@@ -23,7 +24,8 @@ struct PendingRemoval {
 }
 
 static SERIAL: Mutex<Option<PendingRemoval>> = Mutex::const_new(None);
-static READY: OnceCell<Result<(Docker, u32), String>> = OnceCell::const_new();
+type Readiness = OnceCell<Result<(Docker, u32), String>>;
+static READY: Readiness = OnceCell::const_new();
 // Leave a margin for creation and cleanup before another process may reap a run.
 const MAX_RUN: Duration = Duration::from_secs(40 * 60);
 
@@ -102,17 +104,11 @@ pub async fn run(
         let Ok(checkout) = checkout.canonicalize() else {
             return SandboxResult::unavailable("checkout directory unavailable");
         };
-        let ready = READY
-            .get_or_init(|| async {
-                let docker = Docker::resolve(&checkout)?;
-                let cpus = docker.ready().await?;
-                Ok((docker, cpus))
-            })
-            .await;
-        let (docker, cpus) = match ready {
-            Ok(ready) => ready,
-            Err(reason) => return SandboxResult::unavailable(reason),
-        };
+        let (docker, cpus) =
+            match ready(&READY, &cancel, deadline, || Docker::resolve(&checkout)).await {
+                Ok(ready) => ready,
+                Err(result) => return result,
+            };
         if !docker.safe_for(&checkout) {
             return SandboxResult::unavailable("Docker client PATH overlaps the checkout");
         }
@@ -150,6 +146,40 @@ fn stopped(cancel: &CancellationToken, deadline: Instant) -> Option<SandboxOutco
     }
 }
 
+async fn before_create<T>(
+    cancel: &CancellationToken,
+    deadline: Instant,
+    work: impl Future<Output = T>,
+) -> Result<T, SandboxResult> {
+    tokio::select! {
+        biased;
+        () = cancel.cancelled() => Err(SandboxResult::new(SandboxOutcome::Cancelled)),
+        () = tokio::time::sleep_until(deadline) => Err(SandboxResult::new(SandboxOutcome::TimedOut)),
+        result = work => Ok(result),
+    }
+}
+
+async fn ready<'a>(
+    cache: &'a Readiness,
+    cancel: &CancellationToken,
+    deadline: Instant,
+    resolve: impl FnOnce() -> Result<Docker, String>,
+) -> Result<&'a (Docker, u32), SandboxResult> {
+    // Race the whole initialization so an interrupted check leaves the cache empty.
+    before_create(
+        cancel,
+        deadline,
+        cache.get_or_init(|| async {
+            let docker = resolve()?;
+            let cpus = docker.ready().await?;
+            Ok((docker, cpus))
+        }),
+    )
+    .await?
+    .as_ref()
+    .map_err(SandboxResult::unavailable)
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn execute(
     docker: &Docker,
@@ -163,20 +193,29 @@ async fn execute(
     pending: &mut Option<PendingRemoval>,
 ) -> SandboxResult {
     if let Some(previous) = pending.as_mut() {
-        if !docker.remove(&previous.name, &mut previous.id).await {
-            let mut result =
-                SandboxResult::unavailable("previous sandbox removal could not be confirmed");
-            result.removal_confirmed = false;
-            return result;
+        // Retry within this run's budget; the original removal attempt below
+        // is still unconditional, and an interrupted retry retains the identity.
+        match before_create(
+            cancel,
+            deadline,
+            docker.remove(&previous.name, &mut previous.id),
+        )
+        .await
+        {
+            Ok(true) => *pending = None,
+            unconfirmed => {
+                let mut result = unconfirmed.err().unwrap_or_else(|| {
+                    SandboxResult::unavailable("previous sandbox removal could not be confirmed")
+                });
+                result.removal_confirmed = false;
+                return result;
+            }
         }
-        *pending = None;
     }
-    if let Some(outcome) = stopped(cancel, deadline) {
-        return SandboxResult::new(outcome);
-    }
-    let image_id = match docker.image(&image).await {
-        Ok(id) => id,
-        Err(reason) => return SandboxResult::unavailable(reason),
+    let image_id = match before_create(cancel, deadline, docker.image(&image)).await {
+        Ok(Ok(id)) => id,
+        Ok(Err(reason)) => return SandboxResult::unavailable(reason),
+        Err(result) => return result,
     };
     let archive_cancel = cancel.child_token();
     let worker_cancel = archive_cancel.clone();

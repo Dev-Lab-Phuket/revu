@@ -28,19 +28,23 @@ fallback for a failed Docker run.
 
 The operator selects the locally installed image in trusted host configuration
 (`repos.static[].image` with `runner = "docker"`, and `repos[].fix_verify_image`
-with `fix_verify`). Pull or build it independently of untrusted PR code. The image
-needs a shell (`/bin/sh`), tar, tools and dependencies already installed; it must
-work as user 65532 without its own entry point or declared volumes. Revu uses the
-owner's Docker context and requires a Linux engine with resource limits and the
-built-in seccomp profile.
+with `fix_verify`). Pull or build it independently of untrusted PR code. Revu
+replaces the image's entry point with `/bin/sh`, which unpacks the checkout and
+starts the configured command directly as user 65532. The image must already
+contain that shell, tar, the tools and their dependencies. Revu refuses images
+that declare volumes. It uses the owner's Docker context and requires a Linux
+engine with resource limits and the built-in seccomp profile.
 
 Each run receives a disposable archive of the checkout, excluding `.git`, with
 symlinks preserved as links and no host mounts, Docker socket, host credentials
 or network. It runs without root or capabilities, with no new privileges, a
 read-only image, 4 GiB memory (no additional swap), at most two CPUs, 512 processes,
 64 MiB shared memory and bounded temporary space (2 GiB `/app` and 512 MiB `/tmp`).
-The archive is limited to 1 GiB and 100,000 entries. Docker checks timeout after
-120 seconds; fixer verification uses the configured timeout (up to 30 minutes).
+The checkout replaces the image's `/app`, and `/tmp` starts empty and writable
+with `HOME` set to `/tmp/home`. Install dependencies outside both paths, since
+their original contents are hidden. The archive is limited to 1 GiB and 100,000
+entries. Docker checks time out after 120 seconds; fixer verification uses the
+configured timeout (up to 30 minutes).
 Output is bounded and untrusted. Verification cannot publish files created or
 modified inside the container; only a normal zero exit with confirmed container
 removal permits publication when verification is configured.

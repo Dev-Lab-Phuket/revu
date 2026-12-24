@@ -16,6 +16,7 @@ id=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
 young=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
 case "$1 $2" in
   'info --format')
+    [ -z "${REVU_SANDBOX_TEST_CLIENT_SECRET+x}${HTTPS_PROXY+x}" ] || exit 1
     printf 'linux true true true true true 8 ["name=seccomp,profile=builtin"]\n'
     [ "$MODE" != bad_clock ] || { printf 'invalid clock\n'; exit 0; }
     printf '2000-01-01T01:00:00Z\n';;
@@ -50,7 +51,10 @@ case "$1 $2" in
   'container ls')
     case "$6" in
       label=*)
-        if [ "$MODE" = stale ]; then
+        if [ "$MODE" = slow_ready ]; then
+          printf 'started\n' > "$STATE/ready-started"
+          exec /bin/sleep 14
+        elif [ "$MODE" = stale ]; then
           printf '%s old\n%s young\n' "$id" "$young"
         elif [ -f "$STATE/name" ]; then
           printf '%s %s\n' "$id" "$(/bin/cat "$STATE/name")"
@@ -113,6 +117,69 @@ esac
     fn absent(&self) {
         assert!(!self.dir.path().join("name").exists());
     }
+}
+
+#[tokio::test]
+async fn interrupted_readiness_is_not_cached() {
+    let f = Fixture::new();
+    let cache = Readiness::new();
+    let cancel = CancellationToken::new();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let started = f.dir.path().join("ready-started");
+    let (result, ()) = tokio::join!(
+        ready(&cache, &cancel, deadline, || Ok(f.docker("slow_ready"))),
+        async {
+            tokio::time::timeout_at(deadline, async {
+                while !started.exists() {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("Docker stale-container lookup started");
+            cancel.cancel();
+        },
+    );
+    assert_eq!(result.err().unwrap().outcome, SandboxOutcome::Cancelled);
+    assert!(cache.get().is_none());
+
+    let cancel = CancellationToken::new();
+    let deadline = Instant::now() + Duration::from_millis(200);
+    let result = ready(&cache, &cancel, deadline, || Ok(f.docker("slow_ready"))).await;
+    assert_eq!(result.err().unwrap().outcome, SandboxOutcome::TimedOut);
+    assert!(cache.get().is_none());
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let (_, cpus) = ready(&cache, &cancel, deadline, || Ok(f.docker("normal")))
+        .await
+        .unwrap();
+    assert_eq!(*cpus, 2);
+}
+
+#[tokio::test]
+async fn docker_client_does_not_inherit_host_environment() {
+    const SECRET: &str = "REVU_SANDBOX_TEST_CLIENT_SECRET";
+    const PROXY: &str = "https://dummy.invalid:8080";
+    if std::env::var(SECRET).as_deref() == Ok("dummy secret") {
+        assert_eq!(std::env::var("HTTPS_PROXY").as_deref(), Ok(PROXY));
+        assert_eq!(Fixture::new().docker("normal").ready().await.unwrap(), 2);
+        return;
+    }
+    let child = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "sandbox::tests::docker_client_does_not_inherit_host_environment",
+        ])
+        .env_clear()
+        .env(SECRET, "dummy secret")
+        .env("HTTPS_PROXY", PROXY)
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&child.stdout);
+    assert!(
+        child.status.success() && stdout.contains("1 passed"),
+        "{stdout}\n{}",
+        String::from_utf8_lossy(&child.stderr)
+    );
 }
 
 #[tokio::test]

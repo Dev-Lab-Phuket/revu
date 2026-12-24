@@ -257,6 +257,29 @@ async fn host_isolation_and_normal_commands() {
     let socket = host.path().join("socket");
     fs::write(&secret, "dummy host secret").unwrap();
     let _socket = UnixListener::bind(&socket).unwrap();
+    for (path, mode) in [(host.path(), 0o755), (&secret, 0o644), (&socket, 0o777)] {
+        fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+    }
+    let mount = format!(
+        "type=bind,source={},target=/probe,readonly",
+        host.path().display()
+    );
+    assert_eq!(
+        success(&[
+            "run",
+            "--rm",
+            "--pull=never",
+            "--network=none",
+            "--user=65532:65532",
+            "--mount",
+            &mount,
+            "--entrypoint=/bin/sh",
+            &image(),
+            "-ec",
+            "test -S /probe/socket; cat /probe/secret",
+        ]),
+        "dummy host secret"
+    );
     let checkout = Checkout::new();
     symlink(&secret, checkout.dir.path().join("external")).unwrap();
     let result = checkout

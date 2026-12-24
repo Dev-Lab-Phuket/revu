@@ -118,13 +118,16 @@ learnings = "user"    # "repo" for the team stage
 # fix_verify = "cargo test"
 # fix_verify_image = "my-project-checks:local" # required when fix_verify is nonempty
 # Set these in this trusted host file, never in repository config.
-# Pull or build the image yourself before running Revu. It needs /bin/sh, tar,
-# tools and dependencies already installed, and must work as user 65532
-# without its own entry point or declared volumes. Verification runs on a disposable copy in /app;
-# changes made there never reach the published fix. Only a zero exit with
-# confirmed container removal allows publication when verification is configured.
-# The sandbox has no network, host mounts or host credentials. It runs as a
-# non-root user with no capabilities and a read-only image, 4 GiB of memory,
+# These image requirements apply to verification and Docker checks. Install the
+# image locally with /bin/sh, tar, the tools and all dependencies. Revu replaces
+# its entry point with /bin/sh, which unpacks the checkout and starts the
+# configured command directly as user 65532. Images declaring volumes are refused.
+# The checkout replaces the image's /app, /tmp starts empty and writable, and HOME
+# is /tmp/home. Install image dependencies outside /app and /tmp, because their
+# original contents are hidden. Sandbox changes never reach the published fix.
+# Only a zero exit with confirmed removal allows publication when verification is configured.
+# The sandbox has no network, host mounts, host credentials or capabilities.
+# It has a read-only image, 4 GiB of memory,
 # at most 2 CPUs, 512 processes and writable temporary space only
 # (2 GiB /app, 512 MiB /tmp).
 # Source is capped at 1 GiB and 100,000 entries. Verification uses the configured
