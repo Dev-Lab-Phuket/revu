@@ -291,6 +291,7 @@ touch "$XDG_CACHE_HOME/qmd/index.sqlite"
 printf '%s\n' "$*" >> "$XDG_CACHE_HOME/qmd-calls"
 printf '%s\n' 'private subprocess canary' >&2
 case "$*" in
+  'ls project') printf '%s\n' 'No files found in collection: project';;
   '--index index ls docs') printf '%s\n' 'No files found in collection: docs';;
   *) printf '%s\n' 'private listing canary'; exit 1;;
 esac
@@ -345,7 +346,55 @@ esac
         fs::read_to_string(&calls).unwrap(),
         "--index index ls docs\n--index index ls missing\n"
     );
+    assert!(existing.contains("[pass] qmd: home index"));
     fs::remove_file(&calls).unwrap();
+
+    let dir = fixture.repo.join(".qmd");
+    fs::create_dir(&dir).unwrap();
+    let config = dir.join("index.yml");
+    fs::write(
+        &config,
+        "collections: {project: {path: .}, other: {path: ..}}",
+    )
+    .unwrap();
+    let missing = run();
+    assert!(
+        missing.contains("project index") && missing.contains(".qmd: unavailable"),
+        "{missing}"
+    );
+    assert!(
+        !missing.contains("revu qmd sync") && !calls.exists() && !dir.join("index.sqlite").exists()
+    );
+    fs::write(dir.join("index.sqlite"), "").unwrap();
+    let healthy = run();
+    assert!(
+        healthy.contains("project index") && healthy.contains("[pass] qmd:project: available"),
+        "{healthy}"
+    );
+    assert_eq!(fs::read_to_string(&calls).unwrap(), "ls project\n");
+    fs::remove_file(&calls).unwrap();
+    for (yaml, message) in [
+        ("collections: [", "unavailable"),
+        ("collections: {}", "no matching collections"),
+    ] {
+        fs::write(&config, yaml).unwrap();
+        let broken = run();
+        assert!(
+            broken.contains(message) && broken.contains("project index"),
+            "{broken}"
+        );
+        assert!(!broken.contains("revu qmd sync") && !calls.exists());
+    }
+
+    let other = fixture.root().join("other");
+    fs::rename(&dir, &other).unwrap();
+    std::os::unix::fs::symlink(&other, &dir).unwrap();
+    let linked = run();
+    assert!(
+        linked.contains(".qmd: unavailable") && !linked.contains("revu qmd sync"),
+        "{linked}"
+    );
+    assert!(!calls.exists());
 
     fixture
         .git(&["config", "extensions.worktreeConfig", "true"])

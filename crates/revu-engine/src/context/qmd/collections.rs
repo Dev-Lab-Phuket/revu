@@ -54,7 +54,9 @@ pub fn discover_collections(
 fn collection_command(executable: &OsStr, env: &ChildEnv, args: &[&str]) -> Result<String, String> {
     let label = format!("QMD collection {}", args.join(" "));
     let (status, bytes, truncated) = capture(
-        host_command(executable, env).arg("collection").args(args),
+        host_command(executable, env, None)
+            .arg("collection")
+            .args(args),
         Duration::from_secs(10),
         1024 * 1024,
         None,

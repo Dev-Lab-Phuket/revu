@@ -1,6 +1,6 @@
 use super::process::{Cancel, capture, capture_streams_observing_spawn, check};
 use crate::{
-    cli::local_repo::qmd_repo_identity,
+    cli::local_repo::{qmd_main_root, qmd_repo_identity},
     input::{
         chunk::{ChunkWork, ReviewChunk, js_cmp, sha256},
         git::{Git, GitOptions},
@@ -11,6 +11,7 @@ use revu_core::{
     child_env::ChildEnv,
     config::{MAX_QMD_COLLECTIONS, valid_qmd_collection},
     control::js_whitespace,
+    path::expand_path,
     types::{QmdReport, QmdStatus, ReviewInput},
 };
 use serde::{Deserialize, Serialize};
@@ -19,8 +20,8 @@ use serde_json::Value;
 use std::{
     collections::{BTreeMap, BTreeSet, HashSet},
     ffi::OsStr,
-    io,
-    path::Path,
+    fs, io,
+    path::{Path, PathBuf},
     process::Command,
     time::{Duration, Instant},
 };
@@ -57,41 +58,178 @@ pub struct QmdEvidence {
 }
 
 /// A nonempty, validated set of collection arguments for one repository.
-pub struct QmdScope(Vec<String>);
+#[derive(Debug)]
+pub struct QmdScope {
+    names: Vec<String>,
+    project: Option<PathBuf>,
+}
+
+#[derive(Debug)]
+pub struct QmdScopeError {
+    pub status: QmdStatus,
+    pub project: Option<PathBuf>,
+}
+
+impl From<QmdStatus> for QmdScopeError {
+    fn from(status: QmdStatus) -> Self {
+        Self {
+            status,
+            project: None,
+        }
+    }
+}
 
 impl QmdScope {
     pub fn new(names: Vec<String>) -> Option<Self> {
         ((1..=MAX_QMD_COLLECTIONS).contains(&names.len())
             && names.iter().all(|name| valid_qmd_collection(name)))
-        .then_some(Self(names))
+        .then_some(Self {
+            names,
+            project: None,
+        })
     }
 
     pub fn resolve(
         host_context: &Value,
         git: &Git,
-        cwd: &std::path::Path,
+        cwd: &Path,
         expected_repo: Option<&str>,
         options: GitOptions<'_>,
-    ) -> Option<Self> {
-        let mappings = host_context["qmd_collections"].as_object()?;
-        if host_context["qmd"] != true || mappings.is_empty() {
-            return None;
+        env: &ChildEnv,
+    ) -> Result<Self, QmdScopeError> {
+        use QmdStatus::{Unavailable, Unmapped};
+        if host_context["qmd"] != true {
+            return Err(Unmapped.into());
         }
-        let repo = qmd_repo_identity(git, cwd, options)?;
+        let repo = qmd_repo_identity(git, cwd, options).ok_or(Unmapped)?;
         if expected_repo.is_some_and(|expected| expected != repo) {
-            return None;
+            return Err(Unmapped.into());
         }
-        let names = mappings.get(&repo)?.as_array()?;
+        if let Some(root) = qmd_main_root(git, cwd, options).map_err(|_| Unavailable)?
+            && let Some(scope) = Self::project_scope(&root, git, options, env)?
+        {
+            return Ok(scope);
+        }
+        let names = host_context["qmd_collections"][&repo]
+            .as_array()
+            .ok_or(Unmapped)?;
         Self::new(
             names
                 .iter()
                 .map(|name| name.as_str().map(str::to_owned))
-                .collect::<Option<_>>()?,
+                .collect::<Option<_>>()
+                .ok_or(Unmapped)?,
         )
+        .ok_or(Unmapped.into())
+    }
+
+    fn project_scope(
+        root: &Path,
+        git: &Git,
+        options: GitOptions<'_>,
+        env: &ChildEnv,
+    ) -> Result<Option<Self>, QmdScopeError> {
+        let dir = root.join(".qmd");
+        let config = [dir.join("index.yaml"), dir.join("index.yml")];
+        let Some(file) = config.iter().find(|file| {
+            file.try_exists()
+                .unwrap_or_else(|e| e.kind() != io::ErrorKind::NotADirectory)
+        }) else {
+            return Ok(None);
+        };
+        let error = |status| QmdScopeError {
+            status,
+            project: Some(dir.clone()),
+        };
+        let args = ["ls-files", "-z", "--", ":(top,icase,literal).qmd"];
+        let limits = GitOptions {
+            stdout_limit: Some(16_384),
+            stderr_limit: None, // Only stdout overflow proves there are tracked paths.
+            timeout: options.timeout.or(Some(QMD_TIMEOUT)),
+            ..options
+        };
+        match git.bytes(root, &args, limits) {
+            Ok(Some(tracked)) if tracked.is_empty() => {}
+            Ok(_) => return Ok(None),
+            Err(_) => return Err(error(QmdStatus::Unavailable)),
+        }
+        let home = env.get(OsStr::new("HOME")).map(Path::new);
+        let names = project_collections(root, &dir, file, home).map_err(error)?;
+        Ok(Some(Self {
+            names,
+            project: Some(dir),
+        }))
     }
 
     pub fn collections(&self) -> &[String] {
-        &self.0
+        &self.names
+    }
+
+    pub fn project(&self) -> Option<&Path> {
+        self.project.as_deref()
+    }
+
+    fn index_exists(&self, env: &ChildEnv) -> bool {
+        match self.project() {
+            Some(dir) => project_index_exists(dir),
+            None => host_index_exists(env),
+        }
+    }
+}
+
+fn project_index_exists(dir: &Path) -> bool {
+    dir.join("index.sqlite")
+        .symlink_metadata()
+        .is_ok_and(|meta| meta.is_file())
+}
+
+fn project_collections(
+    root: &Path,
+    dir: &Path,
+    config: &Path,
+    home: Option<&Path>,
+) -> Result<Vec<String>, QmdStatus> {
+    #[derive(Deserialize)]
+    struct Index {
+        #[serde(default)]
+        collections: BTreeMap<String, Collection>,
+    }
+    #[derive(Deserialize)]
+    struct Collection {
+        path: String,
+    }
+
+    if !dir.symlink_metadata().is_ok_and(|meta| meta.is_dir())
+        || !config.is_file()
+        || !project_index_exists(dir)
+    {
+        return Err(QmdStatus::Unavailable);
+    }
+    let bytes = fs::read(config).map_err(|_| QmdStatus::Unavailable)?;
+    let index: Index = serde_yaml_ng::from_slice(&bytes).map_err(|_| QmdStatus::Unavailable)?;
+    let mut names = Vec::new();
+    for (name, collection) in index.collections {
+        if !valid_qmd_collection(&name) || collection.path.is_empty() {
+            continue;
+        }
+        let Ok(folder) = expand_path(&collection.path, home, root).canonicalize() else {
+            continue;
+        };
+        if !folder.is_dir() || !folder.starts_with(root) {
+            continue;
+        }
+        // Both a nested checkout and a linked worktree have a .git entry.
+        let mut ancestors = folder.ancestors().take_while(|path| *path != root);
+        if ancestors.all(|path| {
+            matches!(path.join(".git").symlink_metadata(), Err(e) if e.kind() == io::ErrorKind::NotFound)
+        }) {
+            names.push(name);
+        }
+    }
+    match names.len() {
+        0 => Err(QmdStatus::Unmapped),
+        1..=MAX_QMD_COLLECTIONS => Ok(names),
+        _ => Err(QmdStatus::Unavailable),
     }
 }
 
@@ -224,7 +362,7 @@ fn retrieve(
         ..QmdReport::default()
     };
     let mut topics = Vec::new();
-    if !queries.is_empty() && !host_index_exists(options.env) {
+    if !queries.is_empty() && !options.scope.index_exists(options.env) {
         report.status = QmdStatus::Unavailable;
     } else {
         let mut raw_left = QMD_RAW_STDOUT_MAX_BYTES;
@@ -240,7 +378,8 @@ fn retrieve(
                 report.status = QmdStatus::Unavailable;
                 break;
             }
-            let mut command = host_command(options.executable, options.env);
+            let mut command =
+                host_command(options.executable, options.env, options.scope.project());
             command
                 .args(["search", "--json", "-n"])
                 .arg(QMD_RESULT_LIMIT.to_string());
@@ -292,15 +431,15 @@ fn retrieve(
     Ok(QmdRetrieval { topics, report })
 }
 
-fn host_command(executable: &OsStr, env: &ChildEnv) -> Command {
+fn host_command(executable: &OsStr, env: &ChildEnv, project: Option<&Path>) -> Command {
     let mut command = Command::new(executable);
-    // Do not run in the reviewed checkout or autodiscover a project index.
-    command
-        .current_dir("/")
-        .env_clear()
-        .envs(env)
-        .env_remove("INDEX_PATH")
-        .args(["--index", "index"]);
+    command.env_clear().envs(env).env_remove("INDEX_PATH");
+    if let Some(dir) = project {
+        // Let QMD discover the project without running a launcher at the checkout root.
+        command.current_dir(dir).env_remove("QMD_CONFIG_DIR");
+    } else {
+        command.current_dir("/").args(["--index", "index"]);
+    }
     if let Some(path) = env.get(OsStr::new("PATH")) {
         let absolute = std::env::split_paths(path).filter(|dir| dir.is_absolute());
         let path = std::env::join_paths(absolute)
@@ -334,13 +473,13 @@ pub fn collection_health(options: &QmdOptions<'_>, collection: &str) -> QmdColle
         .collections()
         .iter()
         .any(|name| name == collection)
-        || !host_index_exists(options.env)
+        || !options.scope.index_exists(options.env)
     {
         return Unavailable;
     }
     let run = |args: &[&str]| {
         capture(
-            host_command(options.executable, options.env).args(args),
+            host_command(options.executable, options.env, options.scope.project()).args(args),
             options.timeout,
             QMD_RAW_STDOUT_MAX_BYTES,
             options.cancelled,

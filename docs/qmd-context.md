@@ -1,16 +1,51 @@
 # Scoped QMD wiki context
 
-Revu optionally includes bounded, untrusted wiki excerpts in review prompts.
-Revu searches an existing host QMD index; it never creates an index, indexes
-documents, or builds embeddings.
-The `qmd` program may write during startup, including when listing collections:
-QMD can save its model defaults and refresh collection metadata in the existing
-SQLite database. Revu does not request those writes or run QMD indexing commands.
+Set `qmd = true` under `[context]` in your trusted host `config.toml`.
+Run `revu init` if you need a config. Neither `.revu.yaml` nor an implicitly
+found checkout-relative config can enable QMD. Put `qmd` on the host `PATH`.
+Both indexes require a single local GitHub origin that matches the review.
 
-1. Make the `qmd` executable available on the host `PATH`. Use an existing
-   collection or register your documentation directory yourself, for example
+**Check what you index.** The review model may receive untrusted excerpts from
+anything QMD indexed under a selected collection folder. This includes ignored
+notes and files in nested repositories if you indexed them. Revu never creates
+or updates an index. QMD itself may save model defaults or metadata at startup.
+
+## Project index
+
+Keep `.qmd/` out of Git. Run these commands from the main checkout root.
+If a script sets the working directory, make sure `PWD` matches it.
+QMD 2.8.3 uses `PWD` to decide where to create `.qmd/`.
+
+```sh
+qmd init
+qmd collection add docs --name team-docs
+qmd update
+```
+
+Revu looks for `.qmd/index.yaml` first, then `.qmd/index.yml`. It ignores a
+tracked `.qmd`. Linked worktrees use the main checkout. A nested repository
+never inherits a parent index. A project index wins over any home mapping.
+It needs no `revu qmd sync`.
+
+Revu reads each collection's `path` relative to the root and expands `~`.
+It keeps existing folders in this repository, not folders in nested checkouts
+or linked worktrees. The name rules below apply. No matches means `unmapped`.
+A symlinked `.qmd`, invalid config, missing `index.sqlite` or more than eight
+matching collections means `unavailable`. Neither result starts QMD or falls
+back to the home index. Reviews continue without excerpts.
+
+Run `revu doctor` in the checkout or worktree. It names the selected index and
+checks only the collections a review would search. It reports document counts
+when available. It does not run review queries or print document names or text.
+
+## Home index
+
+Without a project index, Revu searches only mapped collections in the home
+`index`. An inherited `INDEX_PATH` does not select the database.
+
+1. Use an existing collection or register one yourself, for example
    `qmd --index index collection add /absolute/path/to/wiki --name team-docs`.
-2. Run `revu init` if you do not have a host config, then run `revu qmd sync`.
+2. Run `revu qmd sync`.
    It matches collection folders to GitHub origins, including linked worktrees,
    and previews changes for all repositories. It keeps manual names that still
    exist and removes stale names. It reports kept names whose folders belong to a
@@ -19,19 +54,12 @@ SQLite database. Revu does not request those writes or run QMD indexing commands
    an interactive prompt. Use the global `--config` option to select a different
    config file.
 
-   **Check the mappings before approving.** Passages from every mapped collection
-   can be sent to the review model, including private or ignored notes in a
-   collection folder if QMD indexed them. Revu never adds collections or indexes
-   their contents. Run `revu qmd sync` again after adding, renaming, or removing
-   collections in QMD. Sync offers detected collections again after you remove
-   them from a mapping. If you left one out on purpose, do not use `--yes`;
-   decline the proposed changes and edit the mappings by hand.
-3. Run `revu doctor` from that checkout or worktree. It checks only mapped
-   collections and reports availability and document counts when it can read
-   a complete supported listing. A missing host index is unavailable; neither
-   Doctor nor a review creates it. It also skips QMD if the effective origin disagrees with
-   the shared origin. It does not issue review queries or print document names,
-   content, or subprocess diagnostics.
+   **Check the mappings before approving.** Run sync again after adding, renaming
+   or removing collections. Sync offers detected names again if you remove them
+   from a mapping. If you left one out on purpose, decline the proposed changes
+   and edit the mappings by hand.
+3. Run `revu doctor` to check the mapped collections. A missing home index is
+   `unavailable`. A missing mapping or an origin mismatch is `unmapped`.
 
 ### Manual mapping
 
@@ -53,15 +81,9 @@ its head fork. Each mapping takes 1–8 distinct names, at most 64 characters ea
 starting with a letter or digit and containing only ASCII letters, digits, `_`
 and `-`.
 
-`qmd = true` without a matching mapping does not search anything. With
-no trusted repository identity, no mapping, or a failed lookup, reviews proceed
-without wiki excerpts. An implicitly discovered checkout-relative config
-cannot grant QMD access. Revu uses the host `index`, not a checkout-local `.qmd`
-index or an inherited `INDEX_PATH` override. It discards QMD's combined
-index-wide and collection context metadata. Map only collections whose
-contents may be sent to the configured reviewer model.
-
 ## Ranked lexical retrieval
+
+Revu discards QMD's combined index-wide and collection context metadata.
 
 Revu builds up to three distinct lexical searches from the filtered review
 scope. It uses topical file stems and module names, plus camelCase and snake_case

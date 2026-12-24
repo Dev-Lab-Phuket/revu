@@ -311,12 +311,17 @@ fn local_state_cache_pinned_inputs() {
 async fn local_config_optional_context_and_custom_agents_reach_review_tasks() {
     let mut fixture = Fixture::new();
     let qmd = fixture.context.root().join("qmd");
-    let index = fixture.context.home.join(".cache/qmd/index.sqlite");
-    fs::create_dir_all(index.parent().unwrap()).unwrap();
-    fs::write(index, "").unwrap();
+    let project = fixture.context.repo.join(".qmd");
+    fs::create_dir(&project).unwrap();
+    fs::write(
+        project.join("index.yml"),
+        "collections: {local-docs: {path: .}}",
+    )
+    .unwrap();
+    fs::write(project.join("index.sqlite"), "").unwrap();
     shell_fixture(
         &qmd,
-        r#"case "$*" in '--index index search --json -n 5 -c local-docs -- '*) ;; *) exit 1;; esac
+        r#"case "$*" in 'search --json -n 5 -c local-docs -- '*) ;; *) exit 1;; esac
 printf '%s\n' '[{"file":"qmd://local-docs/fixture.md","score":0.9,"snippet":"fixture-qmd-evidence é","context":"private-qmd-metadata"},{"file":"qmd://foreign/fixture.md","score":1,"snippet":"foreign-local-canary"}]'"#,
     )
     .unwrap();
@@ -344,7 +349,7 @@ printf '%s\n' '[{"file":"qmd://local-docs/fixture.md","score":0.9,"snippet":"fix
                 "@ENDPOINT@",
                 &format!("http://127.0.0.1:{}/v1", endpoint.port),
             )
-            .replace("qmd = false", "qmd = true\n[context.qmd_collections]\n'fixture/local-review' = ['local-docs']\n'fixture/other' = ['foreign']")
+            .replace("qmd = false", "qmd = true")
             .replace("[models]", "[models]\nfixer = 'fixture-model'")
             + "\n[profiles.standard]\nreviewers=['correctness']\n[profiles.standard.samples]\ncorrectness=1\n[review]\ncaller_evidence=true\nevidence_read_budget=6\n"),
         Some(&fixture.context.home),
