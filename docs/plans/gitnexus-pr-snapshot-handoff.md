@@ -99,7 +99,9 @@ Amend §19 through a new post-frozen-§14 spec section: completeness means every
 | Analyzer per-file maximum | 512 KiB (`--max-file-size 512`) |
 | Analyzer workers | 1 |
 | Preparation/validation budgets | Separate finite 240-second pre/post budgets; analyzer waits for completion or caller cancellation (§44) |
-| Combined stdout/stderr capture | 1 MiB maximum |
+| Git output, except the tracked-file listing | 1 MiB maximum in total |
+| Tracked-file listing; analyzer metadata | 16 MiB maximum each |
+| Analyzer stdout/stderr | Drained and discarded; only the byte count is kept |
 | MCP queries | Existing query budgets |
 
 These are best-effort bounded operation controls, not hard CPU/RSS/disk quotas or a global scheduler. Distinguish source preflight, enforceable deadlines/output limits, and monitoring; disk polling is not a hard quota. One preparation/invocation has independent unique roots; concurrent invocations do not imply global admission coordination.

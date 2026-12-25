@@ -1,6 +1,6 @@
 use super::{
     mcp::{McpSession, unwrap_result},
-    process::{Cancel, capture_streams, check},
+    process::{Cancel, check, run_discarding_output},
 };
 use crate::{
     diff::parse::safe_source_path,
@@ -12,7 +12,7 @@ use crate::{
         },
         pr_provider::ProviderError,
     },
-    output::suggestion_source::read_suggestion_source,
+    output::suggestion_source::{read_source_up_to, read_suggestion_source},
 };
 use revu_core::{
     child_env::ChildEnv,
@@ -47,8 +47,9 @@ pub const SNAPSHOT_MAX_OUTPUT_BYTES: usize = 1024 * 1024;
 pub const SNAPSHOT_PREPARE_TIMEOUT: Duration = Duration::from_secs(240);
 pub const SNAPSHOT_ANALYZER_VERSION: &str = "1.6.12";
 const VALIDATION_TIMEOUT: Duration = Duration::from_secs(10);
-/// Lets the source check measure file lists that are too large for a review.
-const SOURCE_CHECK_OUTPUT: usize = 16 * SNAPSHOT_MAX_OUTPUT_BYTES;
+/// The tree listing and the analyzer's metadata grow with the repository, which
+/// `SNAPSHOT_MAX_LEAVES` already limits. This only bounds memory for long paths.
+const MAX_LISTING_BYTES: usize = 16 * 1024 * 1024;
 const RAW_ATTRIBUTES: &str = "* -text -ident -filter -working-tree-encoding\n";
 
 #[derive(Clone, Debug)]
@@ -98,7 +99,7 @@ pub fn check_snapshot_analyzer(
 /// Explain why reviews of the checkout's `HEAD` could not build a graph,
 /// without building one. An error means the check itself was inconclusive.
 /// `None` is not a promise: preparation can still fail, for example on its
-/// deadline or on output from later steps.
+/// deadline.
 pub fn check_snapshot_source(
     checkout: &Path,
     env: &ChildEnv,
@@ -127,31 +128,13 @@ pub fn check_snapshot_source(
     if !missing(&source.join(alternates.trim_end_matches('\n'))) {
         return Ok(Some("Git object alternates are not supported".into()));
     }
-    let list = budget.git_bytes(
-        &git,
-        &source,
-        &["ls-tree", "-rlz", "--full-tree", "HEAD"],
-        None,
-        SOURCE_CHECK_OUTPUT,
-    )?;
-    let files = list.iter().filter(|byte| **byte == 0).count();
-    let mut exceeded = Vec::new();
+    let list = budget.list_tree(&git, &source, "HEAD")?;
+    let files = list.split_terminator('\0').count();
     if files > SNAPSHOT_MAX_LEAVES {
-        exceeded.push(format!(
+        return Ok(Some(format!(
             "{files} tracked files (limit {SNAPSHOT_MAX_LEAVES})"
-        ));
+        )));
     }
-    if list.len() > SNAPSHOT_MAX_OUTPUT_BYTES {
-        exceeded.push(format!(
-            "{} KiB file list (limit {} KiB)",
-            list.len().div_ceil(1024),
-            SNAPSHOT_MAX_OUTPUT_BYTES / 1024
-        ));
-    }
-    if !exceeded.is_empty() {
-        return Ok(Some(exceeded.join(", ")));
-    }
-    let list = String::from_utf8(list).map_err(|_| "snapshot Git response malformed")?;
     Ok(parse_leaves(&list).err().map(Into::into))
 }
 
@@ -433,11 +416,7 @@ fn prepare(
         _ => return Err("snapshot Git object format unsupported"),
     };
     let comparison = Comparison::resolve(&git, &mut budget, input, &repo, &source, reviewed_tree)?;
-    let leaves = parse_leaves(&run(
-        &mut budget,
-        &source,
-        &["ls-tree", "-rlz", "--full-tree", &comparison.tree],
-    )?)?;
+    let leaves = parse_leaves(&budget.list_tree(&git, &source, &comparison.tree)?)?;
     let graph = root.join("graph");
     let template = format!("--template={}", path_text(&root.join("template"))?);
     budget.git(
@@ -538,7 +517,9 @@ fn prepare(
     binding.verify_source(&git, &mut budget)?;
     phase("pre_validation");
     let mut command = binding.command("analyze");
-    let (status, output, stderr_bytes, truncated) = capture_streams(
+    // The analyzer prints progress, not results, and prints more of it for a
+    // larger repository. The graph itself is validated below.
+    let (status, analyzer_output) = run_discarding_output(
         command.arg(&binding.graph).args([
             "--index-only",
             "--skip-fts",
@@ -548,23 +529,17 @@ fn prepare(
             "512",
         ]),
         SNAPSHOT_PREPARE_TIMEOUT,
-        budget.output,
         options.cancelled,
-        true,
     )
     .map_err(|error| match error.kind() {
         io::ErrorKind::TimedOut => "snapshot analyzer timed out",
         _ => "snapshot analyzer unavailable",
     })?;
-    if truncated {
-        return Err("snapshot output exceeded limit");
-    }
     if !status.success() {
         return Err("snapshot analyzer command failed");
     }
     phase("analysis");
     budget.deadline = Instant::now() + SNAPSHOT_PREPARE_TIMEOUT;
-    budget.output -= output.len() + stderr_bytes;
     binding.verify_source(&git, &mut budget)?;
     phase("post_validation");
     let metadata = binding.read_metadata()?;
@@ -576,7 +551,7 @@ fn prepare(
     binding.preparation_diagnostics = json!({
         "leafCount": binding.leaves.len(),
         "blobBytes": binding.leaves.iter().map(|leaf| leaf.size).sum::<usize>(),
-        "analyzerOutputBytes": output.len() + stderr_bytes,
+        "analyzerOutputBytes": analyzer_output,
         "processCleanup": "settled",
         "artifacts": "owned",
         "phases": phases,
@@ -859,7 +834,7 @@ impl SnapshotBinding {
 
     fn read_metadata(&self) -> Result<Value, &'static str> {
         let read = |path: &str| {
-            read_suggestion_source(&self.root, path, None)
+            read_source_up_to(&self.root, path, MAX_LISTING_BYTES as u64)
                 .and_then(|s| serde_json::from_str::<Value>(&s).ok())
                 .ok_or("snapshot metadata unavailable")
         };
@@ -1140,6 +1115,13 @@ impl<'a> Budget<'a> {
     ) -> Result<String, &'static str> {
         let bytes = self.git_bytes(git, cwd, args, stdin, self.output)?;
         self.output -= bytes.len();
+        String::from_utf8(bytes).map_err(|_| "snapshot Git response malformed")
+    }
+
+    /// List every tracked entry, outside the allowance for ordinary responses.
+    fn list_tree(&self, git: &Git, cwd: &Path, tree: &str) -> Result<String, &'static str> {
+        let args = ["ls-tree", "-rlz", "--full-tree", tree];
+        let bytes = self.git_bytes(git, cwd, &args, None, MAX_LISTING_BYTES)?;
         String::from_utf8(bytes).map_err(|_| "snapshot Git response malformed")
     }
 

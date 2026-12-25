@@ -347,7 +347,6 @@ mod tests {
         };
         let unsupported = "\
 [warn] gitnexus:large: no graph for reviews of current HEAD: 10001 tracked files (limit 10000)
-[warn] gitnexus:names: no graph for reviews of current HEAD: 1342 KiB file list (limit 1024 KiB)
 [warn] gitnexus:borrowed: no graph for reviews of current HEAD: Git object alternates are not supported
 [warn] gitnexus:missing: could not check graph support: checkout path unavailable
 ";

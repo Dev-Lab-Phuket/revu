@@ -21,10 +21,14 @@ and no unsupported escalation; it never falls back to the shared primary graph.
 
 ## Output and diagnostics
 
-Recognize only the pinned analyzer’s bounded progress frames. Project fixed
-phases, counts and elapsed time to host-only diagnostics, drain redraws, and do
-not accumulate or repeatedly charge progress against the 1 MiB non-progress
-stdout/stderr cap. Unknown output stays capped. No raw output, paths, arguments,
+Drain and discard everything the analyzer prints, and record only its byte count.
+It is progress, not graph evidence, and grows with the repository, so it never
+rejects a snapshot. The Rust implementation stops analysis after 240 seconds,
+which bounds a runaway analyzer, and accepts the graph only through its validated
+metadata. The tracked-file listing
+and analyzer metadata also grow with the repository: the leaf limit bounds their
+entries, and a separate 16 MiB limit bounds their memory. All other Git output
+keeps the shared 1 MiB cap. No raw output, paths, arguments,
 environment or exceptions enter structured details, public events, summaries or
 cache identity. Retained positively owned paths may reach operator-only cleanup
 warnings, not public route diagnostics. Warning-sink failures must not mask the
