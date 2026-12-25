@@ -534,8 +534,17 @@ impl Viewer {
                 } else {
                     "/ edit  esc clear  "
                 };
-                if self.selected_run().is_some() {
-                    format!("{filter}j/k move  enter open  ? help  t theme  q quit  l learnings")
+                if let Some(run) = self.selected_run() {
+                    let mut hint = format!(
+                        "{filter}j/k move  enter open  ? help  t theme  q quit  l learnings"
+                    );
+                    if let Some(count) = self.dashboard.learning_counts.get(&run.repo) {
+                        hint.push_str(&format!(" ({count})"));
+                        if hint.len() > width {
+                            hint = hint.replace("  ", " ");
+                        }
+                    }
+                    hint
                 } else {
                     format!("{filter}l learnings  ? help  t theme  q quit")
                 }
@@ -668,21 +677,7 @@ impl Viewer {
         if filtering && count == 0 && lines.len() < remaining {
             lines.push(StyledLine::from("No runs match").fg("muted"));
         }
-        let mut footer = vec!["".into(), StyledLine::from("Learnings by repo").bold(true)];
-        if self.dashboard.learning_counts.is_empty() {
-            footer.push("  none recorded".into());
-        }
-        for (repo, n) in &self.dashboard.learning_counts {
-            footer.push(format!("  {repo}: {n}").into());
-        }
-        let remaining = remaining.saturating_sub(lines.len());
-        let reserved = if filtering {
-            count
-        } else {
-            usize::from(!no_runs)
-        };
-        footer.truncate(remaining.saturating_sub(reserved));
-        let max_rows = remaining.saturating_sub(footer.len());
+        let max_rows = remaining.saturating_sub(lines.len());
         self.row_scroll = keep(self.row_scroll, self.row, count, max_rows);
         for (i, row) in self
             .visible_runs()
@@ -692,7 +687,6 @@ impl Viewer {
         {
             lines.push(run_row(row, i == self.row, width));
         }
-        lines.extend(footer);
         let results = if show_input {
             self.paint_run_filter(frame, area, count);
             below(area, 1)
