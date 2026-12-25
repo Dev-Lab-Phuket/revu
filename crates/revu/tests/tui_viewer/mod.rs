@@ -353,6 +353,64 @@ fn tui_render_dashboard_filter_cells_in_short_and_monochrome_terminals() {
 }
 
 #[test]
+fn tui_render_dashboard_runs_fill_the_body_without_a_learnings_footer() {
+    let mut viewer = Viewer::default();
+    assert!(!frame(&mut viewer, 80, 12).contains("Learnings by repo"));
+    viewer.replace_runs(
+        (0..20)
+            .map(|i| run_row(&format!("run-{i}"), &format!("owner/repo-{i}")))
+            .collect(),
+    );
+    viewer.dashboard.learning_counts = (0..20).map(|i| (format!("owner/repo-{i}"), i)).collect();
+    let screen = frame(&mut viewer, 80, 12);
+    assert!(!screen.contains("Learnings by repo"));
+    assert!(screen.lines().nth(10).unwrap().contains("completed run-6"));
+}
+
+#[test]
+fn tui_render_dashboard_learning_count_tracks_navigation_and_filtering() {
+    let mut viewer = Viewer::default();
+    viewer.replace_runs(vec![
+        run_row("first", "owner/alpha"),
+        run_row("second", "owner/beta"),
+        run_row("third", "owner/gamma"),
+    ]);
+    viewer
+        .dashboard
+        .learning_counts
+        .insert("owner/alpha".into(), 12);
+    viewer
+        .dashboard
+        .learning_counts
+        .insert("owner/beta".into(), 0);
+    assert!(frame(&mut viewer, 80, 12).contains("q quit  l learnings (12)"));
+    key(&mut viewer, KeyCode::Down);
+    assert!(frame(&mut viewer, 80, 12).contains("l learnings (0)"));
+    key(&mut viewer, KeyCode::Down);
+    assert!(
+        frame(&mut viewer, 80, 12)
+            .trim_end()
+            .ends_with("l learnings")
+    );
+    type_run_query(&mut viewer, "/alpha");
+    key(&mut viewer, KeyCode::Enter);
+    let screen = frame(&mut viewer, 80, 12);
+    let hint = screen.lines().last().unwrap();
+    for label in [
+        "/ edit",
+        "esc clear",
+        "j/k move",
+        "enter open",
+        "? help",
+        "t theme",
+        "q quit",
+        "l learnings (12)",
+    ] {
+        assert!(hint.contains(label), "{hint}");
+    }
+}
+
+#[test]
 fn tui_render_dashboard_learnings_use_the_filtered_selection() {
     let mut viewer = Viewer::default();
     let learnings = KeyEvent::from(KeyCode::Char('l'));
