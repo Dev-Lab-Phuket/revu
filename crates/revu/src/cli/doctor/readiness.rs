@@ -1,4 +1,9 @@
-use std::{env, fs, io::Read, path::PathBuf, thread};
+use std::{
+    env, fs,
+    io::Read,
+    path::{Path, PathBuf},
+    thread,
+};
 
 use clap::ArgMatches;
 use revu_core::child_env::ChildEnv;
@@ -39,7 +44,7 @@ pub(super) fn run(output: &mut CheckOutput, loaded: &Configured, args: &ArgMatch
                 (path, on_disk)
             })
             .collect();
-        gitnexus(output, &repos, &env::vars_os().collect());
+        gitnexus(output, &repos, &loaded.cwd, &env::vars_os().collect());
     }
     super::qmd::run(output, loaded);
     documentation(
@@ -96,7 +101,7 @@ pub(super) fn run(output: &mut CheckOutput, loaded: &Configured, args: &ArgMatch
 
 /// Graphs exist only while a review runs, so report whether reviews can build
 /// one: the shared analyzer once, then only the repositories that cannot.
-fn gitnexus(output: &mut CheckOutput, repos: &[(&str, PathBuf)], env: &ChildEnv) {
+fn gitnexus(output: &mut CheckOutput, repos: &[(&str, PathBuf)], cwd: &Path, env: &ChildEnv) {
     let mut checks = Vec::with_capacity(repos.len());
     // Reading every blob size is slow enough to notice across many checkouts.
     for batch in repos.chunks(MAX_CHECKS) {
@@ -119,22 +124,26 @@ fn gitnexus(output: &mut CheckOutput, repos: &[(&str, PathBuf)], env: &ChildEnv)
         });
     }
     // One missing installation affects every repository, so report it once.
-    let installed = checks.iter().any(|(analyzer, _)| analyzer.is_ok());
-    if installed {
-        output.check(
+    let analyzer = checks
+        .iter()
+        .map(|(analyzer, _)| *analyzer)
+        .reduce(Result::or)
+        .unwrap_or_else(|| check_snapshot_analyzer(cwd, env));
+    match analyzer {
+        Ok(()) => output.check(
             "pass",
             "gitnexus",
             format_args!("{SNAPSHOT_ANALYZER_VERSION} installed; each review builds its own graph"),
-        );
-    } else if let Some((Err(reason), _)) = checks.first() {
-        output.check(
+        ),
+        Err(reason) => output.check(
             "warn",
             "gitnexus",
             format_args!(
                 "reviews run without a graph: {reason}; install Node and GitNexus {SNAPSHOT_ANALYZER_VERSION} on PATH"
             ),
-        );
+        ),
     }
+    let installed = analyzer.is_ok();
     for ((path, _), (analyzer, source)) in repos.iter().zip(checks) {
         let mut warn = |detail| output.check("warn", format_args!("gitnexus:{path}"), detail);
         if let (true, Err(reason)) = (installed, analyzer) {
@@ -142,7 +151,7 @@ fn gitnexus(output: &mut CheckOutput, repos: &[(&str, PathBuf)], env: &ChildEnv)
         }
         match source {
             Ok(None) => (),
-            Ok(Some(reason)) => warn(format!("reviews run without a graph: {reason}")),
+            Ok(Some(reason)) => warn(format!("no graph for reviews of current HEAD: {reason}")),
             Err(reason) => warn(format!("could not check graph support: {reason}")),
         }
     }
@@ -228,7 +237,6 @@ mod tests {
     use std::{
         ffi::OsStr,
         os::unix::fs::{PermissionsExt, symlink},
-        path::Path,
     };
 
     #[test]
@@ -320,7 +328,7 @@ mod tests {
         install(&bin);
         let repo_bin = repos[0].1.join("bin");
         install(&repo_bin);
-        let report = |bin: &Path| {
+        let report = |repos: &[(&str, PathBuf)], bin: &Path| {
             let env = [
                 (
                     "PATH".into(),
@@ -330,20 +338,25 @@ mod tests {
             ]
             .into();
             let mut output = CheckOutput::default();
-            gitnexus(&mut output, &repos, &env);
+            gitnexus(&mut output, repos, &fixture.repo, &env);
             assert_eq!(output.outcome.code, 0);
             output.outcome.stdout
         };
         let unsupported = "\
-[warn] gitnexus:large: reviews run without a graph: 10001 tracked files (limit 10000)
-[warn] gitnexus:names: reviews run without a graph: 1342 KiB file list (limit 1024 KiB)
-[warn] gitnexus:borrowed: reviews run without a graph: Git object alternates are not supported
+[warn] gitnexus:large: no graph for reviews of current HEAD: 10001 tracked files (limit 10000)
+[warn] gitnexus:names: no graph for reviews of current HEAD: 1342 KiB file list (limit 1024 KiB)
+[warn] gitnexus:borrowed: no graph for reviews of current HEAD: Git object alternates are not supported
 [warn] gitnexus:missing: could not check graph support: checkout path unavailable
 ";
 
         manifest(SNAPSHOT_ANALYZER_VERSION);
+        // The installation matters even before any repository is configured.
         assert_eq!(
-            report(&bin),
+            report(&[], &bin),
+            "[pass] gitnexus: 1.6.12 installed; each review builds its own graph\n"
+        );
+        assert_eq!(
+            report(&repos, &bin),
             format!(
                 "[pass] gitnexus: 1.6.12 installed; each review builds its own graph\n{unsupported}"
             )
@@ -351,7 +364,7 @@ mod tests {
         // A checkout must not supply its own analyzer, even through an outside
         // target. Other repositories may still use it, as they do in reviews.
         assert_eq!(
-            report(&repo_bin),
+            report(&repos, &repo_bin),
             format!(
                 "[pass] gitnexus: 1.6.12 installed; each review builds its own graph\n\
                  [warn] gitnexus:small: reviews run without a graph: snapshot installed Node/GitNexus unavailable\n{unsupported}"
@@ -372,7 +385,7 @@ mod tests {
             manifest(version);
             executable(&bin, mode);
             assert_eq!(
-                report(&bin),
+                report(&repos, &bin),
                 format!(
                     "[warn] gitnexus: reviews run without a graph: {reason}; install Node and GitNexus 1.6.12 on PATH\n{unsupported}"
                 )
