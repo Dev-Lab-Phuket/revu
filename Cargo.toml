@@ -34,7 +34,7 @@ toml = { version = "1", features = ["preserve_order"] }
 url = "2"
 globset = "0.4"
 markdown = "1"
-jsonschema = { version = "0.66", default-features = false }
+jsonschema = { version = "0.67", default-features = false }
 base64 = "0.23"
 getrandom = "0.4"
 jsonwebtoken = { version = "12", default-features = false, features = ["use_pem", "rust_crypto"] }
