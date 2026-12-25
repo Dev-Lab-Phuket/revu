@@ -5,7 +5,7 @@ use std::{
 
 use super::{CheckOutput, progress::Progress};
 
-const MAX_CHECKS: usize = 8;
+pub(super) const MAX_CHECKS: usize = 8;
 
 pub(super) async fn run<T, F: Future<Output = CheckOutput>>(
     output: &mut CheckOutput,

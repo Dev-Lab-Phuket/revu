@@ -1,4 +1,4 @@
-use std::{env, fs, io::Read, path::PathBuf};
+use std::{env, fs, io::Read, path::PathBuf, thread};
 
 use clap::ArgMatches;
 use revu_core::child_env::ChildEnv;
@@ -14,7 +14,7 @@ use revu_engine::{
     stages::documentation::{Context7Options, DocumentationProvider, LookupStatus, probe_context7},
 };
 
-use super::{CheckOutput, Configured, flag};
+use super::{CheckOutput, Configured, concurrent::MAX_CHECKS, flag};
 
 pub(super) fn run(output: &mut CheckOutput, loaded: &Configured, args: &ArgMatches) {
     let config = &loaded.config;
@@ -112,13 +112,28 @@ fn gitnexus(output: &mut CheckOutput, repos: &[(&str, PathBuf)], env: &ChildEnv)
             ),
         ),
     }
-    for (path, on_disk) in repos {
-        if let Err(reason) = check_snapshot_source(on_disk, env) {
-            output.check(
-                "warn",
-                format_args!("gitnexus:{path}"),
-                format_args!("reviews run without a graph: {reason}"),
-            );
+    // Reading every blob size is slow enough to notice across many checkouts.
+    for batch in repos.chunks(MAX_CHECKS) {
+        let results: Vec<_> = thread::scope(|scope| {
+            let jobs: Vec<_> = batch
+                .iter()
+                .map(|(_, on_disk)| scope.spawn(|| check_snapshot_source(on_disk, env)))
+                .collect();
+            jobs.into_iter()
+                .map(|job| {
+                    job.join()
+                        .unwrap_or_else(|_| Err("checkout check failed".into()))
+                })
+                .collect()
+        });
+        for ((path, _), result) in batch.iter().zip(results) {
+            if let Err(reason) = result {
+                output.check(
+                    "warn",
+                    format_args!("gitnexus:{path}"),
+                    format_args!("reviews run without a graph: {reason}"),
+                );
+            }
         }
     }
 }
