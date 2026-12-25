@@ -78,11 +78,14 @@ pub fn resolve_local_snapshot_analyzer(
     )
 }
 
-/// Report whether the host installation can build graphs for this checkout,
-/// without running it. As in a review, the checkout cannot supply the analyzer.
-pub fn check_snapshot_analyzer(checkout: &Path, env: &ChildEnv) -> Result<(), &'static str> {
+/// Report whether the host installation can build graphs, without running it.
+/// As in a review, the checkout under review cannot supply the analyzer.
+pub fn check_snapshot_analyzer(
+    checkout: Option<&Path>,
+    env: &ChildEnv,
+) -> Result<(), &'static str> {
     // A missing checkout has its own source check and cannot hold an analyzer.
-    let excluded = absolute_canonical(checkout).ok();
+    let excluded = checkout.and_then(|path| absolute_canonical(path).ok());
     let excluded: Vec<_> = excluded.iter().map(PathBuf::as_path).collect();
     let analyzer = locate_analyzer(&excluded, env)?;
     let runtime = fs::metadata(&analyzer.node).map_err(|_| "snapshot runtime unavailable")?;

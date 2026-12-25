@@ -111,7 +111,7 @@ fn gitnexus(output: &mut CheckOutput, repos: &[(&str, PathBuf)], cwd: &Path, env
                 .map(|(_, path)| {
                     scope.spawn(|| {
                         (
-                            check_snapshot_analyzer(path, env),
+                            check_snapshot_analyzer(Some(path), env),
                             check_snapshot_source(path, env),
                         )
                     })
@@ -128,7 +128,10 @@ fn gitnexus(output: &mut CheckOutput, repos: &[(&str, PathBuf)], cwd: &Path, env
         .iter()
         .map(|(analyzer, _)| *analyzer)
         .reduce(Result::or)
-        .unwrap_or_else(|| check_snapshot_analyzer(cwd, env));
+        .unwrap_or_else(|| {
+            let checkout = cwd.ancestors().find(|path| path.join(".git").exists());
+            check_snapshot_analyzer(checkout, env)
+        });
     match analyzer {
         Ok(()) => output.check(
             "pass",
@@ -328,7 +331,7 @@ mod tests {
         install(&bin);
         let repo_bin = repos[0].1.join("bin");
         install(&repo_bin);
-        let report = |repos: &[(&str, PathBuf)], bin: &Path| {
+        let report = |repos: &[(&str, PathBuf)], cwd: &Path, bin: &Path| {
             let env = [
                 (
                     "PATH".into(),
@@ -338,7 +341,7 @@ mod tests {
             ]
             .into();
             let mut output = CheckOutput::default();
-            gitnexus(&mut output, repos, &fixture.repo, &env);
+            gitnexus(&mut output, repos, cwd, &env);
             assert_eq!(output.outcome.code, 0);
             output.outcome.stdout
         };
@@ -352,11 +355,11 @@ mod tests {
         manifest(SNAPSHOT_ANALYZER_VERSION);
         // The installation matters even before any repository is configured.
         assert_eq!(
-            report(&[], &bin),
+            report(&[], fixture.root(), &bin),
             "[pass] gitnexus: 1.6.12 installed; each review builds its own graph\n"
         );
         assert_eq!(
-            report(&repos, &bin),
+            report(&repos, fixture.root(), &bin),
             format!(
                 "[pass] gitnexus: 1.6.12 installed; each review builds its own graph\n{unsupported}"
             )
@@ -364,7 +367,7 @@ mod tests {
         // A checkout must not supply its own analyzer, even through an outside
         // target. Other repositories may still use it, as they do in reviews.
         assert_eq!(
-            report(&repos, &repo_bin),
+            report(&repos, fixture.root(), &repo_bin),
             format!(
                 "[pass] gitnexus: 1.6.12 installed; each review builds its own graph\n\
                  [warn] gitnexus:small: reviews run without a graph: snapshot installed Node/GitNexus unavailable\n{unsupported}"
@@ -372,10 +375,12 @@ mod tests {
         );
         // Nor may it supply the Git executable that inspects it.
         shell_fixture(&repo_bin.join("git"), "exit 1\n").unwrap();
-        assert_eq!(
-            report(&repos[..1], &repo_bin),
-            "[warn] gitnexus: reviews run without a graph: snapshot installed Node/GitNexus unavailable; install Node and GitNexus 1.6.12 on PATH\n"
-        );
+        for repos in [&repos[..1], &[]] {
+            assert_eq!(
+                report(repos, &fixture.root().join("small/dir0"), &repo_bin),
+                "[warn] gitnexus: reviews run without a graph: snapshot installed Node/GitNexus unavailable; install Node and GitNexus 1.6.12 on PATH\n"
+            );
+        }
         for (version, mode, reason) in [
             (
                 SNAPSHOT_ANALYZER_VERSION,
@@ -391,7 +396,7 @@ mod tests {
             manifest(version);
             executable(&bin, mode);
             assert_eq!(
-                report(&repos, &bin),
+                report(&repos, fixture.root(), &bin),
                 format!(
                     "[warn] gitnexus: reviews run without a graph: {reason}; install Node and GitNexus 1.6.12 on PATH\n{unsupported}"
                 )
