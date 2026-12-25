@@ -169,7 +169,7 @@ evidence can fall back to the prepared Git checkout.
 
 `revu doctor` checks the installed GitNexus once and warns only about configured
 repositories whose current `HEAD` cannot get a graph, for example because it
-tracks too many files. It does not build a graph, so a review can still time out.
+tracks too many files, or that it could not check. It does not build a graph, so a review can still time out.
 
 ## Reuse a local review result
 

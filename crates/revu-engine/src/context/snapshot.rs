@@ -78,28 +78,44 @@ pub fn resolve_local_snapshot_analyzer(
     )
 }
 
-/// Report whether the host installation can build graphs, without running it.
-/// As in a review, an analyzer inside one of the checkouts is not trusted.
-pub fn check_snapshot_analyzer(checkouts: &[&Path], env: &ChildEnv) -> Result<(), &'static str> {
+/// Report whether the host installation can build graphs for this checkout,
+/// without running it. As in a review, the checkout cannot supply the analyzer.
+pub fn check_snapshot_analyzer(checkout: &Path, env: &ChildEnv) -> Result<(), &'static str> {
     // A missing checkout has its own source check and cannot hold an analyzer.
-    let excluded: Vec<_> = checkouts
-        .iter()
-        .filter_map(|path| absolute_canonical(path).ok())
-        .collect();
+    let excluded = absolute_canonical(checkout).ok();
     let excluded: Vec<_> = excluded.iter().map(PathBuf::as_path).collect();
-    locate_analyzer(&excluded, env).map(drop)
+    let analyzer = locate_analyzer(&excluded, env)?;
+    let runtime = fs::metadata(&analyzer.node).map_err(|_| "snapshot runtime unavailable")?;
+    if runtime.mode() & 0o111 == 0 {
+        return Err("snapshot runtime is not executable");
+    }
+    Ok(())
 }
 
 /// Explain why reviews of the checkout's `HEAD` could not build a graph,
-/// without building one. Passing is not a promise: preparation can still fail,
-/// for example on its deadline or on output from later steps.
-pub fn check_snapshot_source(checkout: &Path, env: &ChildEnv) -> Result<(), String> {
+/// without building one. An error means the check itself was inconclusive.
+/// `None` is not a promise: preparation can still fail, for example on its
+/// deadline or on output from later steps.
+pub fn check_snapshot_source(
+    checkout: &Path,
+    env: &ChildEnv,
+) -> Result<Option<String>, &'static str> {
     let source = absolute_canonical(checkout).map_err(|_| "checkout path unavailable")?;
     let git = Git::new(env).with_snapshot_transport(false);
     let mut budget = Budget::new(None);
     budget.deadline = Instant::now() + VALIDATION_TIMEOUT;
     budget.no_lazy_fetch = budget.probe_no_lazy_fetch(&git, &source)?;
     budget.reject_legacy_promisor(&git, &source)?;
+    // The private clone copies alternates, which preparation then rejects.
+    let alternates = budget.git(
+        &git,
+        &source,
+        &["rev-parse", "--git-path", "objects/info/alternates"],
+        None,
+    )?;
+    if !missing(&source.join(alternates.trim_end_matches('\n'))) {
+        return Ok(Some("Git object alternates are not supported".into()));
+    }
     let list = budget.git_bytes(
         &git,
         &source,
@@ -122,11 +138,10 @@ pub fn check_snapshot_source(checkout: &Path, env: &ChildEnv) -> Result<(), Stri
         ));
     }
     if !exceeded.is_empty() {
-        return Err(exceeded.join(", "));
+        return Ok(Some(exceeded.join(", ")));
     }
     let list = String::from_utf8(list).map_err(|_| "snapshot Git response malformed")?;
-    parse_leaves(&list)?;
-    Ok(())
+    Ok(parse_leaves(&list).err().map(Into::into))
 }
 
 fn resolve_analyzer(
