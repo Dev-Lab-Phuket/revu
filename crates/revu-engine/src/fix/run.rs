@@ -15,10 +15,7 @@ use crate::{
     },
     output::fix_prompt::FixPromptInput,
     runner::contracts::{RunLimit, RunMeta, RunUsage},
-    tools::{
-        policy::{ToolPolicy, Worktree},
-        process::ProcessRunner,
-    },
+    tools::policy::{ToolPolicy, Worktree},
     vcs::{PrRef, PullRequest, VcsProvider},
 };
 
@@ -28,13 +25,14 @@ use super::{
     identity::{DEFAULT_BRANCH_PREFIX, fix_branch_name, fix_commit_message},
     plan::{FixPlan, Limits, build_fix_plan},
     publish::{Publication, PublicationError, PublicationHost, PublishInput, publish_prepared_fix},
-    verify::{FixVerifyResult, VerifyStatus, run_fix_verify},
+    verify::{FixVerifyResult, SandboxRunner, VerifyStatus, run_fix_verify},
 };
 
 #[derive(Debug)]
 pub struct FixSettings<'a> {
     pub branch_prefix: &'a str,
     pub verify_command: &'a str,
+    pub verify_image: &'a str,
     pub limits: Limits,
     pub timeout: Duration,
     pub verify_timeout: Duration,
@@ -53,6 +51,7 @@ impl<'a> FixSettings<'a> {
                 .as_str()
                 .unwrap_or(DEFAULT_BRANCH_PREFIX),
             verify_command: repo["fix_verify"].as_str().unwrap_or_default(),
+            verify_image: repo["fix_verify_image"].as_str().unwrap_or_default(),
             limits: Limits {
                 max_files: fix["max_files"].as_u64().unwrap_or(20) as usize,
                 max_diff_bytes: fix["max_diff_bytes"].as_u64().unwrap_or(65_536) as usize,
@@ -91,7 +90,7 @@ pub struct FixCommandInput<'a> {
     pub tool_policy: ToolPolicy,
     /// Read live admission for the frozen route immediately before dispatch.
     pub live_budget_open: &'a dyn Fn(Option<Billing>) -> bool,
-    pub process: &'a dyn ProcessRunner,
+    pub sandbox: &'a dyn SandboxRunner,
     pub vcs: &'a dyn VcsProvider,
     pub publication: &'a dyn PublicationHost,
     pub owns_write: std::sync::Arc<dyn Fn() -> bool + Send + Sync>,
@@ -178,6 +177,7 @@ pub async fn run_fix_command(
         &input.snapshot.info,
         findings,
         input.settings.verify_command,
+        input.settings.verify_image,
     ) {
         return result;
     }
@@ -390,8 +390,9 @@ async fn execute(
     }
     result.verification = Some(
         run_fix_verify(
-            input.process,
+            input.sandbox,
             input.settings.verify_command,
+            input.settings.verify_image,
             cwd,
             input.settings.verify_timeout,
             input.cancel,
@@ -401,14 +402,21 @@ async fn execute(
     if input.cancel.is_cancelled() || !input.publication.owns() {
         return result.diff(first).outcome(Failed, "verification aborted");
     }
-    match result.verification.as_ref().map(|value| value.status) {
-        Some(VerifyStatus::Timeout) => {
+    match result.verification.as_ref() {
+        Some(value) if value.status == VerifyStatus::Passed => {}
+        Some(value)
+            if value.status == VerifyStatus::Skipped
+                && !super::verify::verification_requested(input.settings.verify_command) => {}
+        Some(value) if value.status == VerifyStatus::Timeout => {
             return result.diff(first).outcome(Failed, "verification timed out");
         }
-        Some(VerifyStatus::Failed) => {
-            return result.diff(first).outcome(Failed, "verification failed");
+        value => {
+            let reply = value.and_then(|value| value.reason.as_deref()).map_or_else(
+                || "verification failed".to_owned(),
+                |reason| format!("verification failed: {reason}"),
+            );
+            return result.diff(first).outcome(Failed, &reply);
         }
-        _ => {}
     }
     let final_diff = match inspect() {
         Ok(diff) => diff,

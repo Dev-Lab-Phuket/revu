@@ -292,9 +292,10 @@ fn gh_warning(cwd: &Path) -> Result<Option<String>, String> {
             .trim_matches(js_whitespace)
             .into(),
         )),
-        Err(revu_engine::tools::process::ProcessError::Io) => {
-            Err("Executable not found in $PATH: \"gh\"".into())
-        }
+        Err(
+            revu_engine::tools::process::ProcessError::Spawn
+            | revu_engine::tools::process::ProcessError::Io,
+        ) => Err("Executable not found in $PATH: \"gh\"".into()),
         Err(_) => Ok(Some("could not check gh auth status".into())),
     }
 }

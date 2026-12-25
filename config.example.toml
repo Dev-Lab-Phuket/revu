@@ -120,6 +120,28 @@ path = "~/projects/example"
 poll = true
 post = false          # flip to true once dry-runs look right
 learnings = "user"    # "repo" for the team stage
+# Automated @revu fix verification is optional and runs only in Docker.
+# fix_agent = true
+# fix_verify = "cargo test"
+# fix_verify_image = "my-project-checks:local" # required when fix_verify is nonempty
+# Set these in this trusted host file, never in repository config.
+# These image requirements apply to verification and Docker checks. Install the
+# image locally with /bin/sh, tar, the tools and all dependencies. Revu replaces
+# its entry point with /bin/sh, which unpacks the checkout and starts the
+# configured command directly as user 65532. Images declaring volumes are refused.
+# The checkout replaces the image's /app, /tmp starts empty and writable, and HOME
+# is /tmp/home. Install image dependencies outside /app and /tmp, because their
+# original contents are hidden. Sandbox changes never reach the published fix.
+# Only a zero exit with confirmed removal allows publication when verification is configured.
+# The sandbox has no network, host mounts, host credentials or capabilities.
+# It has a read-only image, 4 GiB of memory,
+# at most 2 CPUs, 512 processes and writable temporary space only
+# (2 GiB /app, 512 MiB /tmp).
+# Source is capped at 1 GiB and 100,000 entries. Verification uses the configured
+# fix.verify_timeout_ms (default 600000; maximum 30 minutes).
+# Containers share a Linux kernel; a kernel bug can allow an escape. After a
+# Revu crash a container may remain until a later sandbox run. Hostile checks
+# may lie, and large repositories, heavy builds or services may not fit.
 
 [[repos.static]]
 name = "rubocop"
@@ -134,10 +156,18 @@ runner = "ci"
 source = "annotations"
 check = "typecheck"
 
+# Docker checks run in the same sandbox for PR and local reviews (120 seconds).
+# Use runner = "host" or "mise" for local reviews only; PR reviews skip them.
+# Built-in checks, CI results, Git, file reads, model calls, state and publication
+# stay on the host. Revu never pulls or builds images or falls back to host execution.
+# Use your usual Linux Docker engine (Linux, OrbStack or Docker Desktop on macOS).
+# After a crash, later sandbox use removes labelled containers older than 45 minutes.
 [[repos.static]]
 name = "biome"
-runner = "host"
+runner = "docker"
+image = "my-project-checks:local" # install Biome and dependencies in this image first
 cmd = "biome check --reporter=json {files}"
+format = "biome-json"
 
 [[repos]]
 path = "~/projects/example-client"

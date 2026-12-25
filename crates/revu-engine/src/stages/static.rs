@@ -147,7 +147,14 @@ pub async fn run_static_stage(
         }
         if typescript_applicable(raw) {
             for tool in ["tsc", "biome"] {
-                if !configs.iter().any(|config| config.name == tool) {
+                if !configs.iter().any(|config| {
+                    config.name == tool
+                        && (input.mode != ReviewMode::Pr
+                            || matches!(
+                                config.runner,
+                                StaticRunnerKind::Ci | StaticRunnerKind::Docker
+                            ))
+                }) {
                     results.push(builtin_result(
                         tool,
                         StaticStatus::Skipped,
@@ -271,10 +278,47 @@ fn typescript_applicable(input: &ReviewInput) -> bool {
     })
 }
 
+/// Configured rows are returned in configuration order. Only sandbox and
+/// PR-host refusal reasons are host-authored operational diagnostics here.
+pub fn execution_notes<'a>(
+    configs: &'a [StaticToolConfig],
+    results: &'a [StaticResult],
+    mode: ReviewMode,
+) -> impl Iterator<Item = String> + 'a {
+    configs
+        .iter()
+        .zip(results.iter().filter(|row| !row.builtin))
+        .filter_map(move |(tool, row)| {
+            if (tool.runner == StaticRunnerKind::Docker
+                || (mode == ReviewMode::Pr && tool.runner != StaticRunnerKind::Ci))
+                && matches!(row.status, StaticStatus::Failed | StaticStatus::Skipped)
+            {
+                row.detail
+                    .as_ref()
+                    .map(|detail| format!("Static check {}: {detail}", row.tool))
+            } else {
+                None
+            }
+        })
+}
+
 pub fn has_failed_builtin(results: &[StaticResult]) -> bool {
     results
         .iter()
         .any(|row| row.builtin && row.status == StaticStatus::Failed)
+}
+
+/// Keep built-ins first, then prioritize PR evidence before the projection cap.
+/// Call with the stage's original rows, after collecting execution notes.
+pub(crate) fn prioritize_pr_checks(configs: &[StaticToolConfig], results: &mut Vec<StaticResult>) {
+    let builtin_count = results.len() - configs.len();
+    let mut configured: Vec<_> = configs.iter().zip(results.drain(builtin_count..)).collect();
+    configured.sort_by_key(|(tool, row)| match tool.runner {
+        StaticRunnerKind::Ci => 0,
+        StaticRunnerKind::Docker if row.status != StaticStatus::Skipped => 1,
+        _ => 2,
+    });
+    results.extend(configured.into_iter().map(|(_, row)| row));
 }
 
 pub fn project_static_checks(results: &[StaticResult]) -> Vec<StaticCheckStat> {
@@ -341,5 +385,68 @@ fn bound(text: &str) -> String {
         format!("{}…", utf16_prefix(text, 1000))
     } else {
         text.into()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn pr_checks_keep_ci_and_docker_ahead_of_skipped_local_tools() {
+        let root = tempfile::tempdir().unwrap();
+        let input = ReviewInput {
+            repo: "test/revu".into(),
+            cwd: root.path().to_str().unwrap().into(),
+            mode: ReviewMode::Pr,
+            pr: Some(1),
+            base_sha: "b".repeat(40),
+            head_sha: "a".repeat(40),
+            hunks: vec![],
+            changed_files: vec!["src/main.ts".into()],
+            author_instructions: None,
+            source_snapshot: None,
+        };
+        let tool = |name: &str, runner| StaticToolConfig {
+            name: name.into(),
+            runner,
+            cmd: None,
+            image: None,
+            source: None,
+            artifact: None,
+            format: None,
+            check: None,
+        };
+        let mut configs = vec![tool("tsc", StaticRunnerKind::Host); 100];
+        configs.push(tool("biome", StaticRunnerKind::Ci));
+        let mut rows = run_static_stage(&configs, &input, Default::default())
+            .await
+            .unwrap();
+        let start = rows.iter().position(|row| !row.builtin).unwrap();
+        assert!(rows[..start].iter().any(|row| row.tool == "tsc"));
+        assert!(!rows[..start].iter().any(|row| row.tool == "biome"));
+
+        let mut ci_only = rows.clone();
+        prioritize_pr_checks(&configs, &mut ci_only);
+        assert_eq!(project_static_checks(&ci_only)[start].tool, "biome");
+        assert_eq!(ci_only[start + 1].tool, "tsc");
+
+        configs.insert(0, tool("docker-skipped", StaticRunnerKind::Docker));
+        rows.insert(
+            start,
+            result("docker-skipped", StaticStatus::Skipped, None, vec![]),
+        );
+        configs.insert(1, tool("docker-ran", StaticRunnerKind::Docker));
+        rows.insert(
+            start + 1,
+            result("docker-ran", StaticStatus::Ok, None, vec![]),
+        );
+        prioritize_pr_checks(&configs, &mut rows);
+        let projected = project_static_checks(&rows);
+        let names: Vec<_> = projected[start..start + 4]
+            .iter()
+            .map(|row| row.tool.as_str())
+            .collect();
+        assert_eq!(names, ["biome", "docker-ran", "docker-skipped", "tsc"]);
     }
 }

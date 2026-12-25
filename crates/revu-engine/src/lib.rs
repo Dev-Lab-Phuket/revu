@@ -15,6 +15,7 @@ pub(crate) mod pipeline;
 pub mod providers;
 pub mod rules;
 pub mod runner;
+pub mod sandbox;
 pub mod scan;
 pub mod stages;
 pub mod state;

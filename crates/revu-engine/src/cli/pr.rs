@@ -106,8 +106,8 @@ use crate::{
         recall::{build_incremental_recall_queries, build_scoped_recall_queries},
         review::{ReviewConfig, ReviewPlanInput, ReviewRunOptions},
         r#static::{
-            StaticStageOptions, StaticToolConfig, has_failed_builtin, project_static_checks,
-            run_static_stage,
+            StaticStageOptions, StaticToolConfig, has_failed_builtin, prioritize_pr_checks,
+            project_static_checks, run_static_stage,
         },
     },
     state::{
@@ -775,12 +775,9 @@ async fn review_pinned(
         risk.as_ref().map(|r| &r.report),
         intent,
     )?;
-    // A pinned PR checkout cannot authorize local static commands.
+    // The static stage permits only CI evidence and sandboxed Docker tools in PRs.
     let static_tools = serde_json::from_value::<Vec<StaticToolConfig>>(repo_cfg["static"].clone())
         .unwrap_or_default();
-    let (static_tools, local_tools): (Vec<_>, Vec<_>) = static_tools
-        .into_iter()
-        .partition(|tool| tool.runner == crate::stages::r#static::StaticRunnerKind::Ci);
     let checks = &options.config["checks"];
     let packages = strings(&checks["osv_packages"]);
     let mut static_results = run_static_stage(
@@ -799,19 +796,11 @@ async fn review_pinned(
         },
     )
     .await?;
-    static_results.extend(
-        local_tools
-            .into_iter()
-            .map(|tool| revu_core::types::StaticResult {
-                tool: tool.name,
-                builtin: false,
-                status: revu_core::types::StaticStatus::Skipped,
-                detail: Some(
-                    "local execution disabled for untrusted PR checkouts; use CI evidence".into(),
-                ),
-                findings: Vec::new(),
-            }),
-    );
+    for note in crate::stages::r#static::execution_notes(&static_tools, &static_results, input.mode)
+    {
+        warn(&note);
+    }
+    prioritize_pr_checks(&static_tools, &mut static_results);
     let static_checks = project_static_checks(&static_results);
     measured.static_checks.clone_from(&static_checks);
     let static_pending = static_results.iter().any(|result| {

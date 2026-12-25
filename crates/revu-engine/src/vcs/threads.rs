@@ -399,7 +399,7 @@ fn next_cursor(conn: &Value, seen: &mut HashSet<String>) -> Result<Option<String
         None => Err("missing cursor"),
     }
 }
-fn fingerprint(body: &str) -> Option<String> {
+pub(super) fn fingerprint(body: &str) -> Option<String> {
     body.match_indices("<!-- revu:").find_map(|(index, start)| {
         let suffix = &body[index + start.len()..];
         let fingerprint = suffix.get(..40)?;

@@ -19,10 +19,10 @@ use revu_engine::{
         command::{FixMode, handle_fix_comment, render_fix_result},
         identity::{DEFAULT_BRANCH_PREFIX, fix_branch_name, fix_commit_message},
         run::FixSettings,
-        verify::{MAX_OUTPUT_BYTES, SANDBOX_REQUIRED, VerifyStatus, run_fix_verify},
+        verify::{MAX_OUTPUT_BYTES, SANDBOX_REQUIRED, SandboxRunner, VerifyStatus, run_fix_verify},
     },
     runner::contracts::BoxFuture,
-    tools::process::{ProcessError, ProcessOptions, ProcessResult, ProcessRunner},
+    sandbox::{SandboxOutcome, SandboxResult},
     vcs::{PrInfo, PrRef, ReviewThread, ThreadComment},
 };
 use serde_json::Value;
@@ -229,6 +229,16 @@ fn service_fix_host_settings_and_identities() {
     .unwrap();
     let defaults = FixSettings::from_host(&config, &no_repo);
     assert_eq!(defaults.model, "trusted-review");
+    assert!(defaults.verify_image.is_empty());
+    let configured = parse_config(
+        "[[repos]]\npath='fixture'\nfix_verify='cargo test'\nfix_verify_image='checks:local'",
+        None,
+        Path::new("/"),
+    )
+    .unwrap();
+    let configured_settings = FixSettings::from_host(&configured, &configured["repos"][0]);
+    assert_eq!(configured_settings.verify_command, "cargo test");
+    assert_eq!(configured_settings.verify_image, "checks:local");
     assert_eq!(
         defaults.timeout.as_millis(),
         u128::from(spec["timeout_ms"].as_u64().unwrap())
@@ -266,27 +276,75 @@ fn service_fix_host_settings_and_identities() {
     );
 }
 
-struct VerifyProbe(std::sync::atomic::AtomicUsize);
-impl ProcessRunner for VerifyProbe {
+struct VerifyProbe {
+    calls: AtomicUsize,
+    case: &'static str,
+}
+
+impl SandboxRunner for VerifyProbe {
     fn run<'a>(
         &'a self,
-        _argv: &'a [&str],
-        _options: ProcessOptions<'a>,
-    ) -> BoxFuture<'a, Result<ProcessResult, ProcessError>> {
-        self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        panic!("verification must never dispatch a host process")
+        image: &'a str,
+        argv: &'a [String],
+        cwd: &'a Path,
+        timeout: Duration,
+        output_limit: usize,
+        cancel: &'a CancellationToken,
+    ) -> BoxFuture<'a, SandboxResult> {
+        self.calls.fetch_add(1, Ordering::Relaxed);
+        assert_eq!(image, "checks:local");
+        assert_eq!(argv, ["probe", "", "a b", "$(touch outside);", r"a\b"]);
+        assert_eq!(timeout, Duration::from_secs(7));
+        assert_eq!(output_limit, MAX_OUTPUT_BYTES);
+        assert_eq!(
+            fs::read_to_string(cwd.join("src/file0001.rs")).unwrap(),
+            "fixed\noutside\n"
+        );
+        assert!(!cancel.is_cancelled());
+        let (outcome, exit_code, removal_confirmed) = match self.case {
+            "verify-pass" => (SandboxOutcome::Finished, Some(0), true),
+            "verify-nonzero" => (SandboxOutcome::Finished, Some(1), true),
+            "verify-no-exit" => (SandboxOutcome::Finished, None, true),
+            "verify-timeout" => (SandboxOutcome::TimedOut, None, true),
+            "verify-cancel" => (SandboxOutcome::Cancelled, None, true),
+            "verify-live-cancel" => {
+                cancel.cancel();
+                (SandboxOutcome::Finished, Some(0), true)
+            }
+            "verify-limit" => (SandboxOutcome::OutputLimit, None, true),
+            "verify-oom" => (SandboxOutcome::OutOfMemory, None, true),
+            "verify-unavailable" => (
+                SandboxOutcome::Unavailable("Docker unavailable".into()),
+                None,
+                true,
+            ),
+            "verify-removal" => (SandboxOutcome::Finished, Some(0), false),
+            _ => panic!("unexpected sandbox dispatch"),
+        };
+        Box::pin(async move {
+            SandboxResult {
+                outcome,
+                exit_code,
+                removal_confirmed,
+                stdout: b"check output".to_vec(),
+                stderr: b"check stderr".to_vec(),
+            }
+        })
     }
 }
 
 #[tokio::test]
 async fn service_fix_verifier_refuses_every_nonempty_command_without_dispatch() {
-    let probe = VerifyProbe(0.into());
+    let probe = VerifyProbe {
+        calls: 0.into(),
+        case: "never",
+    };
     let sandbox = revu_core::test_support::TestContext::new().unwrap();
     let cancel = CancellationToken::new();
     let duration = Duration::from_secs(2);
     let cwd = sandbox.root();
     for command in ["", "  \t", "\u{feff}"] {
-        let result = run_fix_verify(&probe, command, cwd, duration, &cancel).await;
+        let result = run_fix_verify(&probe, command, "", cwd, duration, &cancel).await;
         assert_eq!(result.status, VerifyStatus::Skipped);
         assert!(result.output.is_empty());
     }
@@ -296,11 +354,17 @@ async fn service_fix_verifier_refuses_every_nonempty_command_without_dispatch() 
         "/bin/true",
         "cargo test",
     ] {
-        let result = run_fix_verify(&probe, command, cwd, duration, &cancel).await;
+        let result = run_fix_verify(&probe, command, "", cwd, duration, &cancel).await;
         assert_eq!(result.status, VerifyStatus::Failed);
         assert_eq!(result.output, SANDBOX_REQUIRED);
     }
-    assert_eq!(probe.0.load(std::sync::atomic::Ordering::Relaxed), 0);
+    assert_eq!(probe.calls.load(Ordering::Relaxed), 0);
+    for command in ["'unterminated", "''", "probe\narg"] {
+        let result = run_fix_verify(&probe, command, "checks:local", cwd, duration, &cancel).await;
+        assert_eq!(result.status, VerifyStatus::Failed);
+        assert_eq!(result.output, "invalid verification command");
+    }
+    assert_eq!(probe.calls.load(Ordering::Relaxed), 0);
 }
 
 use revu_engine::{
@@ -529,6 +593,41 @@ output = 2.0
         ("configured-verifier", SANDBOX_REQUIRED, 0, 0),
         ("cost", "cost limit exceeded", 2, 0),
         ("success", "fix published", 2, 0),
+        ("verify-pass", "fix published", 2, 1),
+        ("verify-nonzero", "verification failed", 2, 1),
+        ("verify-no-exit", "verification failed", 2, 1),
+        ("verify-timeout", "verification timed out", 2, 1),
+        (
+            "verify-cancel",
+            "verification failed: verification cancelled",
+            2,
+            1,
+        ),
+        ("verify-live-cancel", "verification aborted", 2, 1),
+        (
+            "verify-limit",
+            "verification failed: verification output limit exceeded",
+            2,
+            1,
+        ),
+        (
+            "verify-oom",
+            "verification failed: verification ran out of memory",
+            2,
+            1,
+        ),
+        (
+            "verify-unavailable",
+            "verification failed: Docker unavailable",
+            2,
+            1,
+        ),
+        (
+            "verify-removal",
+            "verification failed: sandbox removal could not be confirmed",
+            2,
+            1,
+        ),
     ] {
         let mut info = info(&fixture());
         info.head_sha.clone_from(&head_sha);
@@ -546,7 +645,10 @@ output = 2.0
             turns: Arc::new(AtomicUsize::new(0)),
             behavior: case,
         };
-        let process = VerifyProbe(0.into());
+        let sandbox = VerifyProbe {
+            calls: 0.into(),
+            case,
+        };
         let publication = PublishProbe {
             owned: true.into(),
             local: Some((
@@ -559,10 +661,17 @@ output = 2.0
         settings.max_cost_usd = if case == "cost" { 0.000001 } else { 2.0 };
         settings.limits.max_files = usize::from(case != "invalid") * 20;
         settings.timeout = Duration::from_secs(10);
-        settings.verify_command = if case == "configured-verifier" {
+        settings.verify_command = if case.starts_with("verify-") {
+            r#"probe "" 'a b' '$(touch outside);' a\b"#
+        } else if case == "configured-verifier" {
             "fixture"
         } else {
             "  \t"
+        };
+        settings.verify_image = if case.starts_with("verify-") {
+            "checks:local"
+        } else {
+            ""
         };
         let result = handle_fix_comment(
             &snapshot.info,
@@ -584,7 +693,7 @@ output = 2.0
                 bind_runner: &|worktree, policy, tools| runner.bind(worktree, policy, tools),
                 tool_policy: ToolPolicy::new(&[], None),
                 live_budget_open: &|_| case != "budget",
-                process: &process,
+                sandbox: &sandbox,
                 vcs: &vcs,
                 publication: &publication,
                 owns_write: Arc::new(|| true),
@@ -600,6 +709,7 @@ output = 2.0
                     .unwrap();
             assert_eq!(result.status, FixStatus::Refused);
             assert_eq!(result.reply, format!("{expected}\n\n{}", prompt.reply));
+            assert!(result.reply.contains("fix_verify_image"));
             assert_eq!(vcs.1.get(), 0, "verification refusal must precede checkout");
             assert!(result.usage.is_none());
             assert!(result.publication.is_none());
@@ -619,11 +729,37 @@ output = 2.0
             assert!(render_fix_result(&result).contains("Cost: $0.000020"));
         }
         assert_eq!(runner.turns.load(Ordering::Relaxed), steps, "{case}");
-        assert_eq!(process.0.load(Ordering::Relaxed), checks, "{case}");
-        if case == "success" {
+        assert_eq!(sandbox.calls.load(Ordering::Relaxed), checks, "{case}");
+        if case.starts_with("verify-") {
+            let verification = result.verification.as_ref().unwrap();
+            assert_eq!(
+                verification.status,
+                match case {
+                    "verify-pass" | "verify-live-cancel" => VerifyStatus::Passed,
+                    "verify-timeout" => VerifyStatus::Timeout,
+                    _ => VerifyStatus::Failed,
+                },
+                "{case}"
+            );
+            if case == "verify-removal" {
+                assert_eq!(
+                    verification.output,
+                    "sandbox removal could not be confirmed"
+                );
+            }
+            if case == "verify-unavailable" {
+                assert_eq!(verification.output, "Docker unavailable");
+            }
+        }
+        if matches!(case, "success" | "verify-pass") {
+            assert_eq!(result.status, FixStatus::Completed);
             assert_eq!(
                 result.verification.as_ref().unwrap().status,
-                VerifyStatus::Skipped
+                if case == "success" {
+                    VerifyStatus::Skipped
+                } else {
+                    VerifyStatus::Passed
+                }
             );
             let branch = fix_branch_name(
                 DEFAULT_BRANCH_PREFIX,
@@ -643,6 +779,10 @@ output = 2.0
             );
         } else {
             assert!(publication.events.borrow().is_empty(), "{case}");
+            assert!(result.publication.is_none(), "{case}");
+            if case.starts_with("verify-") {
+                assert_eq!(result.status, FixStatus::Failed, "{case}");
+            }
         }
         assert_eq!(fs::read_dir(&tmp).unwrap().count(), 0, "{case}");
         assert_eq!(
@@ -735,6 +875,7 @@ impl PublicationHost for PublishProbe {
             (&*author.name, &*author.email, &*author.date),
             ("Revu", "revu[bot]@users.noreply.github.com", DATE)
         );
+        assert_eq!(files.len(), 1);
         assert_eq!(
             (files[0].path, files[0].mode, files[0].text),
             (path, "100644", text)

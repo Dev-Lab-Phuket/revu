@@ -27,7 +27,7 @@ pub(super) const TOTAL_LIMIT: usize = 16 * 1024 * 1024;
 const SECRET_LIMIT: usize = 8 * 1024 * 1024;
 const SECRET_ROW_LIMIT: usize = 128 * 1024;
 const FILES_LIMIT: usize = 200;
-const FINDING_LIMIT: usize = 500;
+pub(super) const FINDING_LIMIT: usize = 500;
 const CONFIG: &str = "config-syntax";
 const SECRETS: &str = "secrets";
 

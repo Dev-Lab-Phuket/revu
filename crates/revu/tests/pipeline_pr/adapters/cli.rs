@@ -1,6 +1,7 @@
 //! Offline CLI regressions at the model dispatch and publication boundaries.
 
 mod linked_worktree;
+mod static_tools;
 
 use std::{
     ffi::OsStr,
