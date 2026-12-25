@@ -101,7 +101,15 @@ pub fn check_snapshot_source(
     env: &ChildEnv,
 ) -> Result<Option<String>, &'static str> {
     let source = absolute_canonical(checkout).map_err(|_| "checkout path unavailable")?;
-    let git = Git::new(env).with_snapshot_transport(false);
+    // As in a review, never run a Git executable supplied by the checkout.
+    let path = trusted_path(
+        env.get(OsStr::new("PATH"))
+            .ok_or("trusted PATH unavailable")?,
+        &[&source],
+    )?;
+    let mut env = env.clone();
+    env.insert("PATH".into(), path);
+    let git = Git::new(&env).with_snapshot_transport(false);
     let mut budget = Budget::new(None);
     budget.deadline = Instant::now() + VALIDATION_TIMEOUT;
     budget.no_lazy_fetch = budget.probe_no_lazy_fetch(&git, &source)?;

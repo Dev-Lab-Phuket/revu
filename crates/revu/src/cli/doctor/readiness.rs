@@ -232,7 +232,7 @@ pub(super) fn background_services(output: &mut CheckOutput, loaded: &Configured)
 #[cfg(test)]
 mod tests {
     use super::*;
-    use revu_core::test_support::{ChildLimits, TestContext};
+    use revu_core::test_support::{ChildLimits, TestContext, shell_fixture};
     use serde_json::json;
     use std::{
         ffi::OsStr,
@@ -369,6 +369,12 @@ mod tests {
                 "[pass] gitnexus: 1.6.12 installed; each review builds its own graph\n\
                  [warn] gitnexus:small: reviews run without a graph: snapshot installed Node/GitNexus unavailable\n{unsupported}"
             )
+        );
+        // Nor may it supply the Git executable that inspects it.
+        shell_fixture(&repo_bin.join("git"), "exit 1\n").unwrap();
+        assert_eq!(
+            report(&repos[..1], &repo_bin),
+            "[warn] gitnexus: reviews run without a graph: snapshot installed Node/GitNexus unavailable; install Node and GitNexus 1.6.12 on PATH\n"
         );
         for (version, mode, reason) in [
             (
