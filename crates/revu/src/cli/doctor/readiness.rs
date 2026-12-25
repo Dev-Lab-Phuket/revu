@@ -256,8 +256,7 @@ mod tests {
             String::from_utf8(result.stdout).unwrap().trim().to_owned()
         };
         // Every path shares one blob, which keeps the large fixtures cheap.
-        let checkout = |name: &str, dirs: usize, files: usize, padding: usize| {
-            let padding = "n".repeat(padding);
+        let checkout = |name: &str, dirs: usize, files: usize, suffix: &str| {
             let path = fixture.root().join(name);
             fs::create_dir(&path).unwrap();
             git(&path, &["init", "-q", "--template="]);
@@ -265,7 +264,7 @@ mod tests {
             let blob = git(&path, &["hash-object", "-w", "blob"]);
             let index: String = (0..dirs)
                 .flat_map(|dir| (0..files).map(move |file| (dir, file)))
-                .map(|(dir, file)| format!("100644 {blob}\tdir{dir}/file{file}{padding}\n"))
+                .map(|(dir, file)| format!("100644 {blob}\t\"dir{dir}/file{file}{suffix}\"\n"))
                 .collect();
             fs::write(path.join("index-info"), index).unwrap();
             git(
@@ -292,11 +291,12 @@ mod tests {
             path
         };
         let repos = [
-            ("small", checkout("small", 1, 2, 0)),
-            ("limit", checkout("limit", 100, 100, 0)),
-            ("large", checkout("large", 73, 137, 0)),
-            ("names", checkout("names", 1, 5_000, 200)),
-            ("borrowed", checkout("borrowed", 1, 1, 0)),
+            ("small", checkout("small", 1, 2, "")),
+            ("limit", checkout("limit", 100, 100, "")),
+            // Git quotes these names, which are not UTF-8, as octal escapes.
+            ("large", checkout("large", 73, 137, "\\377")),
+            ("names", checkout("names", 1, 5_000, &"n".repeat(200))),
+            ("borrowed", checkout("borrowed", 1, 1, "")),
             ("missing", fixture.root().join("missing")),
         ];
         let objects = fixture.root().join("small/.git/objects");
@@ -347,7 +347,6 @@ mod tests {
         };
         let unsupported = "\
 [warn] gitnexus:large: no graph for reviews of current HEAD: 10001 tracked files (limit 10000)
-[warn] gitnexus:names: no graph for reviews of current HEAD: 1342 KiB file list (limit 1024 KiB)
 [warn] gitnexus:borrowed: no graph for reviews of current HEAD: Git object alternates are not supported
 [warn] gitnexus:missing: could not check graph support: checkout path unavailable
 ";

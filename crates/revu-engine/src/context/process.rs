@@ -169,18 +169,30 @@ pub(super) fn capture(
     max: usize,
     cancel: Cancel<'_>,
 ) -> io::Result<(ExitStatus, Vec<u8>, bool)> {
-    capture_streams(command, timeout, max, cancel, false)
+    capture_streams_observing_spawn(command, timeout, max, cancel, false, |_| {})
         .map(|(status, stdout, _, truncated)| (status, stdout, truncated))
 }
 
-pub(super) fn capture_streams(
+/// Run a child for its side effects. Drain both streams so it cannot block on
+/// a full pipe, and keep only their combined size as a diagnostic.
+pub(super) fn run_discarding_output(
     command: &mut Command,
     timeout: Duration,
-    max: usize,
     cancel: Cancel<'_>,
-    stderr: bool,
-) -> io::Result<(ExitStatus, Vec<u8>, usize, bool)> {
-    capture_streams_observing_spawn(command, timeout, max, cancel, stderr, |_| {})
+) -> io::Result<(ExitStatus, usize)> {
+    let mut child = Process::spawn(command, timeout, false, true, cancel)?;
+    let mut size = 0usize;
+    let mut open = 2;
+    while open != 0 {
+        match child.read(cancel)? {
+            Output::EndStdout | Output::EndStderr => open -= 1,
+            Output::Stdout(bytes) => size = size.saturating_add(bytes.len()),
+            Output::Stderr(count) => size = size.saturating_add(count),
+        }
+    }
+    let status = child.finish(cancel)?;
+    check(cancel)?;
+    Ok((status, size))
 }
 
 pub(super) fn capture_streams_observing_spawn(

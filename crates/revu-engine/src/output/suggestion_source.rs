@@ -20,7 +20,12 @@ pub fn read_suggestion_source(
     path: &str,
     expected_blob: Option<&str>,
 ) -> Option<String> {
-    read_source(root, path, expected_blob, None, |_, _| {})
+    read_source(root, path, expected_blob, None, MAX_BYTES, |_, _| {})
+}
+
+/// Read a tool's own output file, whose size can exceed the source limit.
+pub(crate) fn read_source_up_to(root: &Path, path: &str, max: u64) -> Option<String> {
+    read_source(root, path, None, None, max, |_, _| {})
 }
 
 pub(crate) fn read_source_with_budget(
@@ -28,7 +33,7 @@ pub(crate) fn read_source_with_budget(
     path: &str,
     remaining: &mut usize,
 ) -> Option<String> {
-    read_source(root, path, None, Some(remaining), |_, _| {})
+    read_source(root, path, None, Some(remaining), MAX_BYTES, |_, _| {})
 }
 
 fn read_source(
@@ -36,6 +41,7 @@ fn read_source(
     path: &str,
     expected_blob: Option<&str>,
     remaining: Option<&mut usize>,
+    max: u64,
     mut opened: impl FnMut(&Path, bool),
 ) -> Option<String> {
     if !valid_path(path) || expected_blob.is_some_and(|blob| !is_git_object_id(blob)) {
@@ -61,7 +67,7 @@ fn read_source(
     let leaf = Path::new(path).file_name()?;
     let file = File::from(openat(&parent, leaf, flags, Mode::empty()).ok()?);
     let before = file.metadata().ok()?;
-    if !before.is_file() || before.len() > MAX_BYTES {
+    if !before.is_file() || before.len() > max {
         return None;
     }
     let read_limit = if let Some(remaining) = remaining {
@@ -190,7 +196,7 @@ mod tests {
         fs::create_dir(&outside).unwrap();
         fs::write(root.join("sub/code"), "reviewed").unwrap();
         fs::write(outside.join("code"), "unreviewed").unwrap();
-        let read = read_source(&root, "sub/code", None, None, |part, leaf| {
+        let read = read_source(&root, "sub/code", None, None, MAX_BYTES, |part, leaf| {
             if part == Path::new("sub") && !leaf {
                 fs::rename(root.join("sub"), root.join("original")).unwrap();
                 symlink(&outside, root.join("sub")).unwrap();
@@ -198,7 +204,7 @@ mod tests {
         });
         assert_eq!(read.as_deref(), Some("reviewed"));
         assert_eq!(read_suggestion_source(&root, "sub/code", None), None);
-        let read = read_source(&root, "original/code", None, None, |_, leaf| {
+        let read = read_source(&root, "original/code", None, None, MAX_BYTES, |_, leaf| {
             if leaf {
                 fs::write(root.join("original/code"), "content changed").unwrap();
             }

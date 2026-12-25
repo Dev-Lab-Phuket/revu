@@ -180,6 +180,60 @@ fn gitnexus_snapshot_ignores_reviewed_checkout_conversions() {
 }
 
 #[test]
+fn gitnexus_snapshot_accepts_long_listings_metadata_and_analyzer_progress() {
+    let f = Fixture::new();
+    let name = |index: usize| format!("{}{index}.js", "n".repeat(200));
+    for index in 0..5_000 {
+        fs::write(f.repo.join(name(index)), "").unwrap();
+    }
+    f.run(&f.repo, &["add", "--all"]);
+    f.commit("export function baseSymbol() {}\n");
+    let head = f.commit("export function baseSymbol() { return 1; }\n");
+    let prepared = prepare_commit_input(f.context(), &f.repo, &head).unwrap();
+    let analyzer = f.analyzer();
+    // Record every file, as GitNexus does, after printing more than either
+    // pipe can hold.
+    let script = fs::read_to_string(&analyzer.cli)
+        .unwrap()
+        .replace(
+            "    storage.mkdir()\n",
+            "    for stream in (sys.stdout, sys.stderr):\n        stream.write('progress\\r' * (1 << 18))\n    storage.mkdir()\n",
+        )
+        .replace(
+            "fileHashes=hashes",
+            "fileHashes={p: 'a' * 64 for p in subprocess.check_output(['git', 'ls-files', '-z'], text=True).split('\\0') if p}",
+        );
+    fs::write(&analyzer.cli, script).unwrap();
+    let binding = ready(
+        prepare_local_snapshot(
+            &f.local(&prepared, &f.repo),
+            SnapshotOptions {
+                analyzer: &analyzer,
+                host_env: &f.env,
+                tmp: &f.tmp,
+                cancelled: None,
+            },
+        )
+        .unwrap(),
+    );
+    let limit = SNAPSHOT_MAX_OUTPUT_BYTES as u64;
+    let listing = f.budget().list_tree(&f.git, &f.repo, "HEAD").unwrap().len();
+    let metadata = fs::metadata(binding.root.join("storage/gitnexus.json")).unwrap();
+    assert!(listing as u64 > limit && metadata.len() > limit);
+    assert_eq!(
+        binding.preparation_diagnostics()["analyzerOutputBytes"],
+        2 * 9 * (1 << 18)
+    );
+    assert!(binding.ingested(&name(4_999)));
+    assert!(binding.cache_identity().is_some());
+    // A larger graph still gets full content validation.
+    fs::write(binding.graph.join(name(4_999)), "changed").unwrap();
+    assert!(binding.cache_identity().is_none());
+    binding.dispose().unwrap();
+    prepared.cleanup(&f.git).unwrap();
+}
+
+#[test]
 fn gitnexus_session_keeps_results_when_the_operation_uses_its_deadline() {
     let f = Fixture::new();
     let head = f.commit("export function baseSymbol() {}\n");
