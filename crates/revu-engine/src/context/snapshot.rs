@@ -45,7 +45,10 @@ pub const SNAPSHOT_MAX_BLOB_BYTES: usize = 128 * 1024 * 1024;
 pub const SNAPSHOT_MAX_FILE_BYTES: usize = 512 * 1024;
 pub const SNAPSHOT_MAX_OUTPUT_BYTES: usize = 1024 * 1024;
 pub const SNAPSHOT_PREPARE_TIMEOUT: Duration = Duration::from_secs(240);
+pub const SNAPSHOT_ANALYZER_VERSION: &str = "1.6.12";
 const VALIDATION_TIMEOUT: Duration = Duration::from_secs(10);
+/// Lets the source check measure file lists that are too large for a review.
+const SOURCE_CHECK_OUTPUT: usize = 16 * SNAPSHOT_MAX_OUTPUT_BYTES;
 const RAW_ATTRIBUTES: &str = "* -text -ident -filter -working-tree-encoding\n";
 
 #[derive(Clone, Debug)]
@@ -75,6 +78,57 @@ pub fn resolve_local_snapshot_analyzer(
     )
 }
 
+/// Report whether the host installation can build graphs, without running it.
+/// As in a review, an analyzer inside one of the checkouts is not trusted.
+pub fn check_snapshot_analyzer(checkouts: &[&Path], env: &ChildEnv) -> Result<(), &'static str> {
+    // A missing checkout has its own source check and cannot hold an analyzer.
+    let excluded: Vec<_> = checkouts
+        .iter()
+        .filter_map(|path| absolute_canonical(path).ok())
+        .collect();
+    let excluded: Vec<_> = excluded.iter().map(PathBuf::as_path).collect();
+    locate_analyzer(&excluded, env).map(drop)
+}
+
+/// Explain why reviews of the checkout's `HEAD` could not build a graph,
+/// without building one. Passing is not a promise: preparation can still fail,
+/// for example on its deadline or on output from later steps.
+pub fn check_snapshot_source(checkout: &Path, env: &ChildEnv) -> Result<(), String> {
+    let source = absolute_canonical(checkout).map_err(|_| "checkout path unavailable")?;
+    let git = Git::new(env).with_snapshot_transport(false);
+    let mut budget = Budget::new(None);
+    budget.deadline = Instant::now() + VALIDATION_TIMEOUT;
+    budget.no_lazy_fetch = budget.probe_no_lazy_fetch(&git, &source)?;
+    budget.reject_legacy_promisor(&git, &source)?;
+    let list = budget.git_bytes(
+        &git,
+        &source,
+        &["ls-tree", "-rlz", "--full-tree", "HEAD"],
+        None,
+        SOURCE_CHECK_OUTPUT,
+    )?;
+    let files = list.iter().filter(|byte| **byte == 0).count();
+    let mut exceeded = Vec::new();
+    if files > SNAPSHOT_MAX_LEAVES {
+        exceeded.push(format!(
+            "{files} tracked files (limit {SNAPSHOT_MAX_LEAVES})"
+        ));
+    }
+    if list.len() > SNAPSHOT_MAX_OUTPUT_BYTES {
+        exceeded.push(format!(
+            "{} KiB file list (limit {} KiB)",
+            list.len().div_ceil(1024),
+            SNAPSHOT_MAX_OUTPUT_BYTES / 1024
+        ));
+    }
+    if !exceeded.is_empty() {
+        return Err(exceeded.join(", "));
+    }
+    let list = String::from_utf8(list).map_err(|_| "snapshot Git response malformed")?;
+    parse_leaves(&list)?;
+    Ok(())
+}
+
 fn resolve_analyzer(
     repository: &Path,
     checkout: &Path,
@@ -82,15 +136,20 @@ fn resolve_analyzer(
 ) -> Result<SnapshotAnalyzer, &'static str> {
     let repo = absolute_canonical(repository)?;
     let source = absolute_canonical(checkout)?;
+    locate_analyzer(&[&repo, &source], env)
+}
+
+fn locate_analyzer(excluded: &[&Path], env: &ChildEnv) -> Result<SnapshotAnalyzer, &'static str> {
+    let trusted = |path: &Path| !excluded.iter().any(|root| path.starts_with(root));
     let path = trusted_path(
         env.get(OsStr::new("PATH"))
             .ok_or("trusted PATH unavailable")?,
-        [&repo, &source],
+        excluded,
     )?;
     let locate = |name: &str| {
         std::env::split_paths(&path)
             .filter_map(|dir| dir.join(name).canonicalize().ok())
-            .find(|p| p.is_file() && !p.starts_with(&repo) && !p.starts_with(&source))
+            .find(|p| p.is_file() && trusted(p))
             .ok_or("snapshot installed Node/GitNexus unavailable")
     };
     let node = locate("node")?;
@@ -122,7 +181,7 @@ fn resolve_analyzer(
             .canonicalize()
             .map_err(|_| "snapshot analyzer entrypoint unavailable")?;
     }
-    if !cli.ends_with("dist/cli/index.js") || cli.starts_with(&repo) || cli.starts_with(&source) {
+    if !cli.ends_with("dist/cli/index.js") || !trusted(&cli) {
         return Err("snapshot unsupported installed CLI entrypoint");
     }
     let package = cli
@@ -134,7 +193,7 @@ fn resolve_analyzer(
     };
     let manifest: Value = serde_json::from_str(&read("package.json")?)
         .map_err(|_| "snapshot analyzer package malformed")?;
-    if manifest["name"] != "gitnexus" || manifest["version"] != "1.6.12" {
+    if manifest["name"] != "gitnexus" || manifest["version"] != SNAPSHOT_ANALYZER_VERSION {
         return Err("snapshot unsupported analyzer output contract");
     }
     let runtime = fs::metadata(&node).map_err(|_| "snapshot runtime unavailable")?;
@@ -148,7 +207,7 @@ fn resolve_analyzer(
     let (platform, arch) = analyzer_platform();
     let identity = json!([
         "gitnexus-snapshot-v1",
-        "1.6.12",
+        SNAPSHOT_ANALYZER_VERSION,
         sha256(read("dist/core/lbug/schema.js")?),
         sha256(read("dist/cli/index.js")?),
         runtime.len(),
@@ -306,7 +365,7 @@ fn prepare(
             .host_env
             .get(OsStr::new("PATH"))
             .ok_or("trusted PATH unavailable")?,
-        [&source, &repo],
+        &[&source, &repo],
     )?;
     phase("resolve");
     // The host's temporary directory may be relative.
@@ -861,7 +920,7 @@ fn compatibility(
     let runtime = &receipt["runtime"];
     let (platform, arch) = analyzer_platform();
     if receipt["schemaVersion"] != 4
-        || receipt["cliVersion"] != "1.6.12"
+        || receipt["cliVersion"] != SNAPSHOT_ANALYZER_VERSION
         || runtime["executablePath"].as_str() != analyzer.node.to_str()
         || runtime["platform"] != platform
         || runtime["architecture"] != arch
@@ -876,7 +935,7 @@ fn compatibility(
             analyzer.compatibility,
             schema,
             4,
-            "1.6.12",
+            SNAPSHOT_ANALYZER_VERSION,
             runtime["version"],
             platform,
             arch,
@@ -1102,7 +1161,7 @@ fn absolute_canonical(path: &Path) -> Result<PathBuf, &'static str> {
 fn path_text(path: &Path) -> Result<&str, &'static str> {
     path.to_str().ok_or("snapshot path must be UTF-8")
 }
-fn trusted_path(path: &OsStr, excluded: [&Path; 2]) -> Result<std::ffi::OsString, &'static str> {
+fn trusted_path(path: &OsStr, excluded: &[&Path]) -> Result<std::ffi::OsString, &'static str> {
     let dirs: Vec<_> = std::env::split_paths(path)
         .filter(|p| p.is_absolute())
         .filter_map(|p| p.canonicalize().ok())

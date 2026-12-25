@@ -167,6 +167,10 @@ repository's GitNexus launcher or queries its primary graph. Unavailable or
 incomplete graph coverage is not proof of low risk or no callers; caller
 evidence can fall back to the prepared Git checkout.
 
+`revu doctor` checks the installed GitNexus once and warns only about configured
+repositories whose current `HEAD` cannot get a graph, for example because it
+tracks too many files. It does not build a graph, so a review can still time out.
+
 ## Reuse a local review result
 
 - `revu runs find --mode <branch|commit> --base <object-id> --head <object-id> [--repo <repository-key>]`
