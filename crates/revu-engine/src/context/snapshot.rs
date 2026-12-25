@@ -129,7 +129,8 @@ pub fn check_snapshot_source(
         return Ok(Some("Git object alternates are not supported".into()));
     }
     let list = budget.list_tree(&git, &source, "HEAD")?;
-    let files = list.split_terminator('\0').count();
+    // Count raw entries, so that an undecodable path cannot hide the file limit.
+    let files = list.iter().filter(|byte| **byte == 0).count();
     if files > SNAPSHOT_MAX_LEAVES {
         return Ok(Some(format!(
             "{files} tracked files (limit {SNAPSHOT_MAX_LEAVES})"
@@ -973,7 +974,8 @@ pub(crate) fn outside_graph(path: &str) -> bool {
         })
 }
 
-fn parse_leaves(list: &str) -> Result<Vec<Leaf>, &'static str> {
+fn parse_leaves(list: &[u8]) -> Result<Vec<Leaf>, &'static str> {
+    let list = str::from_utf8(list).map_err(|_| "snapshot Git response malformed")?;
     let mut leaves = Vec::new();
     let mut total = 0;
     let mut seen = BTreeSet::new();
@@ -1119,10 +1121,9 @@ impl<'a> Budget<'a> {
     }
 
     /// List every tracked entry, outside the allowance for ordinary responses.
-    fn list_tree(&self, git: &Git, cwd: &Path, tree: &str) -> Result<String, &'static str> {
+    fn list_tree(&self, git: &Git, cwd: &Path, tree: &str) -> Result<Vec<u8>, &'static str> {
         let args = ["ls-tree", "-rlz", "--full-tree", tree];
-        let bytes = self.git_bytes(git, cwd, &args, None, MAX_LISTING_BYTES)?;
-        String::from_utf8(bytes).map_err(|_| "snapshot Git response malformed")
+        self.git_bytes(git, cwd, &args, None, MAX_LISTING_BYTES)
     }
 
     fn git_bytes(
@@ -1262,20 +1263,23 @@ mod tests {
         let list: String = (0..SNAPSHOT_MAX_LEAVES)
             .map(|i| format!("100644 blob {oid} 0\tfile{i:05}\0"))
             .collect();
-        assert_eq!(parse_leaves(&list).unwrap().len(), SNAPSHOT_MAX_LEAVES);
+        assert_eq!(
+            parse_leaves(list.as_bytes()).unwrap().len(),
+            SNAPSHOT_MAX_LEAVES
+        );
         let overflow = format!("{list}100644 blob {oid} 0\textra\0");
         assert_eq!(
-            parse_leaves(&overflow).err(),
+            parse_leaves(overflow.as_bytes()).err(),
             Some("snapshot source bound exceeded")
         );
         let bytes = format!("100644 blob {oid} {SNAPSHOT_MAX_BLOB_BYTES}\tlarge\0");
         assert_eq!(
-            parse_leaves(&bytes).unwrap()[0].size,
+            parse_leaves(bytes.as_bytes()).unwrap()[0].size,
             SNAPSHOT_MAX_BLOB_BYTES
         );
         let overflow = format!("{bytes}100644 blob {oid} 1\textra\0");
         assert_eq!(
-            parse_leaves(&overflow).err(),
+            parse_leaves(overflow.as_bytes()).err(),
             Some("snapshot source bound exceeded")
         );
     }

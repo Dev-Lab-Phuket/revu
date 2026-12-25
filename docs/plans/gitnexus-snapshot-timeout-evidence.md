@@ -8,11 +8,12 @@ details omitted; no synthetic timing, count or performance history replaces them
 ## Phase policy
 
 Analyzer duration varies with repository shape and host load; a short aggregate
-deadline can expire during otherwise valid indexing. Analysis therefore waits
-for completion or caller cancellation, without a total or inactivity deadline.
-Pre-analysis preparation and post-analysis validation retain separate finite
-240-second budgets. Consumer-session deadlines remain unchanged. This is a
-latency policy, not an indexing-throughput improvement or a hard CPU/RSS quota.
+deadline can expire during otherwise valid indexing. The original policy therefore
+let analysis wait for completion or caller cancellation, without a deadline. The
+Rust implementation differs: it stops analysis after 240 seconds. Pre-analysis
+preparation and post-analysis validation have separate 240-second budgets.
+Consumer-session deadlines remain unchanged. This is a latency policy, not an
+indexing-throughput improvement or a hard CPU/RSS quota.
 
 Keep one analyzer worker, tracked-leaf/blob/file bounds and both full tracked-byte
 validation boundaries. Never replace content validation with stat/index-only
@@ -23,16 +24,15 @@ and no unsupported escalation; it never falls back to the shared primary graph.
 
 Drain and discard everything the analyzer prints, and record only its byte count.
 It is progress, not graph evidence, and grows with the repository, so it never
-rejects a snapshot. The Rust implementation stops analysis after 240 seconds,
-which bounds a runaway analyzer, and accepts the graph only through its validated
-metadata. The tracked-file listing
-and analyzer metadata also grow with the repository: the leaf limit bounds their
+rejects a snapshot. The analysis deadline bounds a runaway analyzer, and the graph
+is accepted only through its validated metadata. The tracked-file listing and
+analyzer metadata also grow with the repository: the leaf limit bounds their
 entries, and a separate 16 MiB limit bounds their memory. All other Git output
-keeps the shared 1 MiB cap. No raw output, paths, arguments,
-environment or exceptions enter structured details, public events, summaries or
-cache identity. Retained positively owned paths may reach operator-only cleanup
-warnings, not public route diagnostics. Warning-sink failures must not mask the
-primary operation error or cancellation.
+keeps the shared 1 MiB cap. No raw output, paths, arguments, environment or
+exceptions enter structured details, public events, summaries or cache identity.
+Retained positively owned paths may reach operator-only cleanup warnings, not
+public route diagnostics. Warning-sink failures must not mask the primary
+operation error or cancellation.
 
 Failure classification preserves the actual rejection (including output limits),
 not elapsed time observed after teardown. Actual deadline rejections remain
