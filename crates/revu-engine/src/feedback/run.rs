@@ -813,18 +813,15 @@ impl Context<'_> {
             if !self.renew(result)? {
                 return Ok(());
             }
-            let unchanged = latest.threads.iter().any(|row| {
-                row.id == thread.id
-                    && row
-                        .comments
-                        .iter()
-                        .all(|comment| is_revu(comment) || thread.comments.contains(comment))
-            });
-            if !unchanged {
-                result.partial(&format!(
-                    "thread changed during sync, left open: {}",
-                    thread.id
-                ));
+            let seen = |comment: &ThreadComment| {
+                is_revu(comment) || thread.comments.iter().any(|row| row.id == comment.id)
+            };
+            if !latest
+                .threads
+                .iter()
+                .any(|row| row.id == thread.id && row.comments.iter().all(seen))
+            {
+                result.partial(&format!("new reply, left open: {}", thread.id));
             } else {
                 match self
                     .opts

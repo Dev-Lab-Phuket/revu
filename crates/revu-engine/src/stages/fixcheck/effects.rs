@@ -16,7 +16,7 @@ use crate::{
 
 use super::{
     Decision, FixCheckInput, FixCheckResult, FixedReceipt, Status, correlated, effect_head,
-    human_newer, still_marker, trusted, trusted_ack, trusted_marker,
+    human_newer, still_marker, trusted_ack, trusted_marker,
 };
 
 use crate::feedback::command_host::CommandGuards;
@@ -126,7 +126,7 @@ pub(crate) async fn apply_guarded_effects(
                 decision.set(Status::Skipped, "thread status unavailable");
                 continue;
             };
-            if human_newer(thread, input.head, input.expected_bot) {
+            if human_newer(thread, input.expected_bot) {
                 decision.set(Status::Skipped, "human reply pending feedback sync");
                 continue;
             }
@@ -140,7 +140,7 @@ pub(crate) async fn apply_guarded_effects(
             }
             let applied = match decision.status {
                 Status::Fixed => Box::pin(fixed(input, state, &fence, lease, decision, thread, pending, ack, &mut result.diagnostics, guards)).await,
-                Status::StillPresent => present(input, state, &fence, lease, decision, thread, current, guards).await,
+                Status::StillPresent => Box::pin(present(input, state, &fence, lease, decision, thread, current, guards)).await,
                 Status::Moved | Status::Unchanged => reanchor(input, state, lease, decision),
                 Status::Skipped => state.set_fixcheck_pending(lease, fingerprint, pending, None).map_err(Into::into),
                 Status::Unsure => Ok(true),
@@ -164,13 +164,7 @@ pub(crate) async fn apply_guarded_effects(
                         defer_lease_loss(decision, decisions);
                         break;
                     }
-                    Some(NEW_REPLY) => {
-                        // Decide again next time instead of replaying a decision
-                        // that predates the reply.
-                        let resolve = PendingEffect::FixedResolve(input.head);
-                        state.set_fixcheck_pending(lease, &decision.fingerprint, Some(resolve), None)?;
-                        decision.set(Status::Skipped, "human reply pending feedback sync");
-                    }
+                    Some(NEW_REPLY) => decision.set(Status::Skipped, "human reply pending feedback sync"),
                     Some(reason) => {
                         result.incomplete_threads = true;
                         decision.set(Status::Skipped, if reason == HEAD_CHANGED {
@@ -264,7 +258,7 @@ async fn fixed(
                 "<!-- revu:ack -->\nFixed in {}: {}\nResolve manually if automatic resolution is unavailable or rejected.",
                 input.head, reason
             );
-            write_effect(
+            Box::pin(write_effect(
                 input,
                 fence,
                 lease,
@@ -273,7 +267,7 @@ async fn fixed(
                 thread,
                 Some(&body),
                 guards,
-            )
+            ))
             .await?;
             guards.check()?;
             acknowledgement = Some(body);
@@ -461,8 +455,8 @@ async fn write_effect(
     })
 }
 
-/// Resolving hides the conversation, so the thread must still read as it did when
-/// the fix was decided, apart from Revu's own replies.
+/// Resolving hides the conversation, so a reply posted since the batch was listed
+/// must be read first.
 async fn require_no_new_reply(
     input: &FixCheckInput<'_>,
     thread: &ReviewThread,
@@ -481,11 +475,7 @@ async fn require_no_new_reply(
         .iter()
         .find(|row| row.id == thread.id)
         .ok_or(GhError::Failed(UNREADABLE))?;
-    if current
-        .comments
-        .iter()
-        .any(|comment| !trusted(comment, input.expected_bot) && !thread.comments.contains(comment))
-    {
+    if human_newer(current, input.expected_bot) {
         return Err(GhError::Failed(NEW_REPLY));
     }
     Ok(())

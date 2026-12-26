@@ -74,7 +74,6 @@ fn pr_fixcheck_classification_and_replay() {
             "lease-held",
             "manual",
             "human-on-reply",
-            "edit-on-reply",
             "partial-on-reply",
             "push-on-reply",
             "stale-head",
@@ -104,7 +103,6 @@ async fn run(case: &str) {
         "fixed"
         | "manual"
         | "human-on-reply"
-        | "edit-on-reply"
         | "partial-on-reply"
         | "push-on-reply"
         | "stale-head"
@@ -188,13 +186,12 @@ async fn run(case: &str) {
     let mut thread = json!({"id":"thread-1","isResolved":false,"viewerCanResolve":false,"path":"source.txt","line":2,
         "comments":{"pageInfo":{"hasNextPage":false},"nodes":[{"id":"comment-1","body":format!("Original issue\n\n<!-- revu:{FP} -->"),
         "createdAt":"2026-01-01T00:00:00Z","path":"source.txt","author":{"__typename":"Bot","login":"revu[bot]"}}]}});
-    let human = |id: &str, body: &str, at: &str| json!({"id":id,"body":body,"createdAt":at,"path":"source.txt","author":{"__typename":"User","login":"participant"}});
     let acknowledgement = |at: &str| json!({"id":"ack-1","body":format!("<!-- revu:ack -->\nFixed in {head}: flagged code removed"),"createdAt":at,"path":"source.txt","author":{"__typename":"Bot","login":"revu[bot]"}});
-    let comments = thread["comments"]["nodes"].as_array_mut().unwrap();
-    match case {
-        "fixed-replay" => comments.push(acknowledgement("2026-01-02T00:00:00Z")),
-        "edit-on-reply" => comments.push(human("earlier", "Looks fixed", "2025-12-31T00:00:00Z")),
-        _ => {}
+    if case == "fixed-replay" {
+        thread["comments"]["nodes"]
+            .as_array_mut()
+            .unwrap()
+            .push(acknowledgement("2026-01-02T00:00:00Z"));
     }
     let write_threads = |partial: bool| {
         let mut nodes = if case == "no-thread" {
@@ -220,7 +217,7 @@ async fn run(case: &str) {
     }
     if matches!(
         case,
-        "human-on-reply" | "edit-on-reply" | "partial-on-reply" | "push-on-reply"
+        "human-on-reply" | "partial-on-reply" | "push-on-reply"
     ) {
         // What GitHub lists once Revu has acknowledged the fix.
         let threads = fixture.root().join("threads.json");
@@ -233,9 +230,8 @@ async fn run(case: &str) {
         let nodes = comments["nodes"].as_array_mut().unwrap();
         match case {
             "human-on-reply" => {
-                nodes.push(human("dispute", "Still broken", "2026-01-02T00:00:00Z"))
+                nodes.push(json!({"id":"dispute","body":"Still broken","createdAt":"2026-01-02T00:00:00Z","path":"source.txt","author":{"__typename":"User","login":"participant"}}))
             }
-            "edit-on-reply" => nodes[1]["body"] = json!("Still broken"),
             "partial-on-reply" => comments["pageInfo"]["hasNextPage"] = json!(true),
             _ => {}
         }
@@ -280,7 +276,6 @@ async fn run(case: &str) {
     let outcome = serde_json::to_value(&result.decisions[0]).unwrap();
     let classification = match case {
         "human-on-reply"
-        | "edit-on-reply"
         | "partial-on-reply"
         | "push-on-reply"
         | "stale-head"
@@ -321,7 +316,6 @@ async fn run(case: &str) {
             | "fixed"
             | "manual"
             | "human-on-reply"
-            | "edit-on-reply"
             | "partial-on-reply"
             | "push-on-reply"
             | "lease-held"
@@ -406,14 +400,14 @@ async fn run(case: &str) {
                     &[]
                 };
                 assert_eq!(result.diagnostics, diagnostics, "{case}");
-                Box::pin(rerun(&input, &db, &fixture.state)).await;
+                rerun(&input, &db, &fixture.state).await;
                 assert_eq!(fs::read_to_string(writes).unwrap(), expected);
             }
-            "human-on-reply" | "edit-on-reply" | "partial-on-reply" | "push-on-reply" => {
-                // The thread stays open. A new reply also discards the fix decision.
+            "human-on-reply" | "partial-on-reply" | "push-on-reply" => {
+                // The thread stays open and its resolution stays pending.
                 let writes = fixture.root().join("writes");
                 let partial = matches!(case, "partial-on-reply" | "push-on-reply");
-                let pending = partial.then(|| format!("fixed:resolve@{head}"));
+                let pending = Some(format!("fixed:resolve@{head}"));
                 assert_eq!(fs::read_to_string(&writes).unwrap(), "reply\n", "{case}");
                 assert_ne!(finding.outcome.as_deref(), Some("fixed"));
                 assert_eq!(finding.fix_pending_effect, pending);
@@ -430,15 +424,23 @@ async fn run(case: &str) {
                     write_threads(false);
                 }
                 // Once acknowledged, only an unread reply still blocks a retry.
-                Box::pin(rerun(&input, &db, &fixture.state)).await;
+                rerun(&input, &db, &fixture.state).await;
                 let finding = db.lookup_feedback_state(REPO, 7, FP).unwrap().unwrap();
-                let expected = if case == "human-on-reply" {
-                    "reply\n"
-                } else {
-                    "reply\nresolve\n"
-                };
-                assert_eq!(fs::read_to_string(&writes).unwrap(), expected, "{case}");
-                assert_eq!(finding.fix_pending_effect, None);
+                if partial {
+                    assert_eq!(fs::read_to_string(&writes).unwrap(), "reply\nresolve\n");
+                    assert_eq!(finding.fix_pending_effect, None);
+                    return;
+                }
+                assert_eq!(fs::read_to_string(&writes).unwrap(), "reply\n");
+                assert_eq!(finding.fix_pending_effect, pending);
+                // An acknowledgement for an earlier head does not hide the reply either.
+                let threads = fixture.root().join("threads.json");
+                let earlier = fs::read_to_string(&threads)
+                    .unwrap()
+                    .replace(&format!("Fixed in {head}"), &format!("Fixed in {old}"));
+                fs::write(&threads, earlier).unwrap();
+                rerun(&input, &db, &fixture.state).await;
+                assert_eq!(fs::read_to_string(&writes).unwrap(), "reply\n");
             }
             "lease-held" | "stale-head" | "partial-refresh" => {
                 assert_eq!(finding.current_sha.as_deref(), Some(old.as_str()));
@@ -504,7 +506,6 @@ async fn run(case: &str) {
         "fixed"
             | "manual"
             | "human-on-reply"
-            | "edit-on-reply"
             | "partial-on-reply"
             | "push-on-reply"
             | "fixed-replay"
@@ -517,21 +518,28 @@ async fn run(case: &str) {
     }
 }
 
-async fn rerun(input: &FixCheckInput<'_>, db: &StateDb, state: &std::path::Path) {
-    let prepared = fixcheck::prepare(input, db.list_open_findings(REPO, 7).unwrap())
-        .await
-        .unwrap();
-    let mut result = fixcheck::execute(
-        input,
-        prepared,
-        &mut FixtureModel(false),
-        "fixture/verifier",
-        None,
-    )
-    .await;
-    fixcheck::apply_effects(input, db, state, "replay", &mut result)
-        .await
-        .unwrap();
+/// Boxed here so that the calls do not grow `run`'s stack frame.
+fn rerun<'a>(
+    input: &'a FixCheckInput<'_>,
+    db: &'a StateDb,
+    state: &'a std::path::Path,
+) -> std::pin::Pin<Box<dyn Future<Output = ()> + 'a>> {
+    Box::pin(async move {
+        let prepared = fixcheck::prepare(input, db.list_open_findings(REPO, 7).unwrap())
+            .await
+            .unwrap();
+        let mut result = fixcheck::execute(
+            input,
+            prepared,
+            &mut FixtureModel(false),
+            "fixture/verifier",
+            None,
+        )
+        .await;
+        fixcheck::apply_effects(input, db, state, "replay", &mut result)
+            .await
+            .unwrap();
+    })
 }
 
 fn commit(fixture: &TestContext, message: &str) {

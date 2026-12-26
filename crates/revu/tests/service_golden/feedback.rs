@@ -360,6 +360,9 @@ fn service_feedback_verified_retention_runs_after_committed_cursor() {
         if [ -f "$root/resolved" ] && [ -f "$root/thread-acked.json" ]; then
             exec cat "$root/thread-acked.json"
         fi
+        if [ -f "$root/thread-after-ack.json" ] && [ -f "$root/reply-request.json" ]; then
+            exec cat "$root/thread-after-ack.json"
+        fi
         if [ -f "$root/thread-late.json" ]; then
             printf x >> "$root/listings"
             if [ "$(/usr/bin/wc -c < "$root/listings")" -ge 3 ]; then exec cat "$root/thread-late.json"; fi
@@ -870,8 +873,8 @@ fn service_feedback_verified_retention_runs_after_committed_cursor() {
         fs::remove_file(root.join(file)).unwrap();
     }
     // It is first listed either before or after Revu posts its acknowledgement.
-    for (file, second) in [("thread-fresh.json", 15), ("thread-late.json", 18)] {
-        for marker in ["thread-listed", "listings"] {
+    for (file, second) in [("thread-fresh.json", 15), ("thread-after-ack.json", 18)] {
+        for marker in ["thread-listed", "reply-request.json"] {
             let _ = fs::remove_file(root.join(marker));
         }
         let (seen, unseen) = (format!("{file}-seen"), format!("{file}-unseen"));
@@ -882,10 +885,7 @@ fn service_feedback_verified_retention_runs_after_committed_cursor() {
         let interrupted = run();
         assert_eq!(interrupted.status.code(), Some(1), "{file}");
         let stdout = String::from_utf8_lossy(&interrupted.stdout);
-        assert!(
-            stdout.contains("thread changed during sync, left open: thread"),
-            "{stdout}"
-        );
+        assert!(stdout.contains("new reply, left open: thread"), "{stdout}");
         assert!(!stdout.contains("Feedback memory: attempted 1"));
         assert!(!root.join("resolved").exists());
         let cursor = || {
