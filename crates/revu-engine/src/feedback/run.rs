@@ -1260,14 +1260,26 @@ fn service_feedback_resolution_denial_requires_dispatch() {
         }));
         assert!(!error.resolve_denied(), "{error}");
     }
+    // A timeout may have dispatched the mutation, whatever its duration reads as.
+    assert!(!GhError::Timeout(40_300).resolve_denied());
     for (detail, denied) in [
-        ("HTTP 403: Resource not accessible by integration", true),
-        // GitHub words a refusal differently for a user than for an app.
+        // GitHub words a refusal differently for an app, a token and a user.
+        ("gh: Resource not accessible by integration", true),
+        ("gh: Resource not accessible by personal access token", true),
         (
-            "gh: reader does not have the correct permissions to execute `ResolveReviewThread`",
+            "gh: no-abuse does not have the correct permissions to execute `ResolveReviewThread`",
             true,
         ),
+        ("gh: Forbidden (HTTP 403)", true),
+        (
+            "gh: Something went wrong, reference 4030:1401 (HTTP 502)",
+            false,
+        ),
         ("HTTP 403: secondary rate limit", false),
+        (
+            "gh: You have triggered an abuse detection mechanism (HTTP 403)",
+            false,
+        ),
     ] {
         let error = GhError::Exit {
             code: 1,

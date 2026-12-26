@@ -52,20 +52,21 @@ impl GhError {
     pub fn not_dispatched(&self) -> bool {
         matches!(self, Self::NotDispatched(_))
     }
-    /// Whether GitHub refused to resolve a thread. Token acquisition and other
-    /// pre-dispatch failures must remain retryable.
+    /// Whether GitHub refused to resolve a thread. Only a completed `gh` call can
+    /// say so: timeouts, token acquisition and other pre-dispatch failures must
+    /// remain retryable.
     pub(crate) fn resolve_denied(&self) -> bool {
-        if self.not_dispatched() {
+        let Self::Exit { detail, .. } = self else {
             return false;
-        }
-        let text = self.to_string().to_lowercase();
-        !["rate limit", "secondary rate", "abuse"]
+        };
+        let text = detail.to_lowercase();
+        !["rate limit", "secondary rate", "abuse detection"]
             .iter()
             .any(|term| text.contains(term))
             && [
-                "401",
-                "403",
-                "resource not accessible by integration",
+                "http 401",
+                "http 403",
+                "resource not accessible by",
                 "does not have the correct permissions",
                 "cannot resolve",
                 "forbidden",
