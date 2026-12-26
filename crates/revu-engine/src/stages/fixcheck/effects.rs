@@ -262,25 +262,21 @@ async fn fixed(
     }
     let mut resolved = thread.resolved;
     if !resolved {
-        let manual = if thread.viewer_can_resolve == Some(false) {
-            true
-        } else {
-            match write_effect(
-                input,
-                fence,
-                lease,
-                fingerprint,
-                resolve,
-                thread,
-                None,
-                guards,
-            )
-            .await
-            {
-                Ok(()) => false,
-                Err(error) if resolve_denied(&error) => true,
-                Err(error) => return Err(error.into()),
-            }
+        let manual = match write_effect(
+            input,
+            fence,
+            lease,
+            fingerprint,
+            resolve,
+            thread,
+            None,
+            guards,
+        )
+        .await
+        {
+            Ok(()) => false,
+            Err(error) if error.resolve_denied() => true,
+            Err(error) => return Err(error.into()),
         };
         if manual {
             diagnostics.push(format!("acked, resolve manually: {}", thread.id));
@@ -464,32 +460,6 @@ fn lease_lost(error: &GhError) -> bool {
     match error {
         GhError::Failed("fix-check effect lease lost") => true,
         GhError::NotDispatched(source) => lease_lost(source),
-        _ => false,
-    }
-}
-
-fn resolve_denied(error: &GhError) -> bool {
-    match error {
-        GhError::AppHttp {
-            status: 401 | 403, ..
-        } => true,
-        GhError::Exit { detail, .. } => {
-            let text = detail.to_ascii_lowercase();
-            !["rate limit", "secondary rate", "abuse"]
-                .iter()
-                .any(|term| text.contains(term))
-                && [
-                    "401",
-                    "403",
-                    "resource not accessible by integration",
-                    "cannot resolve",
-                    "forbidden",
-                    "unauthorized",
-                    "not permitted",
-                ]
-                .iter()
-                .any(|term| text.contains(term))
-        }
         _ => false,
     }
 }

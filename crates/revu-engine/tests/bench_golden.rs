@@ -216,7 +216,6 @@ fn bench_offline_capture_sanitizes_authored_inline_evidence() {
             resolved: false,
             outdated: false,
             minimized: false,
-            viewer_can_resolve: None,
             comments: vec![comment],
         }],
     };

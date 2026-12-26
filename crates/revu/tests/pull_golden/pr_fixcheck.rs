@@ -173,7 +173,11 @@ async fn run(case: &str) {
             .unwrap();
         fs::write(fixture.root().join("writes"), "reply\n").unwrap();
     }
-    let mut thread = json!({"id":"thread-1","isResolved":false,"viewerCanResolve":case != "manual","path":"source.txt","line":2,
+    if case == "manual" {
+        fs::write(fixture.root().join("deny-resolve"), "").unwrap();
+    }
+    // GitHub reports `false` to an app even when it may resolve the thread.
+    let mut thread = json!({"id":"thread-1","isResolved":false,"viewerCanResolve":false,"path":"source.txt","line":2,
         "comments":{"pageInfo":{"hasNextPage":false},"nodes":[{"id":"comment-1","body":format!("Original issue\n\n<!-- revu:{FP} -->"),
         "createdAt":"2026-01-01T00:00:00Z","path":"source.txt","author":{"__typename":"Bot","login":"revu[bot]"}}]}});
     if case == "fixed-replay" {
@@ -346,15 +350,14 @@ async fn run(case: &str) {
                 );
                 assert_eq!(finding.fix_pending_effect, None);
                 let writes = fixture.root().join("writes");
-                let expected = if case == "manual" {
-                    "reply\n"
+                let expected = "reply\nresolve\n";
+                assert_eq!(fs::read_to_string(&writes).unwrap(), expected, "{case}");
+                let diagnostics: &[&str] = if case == "manual" {
+                    &["acked, resolve manually: thread-1"]
                 } else {
-                    "reply\nresolve\n"
+                    &[]
                 };
-                assert_eq!(fs::read_to_string(&writes).unwrap(), expected);
-                if case == "manual" {
-                    assert_eq!(result.diagnostics, ["acked, resolve manually: thread-1"]);
-                }
+                assert_eq!(result.diagnostics, diagnostics, "{case}");
                 let replay = fixcheck::prepare(&input, db.list_open_findings(REPO, 7).unwrap())
                     .await
                     .unwrap();

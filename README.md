@@ -450,7 +450,7 @@ Default auth uses `gh auth status`. To post as `revu[bot]`, create a GitHub App 
 
 1. GitHub Settings → Developer settings → GitHub Apps → New GitHub App.
 2. Webhooks: off.
-3. Repository permissions: Pull requests read/write, Contents read, Metadata read, Actions read, Checks read.
+3. Repository permissions: Pull requests read/write, Contents read/write (GitHub requires it to resolve review threads), Issues read/write (command reactions), Metadata read, Actions read, Checks read.
 4. Download a private key to `~/.config/revu/app.pem` and run `chmod 600 ~/.config/revu/app.pem`.
 5. Install the app on each repo `revu` should review.
 6. Configure:

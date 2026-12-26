@@ -434,7 +434,7 @@ esac"#,
         let graph = |comments: &[Value]| {
             json!({"data":{"repository":{"pullRequest":{"reviewThreads":{
             "pageInfo":{"hasNextPage":false},"nodes":[{"id":"thread","path":"sample.rs","line":1,
-            "isResolved":false,"viewerCanResolve":true,"comments":{"nodes":comments,"pageInfo":{"hasNextPage":false}}}]
+            "isResolved":false,"viewerCanResolve":false,"comments":{"nodes":comments,"pageInfo":{"hasNextPage":false}}}]
         }}}}}).to_string()
         };
         fs::write(fake.path("thread.json"), graph(&comments)).unwrap();

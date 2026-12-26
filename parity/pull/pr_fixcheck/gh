@@ -27,6 +27,10 @@ case "$payload" in
     [ -f "$PULL_FIXTURE/allow-effects" ] || exit 125
     case "$payload" in *'"threadId":"thread-1"'*) ;; *) exit 125 ;; esac
     printf 'resolve\n' >> "$PULL_FIXTURE/writes"
+    if [ -f "$PULL_FIXTURE/deny-resolve" ]; then
+      echo 'gh: Resource not accessible by integration' >&2
+      exit 1
+    fi
     printf '{"data":{"resolveReviewThread":{"thread":{"isResolved":true}}}}' ;;
   *reviewThreads*)
     printf 'threads\n' >> "$PULL_FIXTURE/reads"
