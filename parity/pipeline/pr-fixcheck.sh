@@ -21,7 +21,7 @@ git commit -qam head
 head=$(git rev-parse HEAD)
 printf '{"number":7,"baseRefName":"main","baseRefOid":"%s","headRefName":"topic","headRefOid":"%s","author":{"login":"fixture-author"},"isCrossRepository":false,"isDraft":false,"state":"OPEN"}\n' "$old" "$head" > "$HOME/pr.json"
 cat > "$HOME/threads.json" <<'EOF'
-{"data":{"repository":{"pullRequest":{"reviewThreads":{"pageInfo":{"hasNextPage":false},"nodes":[{"id":"thread-1","isResolved":false,"viewerCanResolve":true,"path":"api.ts","line":1,"comments":{"pageInfo":{"hasNextPage":false},"nodes":[{"id":"comment-1","body":"Historical issue\n\n<!-- revu:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa -->","createdAt":"2026-01-01T00:00:00Z","path":"api.ts","author":{"__typename":"Bot","login":"revu[bot]"}}]}}]}}}}}
+{"data":{"repository":{"pullRequest":{"reviewThreads":{"pageInfo":{"hasNextPage":false},"nodes":[{"id":"thread-1","isResolved":false,"path":"api.ts","line":1,"comments":{"pageInfo":{"hasNextPage":false},"nodes":[{"id":"comment-1","body":"Historical issue\n\n<!-- revu:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa -->","createdAt":"2026-01-01T00:00:00Z","path":"api.ts","author":{"__typename":"Bot","login":"revu[bot]"}}]}}]}}}}}
 EOF
 cat > "$HOME/config.toml" <<EOF
 [review]

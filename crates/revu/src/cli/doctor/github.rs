@@ -1,14 +1,11 @@
-use std::{collections::BTreeSet, env, fs, io::Read, sync::Arc, time::Duration};
+use std::{collections::BTreeSet, fs, io::Read, time::Duration};
 
-use revu_core::{
-    child_env::ChildEnv,
-    path::{expand_path, parse_github_origin},
-};
+use revu_core::path::{expand_path, parse_github_origin};
 use revu_engine::{
     input::git::{Git, GitOptions},
     state::subscription::unix_ms,
     tools::process::{ProcessOptions, run_process},
-    vcs::{AppAuth, Gh, PrRef, sign_app_jwt},
+    vcs::{AppAuth, sign_app_jwt},
 };
 use tokio_util::sync::CancellationToken;
 
@@ -182,17 +179,7 @@ pub(super) async fn run(
             );
         }
     }
-    let environment: ChildEnv = env::vars_os().collect();
-    inspect_repositories(
-        output,
-        &auth,
-        repos,
-        &settings_url,
-        &environment,
-        gh,
-        progress,
-    )
-    .await;
+    inspect_repositories(output, &auth, repos, &settings_url, progress).await;
 }
 
 async fn inspect_repositories(
@@ -200,8 +187,6 @@ async fn inspect_repositories(
     auth: &AppAuth,
     repos: impl IntoIterator<Item = String, IntoIter: ExactSizeIterator>,
     settings_url: &str,
-    env: &ChildEnv,
-    gh_bin: &str,
     progress: &Progress,
 ) {
     concurrent::run(
@@ -211,21 +196,14 @@ async fn inspect_repositories(
         "Checking GitHub repositories",
         |repo| async move {
             let mut result = CheckOutput::default();
-            inspect_repo(&mut result, auth, &repo, settings_url, env, gh_bin).await;
+            inspect_repo(&mut result, auth, &repo, settings_url).await;
             result
         },
     )
     .await;
 }
 
-async fn inspect_repo(
-    output: &mut CheckOutput,
-    auth: &AppAuth,
-    repo: &str,
-    settings_url: &str,
-    env: &ChildEnv,
-    gh_bin: &str,
-) {
+async fn inspect_repo(output: &mut CheckOutput, auth: &AppAuth, repo: &str, settings_url: &str) {
     let name = format!("github-installation:{repo}");
     if let Err(error) = auth.resolve_installation(repo).await {
         output.check("fail", name, error);
@@ -285,106 +263,6 @@ async fn inspect_repo(
         Ok(_) => output.check("pass", name, "repo read ok"),
         Err(error) => output.check("fail", name, error),
     }
-    let name = format!("github-thread-resolve:{repo}");
-    let result = match Gh::new(gh_bin, env).app(Arc::new(auth.clone()), Some(repo)) {
-        Ok(gh) => resolve_capability(&gh, repo).await,
-        Err(_) => None,
-    };
-    match result {
-        Some((status, detail)) => output.check(status, name, detail),
-        None => output.check(
-            "warn",
-            name,
-            "unavailable: GitHub thread capability read failed",
-        ),
-    }
-}
-
-async fn resolve_capability(gh: &Gh, repo: &str) -> Option<(&'static str, String)> {
-    const API: &str = "(API: GraphQL reviewThreads)";
-    let mut prs = gh.open_pull_requests(repo, None).await.ok()?;
-    prs.sort_by_key(|pr| std::cmp::Reverse(pr.info.number));
-    let (mut attempted, mut reachable) = (false, false);
-    for pr in prs {
-        attempted = true;
-        let number = pr.info.number;
-        let reference = PrRef {
-            repo: pr.info.repo,
-            number,
-        };
-        let Ok(result) = gh.list_threads(&reference).await else {
-            continue;
-        };
-        reachable = true;
-        let marked = result.threads.len();
-        let notes = if result.status == "partial" {
-            format!("; {}", result.notes.join("; "))
-        } else {
-            String::new()
-        };
-        if marked == 0 {
-            if result.status != "ok" {
-                return Some((
-                    "warn",
-                    format!(
-                        "not tested: PR #{number}; {} {API}",
-                        result.notes.join("; ")
-                    ),
-                ));
-            }
-            continue;
-        }
-        let mut unresolved: Vec<_> = result
-            .threads
-            .iter()
-            .filter(|thread| !thread.resolved)
-            .collect();
-        if unresolved.is_empty() {
-            return Some((
-                "warn",
-                format!("not tested: PR #{number}; marked={marked}, unresolved=0{notes} {API}"),
-            ));
-        }
-        unresolved.sort_by_key(|thread| {
-            std::cmp::Reverse(
-                thread
-                    .comments
-                    .iter()
-                    .filter_map(|comment| {
-                        comment
-                            .created_at
-                            .as_deref()
-                            .and_then(|date| chrono::DateTime::parse_from_rfc3339(date).ok())
-                    })
-                    .map(|date| date.timestamp_millis())
-                    .max()
-                    .unwrap_or(0),
-            )
-        });
-        let count = unresolved.len();
-        let detail = format!("PR #{number}, marked={marked}, unresolved={count}");
-        let latest = unresolved[0];
-        return Some(match latest.viewer_can_resolve {
-            Some(can) => (
-                if can { "pass" } else { "fail" },
-                format!(
-                    "{detail}; newest thread={}, viewerCanResolve={can}{notes} {API}",
-                    latest.id
-                ),
-            ),
-            None => (
-                "warn",
-                format!("unavailable: {detail}; viewerCanResolve omitted{notes} {API}"),
-            ),
-        });
-    }
-    if attempted && !reachable {
-        return None;
-    }
-    Some((
-        "warn",
-        format!("not tested: no revu threads on open PRs {API}"),
-    ))
 }
 
 #[cfg(test)]
@@ -393,6 +271,7 @@ mod tests {
         collections::BTreeMap,
         io::{BufRead, BufReader, Write},
         net::{TcpListener, TcpStream},
+        sync::Arc,
         thread,
         time::Instant,
     };
@@ -541,8 +420,6 @@ mod tests {
                 &auth,
                 repos.clone(),
                 "",
-                &ChildEnv::new(),
-                "/usr/bin/false",
                 &Progress::default(),
             ));
         server.join().unwrap();
@@ -564,7 +441,6 @@ mod tests {
             "[fail] github-installation-issues:o/repo2:",
             "[pass] github-token:o/repo2:",
             "[fail] github-repo-read:o/repo2:",
-            "[warn] github-thread-resolve:o/repo2:",
             "[fail] github-installation-permissions:o/repo3:",
         ];
         let positions = expected.map(|line| {

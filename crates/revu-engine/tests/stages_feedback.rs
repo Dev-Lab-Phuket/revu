@@ -159,7 +159,6 @@ fn thread(fp: Option<&str>, resolved: bool, body: Option<&str>) -> ReviewThread 
         resolved,
         outdated: false,
         minimized: false,
-        viewer_can_resolve: None,
         comments: body
             .into_iter()
             .map(|body| ThreadComment {

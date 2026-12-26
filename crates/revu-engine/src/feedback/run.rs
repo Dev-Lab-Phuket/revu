@@ -52,8 +52,8 @@ use crate::{
     },
     tools::policy::{ToolPolicy, Worktree as ToolWorktree},
     vcs::{
-        ACK_MARKER, Gh, GhError, OriginalRef, PrRef, ProviderError, ReviewThread, ThreadComment,
-        WriteOptions,
+        ACK_MARKER, Gh, MarkedThreads, OriginalRef, PrRef, ProviderError, ReviewThread,
+        ThreadComment, WriteOptions,
     },
 };
 
@@ -321,6 +321,23 @@ impl Context<'_> {
             row.last_hit.clone_from(&saved.last_hit);
             &row == saved
         })
+    }
+
+    /// Re-reads the threads, or returns `None` when this thread should wait for the next sync.
+    async fn relist(
+        &self,
+        result: &mut FeedbackResult,
+    ) -> Result<Option<MarkedThreads>, ProviderError> {
+        let listing = tokio::select! {
+            biased;
+            _ = self.opts.cancel.cancelled() => return Ok(None),
+            listing = Box::pin(self.opts.provider.list_threads(self.opts.reference)) => listing?,
+        };
+        if listing.status != "ok" {
+            result.partial("thread re-read was partial");
+            return Ok(None);
+        }
+        Ok(Some(listing))
     }
 
     fn renew(&self, result: &mut FeedbackResult) -> Result<bool, ProviderError> {
@@ -751,15 +768,9 @@ impl Context<'_> {
         if !self.renew(result)? {
             return Ok(());
         }
-        let fresh = tokio::select! {
-            biased;
-            _ = self.opts.cancel.cancelled() => return Ok(()),
-            listing = self.opts.provider.list_threads(self.opts.reference) => listing?,
-        };
-        if fresh.status != "ok" {
-            result.partial("thread re-read was partial");
+        let Some(fresh) = self.relist(result).await? else {
             return Ok(());
-        }
+        };
         let Some(target) = fresh.threads.iter().find(|row| row.id == thread.id) else {
             result.partial(&format!("thread disappeared: {}", thread.id));
             return Ok(());
@@ -793,11 +804,24 @@ impl Context<'_> {
             result.acked += 1;
         }
         if !target.resolved {
+            // Resolving would hide a reply that this outcome does not reflect, even
+            // one posted during the acknowledgement. The next sync classifies it
+            // and can then resolve the thread.
+            let Some(latest) = self.relist(result).await? else {
+                return Ok(());
+            };
             if !self.renew(result)? {
                 return Ok(());
             }
-            if target.viewer_can_resolve == Some(false) {
-                result.partial(&format!("acked, resolve manually: {}", thread.id));
+            let seen = |comment: &ThreadComment| {
+                is_revu(comment) || thread.comments.iter().any(|row| row.id == comment.id)
+            };
+            if !latest
+                .threads
+                .iter()
+                .any(|row| row.id == thread.id && row.comments.iter().all(seen))
+            {
+                result.partial(&format!("new reply, left open: {}", thread.id));
             } else {
                 match self
                     .opts
@@ -806,7 +830,7 @@ impl Context<'_> {
                     .await
                 {
                     Ok(()) => result.resolved += 1,
-                    Err(error) if resolve_denied(&error) => {
+                    Err(error) if error.resolve_denied() => {
                         result.partial(&format!("acked, resolve manually: {}", thread.id))
                     }
                     Err(error) => return Err(error.into()),
@@ -1252,44 +1276,49 @@ fn ack_body(outcome: &str, learning: Option<&Learning>, manual: bool) -> String 
     }
 }
 
-fn resolve_denied(error: &GhError) -> bool {
-    // Token acquisition and other pre-dispatch failures must remain retryable.
-    if error.not_dispatched() {
-        return false;
-    }
-    let text = error.to_string().to_lowercase();
-    !["rate limit", "secondary rate", "abuse"]
-        .iter()
-        .any(|s| text.contains(s))
-        && [
-            "401",
-            "403",
-            "resource not accessible by integration",
-            "cannot resolve",
-            "forbidden",
-            "unauthorized",
-            "not permitted",
-        ]
-        .iter()
-        .any(|s| text.contains(s))
-}
-
 #[test]
 fn service_feedback_resolution_denial_requires_dispatch() {
+    use crate::vcs::GhError;
+
     for status in [401, 403] {
         let error = GhError::NotDispatched(Box::new(GhError::AppHttp {
             method: "POST",
             path: "/app/installations/41/access_tokens".into(),
             status,
         }));
-        assert!(!resolve_denied(&error), "{error}");
+        assert!(!error.resolve_denied(), "{error}");
     }
-    assert!(resolve_denied(&GhError::Exit {
-        code: 1,
-        detail: "HTTP 403: Resource not accessible by integration".into(),
-    }));
-    assert!(!resolve_denied(&GhError::Exit {
-        code: 1,
-        detail: "HTTP 403: secondary rate limit".into(),
-    }));
+    // A timeout may have dispatched the mutation, whatever its duration reads as.
+    assert!(!GhError::Timeout(40_300).resolve_denied());
+    for (detail, denied) in [
+        // GitHub words a refusal differently for an app, a token and a user.
+        ("gh: Resource not accessible by integration", true),
+        ("gh: Resource not accessible by personal access token", true),
+        (
+            "gh: no-abuse does not have the correct permissions to execute `ResolveReviewThread`",
+            true,
+        ),
+        (
+            "gh: You do not have permission to resolve this thread",
+            true,
+        ),
+        ("gh: Forbidden (HTTP 403)", true),
+        // Signing in again fixes this, so the resolution must be retried.
+        ("gh: Bad credentials (HTTP 401)", false),
+        (
+            "gh: Something went wrong, reference 4030:1401 (HTTP 502)",
+            false,
+        ),
+        ("HTTP 403: secondary rate limit", false),
+        (
+            "gh: You have triggered an abuse detection mechanism (HTTP 403)",
+            false,
+        ),
+    ] {
+        let error = GhError::Exit {
+            code: 1,
+            detail: detail.into(),
+        };
+        assert_eq!(error.resolve_denied(), denied, "{error}");
+    }
 }

@@ -234,7 +234,7 @@ fn service_feedback_cli_classifies_resolves_and_does_not_replay() {
     ];
     let write_graph = |comments: &[Value], resolved| {
         fs::write(root.join("thread.json"),serde_json::to_vec(&serde_json::json!({"data":{"repository":{"pullRequest":{"reviewThreads":{
-        "pageInfo":{"hasNextPage":false},"nodes":[{"id":"thread","path":"sample.rs","line":1,"isResolved":resolved,"viewerCanResolve":true,
+        "pageInfo":{"hasNextPage":false},"nodes":[{"id":"thread","path":"sample.rs","line":1,"isResolved":resolved,
             "comments":{"pageInfo":{"hasNextPage":false},"nodes":comments}}]}}}}})).unwrap()).unwrap()
     };
     // The TypeScript oracle uses only the trusted reply; compare exact write bytes with this extra actor coverage.
@@ -360,6 +360,9 @@ fn service_feedback_verified_retention_runs_after_committed_cursor() {
         if [ -f "$root/resolved" ] && [ -f "$root/thread-acked.json" ]; then
             exec cat "$root/thread-acked.json"
         fi
+        if [ -f "$root/thread-after-ack.json" ] && [ -f "$root/reply-request.json" ]; then
+            exec cat "$root/thread-after-ack.json"
+        fi
         if [ -f "$root/thread-late.json" ]; then
             printf x >> "$root/listings"
             if [ "$(/usr/bin/wc -c < "$root/listings")" -ge 3 ]; then exec cat "$root/thread-late.json"; fi
@@ -369,6 +372,17 @@ fn service_feedback_verified_retention_runs_after_committed_cursor() {
             touch "$root/thread-listed"
         fi
         cat "$root/thread.json" ;;"#;
+    let resolve = r#"*resolveReviewThread*) "#;
+    assert!(script.contains(resolve));
+    let script = script.replace(
+        resolve,
+        r#"*resolveReviewThread*)
+        if [ -f "$root/deny-resolve" ]; then
+            echo 'gh: Resource not accessible by integration' >&2
+            exit 1
+        fi
+        "#,
+    );
     assert!(script.contains(r#"*) cat "$root/thread.json" ;;"#));
     fs::write(
         gh,
@@ -383,7 +397,7 @@ fn service_feedback_verified_retention_runs_after_committed_cursor() {
     };
     let head = fs::read_to_string(root.join("head")).unwrap();
     let head = head.trim();
-    let graph = |file: &str, replies: &[Value], resolved, can_resolve| {
+    let graph = |file: &str, replies: &[Value], resolved| {
         let mut comments = vec![reply(
             "PRRC_kwDOVu_Dd88AAAABKtTCiw",
             &format!(
@@ -406,7 +420,7 @@ fn service_feedback_verified_retention_runs_after_committed_cursor() {
         comments[0]["fullDatabaseId"] = "5013553803".into();
         comments.extend_from_slice(replies);
         fs::write(root.join(file),serde_json::to_vec(&serde_json::json!({"data":{"repository":{"pullRequest":{"headRefOid":head,"reviewThreads":{
-            "pageInfo":{"hasNextPage":false},"nodes":[{"id":"thread","path":"sample.rs","line":1,"isResolved":resolved,"viewerCanResolve":can_resolve,
+            "pageInfo":{"hasNextPage":false},"nodes":[{"id":"thread","path":"sample.rs","line":1,"isResolved":resolved,
             "comments":{"pageInfo":{"hasNextPage":false},"nodes":comments}}]}}}}})).unwrap()).unwrap();
     };
     let run = || {
@@ -430,7 +444,7 @@ fn service_feedback_verified_retention_runs_after_committed_cursor() {
             .unwrap()
     };
     let accepted = reply("accepted", "Good catch!", 1, false);
-    graph("thread.json", std::slice::from_ref(&accepted), false, true);
+    graph("thread.json", std::slice::from_ref(&accepted), false);
     // After this sync acknowledges as the signed-in CLI account, GitHub lists it.
     let mut acknowledged = reply(
         "cli-ack",
@@ -439,12 +453,7 @@ fn service_feedback_verified_retention_runs_after_committed_cursor() {
         false,
     );
     acknowledged["author"]["login"] = "fixture-cli".into();
-    graph(
-        "thread-acked.json",
-        &[accepted.clone(), acknowledged],
-        true,
-        true,
-    );
+    graph("thread-acked.json", &[accepted.clone(), acknowledged], true);
     let db_path = fixture.state.clone();
     let root_for_worker = root.to_path_buf();
     let observed_fp = fp.clone();
@@ -494,7 +503,7 @@ fn service_feedback_verified_retention_runs_after_committed_cursor() {
     assert!(!content.contains("Good catch"));
     assert!(!content.contains("Noted. Recorded accepted."));
     fs::remove_file(root.join("thread-acked.json")).unwrap();
-    graph("thread.json", &[accepted], true, true);
+    graph("thread.json", &[accepted], true);
     let replay = run();
     assert!(replay.status.success());
     assert!(
@@ -514,7 +523,6 @@ fn service_feedback_verified_retention_runs_after_committed_cursor() {
             2,
             false,
         )],
-        true,
         true,
     );
     let store = revu_engine::memory::learnings::LearningStore::for_repo(
@@ -581,7 +589,6 @@ fn service_feedback_verified_retention_runs_after_committed_cursor() {
         "thread.json",
         &[reply("rescoped", &rescoped, 2, false)],
         true,
-        true,
     );
     let rescoped = run();
     assert!(rescoped.status.success(), "{rescoped:?}");
@@ -597,12 +604,10 @@ fn service_feedback_verified_retention_runs_after_committed_cursor() {
         "thread.json",
         &[reply("earlier", "Accepted", 3, false), newest.clone()],
         true,
-        true,
     );
     graph(
         "thread-fresh.json",
         &[reply("earlier", "Not a bug", 3, false), newest],
-        true,
         true,
     );
     let edited = run();
@@ -616,7 +621,6 @@ fn service_feedback_verified_retention_runs_after_committed_cursor() {
     graph(
         "thread.json",
         &[reply("edited-root-cursor", "Accepted", 4, false)],
-        true,
         true,
     );
     let initial = fs::read_to_string(root.join("thread.json")).unwrap();
@@ -657,7 +661,6 @@ fn service_feedback_verified_retention_runs_after_committed_cursor() {
             reply("spoof", "<!-- revu:ack -->\nNoted. Not a bug", 7, false),
         ],
         true,
-        true,
     );
     let spoofed = run();
     assert!(spoofed.status.success(), "{spoofed:?}");
@@ -668,16 +671,10 @@ fn service_feedback_verified_retention_runs_after_committed_cursor() {
         .unwrap();
     assert_eq!(row.last_seen_comment_id.as_deref(), Some("spoof-cursor"));
     // The sync and its re-read agree, then the reply changes before delivery.
-    graph(
-        "thread.json",
-        &[reply("late", "Accepted", 8, false)],
-        true,
-        true,
-    );
+    graph("thread.json", &[reply("late", "Accepted", 8, false)], true);
     graph(
         "thread-late.json",
         &[reply("late", "Not a bug", 8, false)],
-        true,
         true,
     );
     let worker = std::thread::spawn(move || {
@@ -723,7 +720,7 @@ fn service_feedback_verified_retention_runs_after_committed_cursor() {
     };
 
     let cursor = reply("same-second-cursor", "Accepted", 8, false);
-    graph("thread.json", std::slice::from_ref(&cursor), true, true);
+    graph("thread.json", std::slice::from_ref(&cursor), true);
     skip_after_bank_setup(&|| {
         graph(
             "thread.json",
@@ -731,7 +728,6 @@ fn service_feedback_verified_retention_runs_after_committed_cursor() {
                 cursor.clone(),
                 reply("contradiction", "Not a bug", 8, false),
             ],
-            true,
             true,
         );
     });
@@ -778,7 +774,6 @@ fn service_feedback_verified_retention_runs_after_committed_cursor() {
                 false,
             )],
             true,
-            true,
         );
         skip_after_bank_setup(&|| {
             assert_eq!(
@@ -816,7 +811,6 @@ fn service_feedback_verified_retention_runs_after_committed_cursor() {
             false,
         )],
         true,
-        true,
     );
     skip_after_bank_setup(&|| {
         use revu_core::types::LearningKind;
@@ -850,7 +844,6 @@ fn service_feedback_verified_retention_runs_after_committed_cursor() {
             reply("edited-root", "Accepted", 13, false),
         ],
         true,
-        true,
     );
     skip_after_bank_setup(&|| {
         let path = root.join("thread.json");
@@ -864,8 +857,8 @@ fn service_feedback_verified_retention_runs_after_committed_cursor() {
         "thread.json",
         &[reply("partial", "Accepted", 14, false)],
         false,
-        false,
     );
+    fs::write(root.join("deny-resolve"), "").unwrap();
     let partial = run();
     assert_eq!(partial.status.code(), Some(1));
     let stdout = String::from_utf8_lossy(&partial.stdout);
@@ -874,13 +867,58 @@ fn service_feedback_verified_retention_runs_after_committed_cursor() {
         "{stdout}"
     );
     assert!(!stdout.contains("Feedback memory:"));
-    assert_eq!(
-        server
-            .reply_with_timeout(std::time::Duration::ZERO, |_| (200, "{}"))
-            .unwrap_err()
-            .kind(),
-        std::io::ErrorKind::WouldBlock
-    );
+
+    // A reply that arrives during the sync keeps the thread open for the next one.
+    for file in ["deny-resolve", "resolved"] {
+        fs::remove_file(root.join(file)).unwrap();
+    }
+    // It is first listed either before or after Revu posts its acknowledgement.
+    for (file, second) in [("thread-fresh.json", 15), ("thread-after-ack.json", 18)] {
+        for marker in ["thread-listed", "reply-request.json"] {
+            let _ = fs::remove_file(root.join(marker));
+        }
+        let (seen, unseen) = (format!("{file}-seen"), format!("{file}-unseen"));
+        let accepted = reply(&seen, "Accepted", second, false);
+        graph("thread.json", std::slice::from_ref(&accepted), false);
+        let replies = [accepted, reply(&unseen, "Not a bug", second + 1, false)];
+        graph(file, &replies, false);
+        let interrupted = run();
+        assert_eq!(interrupted.status.code(), Some(1), "{file}");
+        let stdout = String::from_utf8_lossy(&interrupted.stdout);
+        assert!(stdout.contains("new reply, left open: thread"), "{stdout}");
+        assert!(!stdout.contains("Feedback memory: attempted 1"));
+        assert!(!root.join("resolved").exists());
+        let progress = || {
+            let row = db.lookup_feedback_state("owner/repo", 7, &fp).unwrap();
+            let row = row.unwrap();
+            (row.outcome.unwrap(), row.last_seen_comment_id.unwrap())
+        };
+        assert_eq!(progress(), ("accepted".into(), seen));
+        assert_eq!(
+            server
+                .reply_with_timeout(std::time::Duration::ZERO, |_| (200, "{}"))
+                .unwrap_err()
+                .kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+
+        // The next sync reads the new reply and can then resolve the thread.
+        fs::remove_file(root.join(file)).unwrap();
+        fs::remove_file(root.join("reply-request.json")).unwrap();
+        let [accepted, disputed] = replies;
+        let ack = reply("late-ack", "<!-- revu:ack -->\nNoted.", second + 2, true);
+        graph("thread.json", &[accepted, disputed, ack], false);
+        let caught_up = std::thread::scope(|scope| {
+            let worker = scope.spawn(|| server.reply(500, "{}").unwrap());
+            let caught_up = run();
+            worker.join().unwrap();
+            caught_up
+        });
+        assert!(root.join("resolved").exists(), "{caught_up:?}");
+        assert_eq!(progress(), ("rejected".into(), unseen));
+        assert!(!root.join("reply-request.json").exists());
+        fs::remove_file(root.join("resolved")).unwrap();
+    }
 }
 
 #[test]

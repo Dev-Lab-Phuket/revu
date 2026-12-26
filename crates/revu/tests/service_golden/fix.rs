@@ -127,7 +127,6 @@ fn finding(index: usize, body: String) -> (FeedbackState, ReviewThread) {
             resolved: false,
             outdated: false,
             minimized: false,
-            viewer_can_resolve: None,
             comments: vec![ThreadComment {
                 id: index.to_string(),
                 database_id: None,

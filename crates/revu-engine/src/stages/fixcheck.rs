@@ -876,7 +876,11 @@ fn trusted_marker(thread: &ReviewThread, marker: &str, expected: Option<&str>) -
         .any(|comment| trusted(comment, expected) && comment.body.contains(marker))
 }
 
+/// Whether a human replied after Revu last spoke. Fix acknowledgements do not
+/// count, because one can follow a reply that Revu has not read. Edits to earlier
+/// replies are not tracked, here or by feedback sync.
 fn human_newer(thread: &ReviewThread, expected: Option<&str>) -> bool {
+    let fix_ack = format!("{ACK_MARKER}\nFixed in ");
     let order = |a: &ThreadComment, b: &ThreadComment| {
         a.created_at
             .cmp(&b.created_at)
@@ -886,7 +890,7 @@ fn human_newer(thread: &ReviewThread, expected: Option<&str>) -> bool {
     let last = thread
         .comments
         .iter()
-        .filter(|comment| own(comment))
+        .filter(|comment| own(comment) && !comment.body.starts_with(&fix_ack))
         .max_by(|a, b| order(a, b));
     thread
         .comments

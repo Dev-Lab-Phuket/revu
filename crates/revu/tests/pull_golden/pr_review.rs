@@ -708,12 +708,12 @@ fn seed(root: &Path, rejected: bool) {
             .execute("UPDATE findings SET outcome='rejected' WHERE pr=41", [])
             .unwrap();
     } else {
-        let thread = |id, fp, path, line| json!({"id":id,"isResolved":false,"viewerCanResolve":true,"path":path,"line":line,"comments":{"pageInfo":{"hasNextPage":false},"nodes":[{"id":format!("root-{id}"),"body":format!("Original issue\n\n<!-- revu:{fp} -->"),"createdAt":"2026-01-01T00:00:00Z","path":path,"author":{"__typename":"User","login":"fixture-reviewer"}}]}});
+        let thread = |id, fp, path, line| json!({"id":id,"isResolved":false,"path":path,"line":line,"comments":{"pageInfo":{"hasNextPage":false},"nodes":[{"id":format!("root-{id}"),"body":format!("Original issue\n\n<!-- revu:{fp} -->"),"createdAt":"2026-01-01T00:00:00Z","path":path,"author":{"__typename":"User","login":"fixture-reviewer"}}]}});
         let nodes = [
             thread("thread-1", FIXED_FP, "deleted.txt", 1),
             thread("thread-2", LIVE_FP, "source.txt", 2),
         ];
-        fs::write(root.join("threads.json"), json!({"data":{"repository":{"pullRequest":{"reviewThreads":{"pageInfo":{"hasNextPage":false},"nodes":nodes}}}}}).to_string()).unwrap();
+        fs::write(root.join("threads.json"), json!({"data":{"repository":{"pullRequest":{"headRefOid":metadata["headRefOid"],"reviewThreads":{"pageInfo":{"hasNextPage":false},"nodes":nodes}}}}}).to_string()).unwrap();
     }
 }
 

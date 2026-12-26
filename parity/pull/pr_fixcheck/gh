@@ -14,6 +14,9 @@ case "$payload" in
     if [ -f "$PULL_FIXTURE/advance-on-reply" ]; then
       /bin/mv "$PULL_FIXTURE/pr-later.json" "$PULL_FIXTURE/pr.json"
     fi
+    if [ -f "$PULL_FIXTURE/threads-later.json" ]; then
+      /bin/mv "$PULL_FIXTURE/threads-later.json" "$PULL_FIXTURE/threads.json"
+    fi
     if [ -f "$PULL_FIXTURE/pause-reply" ]; then
       # The gh transport owns the subprocess deadline and cleanup.
       until [ -f "$PULL_FIXTURE/continue-reply" ]; do
@@ -27,6 +30,10 @@ case "$payload" in
     [ -f "$PULL_FIXTURE/allow-effects" ] || exit 125
     case "$payload" in *'"threadId":"thread-1"'*) ;; *) exit 125 ;; esac
     printf 'resolve\n' >> "$PULL_FIXTURE/writes"
+    if [ -f "$PULL_FIXTURE/deny-resolve" ]; then
+      echo 'gh: Resource not accessible by integration' >&2
+      exit 1
+    fi
     printf '{"data":{"resolveReviewThread":{"thread":{"isResolved":true}}}}' ;;
   *reviewThreads*)
     printf 'threads\n' >> "$PULL_FIXTURE/reads"

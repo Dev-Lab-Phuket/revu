@@ -11,7 +11,7 @@ const MARKED_QUERY: &str = r#"query RevuReviewThreads($owner: String!, $name: St
   repository(owner: $owner, name: $name) { pullRequest(number: $number) {
     headRefOid
     reviewThreads(first: 100, after: $after) { pageInfo { hasNextPage endCursor }
-      nodes { id isResolved viewerCanResolve path line startLine comments(first: 100) {
+      nodes { id isResolved path line startLine comments(first: 100) {
         pageInfo { hasNextPage endCursor }
         nodes { id fullDatabaseId body createdAt path originalLine originalStartLine originalCommit { oid } author { __typename login } }
       } }
@@ -92,7 +92,6 @@ pub struct ReviewThread {
     pub resolved: bool,
     pub outdated: bool,
     pub minimized: bool,
-    pub viewer_can_resolve: Option<bool>,
     pub comments: Vec<ThreadComment>,
 }
 #[derive(Debug, PartialEq, Eq)]
@@ -461,7 +460,6 @@ fn parse_thread(node: &Value, comments: Vec<ThreadComment>) -> ReviewThread {
         resolved: node["isResolved"].as_bool() == Some(true),
         outdated: node["isOutdated"].as_bool() == Some(true),
         minimized: root["isMinimized"].as_bool() == Some(true),
-        viewer_can_resolve: node["viewerCanResolve"].as_bool(),
         comments,
     }
 }

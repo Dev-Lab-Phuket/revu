@@ -146,13 +146,18 @@ target=$(printf '%s' "$payload" | /usr/bin/sed -n 's/.*"threadId":"\([^"]*\)".*/
     let below_limit = comment("below-limit", "x".repeat(59_999), "User", "author");
     let at_limit = comment("at-limit", "x".repeat(60_000), "User", "author");
     let write_threads = |head: &str, resolved: bool, later: &[Value]| {
-        let nodes: Vec<_> = [(FP, "original", "thread-1"), (DELETED, "deleted", "thread-2")].map(|(fingerprint, id, thread)| {
+        let nodes: Vec<_> = [
+            (FP, "original", "thread-1"),
+            (DELETED, "deleted", "thread-2"),
+        ]
+        .map(|(fingerprint, id, thread)| {
             let body = format!("Original private body\n<!-- revu:{fingerprint} -->");
             let mut comments = vec![comment(id, body, "User", "revu-owner"), below_limit.clone()];
             comments.extend_from_slice(later);
-            json!({"id":thread,"isResolved":resolved,"viewerCanResolve":true,"path":"src/fix.rs","line":3,
+            json!({"id":thread,"isResolved":resolved,"path":"src/fix.rs","line":3,
                 "comments":{"pageInfo":{"hasNextPage":false},"nodes":comments}})
-        }).into();
+        })
+        .into();
         fs::write(temp.path().join("threads.json"), json!({"data":{"repository":{"pullRequest":{"headRefOid":head,"reviewThreads":{"pageInfo":{"hasNextPage":false},"nodes":nodes}}}}}).to_string()).unwrap();
     };
     write_threads(HEAD, false, std::slice::from_ref(&at_limit));
