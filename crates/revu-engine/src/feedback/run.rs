@@ -764,6 +764,17 @@ impl Context<'_> {
             result.partial(&format!("thread disappeared: {}", thread.id));
             return Ok(());
         };
+        // Resolving would hide a reply that this outcome does not reflect. The
+        // cursor has not moved, so the next sync reads all of them together.
+        if !target.resolved
+            && target
+                .comments
+                .iter()
+                .any(|comment| !is_revu(comment) && !thread.comments.contains(comment))
+        {
+            result.partial(&format!("thread changed during sync: {}", thread.id));
+            return Ok(());
+        }
         // A second connection makes the pre-dispatch check safe inside the Send VCS adapter.
         let db = Mutex::new(StateDb::open(self.opts.state_path)?);
         let lease = self.lease;

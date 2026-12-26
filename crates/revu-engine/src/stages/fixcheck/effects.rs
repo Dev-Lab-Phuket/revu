@@ -3,10 +3,7 @@
 
 use std::{
     path::Path,
-    sync::{
-        Mutex,
-        atomic::{AtomicBool, Ordering},
-    },
+    sync::{Mutex, OnceLock},
 };
 
 use crate::{
@@ -14,7 +11,7 @@ use crate::{
         StateDb,
         db::fixcheck::{LeaseKind, PendingEffect, PullLease, Reanchor},
     },
-    vcs::{ACK_MARKER, GhError, ReviewThread, WriteOptions},
+    vcs::{GhError, ReviewThread, WriteOptions},
 };
 
 use super::{
@@ -25,6 +22,13 @@ use super::{
 use crate::feedback::command_host::CommandGuards;
 
 const LEASE_TTL: chrono::Duration = chrono::Duration::minutes(10);
+
+// Reasons to leave an effect pending, as opposed to failing the batch.
+const HEAD_CHANGED: &str = "fix-check PR head changed";
+const LEASE_LOST: &str = "fix-check effect lease lost";
+const NEW_REPLY: &str = "fix-check thread has a new reply";
+const UNREADABLE: &str = "fix-check thread unreadable";
+
 type Error = Box<dyn std::error::Error>;
 
 pub async fn apply_effects(
@@ -122,7 +126,7 @@ pub(crate) async fn apply_guarded_effects(
                 decision.set(Status::Skipped, "thread status unavailable");
                 continue;
             };
-            if human_newer(thread, input.expected_bot) {
+            if human_newer(thread, input.head, input.expected_bot) {
                 decision.set(Status::Skipped, "human reply pending feedback sync");
                 continue;
             }
@@ -135,12 +139,17 @@ pub(crate) async fn apply_guarded_effects(
                 continue;
             }
             let applied = match decision.status {
-                Status::Fixed => fixed(input, state, &fence, lease, decision, thread, pending, ack, &mut result.diagnostics, guards).await,
+                Status::Fixed => Box::pin(fixed(input, state, &fence, lease, decision, thread, pending, ack, &mut result.diagnostics, guards)).await,
                 Status::StillPresent => present(input, state, &fence, lease, decision, thread, current, guards).await,
                 Status::Moved | Status::Unchanged => reanchor(input, state, lease, decision),
                 Status::Skipped => state.set_fixcheck_pending(lease, fingerprint, pending, None).map_err(Into::into),
                 Status::Unsure => Ok(true),
             };
+            let deferred = applied
+                .as_ref()
+                .err()
+                .and_then(|error| error.downcast_ref::<GhError>())
+                .and_then(deferral);
             match applied {
                 Ok(true) => (),
                 Ok(false) => {
@@ -150,15 +159,22 @@ pub(crate) async fn apply_guarded_effects(
                     }
                     decision.set(Status::Skipped, "fix-check effects deferred: finding state changed");
                 },
-                Err(error) if error.downcast_ref::<GhError>().is_some_and(head_changed) => {
-                    result.incomplete_threads = true;
-                    decision.set(Status::Skipped, "fix-check effects deferred: PR head changed");
-                }
-                Err(error) if error.downcast_ref::<GhError>().is_some_and(lease_lost) => {
-                    defer_lease_loss(decision, decisions);
-                    break;
-                }
-                Err(error) => return Err(error),
+                Err(error) => match deferred {
+                    Some(LEASE_LOST) => {
+                        defer_lease_loss(decision, decisions);
+                        break;
+                    }
+                    Some(NEW_REPLY) => decision.set(Status::Skipped, "human reply pending feedback sync"),
+                    Some(reason) => {
+                        result.incomplete_threads = true;
+                        decision.set(Status::Skipped, if reason == HEAD_CHANGED {
+                            "fix-check effects deferred: PR head changed"
+                        } else {
+                            "thread status unavailable"
+                        });
+                    }
+                    None => return Err(error),
+                },
             }
         }
         Ok(())
@@ -262,25 +278,22 @@ async fn fixed(
     }
     let mut resolved = thread.resolved;
     if !resolved {
-        let manual = if Box::pin(unseen_reply(input, thread)).await? {
-            true
-        } else {
-            match write_effect(
-                input,
-                fence,
-                lease,
-                fingerprint,
-                resolve,
-                thread,
-                None,
-                guards,
-            )
-            .await
-            {
-                Ok(()) => false,
-                Err(error) if error.resolve_denied() => true,
-                Err(error) => return Err(error.into()),
-            }
+        // The pre-dispatch checks nest further GitHub reads inside this write.
+        let manual = match Box::pin(write_effect(
+            input,
+            fence,
+            lease,
+            fingerprint,
+            resolve,
+            thread,
+            None,
+            guards,
+        ))
+        .await
+        {
+            Ok(()) => false,
+            Err(error) if error.resolve_denied() => true,
+            Err(error) => return Err(error.into()),
         };
         if manual {
             diagnostics.push(format!("acked, resolve manually: {}", thread.id));
@@ -385,16 +398,22 @@ async fn write_effect(
     guards: CommandGuards<'_>,
 ) -> Result<(), GhError> {
     // The adapter intentionally redacts callback errors. Preserve only the
-    // two typed deferral signals locally, and never reinterpret a dispatched error.
-    let stale = AtomicBool::new(false);
-    let lost = AtomicBool::new(false);
+    // deferral reason locally, and never reinterpret a dispatched error.
+    let deferred = OnceLock::new();
     let before = || -> crate::vcs::Operation<'_, ()> {
-        let (stale, lost) = (&stale, &lost);
+        let defer = |error: GhError| {
+            if let Some(reason) = deferral(&error) {
+                let _ = deferred.set(reason);
+            }
+            error
+        };
         Box::pin(async move {
             // Check again at dispatch, not just at the batch's thread refresh.
-            if let Err(error) = require_head(input).await {
-                stale.store(head_changed(&error), Ordering::Relaxed);
-                return Err(error);
+            Box::pin(require_head(input)).await.map_err(defer)?;
+            if body.is_none() {
+                Box::pin(require_no_new_reply(input, thread))
+                    .await
+                    .map_err(defer)?;
             }
             let owned = fence
                 .lock()
@@ -402,8 +421,7 @@ async fn write_effect(
                 .owns_fixcheck_effect(lease, fingerprint, effect)
                 .map_err(|_| GhError::Failed("fix-check effect ownership unavailable"))?;
             if !owned || guards.check().is_err() {
-                lost.store(true, Ordering::Relaxed);
-                return Err(GhError::Failed("fix-check effect lease lost"));
+                return Err(defer(GhError::Failed(LEASE_LOST)));
             }
             if input.cancel.is_cancelled() {
                 return Err(GhError::Cancelled);
@@ -423,40 +441,48 @@ async fn write_effect(
                 .await
         }
         None => {
-            input
-                .provider
-                .resolve_thread(input.reference, &thread.id, options)
-                .await
+            Box::pin(
+                input
+                    .provider
+                    .resolve_thread(input.reference, &thread.id, options),
+            )
+            .await
         }
     };
-    result.map_err(|error| {
-        if error.not_dispatched() && stale.load(Ordering::Relaxed) {
-            GhError::Failed("fix-check PR head changed")
-        } else if error.not_dispatched() && lost.load(Ordering::Relaxed) {
-            GhError::Failed("fix-check effect lease lost")
-        } else {
-            error
-        }
+    result.map_err(|error| match deferred.get() {
+        Some(reason) if error.not_dispatched() => GhError::Failed(reason),
+        _ => error,
     })
 }
 
-/// Whether the thread may hold a reply that the decision to resolve it did not
-/// see. An unreadable thread stays open too.
-async fn unseen_reply(input: &FixCheckInput<'_>, thread: &ReviewThread) -> Result<bool, Error> {
+/// Resolving hides the conversation, so the thread must still read as it did when
+/// the fix was decided, apart from Revu's own replies.
+async fn require_no_new_reply(
+    input: &FixCheckInput<'_>,
+    thread: &ReviewThread,
+) -> Result<(), GhError> {
     let listed = tokio::select! {
         biased;
-        _ = input.cancel.cancelled() => return Err(GhError::Cancelled.into()),
-        listed = input.provider.list_threads(input.reference) => listed?,
+        _ = input.cancel.cancelled() => return Err(GhError::Cancelled),
+        listed = Box::pin(input.provider.list_threads(input.reference)) => listed,
     };
-    let current = listed.threads.iter().find(|row| row.id == thread.id);
-    Ok(listed.status != "ok"
-        || current.is_none_or(|current| {
-            current.comments.iter().any(|comment| {
-                !thread.comments.iter().any(|seen| seen.id == comment.id)
-                    && !(trusted(comment, input.expected_bot)
-                        && comment.body.trim_start().starts_with(ACK_MARKER))
-            })
-        }))
+    let listed = listed
+        .ok()
+        .filter(|listed| listed.status == "ok")
+        .ok_or(GhError::Failed(UNREADABLE))?;
+    let current = listed
+        .threads
+        .iter()
+        .find(|row| row.id == thread.id)
+        .ok_or(GhError::Failed(UNREADABLE))?;
+    if current
+        .comments
+        .iter()
+        .any(|comment| !trusted(comment, input.expected_bot) && !thread.comments.contains(comment))
+    {
+        return Err(GhError::Failed(NEW_REPLY));
+    }
+    Ok(())
 }
 
 async fn require_head(input: &FixCheckInput<'_>) -> Result<(), GhError> {
@@ -466,23 +492,17 @@ async fn require_head(input: &FixCheckInput<'_>) -> Result<(), GhError> {
         pull = input.provider.pull_request(input.reference) => pull?,
     };
     if pull.info.head_sha != input.head {
-        return Err(GhError::Failed("fix-check PR head changed"));
+        return Err(GhError::Failed(HEAD_CHANGED));
     }
     Ok(())
 }
 
-fn head_changed(error: &GhError) -> bool {
+fn deferral(error: &GhError) -> Option<&'static str> {
     match error {
-        GhError::Failed("fix-check PR head changed") => true,
-        GhError::NotDispatched(source) => head_changed(source),
-        _ => false,
-    }
-}
-
-fn lease_lost(error: &GhError) -> bool {
-    match error {
-        GhError::Failed("fix-check effect lease lost") => true,
-        GhError::NotDispatched(source) => lease_lost(source),
-        _ => false,
+        GhError::Failed(reason) => [HEAD_CHANGED, LEASE_LOST, NEW_REPLY, UNREADABLE]
+            .into_iter()
+            .find(|known| known == reason),
+        GhError::NotDispatched(source) => deferral(source),
+        _ => None,
     }
 }

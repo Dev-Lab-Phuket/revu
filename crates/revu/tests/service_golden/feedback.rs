@@ -864,6 +864,29 @@ fn service_feedback_verified_retention_runs_after_committed_cursor() {
         "{stdout}"
     );
     assert!(!stdout.contains("Feedback memory:"));
+
+    // A reply that arrives during the sync keeps the thread open for the next one.
+    for file in ["deny-resolve", "resolved"] {
+        fs::remove_file(root.join(file)).unwrap();
+    }
+    let _ = fs::remove_file(root.join("thread-listed"));
+    let accepted = reply("late-accept", "Accepted", 15, false);
+    graph("thread.json", std::slice::from_ref(&accepted), false);
+    graph(
+        "thread-fresh.json",
+        &[accepted, reply("late-dispute", "Not a bug", 16, false)],
+        false,
+    );
+    let interrupted = run();
+    assert_eq!(interrupted.status.code(), Some(1));
+    let stdout = String::from_utf8_lossy(&interrupted.stdout);
+    assert!(stdout.contains("thread changed during sync"), "{stdout}");
+    assert!(!root.join("resolved").exists());
+    let row = db
+        .lookup_feedback_state("owner/repo", 7, &fp)
+        .unwrap()
+        .unwrap();
+    assert_eq!(row.last_seen_comment_id.as_deref(), Some("partial"));
     assert_eq!(
         server
             .reply_with_timeout(std::time::Duration::ZERO, |_| (200, "{}"))

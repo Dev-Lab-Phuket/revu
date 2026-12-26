@@ -314,7 +314,7 @@ async fn classify(
         return Ok(None);
     };
     decision.thread_id = Some(thread.id.clone());
-    if human_newer(thread, input.expected_bot) {
+    if human_newer(thread, input.head, input.expected_bot) {
         decision.set(Status::Skipped, "human reply pending feedback sync");
         return Ok(None);
     }
@@ -861,12 +861,18 @@ fn trusted(comment: &ThreadComment, expected: Option<&str>) -> bool {
     comment.written_by(expected.unwrap_or("revu[bot]"))
 }
 
+fn is_fix_ack(comment: &ThreadComment, head: &str, expected: Option<&str>) -> bool {
+    trusted(comment, expected)
+        && comment
+            .body
+            .starts_with(&format!("{ACK_MARKER}\nFixed in {head}:"))
+}
+
 fn trusted_ack(thread: &ReviewThread, head: &str, expected: Option<&str>) -> bool {
-    let header = format!("{ACK_MARKER}\nFixed in {head}:");
     thread
         .comments
         .iter()
-        .any(|comment| trusted(comment, expected) && comment.body.starts_with(&header))
+        .any(|comment| is_fix_ack(comment, head, expected))
 }
 
 fn trusted_marker(thread: &ReviewThread, marker: &str, expected: Option<&str>) -> bool {
@@ -876,7 +882,9 @@ fn trusted_marker(thread: &ReviewThread, marker: &str, expected: Option<&str>) -
         .any(|comment| trusted(comment, expected) && comment.body.contains(marker))
 }
 
-fn human_newer(thread: &ReviewThread, expected: Option<&str>) -> bool {
+/// Whether a human replied after Revu last spoke. The acknowledgement for `head`
+/// does not count: it may follow a reply that the fix decision never saw.
+fn human_newer(thread: &ReviewThread, head: &str, expected: Option<&str>) -> bool {
     let order = |a: &ThreadComment, b: &ThreadComment| {
         a.created_at
             .cmp(&b.created_at)
@@ -886,7 +894,7 @@ fn human_newer(thread: &ReviewThread, expected: Option<&str>) -> bool {
     let last = thread
         .comments
         .iter()
-        .filter(|comment| own(comment))
+        .filter(|comment| own(comment) && !is_fix_ack(comment, head, expected))
         .max_by(|a, b| order(a, b));
     thread
         .comments
