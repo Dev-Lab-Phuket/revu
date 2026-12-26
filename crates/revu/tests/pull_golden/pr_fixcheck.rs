@@ -73,6 +73,8 @@ fn pr_fixcheck_classification_and_replay() {
             "fixed",
             "lease-held",
             "manual",
+            "human-on-reply",
+            "account-on-reply",
             "stale-head",
             "advance-on-reply",
             "lease-lost-on-reply",
@@ -99,6 +101,8 @@ async fn run(case: &str) {
         }
         "fixed"
         | "manual"
+        | "human-on-reply"
+        | "account-on-reply"
         | "stale-head"
         | "advance-on-reply"
         | "lease-lost-on-reply"
@@ -205,6 +209,23 @@ async fn run(case: &str) {
     if case != "listing-failed" {
         write_threads(false);
     }
+    if let Some(author) = match case {
+        "human-on-reply" => Some(json!({"__typename":"User","login":"participant"})),
+        // Someone can also comment from the account Revu posts with.
+        "account-on-reply" => Some(json!({"__typename":"Bot","login":"revu[bot]"})),
+        _ => None,
+    } {
+        let threads = fixture.root().join("threads.json");
+        let mut later: Value = serde_json::from_slice(&fs::read(&threads).unwrap()).unwrap();
+        later["data"]["repository"]["pullRequest"]["reviewThreads"]["nodes"][0]["comments"]["nodes"]
+            .as_array_mut()
+            .unwrap()
+            .extend([
+                json!({"id":"dispute","body":"Still broken","createdAt":"2026-01-02T00:00:00Z","path":"source.txt","author":author}),
+                json!({"id":"ack-1","body":format!("<!-- revu:ack -->\nFixed in {head}: flagged code removed"),"createdAt":"2026-01-02T00:00:01Z","path":"source.txt","author":{"__typename":"Bot","login":"revu[bot]"}}),
+            ]);
+        fs::write(fixture.root().join("threads-later.json"), later.to_string()).unwrap();
+    }
     let cancel = CancellationToken::new();
     let reference = PrRef {
         repo: REPO.into(),
@@ -239,7 +260,9 @@ async fn run(case: &str) {
         serde_json::from_str(include_str!("../golden/pr_fixcheck/classification.json")).unwrap();
     let outcome = serde_json::to_value(&result.decisions[0]).unwrap();
     let classification = match case {
-        "stale-head"
+        "human-on-reply"
+        | "account-on-reply"
+        | "stale-head"
         | "advance-on-reply"
         | "lease-lost-on-reply"
         | "partial-refresh"
@@ -276,6 +299,8 @@ async fn run(case: &str) {
             | "moved"
             | "fixed"
             | "manual"
+            | "human-on-reply"
+            | "account-on-reply"
             | "lease-held"
             | "stale-head"
             | "advance-on-reply"
@@ -341,7 +366,8 @@ async fn run(case: &str) {
         let finding = db.lookup_feedback_state(REPO, 7, FP).unwrap().unwrap();
         assert_eq!(finding.fingerprint, FP);
         match case {
-            "fixed" | "manual" | "fixed-replay" | "copied-fingerprint" => {
+            "fixed" | "manual" | "human-on-reply" | "account-on-reply" | "fixed-replay"
+            | "copied-fingerprint" => {
                 assert_eq!(
                     finding.outcome.as_deref(),
                     Some("fixed"),
@@ -350,9 +376,14 @@ async fn run(case: &str) {
                 );
                 assert_eq!(finding.fix_pending_effect, None);
                 let writes = fixture.root().join("writes");
-                let expected = "reply\nresolve\n";
+                let replied = matches!(case, "human-on-reply" | "account-on-reply");
+                let expected = if replied {
+                    "reply\n"
+                } else {
+                    "reply\nresolve\n"
+                };
                 assert_eq!(fs::read_to_string(&writes).unwrap(), expected, "{case}");
-                let diagnostics: &[&str] = if case == "manual" {
+                let diagnostics: &[&str] = if replied || case == "manual" {
                     &["acked, resolve manually: thread-1"]
                 } else {
                     &[]
@@ -437,6 +468,8 @@ async fn run(case: &str) {
         case,
         "fixed"
             | "manual"
+            | "human-on-reply"
+            | "account-on-reply"
             | "fixed-replay"
             | "present-replay"
             | "copied-fingerprint"

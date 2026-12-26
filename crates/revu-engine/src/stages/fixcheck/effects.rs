@@ -14,12 +14,12 @@ use crate::{
         StateDb,
         db::fixcheck::{LeaseKind, PendingEffect, PullLease, Reanchor},
     },
-    vcs::{GhError, ReviewThread, WriteOptions},
+    vcs::{ACK_MARKER, GhError, ReviewThread, WriteOptions},
 };
 
 use super::{
     Decision, FixCheckInput, FixCheckResult, FixedReceipt, Status, correlated, effect_head,
-    human_newer, still_marker, trusted_ack, trusted_marker,
+    human_newer, still_marker, trusted, trusted_ack, trusted_marker,
 };
 
 use crate::feedback::command_host::CommandGuards;
@@ -262,21 +262,25 @@ async fn fixed(
     }
     let mut resolved = thread.resolved;
     if !resolved {
-        let manual = match write_effect(
-            input,
-            fence,
-            lease,
-            fingerprint,
-            resolve,
-            thread,
-            None,
-            guards,
-        )
-        .await
-        {
-            Ok(()) => false,
-            Err(error) if error.resolve_denied() => true,
-            Err(error) => return Err(error.into()),
+        let manual = if Box::pin(unseen_reply(input, thread)).await? {
+            true
+        } else {
+            match write_effect(
+                input,
+                fence,
+                lease,
+                fingerprint,
+                resolve,
+                thread,
+                None,
+                guards,
+            )
+            .await
+            {
+                Ok(()) => false,
+                Err(error) if error.resolve_denied() => true,
+                Err(error) => return Err(error.into()),
+            }
         };
         if manual {
             diagnostics.push(format!("acked, resolve manually: {}", thread.id));
@@ -434,6 +438,25 @@ async fn write_effect(
             error
         }
     })
+}
+
+/// Whether the thread may hold a reply that the decision to resolve it did not
+/// see. An unreadable thread stays open too.
+async fn unseen_reply(input: &FixCheckInput<'_>, thread: &ReviewThread) -> Result<bool, Error> {
+    let listed = tokio::select! {
+        biased;
+        _ = input.cancel.cancelled() => return Err(GhError::Cancelled.into()),
+        listed = input.provider.list_threads(input.reference) => listed?,
+    };
+    let current = listed.threads.iter().find(|row| row.id == thread.id);
+    Ok(listed.status != "ok"
+        || current.is_none_or(|current| {
+            current.comments.iter().any(|comment| {
+                !thread.comments.iter().any(|seen| seen.id == comment.id)
+                    && !(trusted(comment, input.expected_bot)
+                        && comment.body.trim_start().starts_with(ACK_MARKER))
+            })
+        }))
 }
 
 async fn require_head(input: &FixCheckInput<'_>) -> Result<(), GhError> {

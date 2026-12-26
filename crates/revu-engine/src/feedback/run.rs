@@ -1270,7 +1270,13 @@ fn service_feedback_resolution_denial_requires_dispatch() {
             "gh: no-abuse does not have the correct permissions to execute `ResolveReviewThread`",
             true,
         ),
+        (
+            "gh: You do not have permission to resolve this thread",
+            true,
+        ),
         ("gh: Forbidden (HTTP 403)", true),
+        // Signing in again fixes this, so the resolution must be retried.
+        ("gh: Bad credentials (HTTP 401)", false),
         (
             "gh: Something went wrong, reference 4030:1401 (HTTP 502)",
             false,

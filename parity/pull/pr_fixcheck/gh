@@ -14,6 +14,9 @@ case "$payload" in
     if [ -f "$PULL_FIXTURE/advance-on-reply" ]; then
       /bin/mv "$PULL_FIXTURE/pr-later.json" "$PULL_FIXTURE/pr.json"
     fi
+    if [ -f "$PULL_FIXTURE/threads-later.json" ]; then
+      /bin/mv "$PULL_FIXTURE/threads-later.json" "$PULL_FIXTURE/threads.json"
+    fi
     if [ -f "$PULL_FIXTURE/pause-reply" ]; then
       # The gh transport owns the subprocess deadline and cleanup.
       until [ -f "$PULL_FIXTURE/continue-reply" ]; do
