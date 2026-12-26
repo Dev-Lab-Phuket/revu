@@ -407,7 +407,9 @@ case "$*" in
       *resolveReviewThread*)
         printf 'resolve\n' >> effects
         printf '%s' '{"data":{"resolveReviewThread":{"thread":{"isResolved":true}}}}';;
-      *RevuReviewThreads*) /bin/cat thread.json;;
+      *RevuReviewThreads*)
+        if [ -f effects ]; then : > relisted; fi
+        /bin/cat thread.json;;
       *) exit 94;;
     esac;;
   *) exit 94;;
@@ -471,9 +473,9 @@ esac"#,
             &server.origin(),
             TEST_WATCHDOG,
             Arc::new({
-                let effects = effects.clone();
+                let relisted = fake.path("relisted");
                 move || {
-                    if effects.exists() {
+                    if relisted.exists() {
                         clock() + 56 * 60_000
                     } else {
                         clock()

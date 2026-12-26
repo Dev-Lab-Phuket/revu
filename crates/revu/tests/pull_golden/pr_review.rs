@@ -713,7 +713,7 @@ fn seed(root: &Path, rejected: bool) {
             thread("thread-1", FIXED_FP, "deleted.txt", 1),
             thread("thread-2", LIVE_FP, "source.txt", 2),
         ];
-        fs::write(root.join("threads.json"), json!({"data":{"repository":{"pullRequest":{"reviewThreads":{"pageInfo":{"hasNextPage":false},"nodes":nodes}}}}}).to_string()).unwrap();
+        fs::write(root.join("threads.json"), json!({"data":{"repository":{"pullRequest":{"headRefOid":metadata["headRefOid"],"reviewThreads":{"pageInfo":{"hasNextPage":false},"nodes":nodes}}}}}).to_string()).unwrap();
     }
 }
 

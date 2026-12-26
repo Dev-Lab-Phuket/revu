@@ -76,6 +76,7 @@ fn pr_fixcheck_classification_and_replay() {
             "human-on-reply",
             "edit-on-reply",
             "partial-on-reply",
+            "push-on-reply",
             "stale-head",
             "advance-on-reply",
             "lease-lost-on-reply",
@@ -105,6 +106,7 @@ async fn run(case: &str) {
         | "human-on-reply"
         | "edit-on-reply"
         | "partial-on-reply"
+        | "push-on-reply"
         | "stale-head"
         | "advance-on-reply"
         | "lease-lost-on-reply"
@@ -211,27 +213,31 @@ async fn run(case: &str) {
         if partial {
             nodes[0]["comments"]["pageInfo"]["hasNextPage"] = json!(true);
         }
-        fs::write(fixture.root().join("threads.json"), json!({"data":{"repository":{"pullRequest":{"reviewThreads":{"pageInfo":{"hasNextPage":false},"nodes":nodes}}}}}).to_string()).unwrap();
+        fs::write(fixture.root().join("threads.json"), json!({"data":{"repository":{"pullRequest":{"headRefOid":head,"reviewThreads":{"pageInfo":{"hasNextPage":false},"nodes":nodes}}}}}).to_string()).unwrap();
     };
     if case != "listing-failed" {
         write_threads(false);
     }
     if matches!(
         case,
-        "human-on-reply" | "edit-on-reply" | "partial-on-reply"
+        "human-on-reply" | "edit-on-reply" | "partial-on-reply" | "push-on-reply"
     ) {
         // What GitHub lists once Revu has acknowledged the fix.
         let threads = fixture.root().join("threads.json");
         let mut later: Value = serde_json::from_slice(&fs::read(&threads).unwrap()).unwrap();
-        let comments = &mut later["data"]["repository"]["pullRequest"]["reviewThreads"]["nodes"][0]
-            ["comments"];
+        let pull = &mut later["data"]["repository"]["pullRequest"];
+        if case == "push-on-reply" {
+            pull["headRefOid"] = json!("f".repeat(40));
+        }
+        let comments = &mut pull["reviewThreads"]["nodes"][0]["comments"];
         let nodes = comments["nodes"].as_array_mut().unwrap();
         match case {
             "human-on-reply" => {
                 nodes.push(human("dispute", "Still broken", "2026-01-02T00:00:00Z"))
             }
             "edit-on-reply" => nodes[1]["body"] = json!("Still broken"),
-            _ => comments["pageInfo"]["hasNextPage"] = json!(true),
+            "partial-on-reply" => comments["pageInfo"]["hasNextPage"] = json!(true),
+            _ => {}
         }
         comments["nodes"]
             .as_array_mut()
@@ -276,6 +282,7 @@ async fn run(case: &str) {
         "human-on-reply"
         | "edit-on-reply"
         | "partial-on-reply"
+        | "push-on-reply"
         | "stale-head"
         | "advance-on-reply"
         | "lease-lost-on-reply"
@@ -316,6 +323,7 @@ async fn run(case: &str) {
             | "human-on-reply"
             | "edit-on-reply"
             | "partial-on-reply"
+            | "push-on-reply"
             | "lease-held"
             | "stale-head"
             | "advance-on-reply"
@@ -401,11 +409,11 @@ async fn run(case: &str) {
                 Box::pin(rerun(&input, &db, &fixture.state)).await;
                 assert_eq!(fs::read_to_string(writes).unwrap(), expected);
             }
-            "human-on-reply" | "edit-on-reply" | "partial-on-reply" => {
-                // The thread stays open and its resolution stays pending.
+            "human-on-reply" | "edit-on-reply" | "partial-on-reply" | "push-on-reply" => {
+                // The thread stays open. A new reply also discards the fix decision.
                 let writes = fixture.root().join("writes");
-                let pending = Some(format!("fixed:resolve@{head}"));
-                let partial = case == "partial-on-reply";
+                let partial = matches!(case, "partial-on-reply" | "push-on-reply");
+                let pending = partial.then(|| format!("fixed:resolve@{head}"));
                 assert_eq!(fs::read_to_string(&writes).unwrap(), "reply\n", "{case}");
                 assert_ne!(finding.outcome.as_deref(), Some("fixed"));
                 assert_eq!(finding.fix_pending_effect, pending);
@@ -418,22 +426,19 @@ async fn run(case: &str) {
                         "human reply pending feedback sync"
                     })
                 );
-                if case == "edit-on-reply" {
-                    return;
-                }
                 if partial {
                     write_threads(false);
                 }
                 // Once acknowledged, only an unread reply still blocks a retry.
                 Box::pin(rerun(&input, &db, &fixture.state)).await;
                 let finding = db.lookup_feedback_state(REPO, 7, FP).unwrap().unwrap();
-                let (expected, pending) = if partial {
-                    ("reply\nresolve\n", None)
+                let expected = if case == "human-on-reply" {
+                    "reply\n"
                 } else {
-                    ("reply\n", pending)
+                    "reply\nresolve\n"
                 };
                 assert_eq!(fs::read_to_string(&writes).unwrap(), expected, "{case}");
-                assert_eq!(finding.fix_pending_effect, pending);
+                assert_eq!(finding.fix_pending_effect, None);
             }
             "lease-held" | "stale-head" | "partial-refresh" => {
                 assert_eq!(finding.current_sha.as_deref(), Some(old.as_str()));
@@ -501,6 +506,7 @@ async fn run(case: &str) {
             | "human-on-reply"
             | "edit-on-reply"
             | "partial-on-reply"
+            | "push-on-reply"
             | "fixed-replay"
             | "present-replay"
             | "copied-fingerprint"

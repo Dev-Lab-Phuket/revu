@@ -869,31 +869,51 @@ fn service_feedback_verified_retention_runs_after_committed_cursor() {
     for file in ["deny-resolve", "resolved"] {
         fs::remove_file(root.join(file)).unwrap();
     }
-    let _ = fs::remove_file(root.join("thread-listed"));
-    let accepted = reply("late-accept", "Accepted", 15, false);
-    graph("thread.json", std::slice::from_ref(&accepted), false);
-    graph(
-        "thread-fresh.json",
-        &[accepted, reply("late-dispute", "Not a bug", 16, false)],
-        false,
-    );
-    let interrupted = run();
-    assert_eq!(interrupted.status.code(), Some(1));
-    let stdout = String::from_utf8_lossy(&interrupted.stdout);
-    assert!(stdout.contains("thread changed during sync"), "{stdout}");
-    assert!(!root.join("resolved").exists());
-    let row = db
-        .lookup_feedback_state("owner/repo", 7, &fp)
-        .unwrap()
-        .unwrap();
-    assert_eq!(row.last_seen_comment_id.as_deref(), Some("partial"));
-    assert_eq!(
-        server
-            .reply_with_timeout(std::time::Duration::ZERO, |_| (200, "{}"))
-            .unwrap_err()
-            .kind(),
-        std::io::ErrorKind::WouldBlock
-    );
+    // It is first listed either before or after Revu posts its acknowledgement.
+    for (file, second) in [("thread-fresh.json", 15), ("thread-late.json", 18)] {
+        for marker in ["thread-listed", "listings"] {
+            let _ = fs::remove_file(root.join(marker));
+        }
+        let (seen, unseen) = (format!("{file}-seen"), format!("{file}-unseen"));
+        let accepted = reply(&seen, "Accepted", second, false);
+        graph("thread.json", std::slice::from_ref(&accepted), false);
+        let replies = [accepted, reply(&unseen, "Not a bug", second + 1, false)];
+        graph(file, &replies, false);
+        let interrupted = run();
+        assert_eq!(interrupted.status.code(), Some(1), "{file}");
+        let stdout = String::from_utf8_lossy(&interrupted.stdout);
+        assert!(
+            stdout.contains("thread changed during sync, left open: thread"),
+            "{stdout}"
+        );
+        assert!(!stdout.contains("Feedback memory: attempted 1"));
+        assert!(!root.join("resolved").exists());
+        let cursor = || {
+            let row = db.lookup_feedback_state("owner/repo", 7, &fp).unwrap();
+            row.unwrap().last_seen_comment_id
+        };
+        assert_eq!(cursor(), Some(seen));
+        assert_eq!(
+            server
+                .reply_with_timeout(std::time::Duration::ZERO, |_| (200, "{}"))
+                .unwrap_err()
+                .kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+
+        // The next sync reads the new reply and can then resolve the thread.
+        fs::remove_file(root.join(file)).unwrap();
+        graph("thread.json", &replies, false);
+        let caught_up = std::thread::scope(|scope| {
+            let worker = scope.spawn(|| server.reply(500, "{}").unwrap());
+            let caught_up = run();
+            worker.join().unwrap();
+            caught_up
+        });
+        assert!(root.join("resolved").exists(), "{caught_up:?}");
+        assert_eq!(cursor(), Some(unseen));
+        fs::remove_file(root.join("resolved")).unwrap();
+    }
 }
 
 #[test]

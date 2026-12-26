@@ -164,7 +164,13 @@ pub(crate) async fn apply_guarded_effects(
                         defer_lease_loss(decision, decisions);
                         break;
                     }
-                    Some(NEW_REPLY) => decision.set(Status::Skipped, "human reply pending feedback sync"),
+                    Some(NEW_REPLY) => {
+                        // Decide again next time instead of replaying a decision
+                        // that predates the reply.
+                        let resolve = PendingEffect::FixedResolve(input.head);
+                        state.set_fixcheck_pending(lease, &decision.fingerprint, Some(resolve), None)?;
+                        decision.set(Status::Skipped, "human reply pending feedback sync");
+                    }
                     Some(reason) => {
                         result.incomplete_threads = true;
                         decision.set(Status::Skipped, if reason == HEAD_CHANGED {
@@ -468,7 +474,7 @@ async fn require_no_new_reply(
     };
     let listed = listed
         .ok()
-        .filter(|listed| listed.status == "ok")
+        .filter(|listed| listed.complete_at(input.head))
         .ok_or(GhError::Failed(UNREADABLE))?;
     let current = listed
         .threads

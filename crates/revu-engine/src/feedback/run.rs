@@ -52,8 +52,8 @@ use crate::{
     },
     tools::policy::{ToolPolicy, Worktree as ToolWorktree},
     vcs::{
-        ACK_MARKER, Gh, OriginalRef, PrRef, ProviderError, ReviewThread, ThreadComment,
-        WriteOptions,
+        ACK_MARKER, Gh, MarkedThreads, OriginalRef, PrRef, ProviderError, ReviewThread,
+        ThreadComment, WriteOptions,
     },
 };
 
@@ -321,6 +321,23 @@ impl Context<'_> {
             row.last_hit.clone_from(&saved.last_hit);
             &row == saved
         })
+    }
+
+    /// Re-reads the threads, or returns `None` when this thread should wait for the next sync.
+    async fn relist(
+        &self,
+        result: &mut FeedbackResult,
+    ) -> Result<Option<MarkedThreads>, ProviderError> {
+        let listing = tokio::select! {
+            biased;
+            _ = self.opts.cancel.cancelled() => return Ok(None),
+            listing = Box::pin(self.opts.provider.list_threads(self.opts.reference)) => listing?,
+        };
+        if listing.status != "ok" {
+            result.partial("thread re-read was partial");
+            return Ok(None);
+        }
+        Ok(Some(listing))
     }
 
     fn renew(&self, result: &mut FeedbackResult) -> Result<bool, ProviderError> {
@@ -751,30 +768,13 @@ impl Context<'_> {
         if !self.renew(result)? {
             return Ok(());
         }
-        let fresh = tokio::select! {
-            biased;
-            _ = self.opts.cancel.cancelled() => return Ok(()),
-            listing = self.opts.provider.list_threads(self.opts.reference) => listing?,
-        };
-        if fresh.status != "ok" {
-            result.partial("thread re-read was partial");
+        let Some(fresh) = self.relist(result).await? else {
             return Ok(());
-        }
+        };
         let Some(target) = fresh.threads.iter().find(|row| row.id == thread.id) else {
             result.partial(&format!("thread disappeared: {}", thread.id));
             return Ok(());
         };
-        // Resolving would hide a reply that this outcome does not reflect. The
-        // cursor has not moved, so the next sync reads all of them together.
-        if !target.resolved
-            && target
-                .comments
-                .iter()
-                .any(|comment| !is_revu(comment) && !thread.comments.contains(comment))
-        {
-            result.partial(&format!("thread changed during sync: {}", thread.id));
-            return Ok(());
-        }
         // A second connection makes the pre-dispatch check safe inside the Send VCS adapter.
         let db = Mutex::new(StateDb::open(self.opts.state_path)?);
         let lease = self.lease;
@@ -804,20 +804,40 @@ impl Context<'_> {
             result.acked += 1;
         }
         if !target.resolved {
+            // Resolving would hide a reply that this outcome does not reflect, even
+            // one posted during the acknowledgement. The next sync classifies it
+            // and can then resolve the thread.
+            let Some(latest) = self.relist(result).await? else {
+                return Ok(());
+            };
             if !self.renew(result)? {
                 return Ok(());
             }
-            match self
-                .opts
-                .provider
-                .resolve_thread(self.opts.reference, &thread.id, write)
-                .await
-            {
-                Ok(()) => result.resolved += 1,
-                Err(error) if error.resolve_denied() => {
-                    result.partial(&format!("acked, resolve manually: {}", thread.id))
+            let unchanged = latest.threads.iter().any(|row| {
+                row.id == thread.id
+                    && row
+                        .comments
+                        .iter()
+                        .all(|comment| is_revu(comment) || thread.comments.contains(comment))
+            });
+            if !unchanged {
+                result.partial(&format!(
+                    "thread changed during sync, left open: {}",
+                    thread.id
+                ));
+            } else {
+                match self
+                    .opts
+                    .provider
+                    .resolve_thread(self.opts.reference, &thread.id, write)
+                    .await
+                {
+                    Ok(()) => result.resolved += 1,
+                    Err(error) if error.resolve_denied() => {
+                        result.partial(&format!("acked, resolve manually: {}", thread.id))
+                    }
+                    Err(error) => return Err(error.into()),
                 }
-                Err(error) => return Err(error.into()),
             }
         }
         if self.advance(&record, cursor, result)?
