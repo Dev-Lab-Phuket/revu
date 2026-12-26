@@ -888,11 +888,12 @@ fn service_feedback_verified_retention_runs_after_committed_cursor() {
         assert!(stdout.contains("new reply, left open: thread"), "{stdout}");
         assert!(!stdout.contains("Feedback memory: attempted 1"));
         assert!(!root.join("resolved").exists());
-        let cursor = || {
+        let progress = || {
             let row = db.lookup_feedback_state("owner/repo", 7, &fp).unwrap();
-            row.unwrap().last_seen_comment_id
+            let row = row.unwrap();
+            (row.outcome.unwrap(), row.last_seen_comment_id.unwrap())
         };
-        assert_eq!(cursor(), Some(seen));
+        assert_eq!(progress(), ("accepted".into(), seen));
         assert_eq!(
             server
                 .reply_with_timeout(std::time::Duration::ZERO, |_| (200, "{}"))
@@ -903,7 +904,10 @@ fn service_feedback_verified_retention_runs_after_committed_cursor() {
 
         // The next sync reads the new reply and can then resolve the thread.
         fs::remove_file(root.join(file)).unwrap();
-        graph("thread.json", &replies, false);
+        fs::remove_file(root.join("reply-request.json")).unwrap();
+        let [accepted, disputed] = replies;
+        let ack = reply("late-ack", "<!-- revu:ack -->\nNoted.", second + 2, true);
+        graph("thread.json", &[accepted, disputed, ack], false);
         let caught_up = std::thread::scope(|scope| {
             let worker = scope.spawn(|| server.reply(500, "{}").unwrap());
             let caught_up = run();
@@ -911,7 +915,8 @@ fn service_feedback_verified_retention_runs_after_committed_cursor() {
             caught_up
         });
         assert!(root.join("resolved").exists(), "{caught_up:?}");
-        assert_eq!(cursor(), Some(unseen));
+        assert_eq!(progress(), ("rejected".into(), unseen));
+        assert!(!root.join("reply-request.json").exists());
         fs::remove_file(root.join("resolved")).unwrap();
     }
 }
