@@ -31,9 +31,9 @@ See [Development checks](docs/development.md) for the optional local lint hook. 
 - Use newly authored synthetic fixtures. Do not submit private repository code, provider transcripts, real credentials, account identifiers, or third-party material without compatible permission and attribution. Label synthetic provenance accurately.
 - Record checks actually run and their limitations. Passing mocked tests does not establish live backend compatibility or measured review quality.
 
-A completed `revu pr <number> --dry-run`, run with the Rust binary, is a
+A completed `revu pr <number> --post`, run with the Rust binary, is a
 maintainer PR gate after opening a PR and after each push that changes its head;
-see `AGENTS.md`. This is a separate authorized operation that can incur model charges; contributors should not supply credentials or bypass cost/run guards to satisfy it. A refused, partial, failed, aborted, or timed-out run is not a completed review.
+see `AGENTS.md`. It posts the review to the PR. This is a separate authorized operation that can incur model charges; contributors should not supply credentials or bypass cost/run guards to satisfy it. A refused, partial, failed, aborted, or timed-out run is not a completed review.
 
 ## Security and license
 

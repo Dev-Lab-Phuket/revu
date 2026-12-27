@@ -3,7 +3,9 @@
 Read the relevant current specifications before writing code. This file
 only says how to work in this repo.
 
-Revu self-review is a blocking PR gate. Immediately after opening a PR—and after every push that changes its head—run `revu pr <number> --dry-run` (or `./target/release/revu pr <number> --dry-run` after `cargo build --release --locked -p revu`). Triage and fix valid findings, rerun until the review completes, and record the run ID and result. Refused, partial, failed, aborted, or timed-out runs do not count. Other tests and reviews do not replace this self-review. Respect configured cost/run guards; never use `--force` or post without explicit authorization. Never call a PR ready while this gate is unsatisfied.
+Revu self-review is a blocking PR gate, and it posts its review to the PR. Immediately after opening a PR—and after every push that changes its head—run `revu pr <number> --post` (or `./target/release/revu pr <number> --post` after `cargo build --release --locked -p revu`). Triage and fix valid findings, rerun until the review completes, and record the run ID and result. Refused, partial, failed, aborted, or timed-out runs do not count. Other tests and reviews do not replace this self-review. Respect configured cost/run guards; never use `--force` without explicit authorization. Never call a PR ready while this gate is unsatisfied.
+
+Keep `--post` explicit: `post = true` in the host config applies only when Revu runs from the configured checkout path, so a run from a linked worktree or subdirectory would silently post nothing. This is standing authorization to post Revu reviews on this repository's own PRs only; posting anywhere else still needs explicit authorization. Use `--dry-run` here only when the user asks for an unposted preview, which does not satisfy the gate.
 
 ## What exists
 
