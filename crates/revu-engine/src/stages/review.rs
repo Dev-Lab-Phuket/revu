@@ -122,9 +122,10 @@ pub fn parse_findings(
         // Match the ids as written: a malformed one is replaced while parsing.
         let rows: Vec<Value> = serde_json::from_str(payload).unwrap_or_default();
         let written = |id: &str| {
-            rows.iter()
-                .filter_map(|row| row["id"].as_str())
-                .any(|own| own.eq_ignore_ascii_case(id))
+            rows.iter().any(|row| match &row["id"] {
+                Value::String(own) => own.eq_ignore_ascii_case(id),
+                own => serde_json::from_str::<Value>(id).is_ok_and(|id| id == *own),
+            })
         };
         if !ids.iter().all(|id| written(id)) {
             return Err(ReviewFormatError::LensId);
@@ -210,7 +211,7 @@ fn parse_review_array(
             // replaced instead of rejecting every finding in the response.
             let replace_id = row.as_object().is_some_and(|row| match row.get("id") {
                 None => allow_missing_ids,
-                Some(id) => id.as_str().is_some_and(|id| !FINDING_ID.is_match(id)),
+                Some(id) => !id.as_str().is_some_and(|id| FINDING_ID.is_match(id)),
             });
             if replace_id {
                 let digest = chunk::sha256(json!([row, index]).to_string());

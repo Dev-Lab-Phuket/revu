@@ -825,7 +825,26 @@ fn stages_documentation_equivalence_pairs_related_maintainability_findings_acros
     }
     let readable = prepare(&unreadable);
     assert_eq!((readable.pairs.len(), readable.related_omitted), (1, 21));
-    // A search that stops early is a gap, but not a count of pairs.
+    // A bare name counts when a finding is in that file. Full paths of two files
+    // with findings are never the same file, even if one ends with the other.
+    let bare = "`guard.ts` and `context.ts` both declare it.";
+    let bare = ["guard.ts", "context.ts"]
+        .map(|file| make(file, file, 3, bare, FindingSource::Maintainability));
+    assert_eq!(prepare(&bare).pairs.len(), 1);
+    fs::create_dir(root.path().join("nested")).unwrap();
+    let nested: Vec<_> = ["guard.ts", "context.ts"]
+        .into_iter()
+        .flat_map(|name| [name.to_owned(), format!("nested/{name}")])
+        .map(|file| {
+            fs::write(root.path().join(&file), "line\n".repeat(60)).unwrap();
+            let folder = file.rsplit_once('/').map_or("", |_| "nested/");
+            let body = format!("{folder}guard.ts:3 and {folder}context.ts:3 differ.");
+            make(&file, &file, 3, &body, FindingSource::Maintainability)
+        })
+        .collect();
+    let nested = prepare(&nested);
+    assert_eq!((nested.pairs.len(), nested.related_omitted), (2, 0));
+    // Only the first findings are searched, and nearby pairs keep their count.
     let crowd: Vec<_> = (0..202)
         .map(|i| {
             make(
@@ -837,10 +856,7 @@ fn stages_documentation_equivalence_pairs_related_maintainability_findings_acros
             )
         })
         .collect();
-    assert!(!prepare(&crowd[..200]).related_unsearched);
-    let crowded = prepare(&crowd);
-    assert!(crowded.related_unsearched);
-    assert_eq!(crowded.omitted, 202 * 201 / 2 - 20);
+    assert_eq!(prepare(&crowd).omitted, 202 * 201 / 2 - 20);
 }
 
 mod integration {
@@ -1626,71 +1642,78 @@ mod integration {
             fs::write(root.path().join(&related.file), "line\n").unwrap();
             findings.push(related);
         }
-        let mut runner = Fake {
-            billing: Some(Billing::Api),
-            ..Default::default()
-        };
-        runner.add(|opts| {
-            let roster = opts
-                .prompt
-                .lines()
-                .find(|line| line.starts_with("[{\"pair_id\":"))
-                .unwrap();
-            let rows = read_json(roster)
-                .as_array()
-                .unwrap()
-                .iter()
-                .map(|p| json!({"pair_id":p["pair_id"],"reason":"separate","verdict":"different"}))
-                .collect::<Vec<_>>();
-            let mut meta = metadata(1, Some(0.4));
-            meta.billing = Some(Billing::Api);
-            Ok(RunResult {
-                text: json!(rows).to_string(),
-                meta,
-            })
-        });
         let model_stats = Default::default();
         let prices = Prices::default();
         let cancel = CancellationToken::new();
-        let mut verifier = StageAccounting::default();
-        let (mut total, mut verify_counts) = (counts(), counts());
-        // The budget covers one request, and the related pairs need a second one.
-        let mut execution = EquivalenceExecution {
-            verifier: &mut verifier,
-            verifier_tasks: &mut verify_counts,
-            task_counts: &mut total,
-            base_planned: 2,
-            max_planned_runs: 10,
-            max_cost: Some(0.5),
-            walkthrough: false,
-            models: &model_stats,
-            prices: &prices,
-            observed: &|measured| {
-                aggregate_run_costs(
-                    &[],
-                    &model_stats,
-                    &prices,
-                    &[measured.cost_input("verifier", MODEL)],
-                )
-                .totals
-            },
-            estimate: &|remaining| Some(0.4 * remaining as f64),
-            plan_changed: &mut |_| {},
-            emit: &mut |_| {},
-        };
-        let result = coordinate_finding_equivalence(
-            filter(root.path(), &findings, &BTreeSet::new()),
-            true,
-            &equivalence_eligibility(&findings),
-            &ToolPolicy::new(&[], None),
-            &mut runner,
-            &eq_options(&cancel),
-            &mut execution,
-        )
-        .await
-        .unwrap();
-        assert_eq!((result.selected_pairs, result.requests), (9, 1));
-        assert_eq!(result.reasons, ["optional admission refused"]);
+        // One request covers the nearby pairs and two more the related ones. The
+        // related ones may be refused, or answered badly, without any effect.
+        for (budget, requests) in [(0.5, 1), (5.0, 3)] {
+            let mut runner = Fake {
+                billing: Some(Billing::Api),
+                ..Default::default()
+            };
+            for request in 0..requests {
+                runner.add(move |opts| {
+                let roster = opts
+                    .prompt
+                    .lines()
+                    .find(|line| line.starts_with("[{\"pair_id\":"))
+                    .unwrap();
+                let rows = read_json(roster);
+                let rows = rows.as_array().unwrap();
+                assert_eq!(rows.len(), [3, 5, 1][request]);
+                let rows = rows
+                    .iter()
+                    .skip(request)
+                    .map(|p| json!({"pair_id":p["pair_id"],"reason":"separate","verdict":"different"}))
+                    .collect::<Vec<_>>();
+                let mut meta = metadata(1, Some(0.4));
+                meta.billing = Some(Billing::Api);
+                Ok(RunResult {
+                    text: json!(rows).to_string(),
+                    meta,
+                })
+            });
+            }
+            let mut verifier = StageAccounting::default();
+            let (mut total, mut verify_counts) = (counts(), counts());
+            let mut execution = EquivalenceExecution {
+                verifier: &mut verifier,
+                verifier_tasks: &mut verify_counts,
+                task_counts: &mut total,
+                base_planned: 2,
+                max_planned_runs: 10,
+                max_cost: Some(budget),
+                walkthrough: false,
+                models: &model_stats,
+                prices: &prices,
+                observed: &|measured| {
+                    aggregate_run_costs(
+                        &[],
+                        &model_stats,
+                        &prices,
+                        &[measured.cost_input("verifier", MODEL)],
+                    )
+                    .totals
+                },
+                estimate: &|remaining| Some(0.4 * remaining as f64),
+                plan_changed: &mut |_| {},
+                emit: &mut |_| {},
+            };
+            let result = coordinate_finding_equivalence(
+                filter(root.path(), &findings, &BTreeSet::new()),
+                true,
+                &equivalence_eligibility(&findings),
+                &ToolPolicy::new(&[], None),
+                &mut runner,
+                &eq_options(&cancel),
+                &mut execution,
+            )
+            .await
+            .unwrap();
+            assert_eq!((result.selected_pairs, result.requests), (9, requests));
+            assert_eq!((result.status, result.different), ("complete", 3));
+        }
     }
 
     #[tokio::test]

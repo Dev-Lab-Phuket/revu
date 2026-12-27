@@ -1530,7 +1530,6 @@ fn stages_pack_review_specific_field_diagnostics() {
             .unwrap()
             .remove(0);
     for (field, value, expected) in [
-        ("id", Some(json!(7)), "expected UUIDv4"),
         ("id", None, "required UUIDv4"),
         (
             "source",
@@ -1653,6 +1652,7 @@ fn stages_pack_review_malformed_id_is_replaced_without_losing_findings() {
     bad["id"] = json!("not-a-uuid");
     bad["title"] = json!("Second finding");
     let mut also_bad = bad.clone();
+    also_bad["id"] = json!(7);
     also_bad["title"] = json!("Third finding");
     let text = json!([good, bad, also_bad]).to_string();
     let parse = || parse_findings(&text, FindingSource::Maintainability, false, false).unwrap();
@@ -1692,9 +1692,14 @@ fn stages_pack_review_malformed_id_is_replaced_without_losing_findings() {
     );
     let findings = parse_findings(&text, FindingSource::Correctness, false, true).unwrap();
     assert_eq!(findings.len(), 1);
-    let spaced = text.replace("not-a-uuid", "finding 1");
-    let findings = parse_findings(&spaced, FindingSource::Correctness, false, true).unwrap();
-    assert_eq!(findings.len(), 1);
+    for other in [
+        text.replace("not-a-uuid", "finding 1"),
+        text.replace("\"not-a-uuid\"", "7")
+            .replace("not-a-uuid", "7"),
+    ] {
+        let findings = parse_findings(&other, FindingSource::Correctness, false, true).unwrap();
+        assert_eq!(findings.len(), 1);
+    }
     let unknown = text.replace(
         "security: checked, not-a-uuid",
         "security: checked, unknown",

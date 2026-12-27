@@ -388,6 +388,25 @@ fn no_verdict(
     }
 }
 
+fn invalid_location(
+    assessed: Option<&Finding>,
+    verdict: &VerifyVerdict,
+    file: VerifyFile,
+) -> Option<&'static str> {
+    match file {
+        VerifyFile::Missing => Some("invalid verifier location: missing file"),
+        VerifyFile::Text { line_count } if verdict.line > line_count => {
+            Some("invalid verifier location: line beyond EOF")
+        }
+        VerifyFile::Text { line_count }
+            if assessed.is_none_or(|f| f.end_line.is_some_and(|end| end > line_count)) =>
+        {
+            Some("invalid verifier location: end_line beyond EOF")
+        }
+        _ => None,
+    }
+}
+
 fn apply_location(
     result: &mut VerifyStageResult,
     finding: &Finding,
@@ -396,34 +415,20 @@ fn apply_location(
     source: VerifySource,
 ) -> Option<Finding> {
     let assessed = assess_verdict(finding, verdict);
-    let invalid = match file {
-        VerifyFile::Unavailable => {
-            let reason = "verifier source read failed: source unavailable";
-            result.findings.push(finding.clone());
-            result.dispositions.insert(
-                finding.id.clone(),
-                no_verdict(source, VerifyKind::Failure, Some(reason), false),
-            );
-            result.failures.push(VerifyFailure {
-                ids: vec![finding.id.clone()],
-                message: reason.into(),
-            });
-            return None;
-        }
-        VerifyFile::Missing => Some("invalid verifier location: missing file"),
-        VerifyFile::Text { line_count } if verdict.line > line_count => {
-            Some("invalid verifier location: line beyond EOF")
-        }
-        VerifyFile::Text { line_count }
-            if assessed
-                .as_ref()
-                .is_none_or(|f| f.end_line.is_some_and(|end| end > line_count)) =>
-        {
-            Some("invalid verifier location: end_line beyond EOF")
-        }
-        _ => None,
-    };
-    if let Some(reason) = invalid {
+    if matches!(file, VerifyFile::Unavailable) {
+        let reason = "verifier source read failed: source unavailable";
+        result.findings.push(finding.clone());
+        result.dispositions.insert(
+            finding.id.clone(),
+            no_verdict(source, VerifyKind::Failure, Some(reason), false),
+        );
+        result.failures.push(VerifyFailure {
+            ids: vec![finding.id.clone()],
+            message: reason.into(),
+        });
+        return None;
+    }
+    if let Some(reason) = invalid_location(assessed.as_ref(), verdict, file) {
         result.dispositions.insert(
             finding.id.clone(),
             no_verdict(source, VerifyKind::Invalid, Some(reason), true),
@@ -1386,7 +1391,13 @@ pub async fn run_verify_stage(
             let mut unresolved = Vec::new();
             for entry in *batch {
                 let finding = &entry.finding;
-                let Some(verdict) = by_id.get(&finding.id) else {
+                // A salvaged row must also point inside the file to count.
+                let usable = |verdict: &&VerifyVerdict| {
+                    let assessed = assess_verdict(finding, verdict);
+                    failure.is_none()
+                        || invalid_location(assessed.as_ref(), verdict, entry.location).is_none()
+                };
+                let Some(verdict) = by_id.get(&finding.id).filter(usable) else {
                     let (kind, message) = failure
                         .as_ref()
                         .expect("an accepted response covers every finding");

@@ -128,18 +128,26 @@ pub async fn coordinate_finding_equivalence(
         })
         .collect();
     let pairs = prepare_equivalence_pairs(root, &prepared.candidates, &rebound, policy);
-    let batches = pairs.pairs.chunks(EQUIVALENCE_LIMITS.batch_pairs);
-    execution.plan(base_tasks, base_verifier_tasks, batches.len());
+    // Related pairs are optional, so they never share a request with nearby ones
+    // and a request that is refused or fails does not make the check incomplete.
+    let (nearby, related) = pairs
+        .pairs
+        .split_at(pairs.pairs.partition_point(|p| p.related_source.is_none()));
+    let nearby = nearby.chunks(EQUIVALENCE_LIMITS.batch_pairs);
+    let required = nearby.len();
+    let batches = nearby.chain(related.chunks(EQUIVALENCE_LIMITS.batch_pairs));
+    execution.plan(
+        base_tasks,
+        base_verifier_tasks,
+        required + related.len().div_ceil(EQUIVALENCE_LIMITS.batch_pairs),
+    );
     let mut judgments = HashMap::new();
     let mut requests = 0;
     let mut settled_plans = 0;
     let mut reasons = Vec::new();
-    if pairs.omitted > 0 || pairs.related_unsearched {
+    if pairs.omitted > 0 {
         reasons.push("candidate evidence or pair limit omitted work");
     }
-    // Nearby pairs come first. Related ones never use up their allowance.
-    let nearby = pairs.pairs.iter().filter(|p| p.related_source.is_none());
-    let nearby = nearby.count().div_ceil(EQUIVALENCE_LIMITS.batch_pairs);
     for (index, batch) in batches.enumerate() {
         if options.cancel.is_cancelled() {
             return Err(RunFailure {
@@ -149,11 +157,13 @@ pub async fn coordinate_finding_equivalence(
             .into());
         }
         if !execution.admit(
-            nearby.saturating_sub(index).max(1),
+            required.saturating_sub(index).max(1),
             requests,
             runner.billing_for_model(options.model),
         ) {
-            reasons.push("optional admission refused");
+            if index < required {
+                reasons.push("optional admission refused");
+            }
             execution.plan(base_tasks, base_verifier_tasks, settled_plans);
             break;
         }
@@ -163,7 +173,10 @@ pub async fn coordinate_finding_equivalence(
                 execution.account(options.model, &result);
                 requests += result.accounting.attempt_costs.len();
                 settled_plans += result.task_counts.planned as usize;
-                if !result.complete && !reasons.contains(&"incomplete equivalence response") {
+                if !result.complete
+                    && index < required
+                    && !reasons.contains(&"incomplete equivalence response")
+                {
                     reasons.push("incomplete equivalence response");
                 }
                 judgments.extend(result.judgments);

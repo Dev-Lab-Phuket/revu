@@ -680,6 +680,16 @@ async fn stages_gate_verify_keeps_valid_rows_from_rejected_responses() {
         assert_eq!(result.dispositions[id].verdict, None);
     }
 
+    // A salvaged row that points past the end of the file resolves nothing.
+    let partial = json!([verdict("1", "real", 99), verdict("2", "real", 2)]).to_string();
+    let mut runner =
+        FakeRunner::new([FakeRunner::text(partial.clone()), FakeRunner::text(partial)]);
+    let result = run_verify_stage(&input, &findings[..3], &mut [&mut runner], &opts(&cancel))
+        .await
+        .unwrap();
+    assert_eq!(result.failures[0].ids, ["1", "3"]);
+    assert_eq!(result.findings.len(), 3);
+
     // An unreadable or failed repair does not revive the verdicts it replaces.
     for repair in [
         FakeRunner::text("[{\"id\":\"1\",\"verdict\":\"real\""),

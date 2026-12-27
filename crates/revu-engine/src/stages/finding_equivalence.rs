@@ -6,6 +6,7 @@ pub use execution::*;
 use std::{
     cmp::Ordering,
     collections::{BTreeSet, HashMap, HashSet},
+    ffi::OsStr,
     path::Path,
 };
 
@@ -65,12 +66,11 @@ pub struct EquivalencePair {
 
 #[derive(Debug, Default)]
 pub struct PreparedEquivalence {
+    /// Nearby pairs, then related ones.
     pub pairs: Vec<EquivalencePair>,
     pub omitted: usize,
     /// Related pairs that were found but not compared. Reported, but not a gap.
     pub related_omitted: usize,
-    /// Some findings were never searched for related pairs.
-    pub related_unsearched: bool,
     pub eligibility: HashMap<String, EquivalenceEligibility>,
 }
 
@@ -237,33 +237,31 @@ pub fn prepare_equivalence_pairs(
             }
         }
     }
-    // Related pairs are a best-effort extra. Skipping one leaves two separate
-    // findings, as before, so it is counted without making the check incomplete.
+    drop(snapshots);
+    // Related pairs are a best-effort extra: whatever happens to one, the two
+    // findings stay separate, as before. They only use requests nearby pairs left.
     let related = related_pairs(&indexed);
     result.related_omitted = related.len();
-    result.related_unsearched = indexed
-        .iter()
-        .filter(|(finding, _)| finding.source == FindingSource::Maintainability)
-        .nth(RELATED_FINDINGS)
-        .is_some();
+    let mut spare = LIMITS.pairs - selected.next_multiple_of(LIMITS.batch_pairs);
+    let mut windows = HashMap::new();
+    let mut window = |index: usize| {
+        let read = || {
+            let finding = indexed[index].0;
+            let snapshot = read_equivalence_source(root, &finding.file, policy)?;
+            equivalence_window(&snapshot, finding, finding)
+        };
+        windows.entry(index).or_insert_with(read).clone()
+    };
     for (left, right) in related {
-        if selected == LIMITS.pairs {
+        if spare == 0 {
             break;
         }
-        let mut window = |finding: &Finding| {
-            snapshots
-                .entry(finding.file.as_str().to_owned())
-                .or_insert_with(|| read_equivalence_source(root, &finding.file, policy))
-                .as_ref()
-                .and_then(|snapshot| equivalence_window(snapshot, finding, finding))
-        };
-        let (left, left_key) = &indexed[left];
-        let (right, right_key) = &indexed[right];
         if let Some(source) = window(left)
             && let Some(related) = window(right)
-            && let Some(pair) = make_pair(left, right, left_key, right_key, source, Some(related))
+            && let (left, right) = (&indexed[left], &indexed[right])
+            && let Some(pair) = make_pair(left.0, right.0, &left.1, &right.1, source, Some(related))
         {
-            selected += 1;
+            spare -= 1;
             result.related_omitted -= 1;
             result.pairs.push(pair);
         }
@@ -280,12 +278,20 @@ const RELATED_FINDINGS: usize = 200;
 /// Maintainability findings often describe one design choice from different
 /// places. Pair those that cite mostly the same files, closest match first.
 fn related_pairs(indexed: &[(&Finding, String)]) -> Vec<(usize, usize)> {
+    let anchors: HashSet<_> = indexed.iter().map(|(f, _)| Path::new(&f.file)).collect();
+    let names: HashSet<_> = anchors.iter().filter_map(|path| path.file_name()).collect();
+    // Findings may shorten a path, so a trailing part of it names the same file,
+    // unless both are full paths of files that have findings.
+    let same_file = |a: &Path, b: &Path| {
+        a == b
+            || ((a.ends_with(b) || b.ends_with(a)) && !(anchors.contains(a) && anchors.contains(b)))
+    };
     let cited: Vec<_> = indexed
         .iter()
         .enumerate()
         .filter(|(_, (finding, _))| finding.source == FindingSource::Maintainability)
         .take(RELATED_FINDINGS)
-        .map(|(index, (finding, _))| (index, cited_files(finding)))
+        .map(|(index, (finding, _))| (index, cited_files(finding, &names, same_file)))
         .collect();
     let mut pairs = Vec::new();
     for (position, (left, left_files)) in cited.iter().enumerate() {
@@ -310,13 +316,13 @@ fn related_pairs(indexed: &[(&Finding, String)]) -> Vec<(usize, usize)> {
     pairs.into_iter().map(|(a, b, ..)| (a, b)).collect()
 }
 
-/// Findings may shorten a path, so a trailing part of it names the same file.
-fn same_file(a: &Path, b: &Path) -> bool {
-    a.ends_with(b) || b.ends_with(a)
-}
-
-/// Files a finding is anchored to or cites as a path or `file:line`, once each.
-fn cited_files(finding: &Finding) -> Vec<&Path> {
+/// Files a finding is anchored to or cites, once each. A name without a directory
+/// or line only counts when another finding is in a file with that name.
+fn cited_files<'a>(
+    finding: &'a Finding,
+    names: &HashSet<&OsStr>,
+    same_file: impl Fn(&Path, &Path) -> bool,
+) -> Vec<&'a Path> {
     let mut cited: Vec<_> = finding
         .body
         .split(|c: char| !(c.is_ascii_alphanumeric() || "_-./@[]:".contains(c)))
@@ -324,7 +330,8 @@ fn cited_files(finding: &Finding) -> Vec<&Path> {
             let (path, rest) = token.split_once(':').unwrap_or((token, ""));
             let path = path.trim_end_matches('.');
             let numbered = rest.starts_with(|c: char| c.is_ascii_digit());
-            let named = path.contains('/') && Path::new(path).extension().is_some();
+            let named = path.contains('/') && Path::new(path).extension().is_some()
+                || names.contains(OsStr::new(path));
             (!path.is_empty() && (numbered || named)).then_some(Path::new(path))
         })
         .chain([Path::new(&finding.file)])
