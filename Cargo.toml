@@ -20,7 +20,7 @@ chrono = { version = "0.4", default-features = false, features = ["clock", "std"
 libc = "0.2"
 clap = { version = "4.5", features = ["derive"] }
 regex = "1"
-fancy-regex = "0.21"
+fancy-regex = "0.22"
 rusqlite = { version = "0.44", features = ["bundled", "fallible_uint"] }
 rustix = { version = "1", features = ["fs", "process"] }
 serde = { version = "1", features = ["derive", "rc"] }
