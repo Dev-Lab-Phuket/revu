@@ -187,6 +187,11 @@ pub async fn coordinate_finding_equivalence(
             }
         }
     }
+    // Optional pairs without an answer were skipped, not checked.
+    let skipped = related
+        .iter()
+        .filter(|pair| !judgments.contains_key(&pair.id))
+        .count();
     let groups = group_equivalent_findings(&prepared.candidates, &pairs, &judgments, |f| {
         prepared.inline_eligible(f)
     });
@@ -213,8 +218,8 @@ pub async fn coordinate_finding_equivalence(
             "complete"
         },
         reasons,
-        selected_pairs: pairs.pairs.len(),
-        omitted_pairs: pairs.omitted + pairs.related_omitted,
+        selected_pairs: pairs.pairs.len() - skipped,
+        omitted_pairs: pairs.omitted + pairs.related_omitted + skipped,
         requests,
         same: judgments
             .values()

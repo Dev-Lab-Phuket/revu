@@ -240,9 +240,13 @@ pub fn prepare_equivalence_pairs(
     drop(snapshots);
     // Related pairs are a best-effort extra: whatever happens to one, the two
     // findings stay separate, as before. They only use requests nearby pairs left.
+    let nearby = result.pairs.len().next_multiple_of(LIMITS.batch_pairs);
+    let mut spare = LIMITS.pairs - nearby;
+    if spare == 0 {
+        return result;
+    }
     let related = related_pairs(&indexed);
     result.related_omitted = related.len();
-    let mut spare = LIMITS.pairs - selected.next_multiple_of(LIMITS.batch_pairs);
     let mut windows = HashMap::new();
     let mut window = |index: usize| {
         let read = || {
@@ -274,6 +278,9 @@ const NEARBY_LINES: u64 = 12;
 
 /// Every finding is compared with every other, so bound how many take part.
 const RELATED_FINDINGS: usize = 200;
+
+/// Files kept per finding when comparing what two findings cite.
+const CITED_FILES: usize = 20;
 
 /// Maintainability findings often describe one design choice from different
 /// places. Pair those that cite mostly the same files, closest match first.
@@ -325,7 +332,7 @@ fn cited_files<'a>(
 ) -> Vec<&'a Path> {
     let mut cited: Vec<_> = finding
         .body
-        .split(|c: char| !(c.is_ascii_alphanumeric() || "_-./@[]:".contains(c)))
+        .split(|c: char| !(c.is_alphanumeric() || "_-./@[]:".contains(c)))
         .filter_map(|token| {
             let (path, rest) = token.split_once(':').unwrap_or((token, ""));
             let path = path.trim_end_matches('.');
@@ -339,6 +346,9 @@ fn cited_files<'a>(
     cited.sort_by_key(|path| std::cmp::Reverse(path.components().count()));
     let mut files: Vec<&Path> = Vec::new();
     for path in cited {
+        if files.len() == CITED_FILES {
+            break;
+        }
         if !files.iter().any(|known| same_file(known, path)) {
             files.push(path);
         }

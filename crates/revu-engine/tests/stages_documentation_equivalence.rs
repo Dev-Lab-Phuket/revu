@@ -825,6 +825,25 @@ fn stages_documentation_equivalence_pairs_related_maintainability_findings_acros
     }
     let readable = prepare(&unreadable);
     assert_eq!((readable.pairs.len(), readable.related_omitted), (1, 21));
+    // Nearby pairs that cannot be read leave their requests to related ones.
+    let mut blocked: Vec<_> = (0..8)
+        .map(|i| {
+            let id = format!("blocked-{i}");
+            make(&id, "gone.ts", 1, "Nothing.", FindingSource::Correctness)
+        })
+        .collect();
+    let accented = "src/café.ts:1 and src/règles.ts:2 repeat it.";
+    for file in ["guard.ts", "context.ts"] {
+        blocked.push(make(
+            file,
+            file,
+            3,
+            accented,
+            FindingSource::Maintainability,
+        ));
+    }
+    let blocked = prepare(&blocked);
+    assert_eq!((blocked.pairs.len(), blocked.omitted), (1, 28));
     // A bare name counts when a finding is in that file. Full paths of two files
     // with findings are never the same file, even if one ends with the other.
     let bare = "`guard.ts` and `context.ts` both declare it.";
@@ -1711,8 +1730,9 @@ mod integration {
             )
             .await
             .unwrap();
-            assert_eq!((result.selected_pairs, result.requests), (9, requests));
+            assert_eq!((result.selected_pairs, result.omitted_pairs), (3, 6));
             assert_eq!((result.status, result.different), ("complete", 3));
+            assert_eq!(result.requests, requests);
         }
     }
 
