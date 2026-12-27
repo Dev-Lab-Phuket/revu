@@ -334,9 +334,9 @@ fn cited_files<'a>(
             let (path, rest) = token.split_once(':').unwrap_or((token, ""));
             let path = path.trim_end_matches('.');
             let numbered = rest.starts_with(|c: char| c.is_ascii_digit());
-            let named = path.contains('/') && Path::new(path).extension().is_some()
-                || names.contains(OsStr::new(path));
-            (!path.is_empty() && (numbered || named)).then_some(Path::new(path))
+            let located = numbered || path.contains('/');
+            let named = located && Path::new(path).extension().is_some();
+            (named || names.contains(OsStr::new(path))).then_some(Path::new(path))
         })
         .chain([Path::new(&finding.file)])
         .collect();
@@ -429,6 +429,7 @@ pub fn group_equivalent_findings(
     indexed.sort_by(|(a, ak), (b, bk)| compare_position(a, b).then(ak.cmp(bk)));
     let current: HashMap<_, _> = indexed.iter().map(|(f, k)| (k.as_str(), *f)).collect();
     let mut edges = HashMap::<&str, HashSet<&str>>::new();
+    let mut related = HashSet::new();
     for pair in &prepared.pairs {
         let (a, b) = (pair.left_key.as_str(), pair.right_key.as_str());
         if judgments.get(&pair.id) == Some(&PairVerdict::Same)
@@ -440,6 +441,10 @@ pub fn group_equivalent_findings(
                 .get(b)
                 .is_some_and(|f| eligible(f, b, &prepared.eligibility))
         {
+            if pair.related_source.is_some() {
+                related.extend([(a, b), (b, a)]);
+                continue;
+            }
             edges.entry(a).or_default().insert(b);
             edges.entry(b).or_default().insert(a);
         }
@@ -465,13 +470,26 @@ pub fn group_equivalent_findings(
             groups.push(vec![(finding, key)]);
         }
     }
+    // Related matches only join whole groups, so they never split a nearby one.
+    let mut joined: Vec<Vec<(&Finding, &str)>> = Vec::new();
+    for group in groups {
+        let agrees = |kept: &&mut Vec<(&Finding, &str)>| {
+            group
+                .iter()
+                .all(|(_, a)| kept.iter().all(|(_, b)| related.contains(&(*a, *b))))
+        };
+        match joined.iter_mut().find(agrees) {
+            Some(kept) => kept.extend(group),
+            None => joined.push(group),
+        }
+    }
     let rank = |s| match s {
         Severity::Critical => 0,
         Severity::High => 1,
         Severity::Medium => 2,
         Severity::Low => 3,
     };
-    groups
+    joined
         .into_iter()
         .map(|members| {
             let (winner, _) = members

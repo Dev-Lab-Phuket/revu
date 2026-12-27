@@ -825,6 +825,38 @@ fn stages_documentation_equivalence_pairs_related_maintainability_findings_acros
     }
     let readable = prepare(&unreadable);
     assert_eq!((readable.pairs.len(), readable.related_omitted), (1, 21));
+    // A label and a number is not a file reference.
+    let labels = ["guard.ts", "context.ts"].map(|file| {
+        let body = "timeout:30 and retries:2 are repeated.";
+        make(file, file, 3, body, FindingSource::Maintainability)
+    });
+    assert!(prepare(&labels).pairs.is_empty());
+    // A related match joins a nearby group only when it agrees with all of it.
+    let mixed = vec![
+        make("c", "context.ts", 3, body, FindingSource::Maintainability),
+        make("a", "guard.ts", 3, body, FindingSource::Maintainability),
+        make("b", "guard.ts", 5, body, FindingSource::Maintainability),
+    ];
+    let prepared = prepare(&mixed);
+    assert_eq!(prepared.pairs.len(), 3);
+    for (all_agree, expected) in [(false, vec![1, 2]), (true, vec![3])] {
+        let judgments: HashMap<_, _> = prepared
+            .pairs
+            .iter()
+            .map(|pair| {
+                let split = pair.left.id == "c" && pair.right.id == "b";
+                let verdict = if split && !all_agree {
+                    PairVerdict::Different
+                } else {
+                    PairVerdict::Same
+                };
+                (pair.id.clone(), verdict)
+            })
+            .collect();
+        let groups = group_equivalent_findings(&mixed, &prepared, &judgments, |_| true);
+        let sizes: Vec<_> = groups.iter().map(|g| g.fingerprints.len()).collect();
+        assert_eq!(sizes, expected);
+    }
     // Nearby pairs that cannot be read leave their requests to related ones.
     let mut blocked: Vec<_> = (0..8)
         .map(|i| {
@@ -1666,7 +1698,7 @@ mod integration {
         let cancel = CancellationToken::new();
         // One request covers the nearby pairs and two more the related ones. The
         // related ones may be refused, or answered badly, without any effect.
-        for (budget, requests, terminal) in [(0.5, 1, false), (5.0, 3, false), (5.0, 2, true)] {
+        for (budget, requests) in [(0.5, 1), (5.0, 3)] {
             let mut runner = Fake {
                 billing: Some(Billing::Api),
                 ..Default::default()
@@ -1681,12 +1713,6 @@ mod integration {
                 let rows = read_json(roster);
                 let rows = rows.as_array().unwrap();
                 assert_eq!(rows.len(), [3, 5, 1][request]);
-                if terminal && request == 1 {
-                    return Err(RunFailure {
-                        kind: RunError::Authority,
-                        meta: Default::default(),
-                    });
-                }
                 let rows = rows
                     .iter()
                     .skip(request)

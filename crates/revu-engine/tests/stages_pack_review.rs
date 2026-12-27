@@ -1700,8 +1700,13 @@ fn stages_pack_review_malformed_id_is_replaced_without_losing_findings() {
         let findings = parse_findings(&other, FindingSource::Correctness, false, true).unwrap();
         assert_eq!(findings.len(), 1);
     }
-    // Lenses must still name real findings when every id is well formed.
+    // A well-formed reference must name a real finding, even beside a replaced id.
     let known = "d247d7da-a690-4446-a599-d9e61c83ddcb";
+    let foreign = text.replace(
+        "security: checked, not-a-uuid",
+        &format!("security: checked, {known}"),
+    );
+    assert!(parse_findings(&foreign, FindingSource::Correctness, false, true).is_err());
     let agreed = text.replace("not-a-uuid", known);
     assert!(parse_findings(&agreed, FindingSource::Correctness, false, true).is_ok());
     let unknown = agreed.replace(

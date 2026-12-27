@@ -129,7 +129,7 @@ pub async fn coordinate_finding_equivalence(
         .collect();
     let pairs = prepare_equivalence_pairs(root, &prepared.candidates, &rebound, policy);
     // Related pairs are optional, so they never share a request with nearby ones
-    // and a request that is refused or fails does not make the check incomplete.
+    // and one that is refused or answered badly does not make the check incomplete.
     let (nearby, related) = pairs
         .pairs
         .split_at(pairs.pairs.partition_point(|p| p.related_source.is_none()));
@@ -183,13 +183,7 @@ pub async fn coordinate_finding_equivalence(
             }
             Err(error) => {
                 execution.account(options.model, &error.partial);
-                if index < required || options.cancel.is_cancelled() {
-                    return Err(error.into());
-                }
-                requests += error.partial.accounting.attempt_costs.len();
-                settled_plans += error.partial.task_counts.planned as usize;
-                execution.plan(base_tasks, base_verifier_tasks, settled_plans);
-                break;
+                return Err(error.into());
             }
         }
     }
@@ -218,7 +212,7 @@ pub async fn coordinate_finding_equivalence(
         groups,
         status: if !reasons.is_empty() {
             "incomplete"
-        } else if pairs.pairs.is_empty() {
+        } else if judgments.is_empty() {
             "not-needed"
         } else {
             "complete"
