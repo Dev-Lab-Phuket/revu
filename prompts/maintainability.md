@@ -21,7 +21,7 @@ Look for:
 
 Out of scope: defects whose fix leaves the design unchanged, security issues and written-rule violations (other reviewers own them); naming, formatting and lint-level style; code this change does not touch or make worse; anything listed under static analysis or team decisions.
 
-For this focus, a finding is consequential when it makes later changes harder or easier to get wrong. It does not need a failure a user can hit.
+For this focus, the reviewer's real-failure-path requirement means a concrete maintenance cost a developer will encounter. A finding does not need a runtime failure. Cite the code that shows the cost.
 
 Verify every claim by reading the code. Each finding `body` must state, in this order:
 1. The problem: what the change introduces, with paths and lines for each place involved.

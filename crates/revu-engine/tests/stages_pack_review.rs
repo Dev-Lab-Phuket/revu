@@ -1641,81 +1641,65 @@ fn stages_pack_review_specific_field_diagnostics() {
 }
 
 #[test]
-fn stages_pack_review_malformed_id_is_replaced_without_losing_findings() {
-    let valid: Value =
-        serde_json::from_str::<Vec<Value>>(&row("src/example.ts", "maintainability", "bug"))
+fn stages_pack_review_malformed_ids_and_lens_references() {
+    let mut finding =
+        serde_json::from_str::<Vec<Value>>(&row("src/example.ts", "correctness", "bug"))
             .unwrap()
             .remove(0);
-    let mut good = valid.clone();
-    good["severity"] = json!("medium");
-    let mut bad = good.clone();
-    bad["id"] = json!("not-a-uuid");
-    bad["title"] = json!("Second finding");
-    let mut also_bad = bad.clone();
-    also_bad["id"] = json!(7);
-    also_bad["title"] = json!("Third finding");
-    let text = json!([good, bad, also_bad]).to_string();
-    let parse = || parse_findings(&text, FindingSource::Maintainability, false, false).unwrap();
-    let findings = parse();
-    assert_eq!(
-        findings
-            .iter()
-            .map(|f| f.title.as_str())
-            .collect::<Vec<_>>(),
-        ["Title", "Second finding", "Third finding"]
-    );
-    assert_eq!(findings[0].id, valid["id"].as_str().unwrap());
-    assert_ne!(findings[1].id, "not-a-uuid");
-    assert_ne!(findings[1].id, findings[2].id);
-    // Replacement ids are deterministic and valid on the wire.
-    assert_eq!(findings[1].id, parse()[1].id);
-    let round_trip = serde_json::to_string(&findings).unwrap();
-    assert_eq!(
-        parse_findings(&round_trip, FindingSource::Maintainability, false, false).unwrap()[1].id,
-        findings[1].id
-    );
-
-    // A lens row naming the malformed id must not cost the findings either.
-    let mut correctness = bad.clone();
-    correctness["source"] = json!("correctness");
-    let text = format!(
-        "{}```json\n{}\n```",
-        wrapper("").replace("contracts: checked, none", "contracts: checked, not-a-uuid"),
-        json!([correctness])
-    );
-    let findings = parse_findings(&text, FindingSource::Correctness, false, false).unwrap();
-    assert_eq!(findings.len(), 1);
-    // The security lens has no fence-only fallback, so its wrapper must agree.
-    let text = text.replace(
-        "<!-- /lenses -->",
-        "security: checked, not-a-uuid\n<!-- /lenses -->",
-    );
-    let findings = parse_findings(&text, FindingSource::Correctness, false, true).unwrap();
-    assert_eq!(findings.len(), 1);
-    for other in [
-        text.replace("not-a-uuid", "finding, 1"),
-        text.replace("\"not-a-uuid\"", "7")
-            .replace("not-a-uuid", "7"),
-    ] {
-        let findings = parse_findings(&other, FindingSource::Correctness, false, true).unwrap();
-        assert_eq!(findings.len(), 1);
-    }
-    // A reference must name a real finding, even beside a replaced id.
-    let known = "d247d7da-a690-4446-a599-d9e61c83ddcb";
-    for foreign in [known, "unknown"] {
-        let foreign = text.replace(
-            "security: checked, not-a-uuid",
-            &format!("security: checked, {foreign}"),
+    let sibling = finding.clone();
+    let known = sibling["id"].as_str().unwrap();
+    let unknown = "1ce50c58-b637-4ab4-89a9-e73fd65c8f4d";
+    let parse = |rows: Value, references: &str| {
+        let fence = "```";
+        let text = format!(
+            "{}{fence}json\n{rows}\n{fence}",
+            wrapper(&format!("security: checked, {references}\n"))
         );
-        assert!(parse_findings(&foreign, FindingSource::Correctness, false, true).is_err());
+        parse_findings(&text, FindingSource::Correctness, true, true)
+    };
+    for (id, references, accepted) in [
+        (Some(json!("bad,id")), format!("unmatched, {known}"), true),
+        (Some(json!([1, 2])), String::new(), true),
+        (Some(Value::Null), unknown.into(), false),
+        (
+            Some(json!(7)),
+            "1ce50c58-b637-5ab4-89a9-e73fd65c8f4d".into(),
+            false,
+        ),
+        (Some(json!(unknown)), known.into(), true),
+        (Some(json!(unknown)), "unmatched".into(), false),
+        (None, String::new(), false),
+    ] {
+        if let Some(id) = id {
+            finding["id"] = id;
+        } else {
+            finding.as_object_mut().unwrap().remove("id");
+        }
+        let rows = json!([finding, sibling]);
+        let result = parse(rows.clone(), &references);
+        assert_eq!(result.is_ok(), accepted, "{references:?}: {result:?}");
+        if let Ok(result) = result {
+            assert_eq!(result.len(), 2);
+            assert_eq!(result[1].id, known);
+            let id = &result[0].id;
+            assert_ne!(id, known);
+            assert_eq!(*id, parse(rows, &references).unwrap()[0].id);
+            assert_eq!(*id, parse(json!(result), id).unwrap()[0].id);
+        }
     }
-    let agreed = text.replace("not-a-uuid", known);
-    assert!(parse_findings(&agreed, FindingSource::Correctness, false, true).is_ok());
-    let unknown = agreed.replace(
-        &format!("security: checked, {known}"),
-        "security: checked, unknown",
+    finding["id"] = json!("bad");
+    let lenses = wrapper("").replace(
+        "contracts: checked, none",
+        &format!("contracts: checked, {unknown}"),
     );
-    assert!(parse_findings(&unknown, FindingSource::Correctness, false, true).is_err());
+    let body = format!("{lenses}```json\n{}\n```", json!([finding]));
+    assert!(matches!(
+        parse_findings(&body, FindingSource::Correctness, false, false),
+        Err(revu_engine::stages::review::ReviewFormatError::LensId)
+    ));
+    finding["id"] = json!(known);
+    let body = format!("{lenses}```json\n{}\n```\nTrailing note.", json!([finding]));
+    assert!(parse_findings(&body, FindingSource::Correctness, false, false).is_ok());
 }
 
 #[test]

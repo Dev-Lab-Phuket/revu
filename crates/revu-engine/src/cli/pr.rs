@@ -2247,7 +2247,18 @@ async fn review_pinned(
         planned: guard_input.planned + duplicate.requests,
         ..guard_input
     };
-    if let Some(guard) = measured.observed(guard_input, true) {
+    let required = duplicate.required_accounting.as_ref().map(|required| {
+        let mut costs = final_costs.clone();
+        costs[usize::from(gate.planned > 0)] = required.cost_input("verifier", verifier);
+        aggregate_run_costs(&review.reviewer_instances, &models, &prices, &costs).totals
+    });
+    let (guard, omit_walkthrough) = observed_cost::after_equivalence(
+        &measured.cost.as_ref().expect("measured review cost").totals,
+        required.as_ref(),
+        guard_input.force,
+        guard_input.max_cost,
+    );
+    if let Some(guard) = guard {
         return finish_refusal(
             options,
             stdout,
@@ -2283,6 +2294,10 @@ async fn review_pinned(
             duplicate["omitted_pairs"]
         ));
     }
+    if walkthrough_enabled && omit_walkthrough && options.format == OutputFormat::Text {
+        warn(observed_cost::RELATED_COST_WARNING);
+    }
+    let walkthrough_enabled = walkthrough_enabled && !omit_walkthrough;
     let walkthrough = if walkthrough_enabled {
         events.emit(&walkthrough_output::started())?;
         let mut session = runner.fork()?;
@@ -2342,7 +2357,7 @@ async fn review_pinned(
     if options.cancel.is_cancelled() {
         return Err(ABORTED.into());
     }
-    if let Some(guard) = measured.observed(guard_input, true) {
+    if walkthrough_enabled && let Some(guard) = measured.observed(guard_input, true) {
         return finish_refusal(
             options,
             stdout,

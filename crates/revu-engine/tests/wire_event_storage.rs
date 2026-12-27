@@ -139,6 +139,48 @@ fn wire_protocol_validates_finding_items_and_optional_run_metadata_before_io() {
 }
 
 #[test]
+fn wire_protocol_skipped_duplicate_check_round_trips_and_unknown_status_is_rejected() {
+    let schema: Value =
+        serde_json::from_str(include_str!("../../../docs/output-protocol.schema.json")).unwrap();
+    let validator = jsonschema::validator_for(&schema).unwrap();
+    let db = StateDb::open(":memory:").unwrap();
+    let mut sink = JsonEventSink::new("r", || TS.into(), Vec::new(), |m: &str| panic!("{m}"));
+    sink.attach_state(&db);
+    let stats = |status| {
+        json!({"findings_n":0,"duplicate_check":{
+            "enabled":true,"status":status,"candidate_pairs":1,"selected_pairs":0,"omitted_pairs":1,
+            "requests":0,"same":0,"different":0,"unsure":0,"merged":0,"reasons":[]
+        }})
+    };
+    let plan = json!({"chunks":0,"reviewers":[],"samples":{},"review_runs":0});
+    sink.emit(&json!({"type":"run.started","mode":"pr","repo":"o/r","profile":"standard","reason":"fixture","plan":plan})).unwrap();
+    for (status, valid) in [("unknown", false), ("skipped", true)] {
+        let result = json!({"run":{"id":"r","mode":"pr","repo":"o/r"},
+            "profile":{"name":"standard","reason":"fixture"},"plan":plan,"findings":[],"skipped":{},"stats":stats(status),"exit_code":0});
+        assert_eq!(validator.is_valid(&result), valid);
+        assert_eq!(serialize_final_json(&result).is_ok(), valid);
+        let payload = json!({"type":"run.completed","exit_code":0,"status":"completed","stats":stats(status)});
+        let event = OutputEvent::new(TS, "r", &payload).unwrap();
+        assert_eq!(
+            validator.is_valid(&serde_json::from_str(&event.to_json()).unwrap()),
+            valid
+        );
+        if !valid {
+            assert!(db.append_output_event(&event).is_err());
+        }
+        assert_eq!(sink.emit(&payload).is_ok(), valid);
+    }
+    let rows = db.list_output_events("r", Default::default()).unwrap();
+    assert_eq!(rows.len(), 2);
+    let event: Value = serde_json::from_str(&rows[1].event.to_json()).unwrap();
+    assert_eq!(event["stats"]["duplicate_check"]["status"], "skipped");
+    assert_eq!(
+        (event["status"].as_str(), event["exit_code"].as_u64()),
+        (Some("completed"), Some(0))
+    );
+}
+
+#[test]
 fn wire_protocol_number_decoding_preserves_strings_and_rejects_malformed_json() {
     let input = r#"{"type":"run.skipped","reason":"escaped \"1e-6\" and \\42","numbers":[1e-6,{"10":2,"2":1,"n":42,"n":1.9317589319748704e-10}],"ts":"now","run_id":"r"}"#;
     let expected = r#"{"type":"run.skipped","reason":"escaped \"1e-6\" and \\42","numbers":[0.000001,{"2":1,"10":2,"n":1.9317589319748704e-10}],"ts":"now","run_id":"r"}"#;

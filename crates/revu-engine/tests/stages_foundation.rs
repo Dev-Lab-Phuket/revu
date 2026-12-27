@@ -49,11 +49,7 @@ fn stages_pack_review_reference_prompts_and_pack_bytes() {
             ),
             (
                 "maintainability",
-                "a958ec379ee2238ed486c65a7650bf5b9a72cb31292af4da37c2968398523273",
-            ),
-            (
-                "verify-equivalence",
-                "adf955775dbc7209bfe62fe903cdc1612fd804886489a73d5e5108bdb7750b5b",
+                "156678864f0d85e67448bf3c2e965536655a43c6d9beb9c7db00cd0534f3a267",
             ),
         ]
         .into_iter()

@@ -10,15 +10,12 @@ use revu_core::{
 use serde_json::{Value, json};
 
 use super::{
-    EquivalenceEligibility, EquivalentGroup, PairVerdict, canonical_finding_key,
-    group_equivalent_findings, prepare_equivalence_pairs,
+    EquivalenceEligibility, EquivalentGroup, PairVerdict, canonical_finding_key, index_findings,
+    join_related, nearby_edges, nearby_groups, prepare_equivalence_pairs, prepare_related_pairs,
+    render_groups, same_edges,
 };
 use crate::{
-    runner::{
-        admission::AdmissionError,
-        codex_admission,
-        contracts::{RunError, RunFailure, Runner},
-    },
+    runner::contracts::{RunError, RunFailure, Runner},
     stages::{
         accounting::StageAccounting,
         equivalence::{
@@ -60,6 +57,8 @@ pub struct DuplicateCheck {
     pub selected_pairs: usize,
     pub omitted_pairs: usize,
     pub requests: usize,
+    /// Verifier accounting after nearby work, before any related attempt.
+    pub required_accounting: Option<StageAccounting>,
     pub same: usize,
     pub different: usize,
     pub unsure: usize,
@@ -85,6 +84,7 @@ pub async fn coordinate_finding_equivalence(
     execution: &mut EquivalenceExecution<'_>,
 ) -> Result<DuplicateCheck, DuplicateCheckError> {
     let root = filter.cwd;
+    let posted = filter.posted;
     let originals = filter.findings;
     let prepared = prepare_findings(filter)?;
     let base_tasks = execution.task_counts.planned;
@@ -99,6 +99,7 @@ pub async fn coordinate_finding_equivalence(
             selected_pairs: 0,
             omitted_pairs: 0,
             requests: 0,
+            required_accounting: None,
             same: 0,
             different: 0,
             unsure: 0,
@@ -132,26 +133,17 @@ pub async fn coordinate_finding_equivalence(
         })
         .collect();
     let pairs = prepare_equivalence_pairs(root, &prepared.candidates, &rebound, policy);
-    // Related pairs are optional, so they never share a request with nearby ones
-    // and one that is refused or answered badly does not make the check incomplete.
-    let (nearby, related) = pairs
-        .pairs
-        .split_at(pairs.pairs.partition_point(|p| p.related_source.is_none()));
-    let nearby = nearby.chunks(EQUIVALENCE_LIMITS.batch_pairs);
-    let required = nearby.len();
-    let batches = nearby.chain(related.chunks(EQUIVALENCE_LIMITS.batch_pairs));
-    execution.plan(
-        base_tasks,
-        base_verifier_tasks,
-        required + related.len().div_ceil(EQUIVALENCE_LIMITS.batch_pairs),
-    );
+    let batches = pairs.pairs.chunks(EQUIVALENCE_LIMITS.batch_pairs);
+    execution.plan(base_tasks, base_verifier_tasks, batches.len());
     let mut judgments = HashMap::new();
     let mut requests = 0;
     let mut settled_plans = 0;
+    let mut nearby_refused = false;
     let mut reasons = Vec::new();
     if pairs.omitted > 0 {
         reasons.push("candidate evidence or pair limit omitted work");
     }
+    let planned = batches.len();
     for (index, batch) in batches.enumerate() {
         if options.cancel.is_cancelled() {
             return Err(RunFailure {
@@ -161,60 +153,89 @@ pub async fn coordinate_finding_equivalence(
             .into());
         }
         if !execution.admit(
-            required.saturating_sub(index).max(1),
+            planned - index,
             requests,
             runner.billing_for_model(options.model),
         ) {
-            if index < required {
-                reasons.push("optional admission refused");
-            }
+            nearby_refused = true;
+            reasons.push("optional admission refused");
             execution.plan(base_tasks, base_verifier_tasks, settled_plans);
             break;
         }
         (execution.emit)(json!({ "type": "stage.started", "stage": "equivalence" }));
         match run_equivalence_stage(batch, runner, options).await {
             Ok(result) => {
+                nearby_refused |= result.admission_refused;
                 execution.account(options.model, &result);
                 requests += result.accounting.attempt_costs.len();
                 settled_plans += result.task_counts.planned as usize;
-                if !result.complete
-                    && index < required
-                    && !reasons.contains(&"incomplete equivalence response")
-                {
+                if !result.complete && !reasons.contains(&"incomplete equivalence response") {
                     reasons.push("incomplete equivalence response");
                 }
                 judgments.extend(result.judgments);
             }
             Err(error) => {
                 execution.account(options.model, &error.partial);
-                // A budget or quota refusal only ends the optional work. Anything
-                // else, such as lost ownership or bad credentials, stops the run.
-                let refused = matches!(
-                    error.cause.kind,
-                    RunError::Policy(AdmissionError::Budget)
-                        | RunError::CodexExhausted(_)
-                        | RunError::SubscriptionAdmission(
-                            codex_admission::AdmissionError::Deferred(_)
-                        )
-                );
-                if index < required || options.cancel.is_cancelled() || !refused {
-                    return Err(error.into());
-                }
-                requests += error.partial.accounting.attempt_costs.len();
-                settled_plans += error.partial.task_counts.planned as usize;
-                execution.plan(base_tasks, base_verifier_tasks, settled_plans);
-                break;
+                return Err(error.into());
             }
         }
     }
-    // Optional pairs without an answer were skipped, not checked.
-    let skipped = related
-        .iter()
-        .filter(|pair| !judgments.contains_key(&pair.id))
-        .count();
-    let groups = group_equivalent_findings(&prepared.candidates, &pairs, &judgments, |f| {
-        prepared.inline_eligible(f)
+    let indexed = index_findings(&prepared.candidates);
+    let nearby = nearby_edges(&indexed, &pairs, &judgments);
+    let groups = nearby_groups(&indexed, &nearby);
+    let capacity = if nearby_refused {
+        0
+    } else {
+        (EQUIVALENCE_LIMITS.pairs - pairs.pairs.len())
+            .min((EQUIVALENCE_LIMITS.requests - planned) * EQUIVALENCE_LIMITS.batch_pairs)
+    };
+    let (related, found) = prepare_related_pairs(
+        root,
+        &groups.groups,
+        &pairs.eligibility,
+        posted,
+        policy,
+        capacity,
+    );
+    let mut related_judgments = HashMap::new();
+    let nearby_requests = requests;
+    let required_accounting = (!related.is_empty()).then(|| execution.verifier.clone());
+    for batch in related.chunks(EQUIVALENCE_LIMITS.batch_pairs) {
+        if !execution.admit(1, requests, runner.billing_for_model(options.model)) {
+            break;
+        }
+        let result = run_equivalence_stage(batch, runner, options).await;
+        let outcome = result.as_ref().unwrap_or_else(|error| &error.partial);
+        if !outcome.requests.is_empty() {
+            requests += outcome.requests.len();
+            settled_plans += outcome.requests.len();
+            execution.plan(base_tasks, base_verifier_tasks, settled_plans);
+            (execution.emit)(json!({ "type": "stage.started", "stage": "equivalence" }));
+            execution.account(options.model, outcome);
+        }
+        let result = result?;
+        related_judgments.extend(result.judgments);
+        if !result.complete {
+            break;
+        }
+    }
+    if found != 0 && options.cancel.is_cancelled() {
+        return Err(RunFailure {
+            kind: RunError::Aborted,
+            meta: Default::default(),
+        }
+        .into());
+    }
+    let answered = related_judgments.len();
+    let related_edges = same_edges(&related, &related_judgments, &pairs.eligibility, |key| {
+        groups.membership.contains_key(key)
     });
+    let groups = render_groups(
+        join_related(groups, &nearby, &related_edges),
+        &pairs.eligibility,
+        |f| prepared.inline_eligible(f),
+    );
+    judgments.extend(related_judgments);
     let filtered = finalize_findings(
         prepared,
         Some(
@@ -232,15 +253,16 @@ pub async fn coordinate_finding_equivalence(
         groups,
         status: if !reasons.is_empty() {
             "incomplete"
-        } else if judgments.is_empty() {
-            "not-needed"
+        } else if pairs.pairs.is_empty() && answered == 0 {
+            if found == 0 { "not-needed" } else { "skipped" }
         } else {
             "complete"
         },
         reasons,
-        selected_pairs: pairs.pairs.len() - skipped,
-        omitted_pairs: pairs.omitted + pairs.related_omitted + skipped,
+        selected_pairs: pairs.pairs.len() + answered,
+        omitted_pairs: pairs.omitted + found - answered,
         requests,
+        required_accounting: required_accounting.filter(|_| requests != nearby_requests),
         same: judgments
             .values()
             .filter(|v| **v == PairVerdict::Same)

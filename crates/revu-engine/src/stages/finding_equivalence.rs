@@ -66,11 +66,8 @@ pub struct EquivalencePair {
 
 #[derive(Debug, Default)]
 pub struct PreparedEquivalence {
-    /// Nearby pairs, then related ones.
     pub pairs: Vec<EquivalencePair>,
     pub omitted: usize,
-    /// Related pairs that were found but not compared. Reported, but not a gap.
-    pub related_omitted: usize,
     pub eligibility: HashMap<String, EquivalenceEligibility>,
 }
 
@@ -223,7 +220,7 @@ pub fn prepare_equivalence_pairs(
         for &other in &bucket[first..first + take] {
             let (right, right_key) = &indexed[other];
             let snapshot = snapshots
-                .entry(left.file.clone())
+                .entry(left.file.as_str())
                 .or_insert_with(|| read_equivalence_source(root, &left.file, policy));
             let source = snapshot
                 .as_ref()
@@ -237,37 +234,57 @@ pub fn prepare_equivalence_pairs(
             }
         }
     }
-    drop(snapshots);
-    // Related pairs are a best-effort extra: whatever happens to one, the two
-    // findings stay separate, as before. They only use requests nearby pairs left.
-    let nearby = result.pairs.len().next_multiple_of(LIMITS.batch_pairs);
-    let mut spare = LIMITS.pairs - nearby;
+    result
+}
+
+type Member<'a> = (&'a Finding, &'a str);
+type SameEdges<'a> = HashMap<&'a str, HashSet<&'a str>>;
+
+fn prepare_related_pairs(
+    root: &Path,
+    groups: &[Vec<Member<'_>>],
+    eligibility: &HashMap<String, EquivalenceEligibility>,
+    posted: &BTreeSet<String>,
+    policy: &ToolPolicy,
+    capacity: usize,
+) -> (Vec<EquivalencePair>, usize) {
+    let mut indexed: Vec<_> = groups
+        .iter()
+        .filter(|group| {
+            group.iter().all(|(f, _)| {
+                f.source == FindingSource::Maintainability
+                    && !f.fingerprint.as_ref().is_some_and(|fp| posted.contains(fp))
+            })
+        })
+        .flatten()
+        .copied()
+        .filter(|(f, key)| eligible(f, key, eligibility))
+        .collect();
+    indexed.sort_by(|(a, ak), (b, bk)| compare_position(a, b).then(ak.cmp(bk)));
     let related = related_pairs(&indexed);
-    result.related_omitted = related.len();
+    let found = related.len();
+    let mut snapshots = HashMap::new();
     let mut windows = HashMap::new();
     let mut window = |index: usize| {
         let read = || {
             let finding = indexed[index].0;
-            let snapshot = read_equivalence_source(root, &finding.file, policy)?;
-            equivalence_window(&snapshot, finding, finding)
+            let snapshot = snapshots
+                .entry(finding.file.as_str())
+                .or_insert_with(|| read_equivalence_source(root, &finding.file, policy));
+            equivalence_window(snapshot.as_ref()?, finding, finding)
         };
         windows.entry(index).or_insert_with(read).clone()
     };
-    for (left, right) in related {
-        if spare == 0 {
-            break;
-        }
-        if let Some(source) = window(left)
-            && let Some(related) = window(right)
-            && let (left, right) = (&indexed[left], &indexed[right])
-            && let Some(pair) = make_pair(left.0, right.0, &left.1, &right.1, source, Some(related))
-        {
-            spare -= 1;
-            result.related_omitted -= 1;
-            result.pairs.push(pair);
-        }
-    }
-    result
+    let pairs = related
+        .into_iter()
+        .filter_map(|(left, right)| {
+            let (a, ak) = indexed[left];
+            let (b, bk) = indexed[right];
+            make_pair(a, b, ak, bk, window(left)?, Some(window(right)?))
+        })
+        .take(capacity)
+        .collect();
+    (pairs, found)
 }
 
 /// Lines within which two findings in one file are always compared.
@@ -281,7 +298,7 @@ const CITED_FILES: usize = 20;
 
 /// Maintainability findings often describe one design choice from different
 /// places. Pair those that cite mostly the same files, closest match first.
-fn related_pairs(indexed: &[(&Finding, String)]) -> Vec<(usize, usize)> {
+fn related_pairs(indexed: &[Member<'_>]) -> Vec<(usize, usize)> {
     let anchors: HashSet<_> = indexed.iter().map(|(f, _)| Path::new(&f.file)).collect();
     let names: HashSet<_> = anchors.iter().filter_map(|path| path.file_name()).collect();
     // Findings may shorten a path, so a trailing part of it names the same file,
@@ -293,7 +310,6 @@ fn related_pairs(indexed: &[(&Finding, String)]) -> Vec<(usize, usize)> {
     let cited: Vec<_> = indexed
         .iter()
         .enumerate()
-        .filter(|(_, (finding, _))| finding.source == FindingSource::Maintainability)
         .take(RELATED_FINDINGS)
         .map(|(index, (finding, _))| (index, cited_files(finding, &names, same_file)))
         .collect();
@@ -331,8 +347,9 @@ fn cited_files<'a>(
         .body
         .split(|c: char| !(c.is_alphanumeric() || "_-./@[]:".contains(c)))
         .filter_map(|token| {
+            let token = token.trim_end_matches(['.', ':']);
+            let token = unbracket_citation(token);
             let (path, rest) = token.split_once(':').unwrap_or((token, ""));
-            let path = path.trim_end_matches('.');
             let numbered = rest.starts_with(|c: char| c.is_ascii_digit());
             let located = numbered || path.contains('/');
             let named = located && Path::new(path).extension().is_some();
@@ -351,6 +368,22 @@ fn cited_files<'a>(
         }
     }
     files
+}
+
+fn unbracket_citation(token: &str) -> &str {
+    let Some(inner) = token.strip_prefix('[').and_then(|s| s.strip_suffix(']')) else {
+        return token;
+    };
+    let mut depth = 0;
+    for byte in inner.bytes() {
+        match byte {
+            b'[' => depth += 1,
+            b']' if depth == 0 => return token,
+            b']' => depth -= 1,
+            _ => (),
+        }
+    }
+    if depth == 0 { inner } else { token }
 }
 
 fn make_pair(
@@ -422,36 +455,70 @@ pub fn group_equivalent_findings(
     judgments: &HashMap<String, PairVerdict>,
     inline_eligible: impl Fn(&Finding) -> bool,
 ) -> Vec<EquivalentGroup> {
+    let indexed = index_findings(findings);
+    let edges = nearby_edges(&indexed, prepared, judgments);
+    render_groups(
+        nearby_groups(&indexed, &edges).groups,
+        &prepared.eligibility,
+        inline_eligible,
+    )
+}
+
+fn nearby_edges<'a>(
+    indexed: &[(&Finding, String)],
+    prepared: &'a PreparedEquivalence,
+    judgments: &HashMap<String, PairVerdict>,
+) -> SameEdges<'a> {
+    let current: HashSet<_> = indexed.iter().map(|(_, key)| key.as_str()).collect();
+    same_edges(&prepared.pairs, judgments, &prepared.eligibility, |key| {
+        current.contains(key)
+    })
+}
+
+fn index_findings(findings: &[Finding]) -> Vec<(&Finding, String)> {
     let mut indexed: Vec<_> = findings
         .iter()
         .map(|f| (f, canonical_finding_key(f)))
         .collect();
     indexed.sort_by(|(a, ak), (b, bk)| compare_position(a, b).then(ak.cmp(bk)));
-    let current: HashMap<_, _> = indexed.iter().map(|(f, k)| (k.as_str(), *f)).collect();
-    let mut edges = HashMap::<&str, HashSet<&str>>::new();
-    let mut related = HashSet::new();
-    for pair in &prepared.pairs {
+    indexed
+}
+
+fn same_edges<'a>(
+    pairs: &'a [EquivalencePair],
+    judgments: &HashMap<String, PairVerdict>,
+    eligibility: &HashMap<String, EquivalenceEligibility>,
+    mut is_current: impl FnMut(&str) -> bool,
+) -> SameEdges<'a> {
+    let mut edges = SameEdges::new();
+    for pair in pairs {
         let (a, b) = (pair.left_key.as_str(), pair.right_key.as_str());
         if judgments.get(&pair.id) == Some(&PairVerdict::Same)
             && pair.valid()
-            && current
-                .get(a)
-                .is_some_and(|f| eligible(f, a, &prepared.eligibility))
-            && current
-                .get(b)
-                .is_some_and(|f| eligible(f, b, &prepared.eligibility))
+            && is_current(a)
+            && is_current(b)
+            && eligible(&pair.left, a, eligibility)
+            && eligible(&pair.right, b, eligibility)
         {
-            if pair.related_source.is_some() {
-                related.extend([(a, b), (b, a)]);
-                continue;
-            }
             edges.entry(a).or_default().insert(b);
             edges.entry(b).or_default().insert(a);
         }
     }
-    let mut groups: Vec<Vec<(&Finding, &str)>> = Vec::new();
+    edges
+}
+
+struct NearbyPartition<'a> {
+    groups: Vec<Vec<Member<'a>>>,
+    membership: HashMap<&'a str, usize>,
+}
+
+fn nearby_groups<'a>(
+    indexed: &'a [(&'a Finding, String)],
+    edges: &SameEdges<'_>,
+) -> NearbyPartition<'a> {
+    let mut groups: Vec<Vec<Member<'_>>> = Vec::new();
     let mut membership = HashMap::new();
-    for (finding, key) in &indexed {
+    for (finding, key) in indexed {
         let key = key.as_str();
         let candidate = edges.get(key).and_then(|neighbors| {
             let reachable: BTreeSet<usize> = neighbors
@@ -470,31 +537,60 @@ pub fn group_equivalent_findings(
             groups.push(vec![(finding, key)]);
         }
     }
-    // Related matches only join whole groups, so they never split a nearby one.
-    let mut joined: Vec<Vec<(&Finding, &str)>> = Vec::new();
-    for group in groups {
-        let same = |a: &str, b: &str| {
-            related.contains(&(a, b)) || edges.get(a).is_some_and(|near| near.contains(b))
-        };
-        let agrees = |kept: &&mut Vec<(&Finding, &str)>| {
-            !related.is_empty()
-                && group
-                    .iter()
-                    .all(|(_, a)| kept.iter().all(|(_, b)| same(a, b)))
-        };
-        match joined.iter_mut().find(agrees) {
-            Some(kept) => kept.extend(group),
-            None => joined.push(group),
+    NearbyPartition { groups, membership }
+}
+
+// Start from related edges, so untouched groups need no work before rendering.
+fn join_related<'a>(
+    mut partition: NearbyPartition<'a>,
+    nearby: &SameEdges<'_>,
+    related: &SameEdges<'_>,
+) -> Vec<Vec<Member<'a>>> {
+    let NearbyPartition { groups, membership } = &mut partition;
+    let active: BTreeSet<_> = related.keys().map(|key| membership[key]).collect();
+    for index in active {
+        let mut hits = std::collections::BTreeMap::<usize, (usize, bool)>::new();
+        for &(_, key) in &groups[index] {
+            let far = related.get(key);
+            let close = nearby.get(key);
+            for other in close.into_iter().flatten().chain(
+                far.into_iter()
+                    .flatten()
+                    .filter(|k| !close.is_some_and(|near| near.contains(*k))),
+            ) {
+                let prior = membership[other];
+                if prior < index {
+                    let (count, has_related) = hits.entry(prior).or_default();
+                    *count += 1;
+                    *has_related |= far.is_some_and(|far| far.contains(other));
+                }
+            }
+        }
+        if let Some(prior) = hits.into_iter().find_map(|(prior, (count, has_related))| {
+            (has_related && count == groups[index].len() * groups[prior].len()).then_some(prior)
+        }) {
+            let members = std::mem::take(&mut groups[index]);
+            membership.extend(members.iter().map(|&(_, key)| (key, prior)));
+            groups[prior].extend(members);
         }
     }
+    partition.groups
+}
+
+fn render_groups(
+    groups: Vec<Vec<Member<'_>>>,
+    eligibility: &HashMap<String, EquivalenceEligibility>,
+    inline_eligible: impl Fn(&Finding) -> bool,
+) -> Vec<EquivalentGroup> {
     let rank = |s| match s {
         Severity::Critical => 0,
         Severity::High => 1,
         Severity::Medium => 2,
         Severity::Low => 3,
     };
-    joined
+    groups
         .into_iter()
+        .filter(|members| !members.is_empty())
         .map(|members| {
             let (winner, _) = members
                 .iter()
@@ -512,7 +608,7 @@ pub fn group_equivalent_findings(
             let mut contributors = Vec::new();
             let mut complete = true;
             for &(_, key) in &members {
-                if let Some(known) = prepared.eligibility.get(key) {
+                if let Some(known) = eligibility.get(key) {
                     complete &= known.contributors_complete && !known.contributors.is_empty();
                     for contributor in &known.contributors {
                         complete &= !contributor.identity.trim_matches(js_whitespace).is_empty();

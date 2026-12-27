@@ -97,6 +97,22 @@ pub(crate) fn guard(
     ))
 }
 
+pub(crate) const RELATED_COST_WARNING: &str =
+    "Walkthrough skipped: related duplicate checking reached the cost guard.";
+
+/// Related attempts count for display and admission, but not review refusal.
+pub(crate) fn after_equivalence(
+    full: &AccountingTotals,
+    required: Option<&AccountingTotals>,
+    force: bool,
+    cap: Option<f64>,
+) -> (Option<CostGuardDecision>, bool) {
+    let refusal = guard(required.unwrap_or(full), force, cap, true);
+    let omit_walkthrough =
+        required.is_some() && refusal.is_none() && guard(full, force, cap, true).is_some();
+    (refusal, omit_walkthrough)
+}
+
 pub(crate) fn usage_limits(
     totals: &AccountingTotals,
     limits: CostGuardInput,
@@ -124,6 +140,30 @@ pub(crate) fn usage_limits(
 mod tests {
     use super::*;
     use revu_core::cost::{CostComponents, CostTotal};
+
+    #[test]
+    fn related_accounting_only_guards_walkthrough() {
+        let totals = |cost_usd, cost_complete| AccountingTotals {
+            cost: CostTotal {
+                cost_usd,
+                cost_complete,
+            },
+            ..Default::default()
+        };
+        let required = totals(0.6, true);
+        let over = totals(1.2, true);
+        let unknown = totals(0.9, false);
+        for (full, snapshot, refused, skip) in [
+            (&over, Some(&required), false, true),
+            (&unknown, Some(&required), false, true),
+            (&required, Some(&required), false, false),
+            (&over, Some(&over), true, false),
+            (&over, None, true, false),
+        ] {
+            let (decision, omit_walkthrough) = after_equivalence(full, snapshot, false, Some(1.0));
+            assert_eq!((decision.is_some(), omit_walkthrough), (refused, skip));
+        }
+    }
 
     #[test]
     fn observed_guard_charges_real_spend_and_refuses_unknown_telemetry() {

@@ -58,6 +58,10 @@ static FINDING_ID: LazyLock<regex::Regex> = LazyLock::new(|| {
     regex::Regex::new(r"(?i)^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$")
         .unwrap()
 });
+static UUID_REFERENCE: LazyLock<regex::Regex> = LazyLock::new(|| {
+    regex::Regex::new(r"(?i)^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
+        .unwrap()
+});
 const LENSES: [&str; 8] = [
     "contracts",
     "lifecycle",
@@ -112,34 +116,23 @@ pub fn parse_findings(
     security_lens: bool,
 ) -> Result<Vec<Finding>, ReviewFormatError> {
     let parse = |value| parse_review_array(value, source, allow_missing_ids, security_lens);
+    let plain = |value| parse(value).map(|(findings, _)| findings);
     if source != FindingSource::Correctness {
-        return parse(extract_json(text)?);
+        return plain(extract_json(text)?);
     }
+    let mut malformed_ids = false;
     let wrapped = (|| {
-        let (payload, ids) = correctness_payload(text, security_lens)?;
-        let payload = extract_json(payload)?;
-        let findings = parse(payload)?;
-        // A malformed id was replaced while parsing, but a lens still names the
-        // original. An id with commas arrives here as several references.
-        let rows: Vec<Value> = serde_json::from_str(payload).unwrap_or_default();
-        let original = |id: &str| {
-            rows.iter().any(|row| match row.get("id") {
-                Some(Value::String(own)) => !FINDING_ID.is_match(own) && own.contains(id),
-                Some(own) => own.to_string().contains(id),
-                None => false,
-            })
-        };
-        if !ids
-            .iter()
-            .all(|id| findings.iter().any(|f| f.id.eq_ignore_ascii_case(id)) || original(id))
-        {
-            return Err(ReviewFormatError::LensId);
+        let (payload, lists) = correctness_payload(text, security_lens)?;
+        let (findings, malformed) = parse(extract_json(payload)?)?;
+        malformed_ids = malformed;
+        for list in lists {
+            validate_lens_list(list, &findings, malformed)?;
         }
         Ok(findings)
     })();
     match wrapped {
-        Err(error) if !security_lens => {
-            extract_fenced_json(text, false, false).map_or(Err(error), parse)
+        Err(error) if !security_lens && !malformed_ids => {
+            extract_fenced_json(text, false, false).map_or(Err(error), plain)
         }
         other => other,
     }
@@ -152,7 +145,7 @@ fn correctness_payload(text: &str, security: bool) -> Result<(&str, Vec<&str>), 
         return Err(ReviewFormatError::Wrapper);
     }
     let mut seen = BTreeSet::new();
-    let mut ids = Vec::new();
+    let mut lists = Vec::new();
     let lenses = &LENSES[..if security { 8 } else { 7 }];
     for _ in lenses {
         let row = rows
@@ -166,25 +159,7 @@ fn correctness_payload(text: &str, security: bool) -> Result<(&str, Vec<&str>), 
             return Err(ReviewFormatError::Lenses);
         }
         if list != "none" {
-            let mut parts = list.split(',').peekable();
-            let mut first = true;
-            while let Some(part) = parts.next() {
-                let part = if first {
-                    part
-                } else {
-                    part.strip_prefix(' ').unwrap_or(part)
-                };
-                let id = if parts.peek().is_some() {
-                    part.strip_suffix(' ').unwrap_or(part)
-                } else {
-                    part
-                };
-                if id.is_empty() {
-                    return Err(ReviewFormatError::Lenses);
-                }
-                ids.push(id);
-                first = false;
-            }
+            lists.push(list);
         }
     }
     let close = rows.next().ok_or(ReviewFormatError::Wrapper)?;
@@ -193,7 +168,33 @@ fn correctness_payload(text: &str, security: bool) -> Result<(&str, Vec<&str>), 
         return Err(ReviewFormatError::Wrapper);
     }
     let consumed = close.as_ptr() as usize - text.as_ptr() as usize + MARKER.len();
-    Ok((&text[consumed..], ids))
+    Ok((&text[consumed..], lists))
+}
+
+fn validate_lens_list(
+    list: &str,
+    findings: &[Finding],
+    malformed: bool,
+) -> Result<(), ReviewFormatError> {
+    let mut parts = list.split(',').peekable();
+    let mut first = true;
+    while let Some(mut id) = parts.next() {
+        if !first {
+            id = id.strip_prefix(' ').unwrap_or(id);
+        }
+        if parts.peek().is_some() {
+            id = id.strip_suffix(' ').unwrap_or(id);
+        }
+        first = false;
+        if !FINDING_ID.is_match(id) {
+            if !malformed || UUID_REFERENCE.is_match(id.trim()) {
+                return Err(ReviewFormatError::Lenses);
+            }
+        } else if !findings.iter().any(|f| f.id.eq_ignore_ascii_case(id)) {
+            return Err(ReviewFormatError::LensId);
+        }
+    }
+    Ok(())
 }
 
 fn parse_review_array(
@@ -201,7 +202,7 @@ fn parse_review_array(
     source: FindingSource,
     allow_missing_ids: bool,
     security_lens: bool,
-) -> Result<Vec<Finding>, ReviewFormatError> {
+) -> Result<(Vec<Finding>, bool), ReviewFormatError> {
     let value: Value = serde_json::from_str(value).map_err(|error| ReviewFormatError::Json {
         line: error.line(),
         column: error.column(),
@@ -209,7 +210,9 @@ fn parse_review_array(
     let Value::Array(rows) = value else {
         return Err(ReviewFormatError::Array);
     };
-    rows.into_iter()
+    let mut malformed = false;
+    let findings = rows
+        .into_iter()
         .enumerate()
         .map(|(index, mut row)| {
             // An id only names a finding within the run, so a malformed one is
@@ -219,6 +222,7 @@ fn parse_review_array(
                 Some(id) => !id.as_str().is_some_and(|id| FINDING_ID.is_match(id)),
             });
             if replace_id {
+                malformed |= row.get("id").is_some();
                 let digest = chunk::sha256(json!([row, index]).to_string());
                 row["id"] = Value::String(format!(
                     "{}-{}-4{}-8{}-{}",
@@ -240,9 +244,6 @@ fn parse_review_array(
             };
             if !safe_source_path(&finding.file) {
                 return Err(invalid("file", "file must be repo-relative"));
-            }
-            if !FINDING_ID.is_match(&finding.id) {
-                return Err(invalid("id", "expected UUIDv4"));
             }
             if finding.line == 0 {
                 return Err(invalid("line", "expected positive integer"));
@@ -299,7 +300,8 @@ fn parse_review_array(
             }
             Ok(finding)
         })
-        .collect()
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok((findings, malformed))
 }
 
 // Decode only known fields so the diagnostic never includes serde's untrusted

@@ -388,50 +388,63 @@ fn no_verdict(
     }
 }
 
-fn invalid_location(
-    assessed: Option<&Finding>,
-    verdict: &VerifyVerdict,
-    file: VerifyFile,
-) -> Option<&'static str> {
-    match file {
-        VerifyFile::Missing => Some("invalid verifier location: missing file"),
-        VerifyFile::Text { line_count } if verdict.line > line_count => {
-            Some("invalid verifier location: line beyond EOF")
-        }
-        VerifyFile::Text { line_count }
-            if assessed.is_none_or(|f| f.end_line.is_some_and(|end| end > line_count)) =>
-        {
-            Some("invalid verifier location: end_line beyond EOF")
-        }
-        _ => None,
-    }
-}
-
 fn apply_location(
     result: &mut VerifyStageResult,
     finding: &Finding,
     verdict: &VerifyVerdict,
     file: VerifyFile,
     source: VerifySource,
+    salvaged: bool,
 ) -> Option<Finding> {
     let assessed = assess_verdict(finding, verdict);
-    if matches!(file, VerifyFile::Unavailable) {
-        let reason = "verifier source read failed: source unavailable";
-        result.findings.push(finding.clone());
+    let unresolved_source = if salvaged {
+        VerifySource::FailOpen
+    } else {
+        source
+    };
+    let invalid = match file {
+        VerifyFile::Unavailable => {
+            let reason = "verifier source read failed: source unavailable";
+            result.findings.push(finding.clone());
+            result.dispositions.insert(
+                finding.id.clone(),
+                no_verdict(unresolved_source, VerifyKind::Failure, Some(reason), false),
+            );
+            result.failures.push(VerifyFailure {
+                ids: vec![finding.id.clone()],
+                message: reason.into(),
+            });
+            return None;
+        }
+        VerifyFile::Missing => Some("invalid verifier location: missing file"),
+        VerifyFile::Text { line_count } if verdict.line > line_count => {
+            Some("invalid verifier location: line beyond EOF")
+        }
+        VerifyFile::Text { line_count }
+            if assessed
+                .as_ref()
+                .is_none_or(|f| f.end_line.is_some_and(|end| end > line_count)) =>
+        {
+            Some("invalid verifier location: end_line beyond EOF")
+        }
+        _ => None,
+    };
+    if let Some(reason) = invalid {
+        if salvaged {
+            result.findings.push(finding.clone());
+            result.failures.push(VerifyFailure {
+                ids: vec![finding.id.clone()],
+                message: reason.into(),
+            });
+        }
         result.dispositions.insert(
             finding.id.clone(),
-            no_verdict(source, VerifyKind::Failure, Some(reason), false),
-        );
-        result.failures.push(VerifyFailure {
-            ids: vec![finding.id.clone()],
-            message: reason.into(),
-        });
-        return None;
-    }
-    if let Some(reason) = invalid_location(assessed.as_ref(), verdict, file) {
-        result.dispositions.insert(
-            finding.id.clone(),
-            no_verdict(source, VerifyKind::Invalid, Some(reason), true),
+            no_verdict(
+                unresolved_source,
+                VerifyKind::Invalid,
+                Some(reason),
+                !salvaged,
+            ),
         );
         return None;
     }
@@ -593,18 +606,23 @@ fn salvage_verdicts(
     batch: &[&Finding],
     documentation: Option<&DocumentationInventoryResult>,
 ) -> Vec<VerifyVerdict> {
-    let rows = verifier_rows(text).unwrap_or_default();
+    let Ok(rows) = verifier_rows(text) else {
+        return Vec::new();
+    };
+    if rows.iter().any(|row| !row.is_object()) {
+        return Vec::new();
+    }
     batch
         .iter()
         .filter_map(|finding| {
-            let own: Vec<_> = rows
+            let mut own = rows
                 .iter()
-                .filter(|row| row["id"].as_str() == Some(&finding.id))
-                .collect();
-            if own.len() != 1 {
+                .filter(|row| row.get("id").and_then(Value::as_str) == Some(finding.id.as_str()));
+            let row = own.next()?;
+            if own.next().is_some() {
                 return None;
             }
-            parse_verifier(&json!(own).to_string(), &[*finding], documentation)
+            parse_verifier_rows([row.clone()], &[*finding], documentation)
                 .ok()?
                 .pop()
         })
@@ -616,7 +634,15 @@ pub fn parse_verifier(
     batch: &[&Finding],
     documentation: Option<&DocumentationInventoryResult>,
 ) -> Result<Vec<VerifyVerdict>, &'static str> {
-    let verdicts: Vec<VerifyVerdict> = verifier_rows(text)?
+    parse_verifier_rows(verifier_rows(text)?, batch, documentation)
+}
+
+fn parse_verifier_rows(
+    rows: impl IntoIterator<Item = Value>,
+    batch: &[&Finding],
+    documentation: Option<&DocumentationInventoryResult>,
+) -> Result<Vec<VerifyVerdict>, &'static str> {
+    let verdicts: Vec<VerifyVerdict> = rows
         .into_iter()
         .map(|row| {
             if ["reason_source", "evidence_claims"]
@@ -962,7 +988,7 @@ pub(crate) fn documentation_prompt(
 struct BatchResult {
     attempts: Vec<VerifyAttempt>,
     verdicts: Result<Vec<VerifyVerdict>, (VerifyKind, String)>,
-    /// Valid rows from the newest response, used only when it was rejected.
+    /// Valid rows from a rejected repair response.
     salvaged: Vec<VerifyVerdict>,
     terminal: Option<RunError>,
     interrupted: bool,
@@ -1035,8 +1061,6 @@ async fn verify_batch(
                         break;
                     }
                     Err(error) => {
-                        result.salvaged =
-                            salvage_verdicts(&run.text, &findings, options.documentation);
                         result.verdicts = Err((
                             if error == "missing verifier id" {
                                 VerifyKind::Missing
@@ -1045,7 +1069,10 @@ async fn verify_batch(
                             },
                             error.to_owned(),
                         ));
-                        if ordinal == 1 {
+                        if ordinal == 2 {
+                            result.salvaged =
+                                salvage_verdicts(&run.text, &findings, options.documentation);
+                        } else {
                             let diagnostic = documentation_retry_diagnostic(
                                 error,
                                 &findings,
@@ -1073,7 +1100,6 @@ async fn verify_batch(
                     accepted: false,
                     interrupted: result.interrupted,
                 });
-                result.salvaged.clear();
                 result.verdicts = Err((
                     VerifyKind::Failure,
                     pack::bounded(&error.kind.to_string(), 800),
@@ -1222,6 +1248,7 @@ pub async fn run_verify_stage(
                             &verdict,
                             location,
                             VerifySource::Memo,
+                            false,
                         ) {
                             result.reused += 1;
                             update_docs(&mut result.documentation, &records, &accepted, &verdict);
@@ -1391,13 +1418,7 @@ pub async fn run_verify_stage(
             let mut unresolved = Vec::new();
             for entry in *batch {
                 let finding = &entry.finding;
-                // A salvaged row must also point inside the file to count.
-                let usable = |verdict: &&VerifyVerdict| {
-                    let assessed = assess_verdict(finding, verdict);
-                    failure.is_none()
-                        || invalid_location(assessed.as_ref(), verdict, entry.location).is_none()
-                };
-                let Some(verdict) = by_id.get(&finding.id).filter(usable) else {
+                let Some(verdict) = by_id.get(&finding.id) else {
                     let (kind, message) = failure
                         .as_ref()
                         .expect("an accepted response covers every finding");
@@ -1415,6 +1436,7 @@ pub async fn run_verify_stage(
                     verdict,
                     entry.location,
                     VerifySource::Runner,
+                    failure.is_some(),
                 ) {
                     update_docs(
                         &mut result.documentation,
