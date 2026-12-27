@@ -60,7 +60,7 @@
       }
     }
   ],
-  "policy_digest": "becd395c8b14afbf0141beca7e9126b7b7576e96941a8622b41bc97c49cff1a0",
+  "policy_digest": "7cf05a7c3874aaa2b9de46771761777220735c0e7f486e4a7e1ca6d4a196c98c",
   "pairs": [
     {
       "id": "f7ba5d84614c0d819e103788ce457abf8ac6bf58eabb392ea1f760a55cd9805e",
@@ -75,7 +75,7 @@
       "payload": "{\"pair_id\":\"e1649e35c06fdbd1e82fdf20febaaa3d4c8ce32447234087c812f0a20976ebd4\",\"findings\":[[\"source.ts\",3,3,\"fingerprint-3\",\"bug\",null,\"correctness\",\"Review agent\",\"Statement 3\",\"Scoped evidence\",null,\"medium\",0.9,\"real\",\"Verified\"],[\"source.ts\",4,4,\"fingerprint-4\",\"bug\",null,\"correctness\",\"Review agent\",\"Statement 4\",\"Scoped evidence\",null,\"medium\",0.9,\"real\",\"Verified\"]],\"source\":{\"start\":1,\"end\":5,\"numbered\":\"1: header\\n2: first statement\\n3: second statement\\n4: third statement\\n5: footer\",\"digest\":\"92b55e2233e85e521ff5ed0a9add3e35db3a09a0196a88a2ac8d10bb6fa7189e\"}}"
     }
   ],
-  "prompt_digest": "a7269f0520d3996ef5b194437d7e0ee292b18438c3eaae86e31213ae6eaedabe",
+  "prompt_digest": "2d503bd6a819382e242523730d10b82a4ea605d400aed9c5b26222dbd34341d8",
   "judgments": [
     [
       "f7ba5d84614c0d819e103788ce457abf8ac6bf58eabb392ea1f760a55cd9805e",

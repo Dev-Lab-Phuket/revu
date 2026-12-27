@@ -642,6 +642,7 @@ async fn stages_gate_verify_invalid_batch_does_not_discard_valid_sibling() {
 
 #[tokio::test]
 async fn stages_gate_verify_keeps_valid_rows_from_rejected_responses() {
+    use revu_engine::runner::contracts::{RunError, RunFailure};
     let root = tempfile::tempdir().unwrap();
     fs::write(root.path().join("a.rs"), "one\ntwo\nthree\nfour\n").unwrap();
     let input = review_input(root.path());
@@ -679,37 +680,24 @@ async fn stages_gate_verify_keeps_valid_rows_from_rejected_responses() {
         assert_eq!(result.dispositions[id].verdict, None);
     }
 
-    // An unreadable repair does not revive the verdicts it was asked to replace.
-    let mut runner = FakeRunner::new([
-        FakeRunner::text(json!([verdict("1", "false", 1)]).to_string()),
+    // An unreadable or failed repair does not revive the verdicts it replaces.
+    for repair in [
         FakeRunner::text("[{\"id\":\"1\",\"verdict\":\"real\""),
-    ]);
-    let result = run_verify_stage(&input, &findings[..2], &mut [&mut runner], &opts(&cancel))
-        .await
-        .unwrap();
-    assert!(!result.complete);
-    assert_eq!(result.failures[0].ids, ["1", "2"]);
-    assert_eq!(result.findings.len(), 2);
-
-    // Prose around one fence is accepted without paying for a repair, but a
-    // second set of verdicts outside it is not ignored.
-    let quoted = format!(
-        "Before:\n```json\n{}\n```\n",
-        json!([verdict("1", "false", 1)])
-    );
-    let corrected = json!([verdict("1", "real", 1)]).to_string();
-    for (reply, calls) in [
-        (format!("{quoted}Done."), 1),
-        (format!("{quoted}After: {corrected}"), 2),
+        Err(RunFailure {
+            kind: RunError::EmptyFinalizer,
+            meta: Default::default(),
+        }),
     ] {
-        let replies = [reply, corrected.clone()];
-        let mut runner = FakeRunner::new(replies.into_iter().take(calls).map(FakeRunner::text));
-        let result = run_verify_stage(&input, &findings[..1], &mut [&mut runner], &opts(&cancel))
+        let mut runner = FakeRunner::new([
+            FakeRunner::text(json!([verdict("1", "false", 1)]).to_string()),
+            repair,
+        ]);
+        let result = run_verify_stage(&input, &findings[..2], &mut [&mut runner], &opts(&cancel))
             .await
             .unwrap();
-        assert!(result.complete);
-        assert_eq!(runner.calls.len(), calls);
-        assert_eq!(result.findings.len(), calls - 1);
+        assert!(!result.complete);
+        assert_eq!(result.failures[0].ids, ["1", "2"]);
+        assert_eq!(result.findings.len(), 2);
     }
 }
 

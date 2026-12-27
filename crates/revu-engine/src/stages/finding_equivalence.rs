@@ -69,6 +69,8 @@ pub struct PreparedEquivalence {
     pub omitted: usize,
     /// Related pairs that were found but not compared. Reported, but not a gap.
     pub related_omitted: usize,
+    /// Some findings were never searched for related pairs.
+    pub related_unsearched: bool,
     pub eligibility: HashMap<String, EquivalenceEligibility>,
 }
 
@@ -239,13 +241,15 @@ pub fn prepare_equivalence_pairs(
     // findings, as before, so it is counted without making the check incomplete.
     let related = related_pairs(&indexed);
     result.related_omitted = related.len();
-    // Findings the search never looked at are a gap.
-    result.omitted += indexed
+    result.related_unsearched = indexed
         .iter()
         .filter(|(finding, _)| finding.source == FindingSource::Maintainability)
-        .count()
-        .saturating_sub(RELATED_FINDINGS);
-    for (left, right) in related.into_iter().take(LIMITS.pairs - selected) {
+        .nth(RELATED_FINDINGS)
+        .is_some();
+    for (left, right) in related {
+        if selected == LIMITS.pairs {
+            break;
+        }
         let mut window = |finding: &Finding| {
             snapshots
                 .entry(finding.file.as_str().to_owned())
@@ -259,6 +263,7 @@ pub fn prepare_equivalence_pairs(
             && let Some(related) = window(right)
             && let Some(pair) = make_pair(left, right, left_key, right_key, source, Some(related))
         {
+            selected += 1;
             result.related_omitted -= 1;
             result.pairs.push(pair);
         }

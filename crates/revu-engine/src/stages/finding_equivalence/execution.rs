@@ -134,10 +134,12 @@ pub async fn coordinate_finding_equivalence(
     let mut requests = 0;
     let mut settled_plans = 0;
     let mut reasons = Vec::new();
-    if pairs.omitted > 0 {
+    if pairs.omitted > 0 || pairs.related_unsearched {
         reasons.push("candidate evidence or pair limit omitted work");
     }
-    let planned = batches.len();
+    // Nearby pairs come first. Related ones never use up their allowance.
+    let nearby = pairs.pairs.iter().filter(|p| p.related_source.is_none());
+    let nearby = nearby.count().div_ceil(EQUIVALENCE_LIMITS.batch_pairs);
     for (index, batch) in batches.enumerate() {
         if options.cancel.is_cancelled() {
             return Err(RunFailure {
@@ -147,7 +149,7 @@ pub async fn coordinate_finding_equivalence(
             .into());
         }
         if !execution.admit(
-            planned - index,
+            nearby.saturating_sub(index).max(1),
             requests,
             runner.billing_for_model(options.model),
         ) {

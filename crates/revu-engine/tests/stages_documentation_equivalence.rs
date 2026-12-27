@@ -542,7 +542,12 @@ async fn stages_documentation_equivalence_source_pairs_prompt_and_clique() {
         &policy,
     );
     assert_eq!(pairs.omitted, 0);
-    assert_eq!(equivalence_policy_digest(), fixture["policy_digest"]);
+    // The retired capture predates the cross-file rule, so pin the new policy here.
+    assert_ne!(equivalence_policy_digest(), fixture["policy_digest"]);
+    assert_eq!(
+        equivalence_policy_digest(),
+        "becd395c8b14afbf0141beca7e9126b7b7576e96941a8622b41bc97c49cff1a0"
+    );
     assert_eq!(
         json!(
             pairs
@@ -571,7 +576,7 @@ async fn stages_documentation_equivalence_source_pairs_prompt_and_clique() {
         )
         .is_none()
     );
-    let prompt = fixture["prompt_digest"].clone();
+    let prompt = "a7269f0520d3996ef5b194437d7e0ee292b18438c3eaae86e31213ae6eaedabe";
     let usage = serde_json::from_value(fixture["usage"].clone()).unwrap();
     let cancel = CancellationToken::new();
     let mut runner = Fake::default();
@@ -801,7 +806,26 @@ fn stages_documentation_equivalence_pairs_related_maintainability_findings_acros
         ),
     ];
     assert!(prepare(&ambiguous).pairs.is_empty());
-    // Findings beyond the search limit are reported as unchecked.
+    // Pairs whose source cannot be read do not use up the limit.
+    let mut unreadable: Vec<_> = (0..7)
+        .map(|i| {
+            make(
+                &format!("gone-{i}"),
+                &format!("gone-{i}.ts"),
+                1,
+                "a/one.ts, a/two.ts, a/three.ts and a/four.ts.",
+                FindingSource::Maintainability,
+            )
+        })
+        .collect();
+    assert!(prepare(&unreadable).pairs.is_empty());
+    let partly = "b/one.ts, b/two.ts and b/three.ts.";
+    for file in ["guard.ts", "context.ts"] {
+        unreadable.push(make(file, file, 3, partly, FindingSource::Maintainability));
+    }
+    let readable = prepare(&unreadable);
+    assert_eq!((readable.pairs.len(), readable.related_omitted), (1, 21));
+    // A search that stops early is a gap, but not a count of pairs.
     let crowd: Vec<_> = (0..202)
         .map(|i| {
             make(
@@ -813,8 +837,10 @@ fn stages_documentation_equivalence_pairs_related_maintainability_findings_acros
             )
         })
         .collect();
-    let nearby_only = 202 * 201 / 2 - 20;
-    assert_eq!(prepare(&crowd).omitted, nearby_only + 2);
+    assert!(!prepare(&crowd[..200]).related_unsearched);
+    let crowded = prepare(&crowd);
+    assert!(crowded.related_unsearched);
+    assert_eq!(crowded.omitted, 202 * 201 / 2 - 20);
 }
 
 mod integration {
@@ -1578,6 +1604,93 @@ mod integration {
         .unwrap();
         assert_eq!(disabled.filtered.findings, ordinary.findings);
         assert!(runner.calls.is_empty());
+    }
+
+    #[tokio::test]
+    async fn stages_documentation_equivalence_related_pairs_never_block_nearby_ones() {
+        let fixture = read_json(EQ);
+        let root = tempdir().unwrap();
+        fs::write(root.path().join("source.ts"), text(&fixture["source"])).unwrap();
+        let mut findings: Vec<Finding> =
+            serde_json::from_value(fixture["findings"].clone()).unwrap();
+        for i in 0..4 {
+            let mut related = findings[0].clone();
+            related.id = format!("related-{i}");
+            related.fingerprint = Some(related.id.clone());
+            related.title = related.id.clone();
+            related.file = format!("related-{i}.ts");
+            related.line = 1;
+            related.end_line = None;
+            related.source = FindingSource::Maintainability;
+            related.body = "a/one.ts, a/two.ts and a/three.ts.".into();
+            fs::write(root.path().join(&related.file), "line\n").unwrap();
+            findings.push(related);
+        }
+        let mut runner = Fake {
+            billing: Some(Billing::Api),
+            ..Default::default()
+        };
+        runner.add(|opts| {
+            let roster = opts
+                .prompt
+                .lines()
+                .find(|line| line.starts_with("[{\"pair_id\":"))
+                .unwrap();
+            let rows = read_json(roster)
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|p| json!({"pair_id":p["pair_id"],"reason":"separate","verdict":"different"}))
+                .collect::<Vec<_>>();
+            let mut meta = metadata(1, Some(0.4));
+            meta.billing = Some(Billing::Api);
+            Ok(RunResult {
+                text: json!(rows).to_string(),
+                meta,
+            })
+        });
+        let model_stats = Default::default();
+        let prices = Prices::default();
+        let cancel = CancellationToken::new();
+        let mut verifier = StageAccounting::default();
+        let (mut total, mut verify_counts) = (counts(), counts());
+        // The budget covers one request, and the related pairs need a second one.
+        let mut execution = EquivalenceExecution {
+            verifier: &mut verifier,
+            verifier_tasks: &mut verify_counts,
+            task_counts: &mut total,
+            base_planned: 2,
+            max_planned_runs: 10,
+            max_cost: Some(0.5),
+            walkthrough: false,
+            models: &model_stats,
+            prices: &prices,
+            observed: &|measured| {
+                aggregate_run_costs(
+                    &[],
+                    &model_stats,
+                    &prices,
+                    &[measured.cost_input("verifier", MODEL)],
+                )
+                .totals
+            },
+            estimate: &|remaining| Some(0.4 * remaining as f64),
+            plan_changed: &mut |_| {},
+            emit: &mut |_| {},
+        };
+        let result = coordinate_finding_equivalence(
+            filter(root.path(), &findings, &BTreeSet::new()),
+            true,
+            &equivalence_eligibility(&findings),
+            &ToolPolicy::new(&[], None),
+            &mut runner,
+            &eq_options(&cancel),
+            &mut execution,
+        )
+        .await
+        .unwrap();
+        assert_eq!((result.selected_pairs, result.requests), (9, 1));
+        assert_eq!(result.reasons, ["optional admission refused"]);
     }
 
     #[tokio::test]

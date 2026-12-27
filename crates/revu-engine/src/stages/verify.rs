@@ -15,7 +15,7 @@ use crate::{
     },
     runner::{
         contracts::{RunError, RunMeta, RunOptions, RunUsage, Runner},
-        json_fence::{extract_fenced_json, extract_json},
+        json_fence::extract_json,
     },
     state::db::{
         StateDb,
@@ -575,15 +575,9 @@ fn memo_warn(result: &mut VerifyStageResult, message: &str) {
     }
 }
 
-/// Prose around a single fence is ignored, unless it holds more verdicts.
 fn verifier_rows(text: &str) -> Result<Vec<Value>, &'static str> {
-    let payload = extract_json(text)
-        .ok()
-        .or_else(|| {
-            extract_fenced_json(text, false, false)
-                .filter(|payload| !text.replacen(payload, "", 1).contains("\"verdict\""))
-        })
-        .ok_or("expected raw JSON array or exactly one json fence")?;
+    let payload =
+        extract_json(text).map_err(|_| "expected raw JSON array or exactly one json fence")?;
     serde_json::from_str(payload).map_err(|_| "invalid verifier response schema")
 }
 
@@ -1074,6 +1068,7 @@ async fn verify_batch(
                     accepted: false,
                     interrupted: result.interrupted,
                 });
+                result.salvaged.clear();
                 result.verdicts = Err((
                     VerifyKind::Failure,
                     pack::bounded(&error.kind.to_string(), 800),

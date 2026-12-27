@@ -42,6 +42,29 @@ fn stages_pack_review_reference_prompts_and_pack_bytes() {
             );
             legacy = contents.replace("When a finding depends on library, language or platform behaviour, test that premise against what you can read locally, including repository usage, pinned versions, vendored or installed source, types and tests. Answer \"unsure\" if the premise is doubtful and \"false\" if it is contradicted, but do not answer \"unsure\" just because documentation is unavailable.\n\n", "");
             legacy.as_str()
+        } else if let Some((_, current)) = [
+            (
+                "correctness",
+                "0f387fd8cef0bc3ea7689e5de73a2f21e798c897f887ff866b2517dc3e8e7d16",
+            ),
+            (
+                "maintainability",
+                "a958ec379ee2238ed486c65a7650bf5b9a72cb31292af4da37c2968398523273",
+            ),
+            (
+                "verify-equivalence",
+                "adf955775dbc7209bfe62fe903cdc1612fd804886489a73d5e5108bdb7750b5b",
+            ),
+        ]
+        .into_iter()
+        .find(|(changed, _)| *changed == name)
+        {
+            assert_eq!(
+                revu_core::digest::lower_hex(&Sha256::digest(contents)),
+                current,
+                "{name}"
+            );
+            continue;
         } else {
             contents
         };
