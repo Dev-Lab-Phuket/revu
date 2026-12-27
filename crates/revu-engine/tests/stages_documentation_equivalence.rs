@@ -783,6 +783,38 @@ fn stages_documentation_equivalence_pairs_related_maintainability_findings_acros
         ),
     ];
     assert!(prepare(&packages).pairs.is_empty());
+    // One short citation cannot stand in for several different files.
+    let ambiguous = vec![
+        make(
+            "many-paths",
+            "guard.ts",
+            3,
+            "p/index.ts, q/index.ts, r/index.ts and types.ts:1.",
+            FindingSource::Maintainability,
+        ),
+        make(
+            "short-paths",
+            "context.ts",
+            3,
+            "index.ts:1, p/types.ts, q/types.ts and r/types.ts.",
+            FindingSource::Maintainability,
+        ),
+    ];
+    assert!(prepare(&ambiguous).pairs.is_empty());
+    // Findings beyond the search limit are reported as unchecked.
+    let crowd: Vec<_> = (0..202)
+        .map(|i| {
+            make(
+                &format!("crowd-{i}"),
+                "guard.ts",
+                1,
+                "No files cited.",
+                FindingSource::Maintainability,
+            )
+        })
+        .collect();
+    let nearby_only = 202 * 201 / 2 - 20;
+    assert_eq!(prepare(&crowd).omitted, nearby_only + 2);
 }
 
 mod integration {

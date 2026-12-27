@@ -173,7 +173,7 @@ fn correctness_payload(text: &str, security: bool) -> Result<(&str, Vec<&str>), 
                 } else {
                     part
                 };
-                if id.is_empty() || id.contains(char::is_whitespace) {
+                if id.is_empty() {
                     return Err(ReviewFormatError::Lenses);
                 }
                 ids.push(id);

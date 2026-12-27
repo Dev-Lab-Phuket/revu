@@ -651,20 +651,19 @@ async fn stages_gate_verify_keeps_valid_rows_from_rejected_responses() {
     let cancel = CancellationToken::new();
     let mut broken = verdict("3", "real", 3);
     broken["reason"] = json!("");
-    // The repair answer wins over the first one, duplicates stay unresolved, and
-    // a row that is invalid in both answers never becomes a verdict.
+    // Only the repair answer counts. In it, one row is valid, one is broken, one
+    // finding has contradictory rows and one has none.
     let mut runner = FakeRunner::new([
+        FakeRunner::text(json!([verdict("1", "false", 1), verdict("2", "false", 2)]).to_string()),
         FakeRunner::text(
             json!([
-                verdict("1", "false", 1),
-                verdict("2", "real", 2),
+                verdict("1", "real", 1),
                 verdict("4", "real", 4),
                 verdict("4", "false", 4),
                 broken,
             ])
             .to_string(),
         ),
-        FakeRunner::text(json!([verdict("1", "real", 1), broken]).to_string()),
     ]);
     let result = run_verify_stage(&input, &findings, &mut [&mut runner], &opts(&cancel))
         .await
@@ -672,64 +671,45 @@ async fn stages_gate_verify_keeps_valid_rows_from_rejected_responses() {
     assert!(!result.complete);
     assert_eq!(result.task_counts.failed, 1);
     assert_eq!(result.failures.len(), 1);
-    assert_eq!(result.failures[0].ids, ["3", "4"]);
-    for id in ["1", "2"] {
-        assert_eq!(result.dispositions[id].kind, VerifyKind::Real);
-        assert_eq!(result.dispositions[id].source, VerifySource::Runner);
-    }
-    for id in ["3", "4"] {
+    assert_eq!(result.failures[0].ids, ["2", "3", "4"]);
+    assert_eq!(result.dispositions["1"].kind, VerifyKind::Real);
+    assert_eq!(result.dispositions["1"].source, VerifySource::Runner);
+    for id in ["2", "3", "4"] {
         assert_eq!(result.dispositions[id].source, VerifySource::FailOpen);
         assert_eq!(result.dispositions[id].verdict, None);
     }
 
-    // A repair that contradicts itself, or points past the end of the file, does
-    // not fall back to the verdict it was asked to replace.
-    for repair in [
-        json!([
-            verdict("1", "real", 1),
-            verdict("1", "false", 1),
-            verdict("2", "real", 2)
-        ]),
-        json!([verdict("1", "real", 99), verdict("2", "real", 2)]),
-    ] {
-        // Finding 3 is never answered, so both responses are rejected.
-        let mut runner = FakeRunner::new([
-            FakeRunner::text(json!([verdict("1", "false", 1)]).to_string()),
-            FakeRunner::text(repair.to_string()),
-        ]);
-        let result = run_verify_stage(&input, &findings[..3], &mut [&mut runner], &opts(&cancel))
-            .await
-            .unwrap();
-        assert!(!result.complete);
-        assert_eq!(result.failures[0].ids, ["1", "3"]);
-        assert_eq!(result.dispositions["1"].source, VerifySource::FailOpen);
-        assert_eq!(result.dispositions["2"].kind, VerifyKind::Real);
-        assert_eq!(result.findings.len(), 3);
-    }
-
-    // Two partial answers that cover every finding between them are complete.
+    // An unreadable repair does not revive the verdicts it was asked to replace.
     let mut runner = FakeRunner::new([
-        FakeRunner::text(json!([verdict("1", "real", 1)]).to_string()),
-        FakeRunner::text(json!([verdict("2", "false", 2)]).to_string()),
+        FakeRunner::text(json!([verdict("1", "false", 1)]).to_string()),
+        FakeRunner::text("[{\"id\":\"1\",\"verdict\":\"real\""),
     ]);
     let result = run_verify_stage(&input, &findings[..2], &mut [&mut runner], &opts(&cancel))
         .await
         .unwrap();
-    assert!(result.complete);
-    assert!(result.failures.is_empty());
-    assert_eq!(result.findings.len(), 1);
+    assert!(!result.complete);
+    assert_eq!(result.failures[0].ids, ["1", "2"]);
+    assert_eq!(result.findings.len(), 2);
 
-    // Prose around one fence is accepted without paying for a repair.
-    for (before, after) in [("Checked the source.", "Done."), ("[Analysis]", "[Done]")] {
-        let mut runner = FakeRunner::new([FakeRunner::text(format!(
-            "{before}\n```json\n{}\n```\n{after}",
-            json!([verdict("1", "real", 1)])
-        ))]);
+    // Prose around one fence is accepted without paying for a repair, but a
+    // second set of verdicts outside it is not ignored.
+    let quoted = format!(
+        "Before:\n```json\n{}\n```\n",
+        json!([verdict("1", "false", 1)])
+    );
+    let corrected = json!([verdict("1", "real", 1)]).to_string();
+    for (reply, calls) in [
+        (format!("{quoted}Done."), 1),
+        (format!("{quoted}After: {corrected}"), 2),
+    ] {
+        let replies = [reply, corrected.clone()];
+        let mut runner = FakeRunner::new(replies.into_iter().take(calls).map(FakeRunner::text));
         let result = run_verify_stage(&input, &findings[..1], &mut [&mut runner], &opts(&cancel))
             .await
             .unwrap();
         assert!(result.complete);
-        assert_eq!(runner.calls.len(), 1);
+        assert_eq!(runner.calls.len(), calls);
+        assert_eq!(result.findings.len(), calls - 1);
     }
 }
 

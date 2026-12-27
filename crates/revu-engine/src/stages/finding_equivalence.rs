@@ -239,6 +239,12 @@ pub fn prepare_equivalence_pairs(
     // findings, as before, so it is counted without making the check incomplete.
     let related = related_pairs(&indexed);
     result.related_omitted = related.len();
+    // Findings the search never looked at are a gap.
+    result.omitted += indexed
+        .iter()
+        .filter(|(finding, _)| finding.source == FindingSource::Maintainability)
+        .count()
+        .saturating_sub(RELATED_FINDINGS);
     for (left, right) in related.into_iter().take(LIMITS.pairs - selected) {
         let mut window = |finding: &Finding| {
             snapshots
@@ -281,12 +287,14 @@ fn related_pairs(indexed: &[(&Finding, String)]) -> Vec<(usize, usize)> {
         for (right, right_files) in &cited[position + 1..] {
             let (a, b) = (indexed[*left].0, indexed[*right].0);
             let nearby = a.file == b.file && a.line.abs_diff(b.line) <= NEARBY_LINES;
-            let matched = |from: &[&Path], to: &[&Path]| {
-                from.iter()
-                    .filter(|a| to.iter().any(|b| same_file(a, b)))
-                    .count()
-            };
-            let shared = matched(left_files, right_files).min(matched(right_files, left_files));
+            // Each file can match only once, however short its citation is.
+            let mut unmatched = right_files.clone();
+            for a in left_files {
+                if let Some(index) = unmatched.iter().position(|b| same_file(a, b)) {
+                    unmatched.swap_remove(index);
+                }
+            }
+            let shared = right_files.len() - unmatched.len();
             let all = left_files.len() + right_files.len() - shared;
             if !nearby && a.kind == b.kind && shared >= 2 && shared * 2 >= all {
                 pairs.push((*left, *right, shared, all));
@@ -310,9 +318,9 @@ fn cited_files(finding: &Finding) -> Vec<&Path> {
         .filter_map(|token| {
             let (path, rest) = token.split_once(':').unwrap_or((token, ""));
             let path = path.trim_end_matches('.');
-            let located = path.contains('/') || rest.starts_with(|c: char| c.is_ascii_digit());
-            let path = Path::new(path);
-            (located && path.extension().is_some()).then_some(path)
+            let numbered = rest.starts_with(|c: char| c.is_ascii_digit());
+            let named = path.contains('/') && Path::new(path).extension().is_some();
+            (!path.is_empty() && (numbered || named)).then_some(Path::new(path))
         })
         .chain([Path::new(&finding.file)])
         .collect();

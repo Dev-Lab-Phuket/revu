@@ -388,25 +388,6 @@ fn no_verdict(
     }
 }
 
-fn invalid_location(
-    assessed: Option<&Finding>,
-    verdict: &VerifyVerdict,
-    file: VerifyFile,
-) -> Option<&'static str> {
-    match file {
-        VerifyFile::Missing => Some("invalid verifier location: missing file"),
-        VerifyFile::Text { line_count } if verdict.line > line_count => {
-            Some("invalid verifier location: line beyond EOF")
-        }
-        VerifyFile::Text { line_count }
-            if assessed.is_none_or(|f| f.end_line.is_some_and(|end| end > line_count)) =>
-        {
-            Some("invalid verifier location: end_line beyond EOF")
-        }
-        _ => None,
-    }
-}
-
 fn apply_location(
     result: &mut VerifyStageResult,
     finding: &Finding,
@@ -415,20 +396,34 @@ fn apply_location(
     source: VerifySource,
 ) -> Option<Finding> {
     let assessed = assess_verdict(finding, verdict);
-    if matches!(file, VerifyFile::Unavailable) {
-        let reason = "verifier source read failed: source unavailable";
-        result.findings.push(finding.clone());
-        result.dispositions.insert(
-            finding.id.clone(),
-            no_verdict(source, VerifyKind::Failure, Some(reason), false),
-        );
-        result.failures.push(VerifyFailure {
-            ids: vec![finding.id.clone()],
-            message: reason.into(),
-        });
-        return None;
-    }
-    if let Some(reason) = invalid_location(assessed.as_ref(), verdict, file) {
+    let invalid = match file {
+        VerifyFile::Unavailable => {
+            let reason = "verifier source read failed: source unavailable";
+            result.findings.push(finding.clone());
+            result.dispositions.insert(
+                finding.id.clone(),
+                no_verdict(source, VerifyKind::Failure, Some(reason), false),
+            );
+            result.failures.push(VerifyFailure {
+                ids: vec![finding.id.clone()],
+                message: reason.into(),
+            });
+            return None;
+        }
+        VerifyFile::Missing => Some("invalid verifier location: missing file"),
+        VerifyFile::Text { line_count } if verdict.line > line_count => {
+            Some("invalid verifier location: line beyond EOF")
+        }
+        VerifyFile::Text { line_count }
+            if assessed
+                .as_ref()
+                .is_none_or(|f| f.end_line.is_some_and(|end| end > line_count)) =>
+        {
+            Some("invalid verifier location: end_line beyond EOF")
+        }
+        _ => None,
+    };
+    if let Some(reason) = invalid {
         result.dispositions.insert(
             finding.id.clone(),
             no_verdict(source, VerifyKind::Invalid, Some(reason), true),
@@ -580,56 +575,40 @@ fn memo_warn(result: &mut VerifyStageResult, message: &str) {
     }
 }
 
-/// Prose around a single fence is ignored; its rows are still fully validated.
+/// Prose around a single fence is ignored, unless it holds more verdicts.
 fn verifier_rows(text: &str) -> Result<Vec<Value>, &'static str> {
-    let payloads = [
-        extract_json(text).ok(),
-        extract_fenced_json(text, false, false),
-    ];
-    if payloads.iter().all(Option::is_none) {
-        return Err("expected raw JSON array or exactly one json fence");
-    }
-    payloads
-        .into_iter()
-        .flatten()
-        .find_map(|payload| serde_json::from_str(payload).ok())
-        .ok_or("invalid verifier response schema")
+    let payload = extract_json(text)
+        .ok()
+        .or_else(|| {
+            extract_fenced_json(text, false, false)
+                .filter(|payload| !text.replacen(payload, "", 1).contains("\"verdict\""))
+        })
+        .ok_or("expected raw JSON array or exactly one json fence")?;
+    serde_json::from_str(payload).map_err(|_| "invalid verifier response schema")
 }
 
-/// Judge each finding a rejected response mentions on its own. `None` means the
-/// rows for it are invalid, contradictory or point outside the reviewed file.
+/// Keep the rows of a rejected response that are valid on their own. A finding
+/// with no row, a bad row or several rows stays unresolved.
 fn salvage_verdicts(
     text: &str,
-    batch: &[PendingFinding],
+    batch: &[&Finding],
     documentation: Option<&DocumentationInventoryResult>,
-) -> Vec<(String, Option<VerifyVerdict>)> {
+) -> Vec<VerifyVerdict> {
     let rows = verifier_rows(text).unwrap_or_default();
     batch
         .iter()
-        .filter_map(
-            |PendingFinding {
-                 finding, location, ..
-             }| {
-                let own: Vec<_> = rows
-                    .iter()
-                    .filter(|row| row["id"].as_str() == Some(&finding.id))
-                    .collect();
-                if own.is_empty() {
-                    return None;
-                }
-                let verdict = (own.len() == 1)
-                    .then(|| {
-                        parse_verifier(&json!(own).to_string(), &[finding], documentation).ok()
-                    })
-                    .flatten()
-                    .and_then(|mut verdicts| verdicts.pop())
-                    .filter(|verdict| {
-                        let assessed = assess_verdict(finding, verdict);
-                        invalid_location(assessed.as_ref(), verdict, *location).is_none()
-                    });
-                Some((finding.id.clone(), verdict))
-            },
-        )
+        .filter_map(|finding| {
+            let own: Vec<_> = rows
+                .iter()
+                .filter(|row| row["id"].as_str() == Some(&finding.id))
+                .collect();
+            if own.len() != 1 {
+                return None;
+            }
+            parse_verifier(&json!(own).to_string(), &[*finding], documentation)
+                .ok()?
+                .pop()
+        })
         .collect()
 }
 
@@ -984,8 +963,8 @@ pub(crate) fn documentation_prompt(
 struct BatchResult {
     attempts: Vec<VerifyAttempt>,
     verdicts: Result<Vec<VerifyVerdict>, (VerifyKind, String)>,
-    /// Rows from rejected responses, newest first. Used only on failure.
-    salvaged: Vec<(String, Option<VerifyVerdict>)>,
+    /// Valid rows from the newest response, used only when it was rejected.
+    salvaged: Vec<VerifyVerdict>,
     terminal: Option<RunError>,
     interrupted: bool,
 }
@@ -1057,8 +1036,8 @@ async fn verify_batch(
                         break;
                     }
                     Err(error) => {
-                        let rows = salvage_verdicts(&run.text, batch, options.documentation);
-                        result.salvaged.splice(0..0, rows);
+                        result.salvaged =
+                            salvage_verdicts(&run.text, &findings, options.documentation);
                         result.verdicts = Err((
                             if error == "missing verifier id" {
                                 VerifyKind::Missing
@@ -1405,22 +1384,14 @@ pub async fn run_verify_stage(
             result.task_counts.completed += 1;
             let before = result.failures.len();
             let (verdicts, failure) = match row.verdicts {
-                Ok(verdicts) => {
-                    let rows = verdicts.into_iter().map(|v| (v.id.clone(), Some(v)));
-                    (rows.collect(), None)
-                }
+                Ok(verdicts) => (verdicts, None),
                 Err(failure) => (row.salvaged, Some(failure)),
             };
-            // The newest answer that mentions a finding decides it, so a repair
-            // that contradicts itself never revives the verdict it replaced.
-            let mut by_id = BTreeMap::new();
-            for (id, verdict) in verdicts {
-                by_id.entry(id).or_insert(verdict);
-            }
+            let by_id: BTreeMap<_, _> = verdicts.into_iter().map(|v| (v.id.clone(), v)).collect();
             let mut unresolved = Vec::new();
             for entry in *batch {
                 let finding = &entry.finding;
-                let Some(Some(verdict)) = by_id.get(&finding.id) else {
+                let Some(verdict) = by_id.get(&finding.id) else {
                     let (kind, message) = failure
                         .as_ref()
                         .expect("an accepted response covers every finding");
@@ -1475,7 +1446,7 @@ pub async fn run_verify_stage(
                     }
                 }
             }
-            // Two rejected responses can still resolve every finding between them.
+            // A response rejected only for a foreign row still resolves every finding.
             if let Some((_, message)) = failure.filter(|_| !unresolved.is_empty()) {
                 result.failures.push(VerifyFailure {
                     ids: unresolved,

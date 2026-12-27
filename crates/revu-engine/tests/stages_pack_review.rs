@@ -1692,6 +1692,9 @@ fn stages_pack_review_malformed_id_is_replaced_without_losing_findings() {
     );
     let findings = parse_findings(&text, FindingSource::Correctness, false, true).unwrap();
     assert_eq!(findings.len(), 1);
+    let spaced = text.replace("not-a-uuid", "finding 1");
+    let findings = parse_findings(&spaced, FindingSource::Correctness, false, true).unwrap();
+    assert_eq!(findings.len(), 1);
     let unknown = text.replace(
         "security: checked, not-a-uuid",
         "security: checked, unknown",
