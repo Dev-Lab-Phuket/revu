@@ -857,6 +857,20 @@ fn stages_documentation_equivalence_pairs_related_maintainability_findings_acros
         let sizes: Vec<_> = groups.iter().map(|g| g.fingerprints.len()).collect();
         assert_eq!(sizes, expected);
     }
+    // Agreement can mix both kinds: here only the outer two are not nearby.
+    let chain = [1, 12, 24].map(|line| {
+        let id = format!("line-{line}");
+        make(&id, "guard.ts", line, body, FindingSource::Maintainability)
+    });
+    let prepared = prepare(&chain);
+    let same = prepared
+        .pairs
+        .iter()
+        .map(|pair| (pair.id.clone(), PairVerdict::Same))
+        .collect();
+    assert_eq!(prepared.pairs.len(), 3);
+    let groups = group_equivalent_findings(&chain, &prepared, &same, |_| true);
+    assert_eq!(groups.len(), 1);
     // Nearby pairs that cannot be read leave their requests to related ones.
     let mut blocked: Vec<_> = (0..8)
         .map(|i| {

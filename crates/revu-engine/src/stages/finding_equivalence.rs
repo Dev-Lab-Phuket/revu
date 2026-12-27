@@ -473,10 +473,14 @@ pub fn group_equivalent_findings(
     // Related matches only join whole groups, so they never split a nearby one.
     let mut joined: Vec<Vec<(&Finding, &str)>> = Vec::new();
     for group in groups {
+        let same = |a: &str, b: &str| {
+            related.contains(&(a, b)) || edges.get(a).is_some_and(|near| near.contains(b))
+        };
         let agrees = |kept: &&mut Vec<(&Finding, &str)>| {
-            group
-                .iter()
-                .all(|(_, a)| kept.iter().all(|(_, b)| related.contains(&(*a, *b))))
+            !related.is_empty()
+                && group
+                    .iter()
+                    .all(|(_, a)| kept.iter().all(|(_, b)| same(a, b)))
         };
         match joined.iter_mut().find(agrees) {
             Some(kept) => kept.extend(group),
