@@ -14,7 +14,11 @@ use super::{
     group_equivalent_findings, prepare_equivalence_pairs,
 };
 use crate::{
-    runner::contracts::{RunError, RunFailure, Runner},
+    runner::{
+        admission::AdmissionError,
+        codex_admission,
+        contracts::{RunError, RunFailure, Runner},
+    },
     stages::{
         accounting::StageAccounting,
         equivalence::{
@@ -183,7 +187,23 @@ pub async fn coordinate_finding_equivalence(
             }
             Err(error) => {
                 execution.account(options.model, &error.partial);
-                return Err(error.into());
+                // A budget or quota refusal only ends the optional work. Anything
+                // else, such as lost ownership or bad credentials, stops the run.
+                let refused = matches!(
+                    error.cause.kind,
+                    RunError::Policy(AdmissionError::Budget)
+                        | RunError::CodexExhausted(_)
+                        | RunError::SubscriptionAdmission(
+                            codex_admission::AdmissionError::Deferred(_)
+                        )
+                );
+                if index < required || options.cancel.is_cancelled() || !refused {
+                    return Err(error.into());
+                }
+                requests += error.partial.accounting.attempt_costs.len();
+                settled_plans += error.partial.task_counts.planned as usize;
+                execution.plan(base_tasks, base_verifier_tasks, settled_plans);
+                break;
             }
         }
     }

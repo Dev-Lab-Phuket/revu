@@ -1712,13 +1712,27 @@ mod integration {
         let cancel = CancellationToken::new();
         // One request covers the nearby pairs and two more the related ones. The
         // related ones may be refused, or answered badly, without any effect.
-        for (budget, requests) in [(0.5, 1), (5.0, 3)] {
+        for (budget, requests, stop) in [
+            (0.5, 1, None),
+            (5.0, 3, None),
+            (5.0, 2, Some(AdmissionError::Budget)),
+            (5.0, 2, Some(AdmissionError::Ownership)),
+        ] {
             let mut runner = Fake {
                 billing: Some(Billing::Api),
                 ..Default::default()
             };
+            let fatal = matches!(stop, Some(AdmissionError::Ownership));
+            let mut stop = stop;
             for request in 0..requests {
+                let stop = if request == 1 { stop.take() } else { None };
                 runner.add(move |opts| {
+                    if let Some(error) = stop {
+                        return Err(RunFailure {
+                            kind: RunError::Policy(error),
+                            meta: Default::default(),
+                        });
+                    }
                 let roster = opts
                     .prompt
                     .lines()
@@ -1774,8 +1788,12 @@ mod integration {
                 &eq_options(&cancel),
                 &mut execution,
             )
-            .await
-            .unwrap();
+            .await;
+            if fatal {
+                assert!(result.is_err());
+                continue;
+            }
+            let result = result.unwrap();
             assert_eq!((result.selected_pairs, result.omitted_pairs), (3, 6));
             assert_eq!((result.status, result.different), ("complete", 3));
             assert_eq!(result.requests, requests);

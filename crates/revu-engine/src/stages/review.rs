@@ -119,16 +119,20 @@ pub fn parse_findings(
         let (payload, ids) = correctness_payload(text, security_lens)?;
         let payload = extract_json(payload)?;
         let findings = parse(payload)?;
-        // A malformed id was replaced while parsing, so a lens may still name the
-        // original. Well-formed references must always match a finding.
+        // A malformed id was replaced while parsing, but a lens still names the
+        // original. An id with commas arrives here as several references.
         let rows: Vec<Value> = serde_json::from_str(payload).unwrap_or_default();
-        let replaced = rows
+        let original = |id: &str| {
+            rows.iter().any(|row| match row.get("id") {
+                Some(Value::String(own)) => !FINDING_ID.is_match(own) && own.contains(id),
+                Some(own) => own.to_string().contains(id),
+                None => false,
+            })
+        };
+        if !ids
             .iter()
-            .any(|row| !row["id"].as_str().is_some_and(|id| FINDING_ID.is_match(id)));
-        if !ids.iter().all(|id| {
-            findings.iter().any(|f| f.id.eq_ignore_ascii_case(id))
-                || replaced && !FINDING_ID.is_match(id)
-        }) {
+            .all(|id| findings.iter().any(|f| f.id.eq_ignore_ascii_case(id)) || original(id))
+        {
             return Err(ReviewFormatError::LensId);
         }
         Ok(findings)
