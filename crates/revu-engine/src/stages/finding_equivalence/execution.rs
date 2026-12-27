@@ -183,7 +183,13 @@ pub async fn coordinate_finding_equivalence(
             }
             Err(error) => {
                 execution.account(options.model, &error.partial);
-                return Err(error.into());
+                if index < required || options.cancel.is_cancelled() {
+                    return Err(error.into());
+                }
+                requests += error.partial.accounting.attempt_costs.len();
+                settled_plans += error.partial.task_counts.planned as usize;
+                execution.plan(base_tasks, base_verifier_tasks, settled_plans);
+                break;
             }
         }
     }

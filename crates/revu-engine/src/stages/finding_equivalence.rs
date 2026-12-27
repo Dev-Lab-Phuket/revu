@@ -242,9 +242,6 @@ pub fn prepare_equivalence_pairs(
     // findings stay separate, as before. They only use requests nearby pairs left.
     let nearby = result.pairs.len().next_multiple_of(LIMITS.batch_pairs);
     let mut spare = LIMITS.pairs - nearby;
-    if spare == 0 {
-        return result;
-    }
     let related = related_pairs(&indexed);
     result.related_omitted = related.len();
     let mut windows = HashMap::new();

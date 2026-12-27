@@ -1666,7 +1666,7 @@ mod integration {
         let cancel = CancellationToken::new();
         // One request covers the nearby pairs and two more the related ones. The
         // related ones may be refused, or answered badly, without any effect.
-        for (budget, requests) in [(0.5, 1), (5.0, 3)] {
+        for (budget, requests, terminal) in [(0.5, 1, false), (5.0, 3, false), (5.0, 2, true)] {
             let mut runner = Fake {
                 billing: Some(Billing::Api),
                 ..Default::default()
@@ -1681,6 +1681,12 @@ mod integration {
                 let rows = read_json(roster);
                 let rows = rows.as_array().unwrap();
                 assert_eq!(rows.len(), [3, 5, 1][request]);
+                if terminal && request == 1 {
+                    return Err(RunFailure {
+                        kind: RunError::Authority,
+                        meta: Default::default(),
+                    });
+                }
                 let rows = rows
                     .iter()
                     .skip(request)

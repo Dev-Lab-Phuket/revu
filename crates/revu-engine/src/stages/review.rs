@@ -119,15 +119,16 @@ pub fn parse_findings(
         let (payload, ids) = correctness_payload(text, security_lens)?;
         let payload = extract_json(payload)?;
         let findings = parse(payload)?;
-        // Match the ids as written: a malformed one is replaced while parsing.
+        // A malformed id was replaced while parsing, so the lenses cannot name it.
         let rows: Vec<Value> = serde_json::from_str(payload).unwrap_or_default();
-        let written = |id: &str| {
-            rows.iter().any(|row| match &row["id"] {
-                Value::String(own) => own.eq_ignore_ascii_case(id),
-                own => serde_json::from_str::<Value>(id).is_ok_and(|id| id == *own),
-            })
-        };
-        if !ids.iter().all(|id| written(id)) {
+        let replaced = rows
+            .iter()
+            .any(|row| !row["id"].as_str().is_some_and(|id| FINDING_ID.is_match(id)));
+        if !replaced
+            && ids
+                .iter()
+                .any(|id| !findings.iter().any(|f| f.id.eq_ignore_ascii_case(id)))
+        {
             return Err(ReviewFormatError::LensId);
         }
         Ok(findings)

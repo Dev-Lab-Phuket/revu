@@ -1693,15 +1693,19 @@ fn stages_pack_review_malformed_id_is_replaced_without_losing_findings() {
     let findings = parse_findings(&text, FindingSource::Correctness, false, true).unwrap();
     assert_eq!(findings.len(), 1);
     for other in [
-        text.replace("not-a-uuid", "finding 1"),
+        text.replace("not-a-uuid", "finding, 1"),
         text.replace("\"not-a-uuid\"", "7")
             .replace("not-a-uuid", "7"),
     ] {
         let findings = parse_findings(&other, FindingSource::Correctness, false, true).unwrap();
         assert_eq!(findings.len(), 1);
     }
-    let unknown = text.replace(
-        "security: checked, not-a-uuid",
+    // Lenses must still name real findings when every id is well formed.
+    let known = "d247d7da-a690-4446-a599-d9e61c83ddcb";
+    let agreed = text.replace("not-a-uuid", known);
+    assert!(parse_findings(&agreed, FindingSource::Correctness, false, true).is_ok());
+    let unknown = agreed.replace(
+        &format!("security: checked, {known}"),
         "security: checked, unknown",
     );
     assert!(parse_findings(&unknown, FindingSource::Correctness, false, true).is_err());
