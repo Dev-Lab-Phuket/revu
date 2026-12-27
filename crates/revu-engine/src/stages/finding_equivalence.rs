@@ -67,6 +67,8 @@ pub struct EquivalencePair {
 pub struct PreparedEquivalence {
     pub pairs: Vec<EquivalencePair>,
     pub omitted: usize,
+    /// Related pairs that were found but not compared. Reported, but not a gap.
+    pub related_omitted: usize,
     pub eligibility: HashMap<String, EquivalenceEligibility>,
 }
 
@@ -234,11 +236,10 @@ pub fn prepare_equivalence_pairs(
         }
     }
     // Related pairs are a best-effort extra. Skipping one leaves two separate
-    // findings, as before, so it does not make the check incomplete.
-    for (left, right) in related_pairs(&indexed)
-        .into_iter()
-        .take(LIMITS.pairs - selected)
-    {
+    // findings, as before, so it is counted without making the check incomplete.
+    let related = related_pairs(&indexed);
+    result.related_omitted = related.len();
+    for (left, right) in related.into_iter().take(LIMITS.pairs - selected) {
         let mut window = |finding: &Finding| {
             snapshots
                 .entry(finding.file.as_str().to_owned())
@@ -252,6 +253,7 @@ pub fn prepare_equivalence_pairs(
             && let Some(related) = window(right)
             && let Some(pair) = make_pair(left, right, left_key, right_key, source, Some(related))
         {
+            result.related_omitted -= 1;
             result.pairs.push(pair);
         }
     }
@@ -261,6 +263,9 @@ pub fn prepare_equivalence_pairs(
 /// Lines within which two findings in one file are always compared.
 const NEARBY_LINES: u64 = 12;
 
+/// Every finding is compared with every other, so bound how many take part.
+const RELATED_FINDINGS: usize = 200;
+
 /// Maintainability findings often describe one design choice from different
 /// places. Pair those that cite mostly the same files, closest match first.
 fn related_pairs(indexed: &[(&Finding, String)]) -> Vec<(usize, usize)> {
@@ -268,6 +273,7 @@ fn related_pairs(indexed: &[(&Finding, String)]) -> Vec<(usize, usize)> {
         .iter()
         .enumerate()
         .filter(|(_, (finding, _))| finding.source == FindingSource::Maintainability)
+        .take(RELATED_FINDINGS)
         .map(|(index, (finding, _))| (index, cited_files(finding)))
         .collect();
     let mut pairs = Vec::new();
@@ -275,8 +281,13 @@ fn related_pairs(indexed: &[(&Finding, String)]) -> Vec<(usize, usize)> {
         for (right, right_files) in &cited[position + 1..] {
             let (a, b) = (indexed[*left].0, indexed[*right].0);
             let nearby = a.file == b.file && a.line.abs_diff(b.line) <= NEARBY_LINES;
-            let shared = left_files.intersection(right_files).count();
-            let all = left_files.union(right_files).count();
+            let matched = |from: &[&Path], to: &[&Path]| {
+                from.iter()
+                    .filter(|a| to.iter().any(|b| same_file(a, b)))
+                    .count()
+            };
+            let shared = matched(left_files, right_files).min(matched(right_files, left_files));
+            let all = left_files.len() + right_files.len() - shared;
             if !nearby && a.kind == b.kind && shared >= 2 && shared * 2 >= all {
                 pairs.push((*left, *right, shared, all));
             }
@@ -286,20 +297,33 @@ fn related_pairs(indexed: &[(&Finding, String)]) -> Vec<(usize, usize)> {
     pairs.into_iter().map(|(a, b, ..)| (a, b)).collect()
 }
 
-/// Names of the files a finding is anchored to or cites as a path or `file:line`.
-fn cited_files(finding: &Finding) -> BTreeSet<&str> {
-    let name = |path| Path::new(path).file_name()?.to_str();
-    finding
+/// Findings may shorten a path, so a trailing part of it names the same file.
+fn same_file(a: &Path, b: &Path) -> bool {
+    a.ends_with(b) || b.ends_with(a)
+}
+
+/// Files a finding is anchored to or cites as a path or `file:line`, once each.
+fn cited_files(finding: &Finding) -> Vec<&Path> {
+    let mut cited: Vec<_> = finding
         .body
         .split(|c: char| !(c.is_ascii_alphanumeric() || "_-./@[]:".contains(c)))
         .filter_map(|token| {
             let (path, rest) = token.split_once(':').unwrap_or((token, ""));
             let path = path.trim_end_matches('.');
             let located = path.contains('/') || rest.starts_with(|c: char| c.is_ascii_digit());
-            (located && Path::new(path).extension().is_some()).then(|| name(path))?
+            let path = Path::new(path);
+            (located && path.extension().is_some()).then_some(path)
         })
-        .chain(name(&finding.file))
-        .collect()
+        .chain([Path::new(&finding.file)])
+        .collect();
+    cited.sort_by_key(|path| std::cmp::Reverse(path.components().count()));
+    let mut files: Vec<&Path> = Vec::new();
+    for path in cited {
+        if !files.iter().any(|known| same_file(known, path)) {
+            files.push(path);
+        }
+    }
+    files
 }
 
 fn make_pair(

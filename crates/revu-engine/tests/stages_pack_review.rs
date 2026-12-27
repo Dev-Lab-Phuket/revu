@@ -1685,6 +1685,18 @@ fn stages_pack_review_malformed_id_is_replaced_without_losing_findings() {
     );
     let findings = parse_findings(&text, FindingSource::Correctness, false, false).unwrap();
     assert_eq!(findings.len(), 1);
+    // The security lens has no fence-only fallback, so its wrapper must agree.
+    let text = text.replace(
+        "<!-- /lenses -->",
+        "security: checked, not-a-uuid\n<!-- /lenses -->",
+    );
+    let findings = parse_findings(&text, FindingSource::Correctness, false, true).unwrap();
+    assert_eq!(findings.len(), 1);
+    let unknown = text.replace(
+        "security: checked, not-a-uuid",
+        "security: checked, unknown",
+    );
+    assert!(parse_findings(&unknown, FindingSource::Correctness, false, true).is_err());
 }
 
 #[test]

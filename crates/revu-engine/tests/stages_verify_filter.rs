@@ -682,6 +682,31 @@ async fn stages_gate_verify_keeps_valid_rows_from_rejected_responses() {
         assert_eq!(result.dispositions[id].verdict, None);
     }
 
+    // A repair that contradicts itself, or points past the end of the file, does
+    // not fall back to the verdict it was asked to replace.
+    for repair in [
+        json!([
+            verdict("1", "real", 1),
+            verdict("1", "false", 1),
+            verdict("2", "real", 2)
+        ]),
+        json!([verdict("1", "real", 99), verdict("2", "real", 2)]),
+    ] {
+        // Finding 3 is never answered, so both responses are rejected.
+        let mut runner = FakeRunner::new([
+            FakeRunner::text(json!([verdict("1", "false", 1)]).to_string()),
+            FakeRunner::text(repair.to_string()),
+        ]);
+        let result = run_verify_stage(&input, &findings[..3], &mut [&mut runner], &opts(&cancel))
+            .await
+            .unwrap();
+        assert!(!result.complete);
+        assert_eq!(result.failures[0].ids, ["1", "3"]);
+        assert_eq!(result.dispositions["1"].source, VerifySource::FailOpen);
+        assert_eq!(result.dispositions["2"].kind, VerifyKind::Real);
+        assert_eq!(result.findings.len(), 3);
+    }
+
     // Two partial answers that cover every finding between them are complete.
     let mut runner = FakeRunner::new([
         FakeRunner::text(json!([verdict("1", "real", 1)]).to_string()),
@@ -695,15 +720,17 @@ async fn stages_gate_verify_keeps_valid_rows_from_rejected_responses() {
     assert_eq!(result.findings.len(), 1);
 
     // Prose around one fence is accepted without paying for a repair.
-    let mut runner = FakeRunner::new([FakeRunner::text(format!(
-        "Checked the source.\n```json\n{}\n```\nDone.",
-        json!([verdict("1", "real", 1)])
-    ))]);
-    let result = run_verify_stage(&input, &findings[..1], &mut [&mut runner], &opts(&cancel))
-        .await
-        .unwrap();
-    assert!(result.complete);
-    assert_eq!(runner.calls.len(), 1);
+    for (before, after) in [("Checked the source.", "Done."), ("[Analysis]", "[Done]")] {
+        let mut runner = FakeRunner::new([FakeRunner::text(format!(
+            "{before}\n```json\n{}\n```\n{after}",
+            json!([verdict("1", "real", 1)])
+        ))]);
+        let result = run_verify_stage(&input, &findings[..1], &mut [&mut runner], &opts(&cancel))
+            .await
+            .unwrap();
+        assert!(result.complete);
+        assert_eq!(runner.calls.len(), 1);
+    }
 }
 
 #[tokio::test]

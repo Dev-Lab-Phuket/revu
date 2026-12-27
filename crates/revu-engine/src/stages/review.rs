@@ -117,11 +117,16 @@ pub fn parse_findings(
     }
     let wrapped = (|| {
         let (payload, ids) = correctness_payload(text, security_lens)?;
-        let findings = parse(extract_json(payload)?)?;
-        if ids
-            .iter()
-            .any(|id| !findings.iter().any(|f| f.id.eq_ignore_ascii_case(id)))
-        {
+        let payload = extract_json(payload)?;
+        let findings = parse(payload)?;
+        // Match the ids as written: a malformed one is replaced while parsing.
+        let rows: Vec<Value> = serde_json::from_str(payload).unwrap_or_default();
+        let written = |id: &str| {
+            rows.iter()
+                .filter_map(|row| row["id"].as_str())
+                .any(|own| own.eq_ignore_ascii_case(id))
+        };
+        if !ids.iter().all(|id| written(id)) {
             return Err(ReviewFormatError::LensId);
         }
         Ok(findings)
@@ -168,7 +173,7 @@ fn correctness_payload(text: &str, security: bool) -> Result<(&str, Vec<&str>), 
                 } else {
                     part
                 };
-                if !FINDING_ID.is_match(id) {
+                if id.is_empty() || id.contains(char::is_whitespace) {
                     return Err(ReviewFormatError::Lenses);
                 }
                 ids.push(id);

@@ -199,7 +199,7 @@ pub async fn coordinate_finding_equivalence(
         },
         reasons,
         selected_pairs: pairs.pairs.len(),
-        omitted_pairs: pairs.omitted,
+        omitted_pairs: pairs.omitted + pairs.related_omitted,
         requests,
         same: judgments
             .values()

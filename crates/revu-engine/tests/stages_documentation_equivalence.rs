@@ -758,7 +758,31 @@ fn stages_documentation_equivalence_pairs_related_maintainability_findings_acros
         })
         .collect();
     let capped = prepare(&many);
-    assert_eq!((capped.pairs.len(), capped.omitted), (20, 0));
+    assert_eq!(
+        (capped.pairs.len(), capped.omitted, capped.related_omitted),
+        (20, 0, 8)
+    );
+    // The same names in different directories are different files.
+    let cites = |package: &str| {
+        format!("packages/{package}/index.ts:1 repeats packages/{package}/types.ts:2.")
+    };
+    let packages = vec![
+        make(
+            "a",
+            "guard.ts",
+            3,
+            &cites("a"),
+            FindingSource::Maintainability,
+        ),
+        make(
+            "b",
+            "context.ts",
+            3,
+            &cites("b"),
+            FindingSource::Maintainability,
+        ),
+    ];
+    assert!(prepare(&packages).pairs.is_empty());
 }
 
 mod integration {
