@@ -201,7 +201,13 @@ fn parse_review_array(
     rows.into_iter()
         .enumerate()
         .map(|(index, mut row)| {
-            if allow_missing_ids && row.as_object().is_some_and(|row| !row.contains_key("id")) {
+            // An id only names a finding within the run, so a malformed one is
+            // replaced instead of rejecting every finding in the response.
+            let replace_id = row.as_object().is_some_and(|row| match row.get("id") {
+                None => allow_missing_ids,
+                Some(id) => id.as_str().is_some_and(|id| !FINDING_ID.is_match(id)),
+            });
+            if replace_id {
                 let digest = chunk::sha256(json!([row, index]).to_string());
                 row["id"] = Value::String(format!(
                     "{}-{}-4{}-8{}-{}",

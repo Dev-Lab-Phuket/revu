@@ -641,6 +641,72 @@ async fn stages_gate_verify_invalid_batch_does_not_discard_valid_sibling() {
 }
 
 #[tokio::test]
+async fn stages_gate_verify_keeps_valid_rows_from_rejected_responses() {
+    let root = tempfile::tempdir().unwrap();
+    fs::write(root.path().join("a.rs"), "one\ntwo\nthree\nfour\n").unwrap();
+    let input = review_input(root.path());
+    let findings = (1..=4)
+        .map(|line| finding(&line.to_string(), "a.rs", line))
+        .collect::<Vec<_>>();
+    let cancel = CancellationToken::new();
+    let mut broken = verdict("3", "real", 3);
+    broken["reason"] = json!("");
+    // The repair answer wins over the first one, duplicates stay unresolved, and
+    // a row that is invalid in both answers never becomes a verdict.
+    let mut runner = FakeRunner::new([
+        FakeRunner::text(
+            json!([
+                verdict("1", "false", 1),
+                verdict("2", "real", 2),
+                verdict("4", "real", 4),
+                verdict("4", "false", 4),
+                broken,
+            ])
+            .to_string(),
+        ),
+        FakeRunner::text(json!([verdict("1", "real", 1), broken]).to_string()),
+    ]);
+    let result = run_verify_stage(&input, &findings, &mut [&mut runner], &opts(&cancel))
+        .await
+        .unwrap();
+    assert!(!result.complete);
+    assert_eq!(result.task_counts.failed, 1);
+    assert_eq!(result.failures.len(), 1);
+    assert_eq!(result.failures[0].ids, ["3", "4"]);
+    for id in ["1", "2"] {
+        assert_eq!(result.dispositions[id].kind, VerifyKind::Real);
+        assert_eq!(result.dispositions[id].source, VerifySource::Runner);
+    }
+    for id in ["3", "4"] {
+        assert_eq!(result.dispositions[id].source, VerifySource::FailOpen);
+        assert_eq!(result.dispositions[id].verdict, None);
+    }
+
+    // Two partial answers that cover every finding between them are complete.
+    let mut runner = FakeRunner::new([
+        FakeRunner::text(json!([verdict("1", "real", 1)]).to_string()),
+        FakeRunner::text(json!([verdict("2", "false", 2)]).to_string()),
+    ]);
+    let result = run_verify_stage(&input, &findings[..2], &mut [&mut runner], &opts(&cancel))
+        .await
+        .unwrap();
+    assert!(result.complete);
+    assert!(result.failures.is_empty());
+    assert_eq!(result.findings.len(), 1);
+
+    // Prose around one fence is accepted without paying for a repair.
+    let mut runner = FakeRunner::new([FakeRunner::text(format!(
+        "Checked the source.\n```json\n{}\n```\nDone.",
+        json!([verdict("1", "real", 1)])
+    ))]);
+    let result = run_verify_stage(&input, &findings[..1], &mut [&mut runner], &opts(&cancel))
+        .await
+        .unwrap();
+    assert!(result.complete);
+    assert_eq!(runner.calls.len(), 1);
+}
+
+#[tokio::test]
 async fn stages_gate_verify_keeps_original_order_and_file_specific_location_bounds() {
     let root = tempfile::tempdir().unwrap();
     // Mixed terminators, a long first line, and no trailing empty line.

@@ -986,6 +986,7 @@ fn pipeline_pr_cli_invalid_repair_reports_specific_failure() {
     });
     finding["source"] = json!("correctness");
     finding["id"] = json!("model-controlled-sentinel");
+    finding["line"] = json!(0);
     let repair = model_turn(&listener, &mut child, |_| {
         format!("{LENSES}\n```json\n{}\n```", json!([finding]))
     });
@@ -1017,7 +1018,7 @@ fn pipeline_pr_cli_invalid_repair_reports_specific_failure() {
     assert_eq!(
         terminal["stats"]["failures"],
         json!([
-            {"stage": "review:correctness", "message": "finding[0].id: expected UUIDv4"}
+            {"stage": "review:correctness", "message": "finding[0].line: expected positive integer"}
         ])
     );
     let db = StateDb::open(root.join("state.db")).unwrap();

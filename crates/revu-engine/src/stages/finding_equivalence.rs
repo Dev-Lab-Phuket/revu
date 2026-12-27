@@ -58,6 +58,8 @@ pub struct EquivalencePair {
     pub left: Finding,
     pub right: Finding,
     pub source: SourceWindow,
+    /// The right finding's own window when one window cannot hold both.
+    pub related_source: Option<SourceWindow>,
     pub payload: String,
 }
 
@@ -194,7 +196,8 @@ pub fn prepare_equivalence_pairs(
         let mut last = 0;
         for (i, &index) in bucket.iter().enumerate() {
             last = last.max(i + 1);
-            while last < bucket.len() && indexed[bucket[last]].0.line - indexed[index].0.line <= 12
+            while last < bucket.len()
+                && indexed[bucket[last]].0.line - indexed[index].0.line <= NEARBY_LINES
             {
                 last += 1;
             }
@@ -216,13 +219,13 @@ pub fn prepare_equivalence_pairs(
         for &other in &bucket[first..first + take] {
             let (right, right_key) = &indexed[other];
             let snapshot = snapshots
-                .entry(left.file.as_str())
+                .entry(left.file.clone())
                 .or_insert_with(|| read_equivalence_source(root, &left.file, policy));
             let source = snapshot
                 .as_ref()
                 .and_then(|s| equivalence_window(s, left, right));
             if let Some(source) = source
-                && let Some(pair) = make_pair(left, right, left_key, right_key, source)
+                && let Some(pair) = make_pair(left, right, left_key, right_key, source, None)
             {
                 result.pairs.push(pair);
             } else {
@@ -230,7 +233,73 @@ pub fn prepare_equivalence_pairs(
             }
         }
     }
+    // Related pairs are a best-effort extra. Skipping one leaves two separate
+    // findings, as before, so it does not make the check incomplete.
+    for (left, right) in related_pairs(&indexed)
+        .into_iter()
+        .take(LIMITS.pairs - selected)
+    {
+        let mut window = |finding: &Finding| {
+            snapshots
+                .entry(finding.file.as_str().to_owned())
+                .or_insert_with(|| read_equivalence_source(root, &finding.file, policy))
+                .as_ref()
+                .and_then(|snapshot| equivalence_window(snapshot, finding, finding))
+        };
+        let (left, left_key) = &indexed[left];
+        let (right, right_key) = &indexed[right];
+        if let Some(source) = window(left)
+            && let Some(related) = window(right)
+            && let Some(pair) = make_pair(left, right, left_key, right_key, source, Some(related))
+        {
+            result.pairs.push(pair);
+        }
+    }
     result
+}
+
+/// Lines within which two findings in one file are always compared.
+const NEARBY_LINES: u64 = 12;
+
+/// Maintainability findings often describe one design choice from different
+/// places. Pair those that cite mostly the same files, closest match first.
+fn related_pairs(indexed: &[(&Finding, String)]) -> Vec<(usize, usize)> {
+    let cited: Vec<_> = indexed
+        .iter()
+        .enumerate()
+        .filter(|(_, (finding, _))| finding.source == FindingSource::Maintainability)
+        .map(|(index, (finding, _))| (index, cited_files(finding)))
+        .collect();
+    let mut pairs = Vec::new();
+    for (position, (left, left_files)) in cited.iter().enumerate() {
+        for (right, right_files) in &cited[position + 1..] {
+            let (a, b) = (indexed[*left].0, indexed[*right].0);
+            let nearby = a.file == b.file && a.line.abs_diff(b.line) <= NEARBY_LINES;
+            let shared = left_files.intersection(right_files).count();
+            let all = left_files.union(right_files).count();
+            if !nearby && a.kind == b.kind && shared >= 2 && shared * 2 >= all {
+                pairs.push((*left, *right, shared, all));
+            }
+        }
+    }
+    pairs.sort_by(|a, b| (b.2 * a.3).cmp(&(a.2 * b.3)).then(b.2.cmp(&a.2)));
+    pairs.into_iter().map(|(a, b, ..)| (a, b)).collect()
+}
+
+/// Names of the files a finding is anchored to or cites as a path or `file:line`.
+fn cited_files(finding: &Finding) -> BTreeSet<&str> {
+    let name = |path| Path::new(path).file_name()?.to_str();
+    finding
+        .body
+        .split(|c: char| !(c.is_ascii_alphanumeric() || "_-./@[]:".contains(c)))
+        .filter_map(|token| {
+            let (path, rest) = token.split_once(':').unwrap_or((token, ""));
+            let path = path.trim_end_matches('.');
+            let located = path.contains('/') || rest.starts_with(|c: char| c.is_ascii_digit());
+            (located && Path::new(path).extension().is_some()).then(|| name(path))?
+        })
+        .chain(name(&finding.file))
+        .collect()
 }
 
 fn make_pair(
@@ -239,21 +308,22 @@ fn make_pair(
     left_key: &str,
     right_key: &str,
     source: SourceWindow,
+    related_source: Option<SourceWindow>,
 ) -> Option<EquivalencePair> {
     if left_key.len() > LIMITS.finding_bytes || right_key.len() > LIMITS.finding_bytes {
         return None;
     }
-    let tuple = json_stringify(&(
-        "finding-equivalence-v1",
-        left_key,
-        right_key,
-        &source,
-        LIMITS,
-    ));
+    const VERSION: &str = "finding-equivalence-v1";
+    let tuple = match &related_source {
+        None => json_stringify(&(VERSION, left_key, right_key, &source, LIMITS)),
+        Some(related) => json_stringify(&(VERSION, left_key, right_key, &source, related, LIMITS)),
+    };
     let id = sha256(&tuple);
-    let payload = json_stringify(
-        &json!({ "pair_id": id, "findings": [finding_projection(left), finding_projection(right)], "source": source }),
-    );
+    let mut payload = json!({ "pair_id": id, "findings": [finding_projection(left), finding_projection(right)], "source": source });
+    if let Some(related) = &related_source {
+        payload["related_source"] = json!(related);
+    }
+    let payload = json_stringify(&payload);
     (payload.len() <= LIMITS.pair_bytes).then(|| EquivalencePair {
         id,
         tuple,
@@ -262,6 +332,7 @@ fn make_pair(
         left: left.clone(),
         right: right.clone(),
         source,
+        related_source,
         payload,
     })
 }
@@ -276,6 +347,7 @@ impl EquivalencePair {
                 &self.left_key,
                 &self.right_key,
                 self.source.clone(),
+                self.related_source.clone(),
             )
             .is_some_and(|expected| {
                 self.id == expected.id

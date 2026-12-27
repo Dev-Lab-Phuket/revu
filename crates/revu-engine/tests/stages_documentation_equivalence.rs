@@ -6,7 +6,7 @@ use std::{
 
 use revu_core::{
     runner::RunUsage,
-    types::{Billing, DiffHunk, Finding, ReviewInput},
+    types::{Billing, DiffHunk, Finding, FindingKind, FindingSource, ReviewInput},
 };
 use revu_engine::{
     input::pack::whole_comparison_pack,
@@ -24,12 +24,12 @@ use revu_engine::{
         },
         equivalence::{
             EquivalenceRunOptions, equivalence_policy_digest, parse_equivalence_response,
-            run_equivalence_stage,
+            render_equivalence_prompt, run_equivalence_stage,
         },
         equivalence_source::read_equivalence_source,
         finding_equivalence::{
-            Contributor, EligibilityReceipt, EquivalenceEligibility, canonical_finding_key,
-            group_equivalent_findings, prepare_equivalence_pairs,
+            Contributor, EligibilityReceipt, EquivalenceEligibility, PairVerdict,
+            canonical_finding_key, group_equivalent_findings, prepare_equivalence_pairs,
         },
         walkthrough::{parse_walkthrough, run_comparison_walkthrough},
     },
@@ -664,6 +664,101 @@ async fn stages_documentation_equivalence_source_pairs_prompt_and_clique() {
     assert!(!omitted.complete);
     assert!(omitted.requests.is_empty());
     assert_eq!(runner.calls.len(), 1);
+}
+
+#[test]
+fn stages_documentation_equivalence_pairs_related_maintainability_findings_across_files() {
+    let fixture = read_json(EQ);
+    let root = tempdir().unwrap();
+    for name in ["guard.ts", "context.ts", "reader.ts", "other.ts"] {
+        fs::write(root.path().join(name), "line\n".repeat(60)).unwrap();
+    }
+    let policy = ToolPolicy::new(&[], None);
+    let base: Finding = serde_json::from_value(fixture["findings"][0].clone()).unwrap();
+    let make = |id: &str, file: &str, line: u64, body: &str, source: FindingSource| {
+        let mut f = base.clone();
+        f.id = id.into();
+        f.fingerprint = Some(id.into());
+        f.title = id.into();
+        f.file = file.into();
+        f.line = line;
+        f.end_line = None;
+        f.rule_id = None;
+        f.kind = FindingKind::Bug;
+        f.source = source;
+        f.body = body.into();
+        f
+    };
+    let prepare = |findings: &[Finding]| {
+        prepare_equivalence_pairs(
+            root.path(),
+            findings,
+            &equivalence_eligibility(findings),
+            &policy,
+        )
+    };
+    let body = "`src/guard.ts:3–9` writes it and context.ts:4 declares it.";
+    let findings = |source| {
+        vec![
+            make("guard", "guard.ts", 3, body, source),
+            make("context", "context.ts", 40, body, source),
+            // Prose such as request.auth is not a file reference.
+            make(
+                "other",
+                "other.ts",
+                5,
+                "request.auth and a.b differ.",
+                source,
+            ),
+        ]
+    };
+    let related = findings(FindingSource::Maintainability);
+    let prepared = prepare(&related);
+    assert_eq!((prepared.pairs.len(), prepared.omitted), (1, 0));
+    let pair = &prepared.pairs[0];
+    assert_eq!(
+        (pair.left.id.as_str(), pair.right.id.as_str()),
+        ("context", "guard")
+    );
+    let payload = read_json(&pair.payload);
+    assert_eq!(payload["source"]["start"], 20);
+    assert_eq!(payload["related_source"]["start"], 1);
+    let prompt = render_equivalence_prompt(&prepared.pairs).unwrap();
+    assert!(prompt.contains("related_source"));
+    let same = HashMap::from([(pair.id.clone(), PairVerdict::Same)]);
+    let groups = group_equivalent_findings(&related, &prepared, &same, |_| true);
+    assert_eq!(groups.len(), 2);
+    assert!(groups.iter().any(
+        |group| group.fingerprints.contains("guard") && group.fingerprints.contains("context")
+    ));
+
+    // Tampered evidence invalidates the pair, as it does for nearby pairs.
+    let mut tampered = prepare(&related);
+    tampered.pairs[0].related_source.as_mut().unwrap().digest = "0".repeat(64);
+    assert_eq!(
+        group_equivalent_findings(&related, &tampered, &same, |_| true).len(),
+        3
+    );
+    // Other reviewers keep the nearby-only rule.
+    assert!(
+        prepare(&findings(FindingSource::Correctness))
+            .pairs
+            .is_empty()
+    );
+    // Going past the pair limit leaves findings separate without reporting a gap.
+    let many: Vec<_> = (0..8)
+        .map(|i| {
+            make(
+                &format!("many-{i}"),
+                ["guard.ts", "context.ts"][i % 2],
+                1 + (i as u64 / 2) * 14,
+                body,
+                FindingSource::Maintainability,
+            )
+        })
+        .collect();
+    let capped = prepare(&many);
+    assert_eq!((capped.pairs.len(), capped.omitted), (20, 0));
 }
 
 mod integration {

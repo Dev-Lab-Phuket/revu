@@ -68,6 +68,12 @@ open there until closed; nothing new is added to §14.
   structural complexity a change introduces. Findings name a concrete simpler
   alternative that already fits the codebase and are capped at medium, so they
   never request changes. Default profiles, prompts and signatures are unchanged.
+- **Structural review recall.** The maintainability lane inventories the concepts
+  a change adds and reports root design causes instead of local symptoms, and
+  cross-file findings about one design choice reach the equivalence check. The
+  correctness contracts lens compares shipped interfaces with the base version.
+  Malformed finding ids and single bad verifier rows no longer discard valid
+  findings. The lane stays opt-in and never requests changes.
 - **Producer to consumer pairs (§40).** Bounded diff-only identifier references
   connect changed public declarations to other changed files’ added lines,
   including Dart, without relying on a fresh GitNexus index. The evidence stays

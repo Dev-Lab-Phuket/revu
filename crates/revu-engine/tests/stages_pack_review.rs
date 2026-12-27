@@ -1530,7 +1530,7 @@ fn stages_pack_review_specific_field_diagnostics() {
             .unwrap()
             .remove(0);
     for (field, value, expected) in [
-        ("id", Some(json!(PRIVATE)), "expected UUIDv4"),
+        ("id", Some(json!(7)), "expected UUIDv4"),
         ("id", None, "required UUIDv4"),
         (
             "source",
@@ -1639,6 +1639,52 @@ fn stages_pack_review_specific_field_diagnostics() {
         assert!(!message.contains(PRIVATE), "{message}");
         assert!(message.len() < 200);
     }
+}
+
+#[test]
+fn stages_pack_review_malformed_id_is_replaced_without_losing_findings() {
+    let valid: Value =
+        serde_json::from_str::<Vec<Value>>(&row("src/example.ts", "maintainability", "bug"))
+            .unwrap()
+            .remove(0);
+    let mut good = valid.clone();
+    good["severity"] = json!("medium");
+    let mut bad = good.clone();
+    bad["id"] = json!("not-a-uuid");
+    bad["title"] = json!("Second finding");
+    let mut also_bad = bad.clone();
+    also_bad["title"] = json!("Third finding");
+    let text = json!([good, bad, also_bad]).to_string();
+    let parse = || parse_findings(&text, FindingSource::Maintainability, false, false).unwrap();
+    let findings = parse();
+    assert_eq!(
+        findings
+            .iter()
+            .map(|f| f.title.as_str())
+            .collect::<Vec<_>>(),
+        ["Title", "Second finding", "Third finding"]
+    );
+    assert_eq!(findings[0].id, valid["id"].as_str().unwrap());
+    assert_ne!(findings[1].id, "not-a-uuid");
+    assert_ne!(findings[1].id, findings[2].id);
+    // Replacement ids are deterministic and valid on the wire.
+    assert_eq!(findings[1].id, parse()[1].id);
+    let round_trip = serde_json::to_string(&findings).unwrap();
+    assert_eq!(
+        parse_findings(&round_trip, FindingSource::Maintainability, false, false).unwrap()[1].id,
+        findings[1].id
+    );
+
+    // A lens row naming the malformed id must not cost the findings either.
+    let mut correctness = bad.clone();
+    correctness["source"] = json!("correctness");
+    let text = format!(
+        "{}```json\n{}\n```",
+        wrapper("").replace("contracts: checked, none", "contracts: checked, not-a-uuid"),
+        json!([correctness])
+    );
+    let findings = parse_findings(&text, FindingSource::Correctness, false, false).unwrap();
+    assert_eq!(findings.len(), 1);
 }
 
 #[test]
@@ -1778,8 +1824,8 @@ async fn stages_pack_review_specific_repair_and_failure_accounting() {
             .remove(0);
     let mut bad_source = good.clone();
     bad_source["source"] = json!("correctness");
-    let mut bad_id = good.clone();
-    bad_id["id"] = json!("model-controlled-sentinel");
+    let mut bad_line = good.clone();
+    bad_line["line"] = json!(0);
     let mut repaired = good.clone();
     repaired["id"] = json!("d247d7da-a690-4446-a599-d9e61c83ddcc");
     repaired["title"] = json!("Repaired finding");
@@ -1831,7 +1877,7 @@ async fn stages_pack_review_specific_repair_and_failure_accounting() {
             reply(if success {
                 json!([repaired])
             } else {
-                json!([good, bad_id])
+                json!([good, bad_line])
             }),
         ]);
         let result = run_configured_reviews(
@@ -1933,7 +1979,7 @@ async fn stages_pack_review_specific_repair_and_failure_accounting() {
             assert!(observation.raw_findings.is_empty());
             assert_eq!(
                 observation.diagnostic.as_deref(),
-                Some("finding[1].id: expected UUIDv4")
+                Some("finding[1].line: expected positive integer")
             );
         }
     }
