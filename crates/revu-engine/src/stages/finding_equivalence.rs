@@ -263,15 +263,12 @@ fn prepare_related_pairs(
     indexed.sort_by(|(a, ak), (b, bk)| compare_position(a, b).then(ak.cmp(bk)));
     let related = related_pairs(&indexed);
     let found = related.len();
-    let mut snapshots = HashMap::new();
     let mut windows = HashMap::new();
     let mut window = |index: usize| {
         let read = || {
             let finding = indexed[index].0;
-            let snapshot = snapshots
-                .entry(finding.file.as_str())
-                .or_insert_with(|| read_equivalence_source(root, &finding.file, policy));
-            equivalence_window(snapshot.as_ref()?, finding, finding)
+            let snapshot = read_equivalence_source(root, &finding.file, policy)?;
+            equivalence_window(&snapshot, finding, finding)
         };
         windows.entry(index).or_insert_with(read).clone()
     };

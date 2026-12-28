@@ -1649,6 +1649,7 @@ fn stages_pack_review_malformed_ids_and_lens_references() {
     let sibling = finding.clone();
     let known = sibling["id"].as_str().unwrap();
     let unknown = "1ce50c58-b637-4ab4-89a9-e73fd65c8f4d";
+    let replaced = "1ce50c58-b637-5ab4-89a9-e73fd65c8f4d";
     let parse = |rows: Value, references: &str| {
         let fence = "```";
         let text = format!(
@@ -1661,11 +1662,8 @@ fn stages_pack_review_malformed_ids_and_lens_references() {
         (Some(json!("bad,id")), format!("unmatched, {known}"), true),
         (Some(json!([1, 2])), String::new(), true),
         (Some(Value::Null), unknown.into(), false),
-        (
-            Some(json!(7)),
-            "1ce50c58-b637-5ab4-89a9-e73fd65c8f4d".into(),
-            false,
-        ),
+        (Some(json!(7)), replaced.into(), false),
+        (Some(json!(replaced)), replaced.into(), true),
         (Some(json!(unknown)), known.into(), true),
         (Some(json!(unknown)), "unmatched".into(), false),
         (None, String::new(), false),

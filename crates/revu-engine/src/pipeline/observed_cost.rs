@@ -113,6 +113,16 @@ pub(crate) fn after_equivalence(
     (refusal, omit_walkthrough)
 }
 
+/// Both totals include walkthrough accounting; only `full` includes related attempts.
+pub(crate) fn after_walkthrough(
+    full: &AccountingTotals,
+    required: Option<&AccountingTotals>,
+    force: bool,
+    cap: Option<f64>,
+) -> Option<CostGuardDecision> {
+    guard(required.unwrap_or(full), force, cap, true)
+}
+
 pub(crate) fn usage_limits(
     totals: &AccountingTotals,
     limits: CostGuardInput,
@@ -162,6 +172,36 @@ mod tests {
         ] {
             let (decision, omit_walkthrough) = after_equivalence(full, snapshot, false, Some(1.0));
             assert_eq!((decision.is_some(), omit_walkthrough), (refused, skip));
+        }
+    }
+
+    #[test]
+    fn final_guard_ignores_only_related_cost_and_incompleteness() {
+        let totals = |cost_usd, cost_complete| AccountingTotals {
+            cost: CostTotal {
+                cost_usd,
+                cost_complete,
+            },
+            ..Default::default()
+        };
+        for (full, required, refused) in [
+            (
+                totals(0.60 + 0.30 + 0.20, true),
+                Some(totals(0.60 + 0.20, true)),
+                false,
+            ),
+            (
+                totals(0.90 + 0.05 + 0.20, true),
+                Some(totals(0.90 + 0.20, true)),
+                true,
+            ),
+            (totals(0.90, false), Some(totals(0.60, true)), false),
+            (totals(1.10, true), None, true),
+        ] {
+            assert_eq!(
+                after_walkthrough(&full, required.as_ref(), false, Some(1.0)).is_some(),
+                refused
+            );
         }
     }
 

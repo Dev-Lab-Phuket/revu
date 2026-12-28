@@ -671,8 +671,8 @@ async fn stages_gate_verify_salvages_only_unique_valid_objects_from_final_respon
         ),
         (
             FakeRunner::text(mixed.to_string()),
-            None,
-            &["1", "2", "3", "4", "5"][..],
+            Some("1"),
+            &["2", "3", "4", "5"][..],
         ),
         (
             Err(RunFailure {

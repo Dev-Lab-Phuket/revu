@@ -1747,6 +1747,10 @@ mod integration {
             if budget >= 1.0 {
                 assert_eq!(result.selected_pairs, batches.iter().sum::<usize>());
             }
+            assert_eq!(
+                result.required_accounting.is_some(),
+                batches.len() > expected_nearby
+            );
             if let Some(required) = &result.required_accounting {
                 assert_eq!(required.attempt_costs.len(), expected_nearby);
                 assert_eq!(ledger.attempt_costs.len(), batches.len());

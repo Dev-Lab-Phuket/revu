@@ -609,9 +609,6 @@ fn salvage_verdicts(
     let Ok(rows) = verifier_rows(text) else {
         return Vec::new();
     };
-    if rows.iter().any(|row| !row.is_object()) {
-        return Vec::new();
-    }
     batch
         .iter()
         .filter_map(|finding| {

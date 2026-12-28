@@ -1742,11 +1742,7 @@ pub(super) async fn review(
     let instances = review
         .as_ref()
         .map_or(&[][..], |r| r.reviewer_instances.as_slice());
-    let usage_stats = |verifier: &StageAccounting,
-                       walkthrough: Option<&StageAccounting>,
-                       counts: &TaskCounts,
-                       cache: &_,
-                       findings| {
+    let aggregate = |verifier: &StageAccounting, walkthrough: Option<&StageAccounting>| {
         let mut stages = gate_stages.clone();
         if profile.verify {
             stages.push(verifier.cost_input("verifier", verifier_model));
@@ -1755,7 +1751,14 @@ pub(super) async fn review(
             stages.push(inventory_accounting.cost_input("documentation", verifier_model));
         }
         stages.extend(walkthrough.map(|stage| stage.cost_input("walkthrough", verifier_model)));
-        let accounting = aggregate_run_costs(instances, &models, &prices, &stages);
+        aggregate_run_costs(instances, &models, &prices, &stages)
+    };
+    let usage_stats = |verifier: &StageAccounting,
+                       walkthrough: Option<&StageAccounting>,
+                       counts: &TaskCounts,
+                       cache: &_,
+                       findings| {
+        let accounting = aggregate(verifier, walkthrough);
         let stats = outcome::stats(
             &accounting,
             cache,
@@ -1832,9 +1835,6 @@ pub(super) async fn review(
         progress("filter", "end");
         events.stage("filter", "completed", Some(filtered.findings.len()))?;
     }
-    let measured_guard = |accounting: &revu_core::cost::UsageCostTotals| {
-        observed_cost::guard(&accounting.totals, opts.force, max_cost, true)
-    };
     let (measured, checkpoint) = usage_stats(
         &verifier_accounting,
         None,
@@ -1975,7 +1975,19 @@ pub(super) async fn review(
         stats["skipped_reason"] = json!(skip);
     }
     events.stats(&stats);
-    if walkthrough && let Some(guard) = measured_guard(&accounting) {
+    let required_final = walkthrough_result.as_ref().and_then(|result| {
+        required_accounting
+            .as_ref()
+            .map(|required| aggregate(required, Some(&result.accounting)).totals)
+    });
+    if walkthrough
+        && let Some(guard) = observed_cost::after_walkthrough(
+            &accounting.totals,
+            required_final.as_ref(),
+            opts.force,
+            max_cost,
+        )
+    {
         return output.write_refusal(
             events,
             stats,
