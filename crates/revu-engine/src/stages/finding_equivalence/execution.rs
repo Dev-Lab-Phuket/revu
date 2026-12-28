@@ -10,8 +10,9 @@ use revu_core::{
 use serde_json::{Value, json};
 
 use super::{
-    EquivalenceEligibility, EquivalentGroup, PairVerdict, canonical_finding_key,
-    group_equivalent_findings, prepare_equivalence_pairs,
+    EquivalenceEligibility, EquivalentGroup, PairVerdict, canonical_finding_key, index_findings,
+    join_related, nearby_edges, nearby_groups, prepare_equivalence_pairs, prepare_related_pairs,
+    render_groups, same_edges,
 };
 use crate::{
     runner::contracts::{RunError, RunFailure, Runner},
@@ -56,6 +57,9 @@ pub struct DuplicateCheck {
     pub selected_pairs: usize,
     pub omitted_pairs: usize,
     pub requests: usize,
+    /// Verifier accounting after nearby work, before any related attempt.
+    pub required_accounting: Option<StageAccounting>,
+    pub related_limited: bool,
     pub same: usize,
     pub different: usize,
     pub unsure: usize,
@@ -81,6 +85,7 @@ pub async fn coordinate_finding_equivalence(
     execution: &mut EquivalenceExecution<'_>,
 ) -> Result<DuplicateCheck, DuplicateCheckError> {
     let root = filter.cwd;
+    let posted = filter.posted;
     let originals = filter.findings;
     let prepared = prepare_findings(filter)?;
     let base_tasks = execution.task_counts.planned;
@@ -95,6 +100,8 @@ pub async fn coordinate_finding_equivalence(
             selected_pairs: 0,
             omitted_pairs: 0,
             requests: 0,
+            required_accounting: None,
+            related_limited: false,
             same: 0,
             different: 0,
             unsure: 0,
@@ -133,6 +140,7 @@ pub async fn coordinate_finding_equivalence(
     let mut judgments = HashMap::new();
     let mut requests = 0;
     let mut settled_plans = 0;
+    let mut nearby_refused = false;
     let mut reasons = Vec::new();
     if pairs.omitted > 0 {
         reasons.push("candidate evidence or pair limit omitted work");
@@ -151,6 +159,7 @@ pub async fn coordinate_finding_equivalence(
             requests,
             runner.billing_for_model(options.model),
         ) {
+            nearby_refused = true;
             reasons.push("optional admission refused");
             execution.plan(base_tasks, base_verifier_tasks, settled_plans);
             break;
@@ -158,6 +167,7 @@ pub async fn coordinate_finding_equivalence(
         (execution.emit)(json!({ "type": "stage.started", "stage": "equivalence" }));
         match run_equivalence_stage(batch, runner, options).await {
             Ok(result) => {
+                nearby_refused |= result.admission_refused;
                 execution.account(options.model, &result);
                 requests += result.accounting.attempt_costs.len();
                 settled_plans += result.task_counts.planned as usize;
@@ -172,9 +182,65 @@ pub async fn coordinate_finding_equivalence(
             }
         }
     }
-    let groups = group_equivalent_findings(&prepared.candidates, &pairs, &judgments, |f| {
-        prepared.inline_eligible(f)
+    let indexed = index_findings(&prepared.candidates);
+    let nearby = nearby_edges(&indexed, &pairs, &judgments);
+    let groups = nearby_groups(&indexed, &nearby);
+    let capacity = if nearby_refused {
+        0
+    } else {
+        (EQUIVALENCE_LIMITS.pairs - pairs.pairs.len())
+            .min((EQUIVALENCE_LIMITS.requests - planned) * EQUIVALENCE_LIMITS.batch_pairs)
+    };
+    let (related, found) = prepare_related_pairs(
+        root,
+        &groups.groups,
+        &pairs.eligibility,
+        posted,
+        policy,
+        capacity,
+    );
+    let mut related_judgments = HashMap::new();
+    let nearby_requests = requests;
+    let required_accounting = (!related.is_empty()).then(|| execution.verifier.clone());
+    let mut related_limited = false;
+    for batch in related.chunks(EQUIVALENCE_LIMITS.batch_pairs) {
+        if !execution.admit(1, requests, runner.billing_for_model(options.model)) {
+            related_limited = true;
+            break;
+        }
+        let result = run_equivalence_stage(batch, runner, options).await;
+        let outcome = result.as_ref().unwrap_or_else(|error| &error.partial);
+        if !outcome.requests.is_empty() {
+            requests += outcome.requests.len();
+            settled_plans += outcome.requests.len();
+            execution.plan(base_tasks, base_verifier_tasks, settled_plans);
+            (execution.emit)(json!({ "type": "stage.started", "stage": "equivalence" }));
+            execution.account(options.model, outcome);
+        }
+        let result = result?;
+        related_limited |= result.related_limited;
+        related_judgments.extend(result.judgments);
+        if !result.complete {
+            break;
+        }
+    }
+    if found != 0 && options.cancel.is_cancelled() {
+        return Err(RunFailure {
+            kind: RunError::Aborted,
+            meta: Default::default(),
+        }
+        .into());
+    }
+    let answered = related_judgments.len();
+    let related_edges = same_edges(&related, &related_judgments, &pairs.eligibility, |key| {
+        groups.membership.contains_key(key)
     });
+    let groups = render_groups(
+        join_related(groups, &nearby, &related_edges),
+        &pairs.eligibility,
+        |f| prepared.inline_eligible(f),
+    );
+    judgments.extend(related_judgments);
     let filtered = finalize_findings(
         prepared,
         Some(
@@ -192,15 +258,17 @@ pub async fn coordinate_finding_equivalence(
         groups,
         status: if !reasons.is_empty() {
             "incomplete"
-        } else if pairs.pairs.is_empty() {
-            "not-needed"
+        } else if pairs.pairs.is_empty() && answered == 0 {
+            if found == 0 { "not-needed" } else { "skipped" }
         } else {
             "complete"
         },
         reasons,
-        selected_pairs: pairs.pairs.len(),
-        omitted_pairs: pairs.omitted,
+        selected_pairs: pairs.pairs.len() + answered,
+        omitted_pairs: pairs.omitted + found - answered,
         requests,
+        required_accounting: required_accounting.filter(|_| requests != nearby_requests),
+        related_limited,
         same: judgments
             .values()
             .filter(|v| **v == PairVerdict::Same)

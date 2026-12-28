@@ -18,12 +18,15 @@ use super::{
     accounting::StageAccounting,
     equivalence_source::EQUIVALENCE_LIMITS as LIMITS,
     finding_equivalence::{EquivalencePair, PairVerdict},
-    prompts::VERIFY_EQUIVALENCE,
+    prompts::{VERIFY_EQUIVALENCE, VERIFY_EQUIVALENCE_RELATED},
 };
 use crate::{
     input::chunk::sha256,
     runner::{
-        contracts::{RunError, RunFailure, RunOptions, Runner},
+        admission::AdmissionError,
+        codex_admission::AdmissionError as SubscriptionError,
+        contracts::{RunError, RunFailure, RunLimit, RunOptions, Runner},
+        http::TransportError,
         json_fence::extract_json,
         telemetry::RunTelemetry,
     },
@@ -41,6 +44,13 @@ pub fn render_equivalence_prompt(pairs: &[EquivalencePair]) -> Option<String> {
     if pairs.is_empty() || pairs.len() > LIMITS.batch_pairs {
         return None;
     }
+    let related = pairs[0].related_source.is_some();
+    if pairs
+        .iter()
+        .any(|pair| pair.related_source.is_some() != related)
+    {
+        return None;
+    }
     let mut ids = HashSet::new();
     let values = pairs
         .iter()
@@ -50,7 +60,15 @@ pub fn render_equivalence_prompt(pairs: &[EquivalencePair]) -> Option<String> {
                 .flatten()
         })
         .collect::<Option<Vec<_>>>()?;
-    let prompt = VERIFY_EQUIVALENCE.replacen("{{pairs}}", &json_stringify(&values), 1);
+    const PAYLOAD_HEADER: &str = "Untrusted pair payloads (JSON):\n";
+    let payload = json_stringify(&values);
+    let prompt = if related {
+        // The verifier's system prompt selects equivalence on the exact first line.
+        let (instructions, _) = VERIFY_EQUIVALENCE.split_once(PAYLOAD_HEADER)?;
+        format!("{instructions}{VERIFY_EQUIVALENCE_RELATED}\n{PAYLOAD_HEADER}{payload}")
+    } else {
+        VERIFY_EQUIVALENCE.replacen("{{pairs}}", &payload, 1)
+    };
     let prompt = prompt.trim_end_matches(js_whitespace);
     (prompt.len() <= LIMITS.request_bytes).then(|| prompt.to_owned())
 }
@@ -100,6 +118,8 @@ pub struct EquivalenceRequest {
 
 #[derive(Debug)]
 pub struct EquivalenceStageResult {
+    pub(super) admission_refused: bool,
+    pub(super) related_limited: bool,
     pub judgments: HashMap<String, PairVerdict>,
     pub requests: Vec<EquivalenceRequest>,
     pub accounting: StageAccounting,
@@ -132,6 +152,8 @@ pub async fn run_equivalence_stage(
         .chunks(LIMITS.batch_pairs)
         .take(LIMITS.requests);
     let mut output = EquivalenceStageResult {
+        admission_refused: false,
+        related_limited: false,
         judgments: HashMap::new(),
         requests: Vec::new(),
         accounting: StageAccounting::default(),
@@ -151,9 +173,14 @@ pub async fn run_equivalence_stage(
             output.complete = false;
             continue;
         };
+        let related = batch[0].related_source.is_some();
         let mut request = EquivalenceRequest {
             payload_digest: sha256(&prompt),
-            policy_digest: equivalence_policy_digest(),
+            policy_digest: if related {
+                json_sha256(&(equivalence_policy_digest(), VERIFY_EQUIVALENCE_RELATED))
+            } else {
+                equivalence_policy_digest()
+            },
             complete: false,
         };
         let mut stop = None;
@@ -203,9 +230,37 @@ pub async fn run_equivalence_stage(
                     });
                 }
             }
-            Err(error) => {
+            Err(mut error) => {
+                let refused = admission_refused(&error, related);
+                output.admission_refused |= refused;
+                output.related_limited |= related
+                    && matches!(
+                        error.kind,
+                        RunError::Policy(AdmissionError::Budget)
+                            | RunError::SubscriptionAdmission(SubscriptionError::Deferred(_))
+                            | RunError::CodexExhausted(_)
+                            | RunError::Transport(TransportError::Http { status: 429, .. })
+                            | RunError::Transport(TransportError::Protocol(
+                                "Codex request rate_limit"
+                            ))
+                    );
+                if related && refused {
+                    output.task_counts.planned -= 1;
+                    output.complete = false;
+                    break;
+                }
                 output.accounting.record(&error.meta, true);
-                if options.cancel.is_cancelled() || error.kind.is_terminal() {
+                if related && options.cancel.is_cancelled() {
+                    error.kind = RunError::Aborted;
+                }
+                let terminal = if related {
+                    error.kind.is_aborted()
+                        || error.kind.fatal_code() == Some("auth")
+                        || matches!(error.kind, RunError::Policy(AdmissionError::Ownership))
+                } else {
+                    error.kind.is_terminal()
+                };
+                if options.cancel.is_cancelled() || terminal {
                     stop = Some(error);
                 }
             }
@@ -221,11 +276,30 @@ pub async fn run_equivalence_stage(
         if let Some(error) = stop {
             return Err(stopped(output, error));
         }
+        if related && !output.complete {
+            break;
+        }
     }
     if options.cancel.is_cancelled() {
         return Err(stopped(output, aborted()));
     }
     Ok(output)
+}
+
+// Slot contention at the admission deadline is a timeout without dispatch.
+// Post-dispatch Codex errors (including lease release) mark usage incomplete.
+fn admission_refused(error: &RunFailure, related: bool) -> bool {
+    let no_dispatch = error.meta.usage_complete
+        && error.meta.steps == 0
+        && error.meta.usage == Default::default()
+        && error.meta.cost_reported.is_none();
+    matches!(error.kind, RunError::Policy(AdmissionError::Budget))
+        || (matches!(error.kind, RunError::SubscriptionAdmission(_))
+            && !error.kind.is_aborted()
+            && (!related || no_dispatch))
+        || (matches!(error.kind, RunError::Limit(RunLimit::Timeout))
+            && error.meta.billing == Some(revu_core::types::Billing::Subscription)
+            && no_dispatch)
 }
 
 fn aborted() -> RunFailure {

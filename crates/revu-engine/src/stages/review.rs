@@ -58,6 +58,10 @@ static FINDING_ID: LazyLock<regex::Regex> = LazyLock::new(|| {
     regex::Regex::new(r"(?i)^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$")
         .unwrap()
 });
+static UUID_REFERENCE: LazyLock<regex::Regex> = LazyLock::new(|| {
+    regex::Regex::new(r"(?i)^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
+        .unwrap()
+});
 const LENSES: [&str; 8] = [
     "contracts",
     "lifecycle",
@@ -112,23 +116,23 @@ pub fn parse_findings(
     security_lens: bool,
 ) -> Result<Vec<Finding>, ReviewFormatError> {
     let parse = |value| parse_review_array(value, source, allow_missing_ids, security_lens);
+    let plain = |value| parse(value).map(|(findings, _)| findings);
     if source != FindingSource::Correctness {
-        return parse(extract_json(text)?);
+        return plain(extract_json(text)?);
     }
+    let mut replaced_ids = None;
     let wrapped = (|| {
-        let (payload, ids) = correctness_payload(text, security_lens)?;
-        let findings = parse(extract_json(payload)?)?;
-        if ids
-            .iter()
-            .any(|id| !findings.iter().any(|f| f.id.eq_ignore_ascii_case(id)))
-        {
-            return Err(ReviewFormatError::LensId);
+        let (payload, lists) = correctness_payload(text, security_lens)?;
+        let (findings, replaced) = parse(extract_json(payload)?)?;
+        replaced_ids = replaced;
+        for list in lists {
+            validate_lens_list(list, &findings, replaced_ids.as_ref())?;
         }
         Ok(findings)
     })();
     match wrapped {
-        Err(error) if !security_lens => {
-            extract_fenced_json(text, false, false).map_or(Err(error), parse)
+        Err(error) if !security_lens && replaced_ids.is_none() => {
+            extract_fenced_json(text, false, false).map_or(Err(error), plain)
         }
         other => other,
     }
@@ -141,7 +145,7 @@ fn correctness_payload(text: &str, security: bool) -> Result<(&str, Vec<&str>), 
         return Err(ReviewFormatError::Wrapper);
     }
     let mut seen = BTreeSet::new();
-    let mut ids = Vec::new();
+    let mut lists = Vec::new();
     let lenses = &LENSES[..if security { 8 } else { 7 }];
     for _ in lenses {
         let row = rows
@@ -155,25 +159,7 @@ fn correctness_payload(text: &str, security: bool) -> Result<(&str, Vec<&str>), 
             return Err(ReviewFormatError::Lenses);
         }
         if list != "none" {
-            let mut parts = list.split(',').peekable();
-            let mut first = true;
-            while let Some(part) = parts.next() {
-                let part = if first {
-                    part
-                } else {
-                    part.strip_prefix(' ').unwrap_or(part)
-                };
-                let id = if parts.peek().is_some() {
-                    part.strip_suffix(' ').unwrap_or(part)
-                } else {
-                    part
-                };
-                if !FINDING_ID.is_match(id) {
-                    return Err(ReviewFormatError::Lenses);
-                }
-                ids.push(id);
-                first = false;
-            }
+            lists.push(list);
         }
     }
     let close = rows.next().ok_or(ReviewFormatError::Wrapper)?;
@@ -182,7 +168,36 @@ fn correctness_payload(text: &str, security: bool) -> Result<(&str, Vec<&str>), 
         return Err(ReviewFormatError::Wrapper);
     }
     let consumed = close.as_ptr() as usize - text.as_ptr() as usize + MARKER.len();
-    Ok((&text[consumed..], ids))
+    Ok((&text[consumed..], lists))
+}
+
+fn validate_lens_list(
+    list: &str,
+    findings: &[Finding],
+    replaced_ids: Option<&BTreeSet<String>>,
+) -> Result<(), ReviewFormatError> {
+    let mut parts = list.split(',').peekable();
+    let mut first = true;
+    while let Some(mut id) = parts.next() {
+        if !first {
+            id = id.strip_prefix(' ').unwrap_or(id);
+        }
+        if parts.peek().is_some() {
+            id = id.strip_suffix(' ').unwrap_or(id);
+        }
+        first = false;
+        if replaced_ids.is_some_and(|ids| ids.contains(&id.to_ascii_lowercase())) {
+            continue;
+        }
+        if !FINDING_ID.is_match(id) {
+            if replaced_ids.is_none() || UUID_REFERENCE.is_match(id.trim()) {
+                return Err(ReviewFormatError::Lenses);
+            }
+        } else if !findings.iter().any(|f| f.id.eq_ignore_ascii_case(id)) {
+            return Err(ReviewFormatError::LensId);
+        }
+    }
+    Ok(())
 }
 
 fn parse_review_array(
@@ -190,7 +205,7 @@ fn parse_review_array(
     source: FindingSource,
     allow_missing_ids: bool,
     security_lens: bool,
-) -> Result<Vec<Finding>, ReviewFormatError> {
+) -> Result<(Vec<Finding>, Option<BTreeSet<String>>), ReviewFormatError> {
     let value: Value = serde_json::from_str(value).map_err(|error| ReviewFormatError::Json {
         line: error.line(),
         column: error.column(),
@@ -198,10 +213,25 @@ fn parse_review_array(
     let Value::Array(rows) = value else {
         return Err(ReviewFormatError::Array);
     };
-    rows.into_iter()
+    // Some (even with no UUIDs) records a present malformed id.
+    let mut replaced_ids = None;
+    let findings = rows
+        .into_iter()
         .enumerate()
         .map(|(index, mut row)| {
-            if allow_missing_ids && row.as_object().is_some_and(|row| !row.contains_key("id")) {
+            // An id only names a finding within the run, so a malformed one is
+            // replaced instead of rejecting every finding in the response.
+            let replace_id = row.as_object().is_some_and(|row| match row.get("id") {
+                None => allow_missing_ids,
+                Some(id) => !id.as_str().is_some_and(|id| FINDING_ID.is_match(id)),
+            });
+            if replace_id {
+                if let Some(id) = row.get("id") {
+                    let originals = replaced_ids.get_or_insert_with(BTreeSet::new);
+                    if let Some(id) = id.as_str().filter(|id| UUID_REFERENCE.is_match(id)) {
+                        originals.insert(id.to_ascii_lowercase());
+                    }
+                }
                 let digest = chunk::sha256(json!([row, index]).to_string());
                 row["id"] = Value::String(format!(
                     "{}-{}-4{}-8{}-{}",
@@ -223,9 +253,6 @@ fn parse_review_array(
             };
             if !safe_source_path(&finding.file) {
                 return Err(invalid("file", "file must be repo-relative"));
-            }
-            if !FINDING_ID.is_match(&finding.id) {
-                return Err(invalid("id", "expected UUIDv4"));
             }
             if finding.line == 0 {
                 return Err(invalid("line", "expected positive integer"));
@@ -282,7 +309,8 @@ fn parse_review_array(
             }
             Ok(finding)
         })
-        .collect()
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok((findings, replaced_ids))
 }
 
 // Decode only known fields so the diagnostic never includes serde's untrusted

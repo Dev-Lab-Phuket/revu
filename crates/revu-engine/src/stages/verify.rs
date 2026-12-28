@@ -394,15 +394,21 @@ fn apply_location(
     verdict: &VerifyVerdict,
     file: VerifyFile,
     source: VerifySource,
+    salvaged: bool,
 ) -> Option<Finding> {
     let assessed = assess_verdict(finding, verdict);
+    let unresolved_source = if salvaged {
+        VerifySource::FailOpen
+    } else {
+        source
+    };
     let invalid = match file {
         VerifyFile::Unavailable => {
             let reason = "verifier source read failed: source unavailable";
             result.findings.push(finding.clone());
             result.dispositions.insert(
                 finding.id.clone(),
-                no_verdict(source, VerifyKind::Failure, Some(reason), false),
+                no_verdict(unresolved_source, VerifyKind::Failure, Some(reason), false),
             );
             result.failures.push(VerifyFailure {
                 ids: vec![finding.id.clone()],
@@ -424,9 +430,21 @@ fn apply_location(
         _ => None,
     };
     if let Some(reason) = invalid {
+        if salvaged {
+            result.findings.push(finding.clone());
+            result.failures.push(VerifyFailure {
+                ids: vec![finding.id.clone()],
+                message: reason.into(),
+            });
+        }
         result.dispositions.insert(
             finding.id.clone(),
-            no_verdict(source, VerifyKind::Invalid, Some(reason), true),
+            no_verdict(
+                unresolved_source,
+                VerifyKind::Invalid,
+                Some(reason),
+                !salvaged,
+            ),
         );
         return None;
     }
@@ -575,16 +593,53 @@ fn memo_warn(result: &mut VerifyStageResult, message: &str) {
     }
 }
 
+fn verifier_rows(text: &str) -> Result<Vec<Value>, &'static str> {
+    let payload =
+        extract_json(text).map_err(|_| "expected raw JSON array or exactly one json fence")?;
+    serde_json::from_str(payload).map_err(|_| "invalid verifier response schema")
+}
+
+/// Keep the rows of a rejected response that are valid on their own. A finding
+/// with no row, a bad row or several rows stays unresolved.
+fn salvage_verdicts(
+    text: &str,
+    batch: &[&Finding],
+    documentation: Option<&DocumentationInventoryResult>,
+) -> Vec<VerifyVerdict> {
+    let Ok(rows) = verifier_rows(text) else {
+        return Vec::new();
+    };
+    batch
+        .iter()
+        .filter_map(|finding| {
+            let mut own = rows
+                .iter()
+                .filter(|row| row.get("id").and_then(Value::as_str) == Some(finding.id.as_str()));
+            let row = own.next()?;
+            if own.next().is_some() {
+                return None;
+            }
+            parse_verifier_rows([row.clone()], &[*finding], documentation)
+                .ok()?
+                .pop()
+        })
+        .collect()
+}
+
 pub fn parse_verifier(
     text: &str,
     batch: &[&Finding],
     documentation: Option<&DocumentationInventoryResult>,
 ) -> Result<Vec<VerifyVerdict>, &'static str> {
-    let payload =
-        extract_json(text).map_err(|_| "expected raw JSON array or exactly one json fence")?;
-    let raw: Vec<Value> =
-        serde_json::from_str(payload).map_err(|_| "invalid verifier response schema")?;
-    let verdicts: Vec<VerifyVerdict> = raw
+    parse_verifier_rows(verifier_rows(text)?, batch, documentation)
+}
+
+fn parse_verifier_rows(
+    rows: impl IntoIterator<Item = Value>,
+    batch: &[&Finding],
+    documentation: Option<&DocumentationInventoryResult>,
+) -> Result<Vec<VerifyVerdict>, &'static str> {
+    let verdicts: Vec<VerifyVerdict> = rows
         .into_iter()
         .map(|row| {
             if ["reason_source", "evidence_claims"]
@@ -930,6 +985,8 @@ pub(crate) fn documentation_prompt(
 struct BatchResult {
     attempts: Vec<VerifyAttempt>,
     verdicts: Result<Vec<VerifyVerdict>, (VerifyKind, String)>,
+    /// Valid rows from a rejected repair response.
+    salvaged: Vec<VerifyVerdict>,
     terminal: Option<RunError>,
     interrupted: bool,
 }
@@ -947,6 +1004,7 @@ async fn verify_batch(
     let mut result = BatchResult {
         attempts: Vec::new(),
         verdicts: Err((VerifyKind::Failure, "aborted".into())),
+        salvaged: Vec::new(),
         terminal: None,
         interrupted: false,
     };
@@ -1008,7 +1066,10 @@ async fn verify_batch(
                             },
                             error.to_owned(),
                         ));
-                        if ordinal == 1 {
+                        if ordinal == 2 {
+                            result.salvaged =
+                                salvage_verdicts(&run.text, &findings, options.documentation);
+                        } else {
                             let diagnostic = documentation_retry_diagnostic(
                                 error,
                                 &findings,
@@ -1184,6 +1245,7 @@ pub async fn run_verify_stage(
                             &verdict,
                             location,
                             VerifySource::Memo,
+                            false,
                         ) {
                             result.reused += 1;
                             update_docs(&mut result.documentation, &records, &accepted, &verdict);
@@ -1345,75 +1407,76 @@ pub async fn run_verify_stage(
             }
             result.task_counts.completed += 1;
             let before = result.failures.len();
-            match row.verdicts {
-                Ok(verdicts) => {
-                    let by_id: BTreeMap<_, _> =
-                        verdicts.into_iter().map(|v| (v.id.clone(), v)).collect();
-                    for entry in *batch {
-                        let finding = &entry.finding;
-                        let verdict = &by_id[&finding.id];
-                        if let Some(accepted) = apply_location(
-                            &mut result,
-                            finding,
-                            verdict,
-                            entry.location,
-                            VerifySource::Runner,
-                        ) {
-                            update_docs(
-                                &mut result.documentation,
-                                &docs_records(options.documentation, &finding.id),
-                                &accepted,
-                                verdict,
-                            );
-                            if let Some(coordinator) = options.decision {
-                                match verdict.verdict {
-                                    Verdict::Real => coordinator.label(
-                                        entry.decision_row.as_deref(),
-                                        "real",
-                                        "verifier",
-                                    ),
-                                    Verdict::False => coordinator.label(
-                                        entry.decision_row.as_deref(),
-                                        "false",
-                                        "verifier",
-                                    ),
-                                    _ => (),
-                                }
+            let (verdicts, failure) = match row.verdicts {
+                Ok(verdicts) => (verdicts, None),
+                Err(failure) => (row.salvaged, Some(failure)),
+            };
+            let by_id: BTreeMap<_, _> = verdicts.into_iter().map(|v| (v.id.clone(), v)).collect();
+            let mut unresolved = Vec::new();
+            for entry in *batch {
+                let finding = &entry.finding;
+                let Some(verdict) = by_id.get(&finding.id) else {
+                    let (kind, message) = failure
+                        .as_ref()
+                        .expect("an accepted response covers every finding");
+                    result.findings.push(finding.clone());
+                    result.dispositions.insert(
+                        finding.id.clone(),
+                        no_verdict(VerifySource::FailOpen, *kind, Some(message), false),
+                    );
+                    unresolved.push(finding.id.clone());
+                    continue;
+                };
+                if let Some(accepted) = apply_location(
+                    &mut result,
+                    finding,
+                    verdict,
+                    entry.location,
+                    VerifySource::Runner,
+                    failure.is_some(),
+                ) {
+                    update_docs(
+                        &mut result.documentation,
+                        &docs_records(options.documentation, &finding.id),
+                        &accepted,
+                        verdict,
+                    );
+                    if let Some(coordinator) = options.decision {
+                        match verdict.verdict {
+                            Verdict::Real => {
+                                coordinator.label(entry.decision_row.as_deref(), "real", "verifier")
                             }
-                            if verdict.line == finding.line
-                                && let (Some(mut memo), Some(context)) =
-                                    (entry.memo.clone(), &options.memo)
-                            {
-                                memo.verdict = verdict.verdict;
-                                memo.reason = verdict.reason.clone();
-                                memo.verified_at = chrono::DateTime::<chrono::Utc>::from(
-                                    std::time::SystemTime::now(),
-                                )
+                            Verdict::False => coordinator.label(
+                                entry.decision_row.as_deref(),
+                                "false",
+                                "verifier",
+                            ),
+                            _ => (),
+                        }
+                    }
+                    if failure.is_none()
+                        && verdict.line == finding.line
+                        && let (Some(mut memo), Some(context)) = (entry.memo.clone(), &options.memo)
+                    {
+                        memo.verdict = verdict.verdict;
+                        memo.reason = verdict.reason.clone();
+                        memo.verified_at =
+                            chrono::DateTime::<chrono::Utc>::from(std::time::SystemTime::now())
                                 .to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
-                                if memo.candidate_digest.is_some() {
-                                    memo.final_receipt_digest =
-                                        documentation_receipt_digest(&accepted);
-                                }
-                                if context.store.store(&memo).is_err() {
-                                    memo_warn(&mut result, "verifier memo store failed open");
-                                }
-                            }
+                        if memo.candidate_digest.is_some() {
+                            memo.final_receipt_digest = documentation_receipt_digest(&accepted);
+                        }
+                        if context.store.store(&memo).is_err() {
+                            memo_warn(&mut result, "verifier memo store failed open");
                         }
                     }
                 }
-                Err((kind, message)) => {
-                    result.failures.push(VerifyFailure {
-                        ids: batch.iter().map(|e| e.finding.id.clone()).collect(),
-                        message: message.clone(),
-                    });
-                    for entry in *batch {
-                        result.findings.push(entry.finding.clone());
-                        result.dispositions.insert(
-                            entry.finding.id.clone(),
-                            no_verdict(VerifySource::FailOpen, kind, Some(&message), false),
-                        );
-                    }
-                }
+            }
+            if let Some((_, message)) = failure {
+                result.failures.push(VerifyFailure {
+                    ids: unresolved,
+                    message,
+                });
             }
             let failed = result.failures.len() != before;
             result.batches.push(VerifyBatchProgress {
@@ -1425,7 +1488,6 @@ pub async fn run_verify_stage(
                 result.task_counts.successful += 1;
             } else {
                 result.task_counts.failed += 1;
-                result.complete = false;
             }
         }
         if let Some(error) =

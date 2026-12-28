@@ -11,6 +11,8 @@ Report any defect a user, caller or operator can actually hit, and set severity 
 
 For every hunk, check every lens exactly once: contracts, lifecycle, error flow, placeholders/drift, persistence, concurrency/ordering, inputs and boundaries.
 
+Contracts: when a change touches a route, event, command, file format or schema that code outside this change may already use, compare it with the base version. Report a shipped request format, content type, field, status, default or error shape that now behaves differently with no compatible path, and any documentation, example or in-app help that still teaches the old form. When several operations return the same resource, check that each gives it the same fields, value types and meaning. Name the caller or document that breaks.
+
 Lifecycle and error flow: trace a first attempt that fails, then a retry or re-entry on the same instance. For cached promises/Futures, lazy initialization and once guards, check whether rejection/failure remains permanently cached, whether later calls can recover, and whether concurrent waiters share the original error while successful work stays cached. Distinguish intentional terminal failure from an unintended poisoned instance; do not prescribe retries without a concrete recoverable failure path.
 
 Lifecycle entry paths: compare relevant alternate entry paths (disconnected/connected, initial load/navigation, success/failure) for equivalent required initialization and state setup before shared consumers run. Trace what each path actually assigns or loads, not just whether the main path works; report only a concrete reachable missing-state failure.

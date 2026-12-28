@@ -2247,7 +2247,22 @@ async fn review_pinned(
         planned: guard_input.planned + duplicate.requests,
         ..guard_input
     };
-    if let Some(guard) = measured.observed(guard_input, true) {
+    let aggregate =
+        |costs: &[_]| aggregate_run_costs(&review.reviewer_instances, &models, &prices, costs);
+    let required_costs = duplicate.required_accounting.as_ref().map(|required| {
+        let mut costs = final_costs.clone();
+        costs[usize::from(gate.planned > 0)] = required.cost_input("verifier", verifier);
+        costs
+    });
+    let required = required_costs.as_ref().map(|costs| aggregate(costs).totals);
+    let (guard, omit_walkthrough) = observed_cost::after_equivalence(
+        &measured.cost.as_ref().expect("measured review cost").totals,
+        required.as_ref(),
+        guard_input.force,
+        guard_input.max_cost,
+        duplicate.related_limited,
+    );
+    if let Some(guard) = guard {
         return finish_refusal(
             options,
             stdout,
@@ -2283,29 +2298,27 @@ async fn review_pinned(
             duplicate["omitted_pairs"]
         ));
     }
-    let walkthrough = if walkthrough_enabled {
+    if walkthrough_enabled && omit_walkthrough && options.format == OutputFormat::Text {
+        warn(observed_cost::RELATED_LIMIT_WARNING);
+    }
+    let walkthrough_enabled = walkthrough_enabled && !omit_walkthrough;
+    let (walkthrough, required_final) = if walkthrough_enabled {
         events.emit(&walkthrough_output::started())?;
         let mut session = runner.fork()?;
         match post_review.walkthrough(&mut session).await {
             Ok(walkthrough) => {
                 measured.stage(&walkthrough.accounting, &TaskCounts::default());
-                measured.cost = Some(aggregate_run_costs(
-                    &review.reviewer_instances,
-                    &models,
-                    &prices,
-                    &[
-                        final_costs.as_slice(),
-                        &[walkthrough.accounting.cost_input("walkthrough", verifier)],
-                    ]
-                    .concat(),
-                ));
+                let input = [walkthrough.accounting.cost_input("walkthrough", verifier)];
+                measured.cost = Some(aggregate(&[final_costs.as_slice(), &input].concat()));
+                let required_final = required_costs
+                    .map(|costs| aggregate(&[costs.as_slice(), &input].concat()).totals);
                 events.emit(&walkthrough_output::completed(Some(&walkthrough)))?;
                 if let Some(note) = &walkthrough.note
                     && options.format == OutputFormat::Text
                 {
                     warn(note);
                 }
-                walkthrough.rows
+                (walkthrough.rows, required_final)
             }
             Err(error) => {
                 let mut accounting = StageAccounting::default();
@@ -2337,12 +2350,23 @@ async fn review_pinned(
             }
         }
     } else {
-        None
+        (None, None)
     };
     if options.cancel.is_cancelled() {
         return Err(ABORTED.into());
     }
-    if let Some(guard) = measured.observed(guard_input, true) {
+    if walkthrough_enabled
+        && let Some(guard) = observed_cost::after_walkthrough(
+            &measured
+                .cost
+                .as_ref()
+                .expect("measured walkthrough cost")
+                .totals,
+            required_final.as_ref(),
+            guard_input.force,
+            guard_input.max_cost,
+        )
+    {
         return finish_refusal(
             options,
             stdout,

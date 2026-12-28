@@ -22,6 +22,7 @@ prompts! {
     SECURITY_LENS => "security-lens",
     VERIFY_BATCH => "verify-batch",
     VERIFY_EQUIVALENCE => "verify-equivalence",
+    VERIFY_EQUIVALENCE_RELATED => "verify-equivalence-related",
     VERIFY_RETRY => "verify-retry",
     WALKTHROUGH => "walkthrough",
 }

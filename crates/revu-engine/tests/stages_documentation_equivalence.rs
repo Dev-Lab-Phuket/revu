@@ -6,7 +6,7 @@ use std::{
 
 use revu_core::{
     runner::RunUsage,
-    types::{Billing, DiffHunk, Finding, ReviewInput},
+    types::{Billing, DiffHunk, Finding, FindingSource, ReviewInput, TaskCounts},
 };
 use revu_engine::{
     input::pack::whole_comparison_pack,
@@ -574,6 +574,7 @@ async fn stages_documentation_equivalence_source_pairs_prompt_and_clique() {
     let prompt = fixture["prompt_digest"].clone();
     let usage = serde_json::from_value(fixture["usage"].clone()).unwrap();
     let cancel = CancellationToken::new();
+    let rows = json!(response).to_string();
     let mut runner = Fake::default();
     runner.add(move |opts| {
         assert_eq!(digest(opts.prompt), prompt);
@@ -587,7 +588,7 @@ async fn stages_documentation_equivalence_source_pairs_prompt_and_clique() {
             (Some(1), Some(0), false, false)
         );
         Ok(RunResult {
-            text: json!(response).to_string(),
+            text: rows,
             meta: RunMeta {
                 usage,
                 steps: 1,
@@ -602,6 +603,8 @@ async fn stages_documentation_equivalence_source_pairs_prompt_and_clique() {
         .await
         .unwrap();
     assert!(result.complete);
+    assert_eq!(result.requests[0].policy_digest, fixture["policy_digest"]);
+    assert_eq!(result.requests[0].payload_digest, fixture["prompt_digest"]);
     assert_eq!(json!(result.accounting.usage), fixture["usage"]);
     assert_eq!(
         json!(result.accounting.cost_reported()),
@@ -684,7 +687,10 @@ mod integration {
                 apply_verifier_documentation,
             },
             filter::{FilterInput, filter_findings},
-            finding_equivalence::{EquivalenceExecution, coordinate_finding_equivalence},
+            finding_equivalence::{
+                DuplicateCheck, DuplicateCheckError, EquivalenceExecution,
+                coordinate_finding_equivalence,
+            },
             verify::{VerifyMemo, VerifyMemoContext, VerifyOptions, run_verify_stage},
         },
         state::db::stages::{StageStateError, VerdictMemoEntry, VerdictMemoKey},
@@ -1262,7 +1268,8 @@ mod integration {
         fourth.line = 5;
         fourth.fingerprint = Some("fingerprint-5".into());
         findings.push(fourth);
-        let policy = ToolPolicy::new(&[], None);
+        let extras = related_findings(root.path(), &[("related-a.ts", 1), ("related-b.ts", 1)]);
+        let policy = ToolPolicy::new(&["related-a.ts".into()], None);
         let posted = BTreeSet::new();
         let model_stats = Default::default();
         let prices = Prices::from([(
@@ -1276,9 +1283,16 @@ mod integration {
         )]);
         let cancel = CancellationToken::new();
         let options = eq_options(&cancel);
-        for (billing, budget, expected_requests) in
-            [(Billing::Api, 0.9, 1), (Billing::Subscription, 0.0, 2)]
-        {
+        for (billing, budget, expected_requests, related) in [
+            (Billing::Api, 0.9, 1, false),
+            (Billing::Api, 0.9, 1, true),
+            (Billing::Subscription, 0.0, 2, false),
+            (Billing::Subscription, 0.0, 2, true),
+        ] {
+            let mut findings = findings.clone();
+            if related {
+                findings.extend_from_slice(&extras);
+            }
             let mut runner = Fake {
                 billing: Some(billing),
                 ..Default::default()
@@ -1350,6 +1364,7 @@ mod integration {
             .unwrap();
             assert_eq!(result.requests, expected_requests as usize);
             assert_eq!(result.selected_pairs, 6);
+            assert_eq!(result.omitted_pairs, usize::from(related));
             assert_eq!(runner.calls.len(), expected_requests as usize);
             assert_eq!(verifier.attempt_costs.len(), expected_requests as usize);
             assert_eq!(
@@ -1427,6 +1442,552 @@ mod integration {
         .unwrap();
         assert_eq!(disabled.filtered.findings, ordinary.findings);
         assert!(runner.calls.is_empty());
+    }
+
+    fn related_findings(root: &std::path::Path, anchors: &[(&str, u64)]) -> Vec<Finding> {
+        let fixture = read_json(EQ);
+        let base: Finding = serde_json::from_value(fixture["findings"][0].clone()).unwrap();
+        let source = (1..=80).map(|n| format!("line {n}\n")).collect::<String>();
+        anchors
+            .iter()
+            .enumerate()
+            .map(|(n, &(file, line))| {
+                let path = root.join(file);
+                fs::create_dir_all(path.parent().unwrap()).unwrap();
+                fs::write(path, &source).unwrap();
+                Finding {
+                    id: format!("finding-{n}"),
+                    title: format!("finding {n}"),
+                    file: file.into(),
+                    line,
+                    end_line: None,
+                    source: FindingSource::Maintainability,
+                    body: "together with src/shared.rs:12 and src/other.rs:13".into(),
+                    ..base.clone()
+                }
+            })
+            .collect()
+    }
+
+    fn roster(opts: &RunOptions<'_>) -> Vec<Value> {
+        let (_, payloads) = opts
+            .prompt
+            .split_once("Untrusted pair payloads (JSON):\n")
+            .unwrap();
+        serde_json::from_str(payloads).unwrap()
+    }
+
+    fn answer(opts: &RunOptions<'_>, pick: impl Fn(&Value) -> &'static str) -> RunResult {
+        let rows: Vec<_> = roster(opts)
+            .iter()
+            .map(|p| {
+                json!({
+                    "pair_id": p["pair_id"], "verdict": pick(p), "reason": "comparison evidence"
+                })
+            })
+            .collect();
+        RunResult {
+            text: json!(rows).to_string(),
+            meta: metadata(1, Some(0.4)),
+        }
+    }
+
+    async fn coordinate(
+        filter: FilterInput<'_>,
+        policy: &ToolPolicy,
+        runner: &mut Fake,
+        budget: f64,
+        cancel: &CancellationToken,
+    ) -> (
+        Result<DuplicateCheck, DuplicateCheckError>,
+        StageAccounting,
+        TaskCounts,
+        Vec<u64>,
+    ) {
+        let eligibility = equivalence_eligibility(filter.findings);
+        let (mut verifier, mut total, mut verify_counts, mut plans) =
+            (StageAccounting::default(), counts(), counts(), Vec::new());
+        let (models, prices) = (Default::default(), Prices::default());
+        let result = coordinate_finding_equivalence(
+            filter,
+            true,
+            &eligibility,
+            policy,
+            runner,
+            &eq_options(cancel),
+            &mut EquivalenceExecution {
+                verifier: &mut verifier,
+                verifier_tasks: &mut verify_counts,
+                task_counts: &mut total,
+                base_planned: 2,
+                max_planned_runs: 10,
+                max_cost: Some(budget),
+                walkthrough: true,
+                models: &models,
+                prices: &prices,
+                observed: &|measured| {
+                    aggregate_run_costs(
+                        &[],
+                        &models,
+                        &prices,
+                        &[measured.cost_input("verifier", MODEL)],
+                    )
+                    .totals
+                },
+                estimate: &|_| None,
+                plan_changed: &mut |n| plans.push(n),
+                emit: &mut |_| {},
+            },
+        )
+        .await;
+        assert_eq!(json!(total), json!(verify_counts));
+        (result, verifier, total, plans)
+    }
+
+    #[tokio::test]
+    async fn stages_documentation_equivalence_related_groups_preserve_nearby_partition() {
+        let root = tempdir().unwrap();
+        let policy = ToolPolicy::new(&[], None);
+        for (file, line, verdict, accepted) in [
+            ("b.ts", 40, "same", 1),
+            ("a.ts", 40, "same", 1),
+            ("a.ts", 14, "same", 1), // A-B and B-C are nearby; A-C is related.
+            ("b.ts", 40, "different", 2),
+            ("b.ts", 40, "unsure", 2),
+            ("b.ts", 40, "missing", 2),
+        ] {
+            let mut findings =
+                related_findings(root.path(), &[("a.ts", 1), ("a.ts", 13), (file, line)]);
+            if verdict == "missing" {
+                findings[1].body = "unrelated evidence".into();
+            }
+            let mut previous = None;
+            for _ in 0..2 {
+                let mut runner = Fake::default();
+                runner.add(move |opts| {
+                    assert_eq!(roster(opts).len(), if line == 14 { 2 } else { 1 });
+                    Ok(answer(opts, |_| "same"))
+                });
+                runner.add(move |opts| {
+                    let pairs = roster(opts);
+                    assert_eq!(
+                        pairs.len(),
+                        if verdict == "missing" || line == 14 {
+                            1
+                        } else {
+                            2
+                        }
+                    );
+                    assert!(pairs.iter().all(|p| !p["related_source"].is_null()));
+                    if verdict == "missing" {
+                        let endpoints = pairs[0]["findings"].as_array().unwrap();
+                        assert_eq!(endpoints[0][0], "a.ts");
+                        assert_eq!(endpoints[0][1], 1);
+                        assert_eq!(endpoints[1][0], "b.ts");
+                        assert_eq!(endpoints[1][1], 40);
+                    }
+                    let (instructions, _) = opts
+                        .prompt
+                        .split_once("Untrusted pair payloads (JSON):\n")
+                        .unwrap();
+                    assert_eq!(instructions.lines().next(), Some("# Finding equivalence"));
+                    assert!(
+                        instructions
+                            .contains(revu_engine::stages::prompts::VERIFY_EQUIVALENCE_RELATED)
+                    );
+                    Ok(answer(opts, |p| {
+                        if p["findings"][0][1] == 13 {
+                            verdict
+                        } else {
+                            "same"
+                        }
+                    }))
+                });
+                let (result, _, _, plans) = coordinate(
+                    filter(root.path(), &findings, &BTreeSet::new()),
+                    &policy,
+                    &mut runner,
+                    5.0,
+                    &CancellationToken::new(),
+                )
+                .await;
+                let result = result.unwrap();
+                if verdict == "missing" {
+                    assert_eq!((result.selected_pairs, result.same), (2, 2));
+                }
+                let groups = result.groups;
+                assert_eq!(groups.len(), accepted, "{file} {verdict}");
+                assert_eq!(groups[0].fingerprints.len(), 4 - accepted);
+                assert_eq!(plans, [3, 4]);
+                let aliases: Vec<_> = groups
+                    .iter()
+                    .map(|g| (&g.finding.id, &g.fingerprints))
+                    .collect();
+                let observed = (runner.calls, json!(aliases));
+                if let Some(prior) = previous.as_ref() {
+                    assert_eq!(&observed, prior);
+                }
+                previous = Some(observed);
+                findings.reverse();
+            }
+        }
+        for mixed in [false, true] {
+            let mut findings =
+                related_findings(root.path(), &[("a.ts", 1), ("a.ts", 13), ("b.ts", 40)]);
+            if mixed {
+                findings[1].source = FindingSource::Correctness;
+            }
+            let mut posted = BTreeSet::new();
+            if !mixed {
+                let prepared = revu_engine::stages::filter::prepare_findings(filter(
+                    root.path(),
+                    &findings,
+                    &posted,
+                ))
+                .unwrap();
+                posted.insert(
+                    prepared
+                        .candidates
+                        .iter()
+                        .find(|f| f.line == 13)
+                        .unwrap()
+                        .fingerprint
+                        .clone()
+                        .unwrap(),
+                );
+            }
+            let mut runner = Fake::default();
+            runner.add(|opts| Ok(answer(opts, |_| "same")));
+            let (result, _, _, _) = coordinate(
+                filter(root.path(), &findings, &posted),
+                &policy,
+                &mut runner,
+                5.0,
+                &CancellationToken::new(),
+            )
+            .await;
+            let result = result.unwrap();
+            assert_eq!(
+                (result.groups.len(), result.requests, result.omitted_pairs),
+                (2, 1, 0)
+            );
+            assert!(result.filtered.findings.iter().any(|f| f.file == "b.ts"));
+        }
+    }
+
+    #[tokio::test]
+    async fn stages_documentation_equivalence_related_capacity_and_nearby_parity() {
+        let root = tempdir().unwrap();
+        let policy = ToolPolicy::new(&[], None);
+        let fixture = read_json(EQ);
+        fs::write(root.path().join("source.ts"), text(&fixture["source"])).unwrap();
+        let originals: Vec<Finding> = serde_json::from_value(fixture["findings"].clone()).unwrap();
+        let extras = related_findings(
+            root.path(),
+            &[
+                ("a.ts", 1),
+                ("b.ts", 1),
+                ("c.ts", 1),
+                ("d.ts", 1),
+                ("e.ts", 1),
+                ("f.ts", 1),
+                ("g.ts", 1),
+            ],
+        );
+        let mut baseline_prompt = None;
+        for (nearby, budget, have_related, batches, omitted) in [
+            (false, 5.0, false, vec![3], 0),
+            (false, 5.0, true, vec![3, 5, 5, 5], 6),
+            (true, 5.0, true, vec![5, 5, 5, 1], 21),
+            (false, 0.0, true, vec![], 21),
+            (true, 0.5, true, vec![5, 5], 21),
+        ] {
+            let mut findings = originals.clone();
+            if nearby {
+                // Six nearby findings yield 15 pairs; a disjoint pair fills a fourth slot.
+                findings = related_findings(
+                    root.path(),
+                    &[
+                        ("near.ts", 1),
+                        ("near.ts", 2),
+                        ("near.ts", 3),
+                        ("near.ts", 4),
+                        ("near.ts", 5),
+                        ("near.ts", 6),
+                        ("near.ts", 30),
+                        ("near.ts", 31),
+                    ],
+                );
+                findings
+                    .iter_mut()
+                    .for_each(|f| f.source = FindingSource::Correctness);
+            }
+            if have_related {
+                findings.extend_from_slice(&extras);
+            }
+            let mut runner = Fake {
+                billing: Some(Billing::Api),
+                ..Fake::default()
+            };
+            let expected_nearby = if nearby { batches.len() } else { 1 };
+            for (i, &size) in batches.iter().enumerate() {
+                runner.add(move |opts| {
+                    let pairs = roster(opts);
+                    assert_eq!(pairs.len(), size);
+                    assert!(
+                        pairs
+                            .iter()
+                            .all(|p| p["related_source"].is_null() == (i < expected_nearby))
+                    );
+                    Ok(answer(opts, |_| "different"))
+                });
+            }
+            let (result, ledger, tasks, plans) = coordinate(
+                filter(root.path(), &findings, &BTreeSet::new()),
+                &policy,
+                &mut runner,
+                budget,
+                &CancellationToken::new(),
+            )
+            .await;
+            let result = result.unwrap();
+            assert_eq!(
+                (result.requests, result.omitted_pairs),
+                (batches.len(), omitted)
+            );
+            if budget >= 1.0 {
+                assert_eq!(result.selected_pairs, batches.iter().sum::<usize>());
+            }
+            assert_eq!(
+                result.required_accounting.is_some(),
+                batches.len() > expected_nearby
+            );
+            if let Some(required) = &result.required_accounting {
+                assert_eq!(required.attempt_costs.len(), expected_nearby);
+                assert_eq!(ledger.attempt_costs.len(), batches.len());
+                assert!(ledger.cost_reported().unwrap() > required.cost_reported().unwrap());
+            }
+            assert_eq!(tasks.completed, 2 + batches.len() as u64);
+            assert_eq!(plans[0], if nearby { 6 } else { 3 });
+            if budget < 1.0 {
+                assert_eq!(result.status, "incomplete");
+                assert!(result.required_accounting.is_none());
+                assert_eq!(plans.last().copied(), Some(tasks.completed));
+            } else if !nearby && let Some(prior) = baseline_prompt.replace(runner.calls[0].clone())
+            {
+                assert_eq!(runner.calls[0], prior);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn stages_documentation_equivalence_nearby_runner_refusal_matches_base() {
+        let root = tempdir().unwrap();
+        let originals = related_findings(root.path(), &[("near.ts", 1), ("near.ts", 13)]);
+        let extras = related_findings(root.path(), &[("a.ts", 1), ("b.ts", 1)]);
+        let mut nearby_prompt = None;
+        for (findings, busy) in [
+            (originals.clone(), false),
+            ([originals.clone(), extras.clone()].concat(), false),
+            ([originals, extras].concat(), true),
+        ] {
+            let mut runner = Fake::default();
+            runner.add(move |_| {
+                Err(RunFailure {
+                    kind: if busy {
+                        revu_engine::runner::codex_admission::AdmissionError::Busy.into()
+                    } else {
+                        AdmissionError::Budget.into()
+                    },
+                    meta: Default::default(),
+                })
+            });
+            let (result, accounting, tasks, plans) = coordinate(
+                filter(root.path(), &findings, &BTreeSet::new()),
+                &ToolPolicy::new(&[], None),
+                &mut runner,
+                5.0,
+                &CancellationToken::new(),
+            )
+            .await;
+            assert_eq!(plans, [3]);
+            assert_eq!(
+                (
+                    tasks.planned,
+                    tasks.completed,
+                    tasks.failed,
+                    accounting.attempt_costs.len()
+                ),
+                (3, 3, 1, 1)
+            );
+            assert_eq!(runner.calls.len(), 1);
+            let prompt = runner.calls.pop().unwrap();
+            if busy {
+                let result = result.unwrap();
+                assert_eq!(
+                    (result.status, result.requests, result.omitted_pairs),
+                    ("incomplete", 1, 5)
+                );
+            } else {
+                let DuplicateCheckError::Execution(error) = result.unwrap_err() else {
+                    panic!("expected the nearby budget error")
+                };
+                assert!(matches!(
+                    error.cause.kind,
+                    RunError::Policy(AdmissionError::Budget)
+                ));
+                assert_eq!(
+                    error.partial.requests[0].policy_digest,
+                    equivalence_policy_digest()
+                );
+                assert_eq!(error.partial.requests[0].payload_digest, digest(&prompt));
+            }
+            if let Some(prior) = nearby_prompt.as_ref() {
+                assert_eq!(&prompt, prior);
+            }
+            nearby_prompt = Some(prompt);
+        }
+    }
+
+    #[tokio::test]
+    async fn stages_documentation_equivalence_related_failures_are_optional_and_accounted() {
+        use revu_engine::runner::codex_admission::{
+            AdmissionError as SubscriptionError, Classification,
+        };
+        let root = tempdir().unwrap();
+        let findings = related_findings(
+            root.path(),
+            &[("a.ts", 1), ("b.ts", 1), ("c.ts", 1), ("d.ts", 1)],
+        );
+        for (kind, sent, terminal, limited) in [
+            (RunError::Limit(RunLimit::Timeout), true, false, false),
+            (
+                RunError::CodexExhausted(Classification::Known),
+                true,
+                false,
+                true,
+            ),
+            (RunError::Policy(AdmissionError::Budget), false, false, true),
+            (
+                RunError::SubscriptionAdmission(SubscriptionError::Busy),
+                false,
+                false,
+                false,
+            ),
+            (
+                RunError::SubscriptionAdmission(SubscriptionError::Storage),
+                true,
+                false,
+                false,
+            ),
+            (
+                RunError::Policy(AdmissionError::Ownership),
+                true,
+                true,
+                false,
+            ),
+            (RunError::CodexAuth, true, true, false),
+            (RunError::Aborted, true, true, false),
+        ] {
+            let release_failed = matches!(
+                kind,
+                RunError::SubscriptionAdmission(SubscriptionError::Storage)
+            );
+            let cost = (sent && !release_failed).then_some(0.4);
+            let mut runner = Fake::default();
+            runner.add(move |_| {
+                let mut meta = if sent {
+                    metadata(1, cost)
+                } else {
+                    RunMeta::default()
+                };
+                if release_failed {
+                    meta.billing = Some(Billing::Subscription);
+                    meta.usage_complete = false;
+                    meta.usage.turns = 0;
+                    meta.steps = 0;
+                }
+                Err(RunFailure {
+                    kind,
+                    meta: Box::new(meta),
+                })
+            });
+            let (result, ledger, tasks, plans) = coordinate(
+                filter(root.path(), &findings, &BTreeSet::new()),
+                &ToolPolicy::new(&[], None),
+                &mut runner,
+                5.0,
+                &CancellationToken::new(),
+            )
+            .await;
+            let sent = usize::from(sent);
+            assert_eq!(runner.calls.len(), 1, "stop before the sixth pair");
+            assert_eq!(ledger.attempt_costs.len(), sent);
+            assert_eq!(ledger.usage.input, 10 * sent as u64);
+            assert_eq!(ledger.cost_reported(), cost);
+            assert_eq!(
+                (tasks.planned, tasks.completed, tasks.failed),
+                (2 + sent as u64, 2 + sent as u64, sent as u64)
+            );
+            assert_eq!(plans.len(), 1 + sent);
+            assert_eq!(result.is_err(), terminal);
+            if let Ok(result) = result {
+                assert_eq!(result.related_limited, limited);
+                assert_eq!(
+                    (result.status, result.selected_pairs, result.omitted_pairs),
+                    ("skipped", 0, 6)
+                );
+                assert_eq!(result.groups.len(), 4);
+                assert_eq!(
+                    result
+                        .required_accounting
+                        .as_ref()
+                        .map(|a| a.attempt_costs.len()),
+                    (sent != 0).then_some(0)
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn stages_documentation_equivalence_related_citation_brackets() {
+        let root = tempdir().unwrap();
+        for (left, right, shared) in [
+            ("[src/reader.rs:10].", "src/reader.rs:10", true),
+            ("[app/[id].tsx:10].", "app/[id].tsx", true),
+            ("[[id].tsx:10].", "[id].tsx", true),
+            ("[id].tsx:10.", "id.tsx:10", false),
+        ] {
+            let mut findings = related_findings(
+                root.path(),
+                &[("first.rs", 1), ("second.rs", 1), ("[id].tsx", 1)],
+            );
+            findings[0].body = format!("{left} and src/contract.rs");
+            findings[1].body = format!("{right} and src/contract.rs");
+            findings[2].body.clear();
+            let mut runner = Fake::default();
+            if shared {
+                runner.add(|opts| {
+                    assert_eq!(roster(opts).len(), 1);
+                    Ok(answer(opts, |_| "same"))
+                });
+            }
+            let result = coordinate(
+                filter(root.path(), &findings, &BTreeSet::new()),
+                &ToolPolicy::new(&[], None),
+                &mut runner,
+                5.0,
+                &CancellationToken::new(),
+            )
+            .await
+            .0
+            .unwrap();
+            assert_eq!(
+                (result.filtered.findings.len(), result.same),
+                (3 - usize::from(shared), usize::from(shared)),
+                "{left} vs {right}"
+            );
+        }
     }
 
     #[tokio::test]

@@ -1,6 +1,9 @@
 use revu_core::types::{Finding, ReviewInput, Severity, Verdict};
 use revu_engine::{
-    runner::contracts::Runner,
+    runner::{
+        contracts::{RunFailure, Runner},
+        http::TransportError,
+    },
     stages::{
         filter::{FilterError, FilterInput, filter_findings, location_key},
         verify::{
@@ -638,6 +641,124 @@ async fn stages_gate_verify_invalid_batch_does_not_discard_valid_sibling() {
     assert_eq!(result.dispositions["1"].kind, VerifyKind::Missing);
     assert_eq!(a.calls.len(), 2);
     assert_eq!(b.calls.len(), 1);
+}
+
+#[tokio::test]
+async fn stages_gate_verify_salvages_only_unique_valid_objects_from_final_response() {
+    let root = tempfile::tempdir().unwrap();
+    fs::write(root.path().join("a.rs"), "one\ntwo\nthree\nfour\nfive\n").unwrap();
+    let input = review_input(root.path());
+    let findings: Vec<_> = (1..=5)
+        .map(|line| finding(&line.to_string(), "a.rs", line))
+        .collect();
+    let cancel = CancellationToken::new();
+    let mut invalid = verdict("5", "real", 5);
+    invalid["reason"] = json!("");
+    let objects = json!([
+        verdict("1", "real", 1),
+        verdict("2", "real", 99),
+        verdict("4", "real", 4),
+        verdict("4", "false", 4),
+        invalid
+    ]);
+    let mut mixed = objects.clone();
+    mixed.as_array_mut().unwrap().push(json!(7));
+    for (repair, resolved, unresolved_ids) in [
+        (
+            FakeRunner::text(objects.to_string()),
+            Some("1"),
+            &["2", "3", "4", "5"][..],
+        ),
+        (
+            FakeRunner::text(mixed.to_string()),
+            Some("1"),
+            &["2", "3", "4", "5"][..],
+        ),
+        (
+            Err(RunFailure {
+                kind: TransportError::Network.into(),
+                meta: Default::default(),
+            }),
+            None,
+            &["1", "2", "3", "4", "5"][..],
+        ),
+    ] {
+        let repair_failed = repair.is_err();
+        let memo = Memo::default();
+        let mut runner = FakeRunner::new([
+            FakeRunner::text(json!([verdict("3", "real", 3)]).to_string()),
+            repair,
+        ]);
+        let result = run_verify_stage(
+            &input,
+            &findings,
+            &mut [&mut runner],
+            &VerifyOptions {
+                memo: Some(VerifyMemoContext {
+                    store: &memo,
+                    repo: &input.repo,
+                    model: "frozen-verifier",
+                }),
+                ..opts(&cancel)
+            },
+        )
+        .await
+        .unwrap();
+        let unresolved: Vec<_> = result
+            .failures
+            .iter()
+            .flat_map(|f| f.ids.iter().map(String::as_str))
+            .collect();
+        assert_eq!(unresolved, unresolved_ids);
+        assert!(!result.complete);
+        assert_eq!(result.task_counts.failed, 1);
+        if let Some(id) = resolved {
+            assert_eq!(result.dispositions[id].kind, VerifyKind::Real);
+        }
+        if resolved == Some("1") {
+            assert_eq!(
+                result.failures[0].message,
+                "invalid verifier location: line beyond EOF"
+            );
+        }
+        if repair_failed {
+            assert_eq!(result.failures[0].message, "network request failed");
+            assert!(!result.usage_complete);
+        }
+        for id in unresolved {
+            let disposition = &result.dispositions[id];
+            assert_eq!(disposition.source, VerifySource::FailOpen);
+            assert!(disposition.verdict.is_none() && !disposition.cache_eligible);
+        }
+        assert!(memo.writes.borrow().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn stages_gate_verify_rejected_repair_is_partial_even_when_all_findings_resolve() {
+    let root = tempfile::tempdir().unwrap();
+    fs::write(root.path().join("a.rs"), "one\n").unwrap();
+    let findings = [finding("1", "a.rs", 1)];
+    let mut runner = FakeRunner::new([
+        FakeRunner::text("[]"),
+        FakeRunner::text(
+            json!([verdict("1", "real", 1), verdict("foreign", "real", 1)]).to_string(),
+        ),
+    ]);
+    let cancel = CancellationToken::new();
+    let result = run_verify_stage(
+        &review_input(root.path()),
+        &findings,
+        &mut [&mut runner],
+        &opts(&cancel),
+    )
+    .await
+    .unwrap();
+    assert_eq!(result.dispositions["1"].kind, VerifyKind::Real);
+    assert!(!result.complete);
+    assert_eq!(result.task_counts.failed, 1);
+    assert_eq!(result.failures.len(), 1);
+    assert!(result.failures[0].ids.is_empty());
 }
 
 #[tokio::test]

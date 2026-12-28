@@ -436,8 +436,13 @@ it. `.revu.yaml` cannot name it, but `revu.profile` can select a host profile
 that lists it, as with any other profile. The lane uses the effective guidelines
 model unless `[models].maintainability` or `--model maintainability=provider/model`
 is set, with medium effort and one sample by default. It reviews source/mixed
-chunks only, requires a concrete simpler alternative that preserves behaviour,
-and emits medium/low findings (inline/nitpicks), never requests changes.
+chunks only. It reports root design causes and proposes a concrete restructuring
+that preserves behaviour, even if the alternative does not already exist in the
+codebase. Findings are medium or low and never request changes. Revu merges
+findings about one design choice across files or far apart in one file on a
+best-effort basis.
+
+The default correctness review also checks for public API contract regressions.
 
 ## TUI themes
 

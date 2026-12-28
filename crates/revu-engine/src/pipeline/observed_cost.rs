@@ -97,6 +97,33 @@ pub(crate) fn guard(
     ))
 }
 
+pub(crate) const RELATED_LIMIT_WARNING: &str =
+    "Walkthrough skipped: related duplicate checking reached a budget or quota limit.";
+
+/// Related attempts count for display and admission, but not review refusal.
+pub(crate) fn after_equivalence(
+    full: &AccountingTotals,
+    required: Option<&AccountingTotals>,
+    force: bool,
+    cap: Option<f64>,
+    related_limited: bool,
+) -> (Option<CostGuardDecision>, bool) {
+    let refusal = guard(required.unwrap_or(full), force, cap, true);
+    let omit_walkthrough = refusal.is_none()
+        && (related_limited || required.is_some() && guard(full, force, cap, false).is_some());
+    (refusal, omit_walkthrough)
+}
+
+/// Both totals include walkthrough accounting; only `full` includes related attempts.
+pub(crate) fn after_walkthrough(
+    full: &AccountingTotals,
+    required: Option<&AccountingTotals>,
+    force: bool,
+    cap: Option<f64>,
+) -> Option<CostGuardDecision> {
+    guard(required.unwrap_or(full), force, cap, true)
+}
+
 pub(crate) fn usage_limits(
     totals: &AccountingTotals,
     limits: CostGuardInput,
@@ -124,6 +151,76 @@ pub(crate) fn usage_limits(
 mod tests {
     use super::*;
     use revu_core::cost::{CostComponents, CostTotal};
+
+    #[test]
+    fn related_accounting_only_guards_walkthrough() {
+        let totals = |cost_usd, cost_complete| AccountingTotals {
+            cost: CostTotal {
+                cost_usd,
+                cost_complete,
+            },
+            ..Default::default()
+        };
+        let required = totals(0.6, true);
+        let over = totals(1.2, true);
+        let unknown = totals(0.9, false);
+        let unpriced = AccountingTotals {
+            unpriced_models: ["related-model".to_owned()].into_iter().collect(),
+            ..unknown.clone()
+        };
+        for (full, snapshot, refused, skip) in [
+            (&over, Some(&required), false, true),
+            (&unknown, Some(&required), false, true),
+            (&unpriced, Some(&required), false, true),
+            (&required, Some(&required), false, false),
+            (&over, Some(&over), true, false),
+            (&over, None, true, false),
+        ] {
+            let (decision, omit_walkthrough) =
+                after_equivalence(full, snapshot, false, Some(1.0), false);
+            assert_eq!((decision.is_some(), omit_walkthrough), (refused, skip));
+        }
+    }
+
+    #[test]
+    fn related_limit_skips_walkthrough_without_refusing_review() {
+        let totals = AccountingTotals::default();
+        for limited in [false, true] {
+            let (refusal, omit) = after_equivalence(&totals, None, false, None, limited);
+            assert!(refusal.is_none());
+            assert_eq!(omit, limited);
+        }
+    }
+
+    #[test]
+    fn final_guard_ignores_only_related_cost_and_incompleteness() {
+        let totals = |cost_usd, cost_complete| AccountingTotals {
+            cost: CostTotal {
+                cost_usd,
+                cost_complete,
+            },
+            ..Default::default()
+        };
+        for (full, required, refused) in [
+            (
+                totals(0.60 + 0.30 + 0.20, true),
+                Some(totals(0.60 + 0.20, true)),
+                false,
+            ),
+            (
+                totals(0.90 + 0.05 + 0.20, true),
+                Some(totals(0.90 + 0.20, true)),
+                true,
+            ),
+            (totals(0.90, false), Some(totals(0.60, true)), false),
+            (totals(1.10, true), None, true),
+        ] {
+            assert_eq!(
+                after_walkthrough(&full, required.as_ref(), false, Some(1.0)).is_some(),
+                refused
+            );
+        }
+    }
 
     #[test]
     fn observed_guard_charges_real_spend_and_refuses_unknown_telemetry() {

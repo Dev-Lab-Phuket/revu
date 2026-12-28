@@ -1530,7 +1530,6 @@ fn stages_pack_review_specific_field_diagnostics() {
             .unwrap()
             .remove(0);
     for (field, value, expected) in [
-        ("id", Some(json!(PRIVATE)), "expected UUIDv4"),
         ("id", None, "required UUIDv4"),
         (
             "source",
@@ -1639,6 +1638,71 @@ fn stages_pack_review_specific_field_diagnostics() {
         assert!(!message.contains(PRIVATE), "{message}");
         assert!(message.len() < 200);
     }
+}
+
+#[test]
+fn stages_pack_review_malformed_ids_and_lens_references() {
+    let mut finding =
+        serde_json::from_str::<Vec<Value>>(&row("src/example.ts", "correctness", "bug"))
+            .unwrap()
+            .remove(0);
+    let sibling = finding.clone();
+    let known = sibling["id"].as_str().unwrap();
+    let unknown = "1ce50c58-b637-4ab4-89a9-e73fd65c8f4d";
+    let replaced = "1ce50c58-b637-5ab4-89a9-e73fd65c8f4d";
+    let parse = |rows: Value, references: &str| {
+        let fence = "```";
+        let text = format!(
+            "{}{fence}json\n{rows}\n{fence}",
+            wrapper(&format!("security: checked, {references}\n"))
+        );
+        parse_findings(&text, FindingSource::Correctness, true, true)
+    };
+    for (id, references, accepted) in [
+        (Some(json!("bad,id")), format!("unmatched, {known}"), true),
+        (Some(json!([1, 2])), String::new(), true),
+        (Some(Value::Null), unknown.into(), false),
+        (Some(json!(7)), replaced.into(), false),
+        (
+            Some(json!(replaced.to_ascii_uppercase())),
+            replaced.into(),
+            true,
+        ),
+        (Some(json!(replaced)), replaced.to_ascii_uppercase(), true),
+        (Some(json!(unknown)), known.into(), true),
+        (Some(json!(unknown)), "unmatched".into(), false),
+        (None, String::new(), false),
+    ] {
+        if let Some(id) = id {
+            finding["id"] = id;
+        } else {
+            finding.as_object_mut().unwrap().remove("id");
+        }
+        let rows = json!([finding, sibling]);
+        let result = parse(rows.clone(), &references);
+        assert_eq!(result.is_ok(), accepted, "{references:?}: {result:?}");
+        if let Ok(result) = result {
+            assert_eq!(result.len(), 2);
+            assert_eq!(result[1].id, known);
+            let id = &result[0].id;
+            assert_ne!(id, known);
+            assert_eq!(*id, parse(rows, &references).unwrap()[0].id);
+            assert_eq!(*id, parse(json!(result), id).unwrap()[0].id);
+        }
+    }
+    finding["id"] = json!("bad");
+    let lenses = wrapper("").replace(
+        "contracts: checked, none",
+        &format!("contracts: checked, {unknown}"),
+    );
+    let body = format!("{lenses}```json\n{}\n```", json!([finding]));
+    assert!(matches!(
+        parse_findings(&body, FindingSource::Correctness, false, false),
+        Err(revu_engine::stages::review::ReviewFormatError::LensId)
+    ));
+    finding["id"] = json!(known);
+    let body = format!("{lenses}```json\n{}\n```\nTrailing note.", json!([finding]));
+    assert!(parse_findings(&body, FindingSource::Correctness, false, false).is_ok());
 }
 
 #[test]
@@ -1778,8 +1842,8 @@ async fn stages_pack_review_specific_repair_and_failure_accounting() {
             .remove(0);
     let mut bad_source = good.clone();
     bad_source["source"] = json!("correctness");
-    let mut bad_id = good.clone();
-    bad_id["id"] = json!("model-controlled-sentinel");
+    let mut bad_line = good.clone();
+    bad_line["line"] = json!(0);
     let mut repaired = good.clone();
     repaired["id"] = json!("d247d7da-a690-4446-a599-d9e61c83ddcc");
     repaired["title"] = json!("Repaired finding");
@@ -1831,7 +1895,7 @@ async fn stages_pack_review_specific_repair_and_failure_accounting() {
             reply(if success {
                 json!([repaired])
             } else {
-                json!([good, bad_id])
+                json!([good, bad_line])
             }),
         ]);
         let result = run_configured_reviews(
@@ -1933,7 +1997,7 @@ async fn stages_pack_review_specific_repair_and_failure_accounting() {
             assert!(observation.raw_findings.is_empty());
             assert_eq!(
                 observation.diagnostic.as_deref(),
-                Some("finding[1].id: expected UUIDv4")
+                Some("finding[1].line: expected positive integer")
             );
         }
     }

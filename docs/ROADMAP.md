@@ -65,9 +65,14 @@ open there until closed; nothing new is added to §14.
   accompanies this change; live recall measurement remains separate.
 - **Opt-in maintainability reviewer ([§49](DESIGN.md#49-opt-in-maintainability-reviewer)).**
   A fourth built-in lane, selected only by explicit reviewer configuration, for
-  structural complexity a change introduces. Findings name a concrete simpler
-  alternative that already fits the codebase and are capped at medium, so they
-  never request changes. Default profiles, prompts and signatures are unchanged.
+  structural complexity a change introduces. It reports root design causes and
+  proposes concrete restructurings that preserve behaviour, even if they do not
+  already exist in the codebase. Findings are capped at medium and never request
+  changes. Findings about one design choice are merged across files or far apart
+  in one file on a best-effort basis.
+- **Structural review recall.** The default correctness prompt now checks public
+  API contracts against the base version. Present malformed finding IDs are
+  replaced, and independently valid rows can survive a rejected verifier response.
 - **Producer to consumer pairs (§40).** Bounded diff-only identifier references
   connect changed public declarations to other changed files’ added lines,
   including Dart, without relying on a fresh GitNexus index. The evidence stays

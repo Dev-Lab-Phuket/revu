@@ -213,7 +213,13 @@ fn duplicate_check(d: &Value) -> bool {
     d["enabled"].is_boolean()
         && one_of(
             &d["status"],
-            &["disabled", "not-needed", "complete", "incomplete"],
+            &[
+                "disabled",
+                "not-needed",
+                "skipped",
+                "complete",
+                "incomplete",
+            ],
         )
         && counts(
             d,
