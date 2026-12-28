@@ -1739,6 +1739,7 @@ pub(super) async fn review(
     let mut duplicate_stats = None;
     let mut incomplete_equivalence = false;
     let mut required_accounting = None;
+    let mut related_limited = false;
     let instances = review
         .as_ref()
         .map_or(&[][..], |r| r.reviewer_instances.as_slice());
@@ -1827,6 +1828,7 @@ pub(super) async fn review(
         incomplete_equivalence = result.status == "incomplete";
         duplicate_stats = Some(equivalence::stats(&result, true, true));
         required_accounting = result.required_accounting;
+        related_limited = result.related_limited;
         result.filtered
     } else {
         filter_findings(filter).map_err(review_error)?
@@ -1845,8 +1847,13 @@ pub(super) async fn review(
     events.stats(&checkpoint);
     run.check_cancelled()?;
     let required = required_accounting.as_ref().map(&observed);
-    let (guard, omit_walkthrough) =
-        observed_cost::after_equivalence(&measured.totals, required.as_ref(), opts.force, max_cost);
+    let (guard, omit_walkthrough) = observed_cost::after_equivalence(
+        &measured.totals,
+        required.as_ref(),
+        opts.force,
+        max_cost,
+        related_limited,
+    );
     if skip.is_none()
         && let Some(guard) = guard
     {
@@ -1885,7 +1892,7 @@ pub(super) async fn review(
         .map_err(|_| CallbackError::Cancelled)?;
     }
     if walkthrough && omit_walkthrough && opts.format == OutputFormat::Text {
-        human(observed_cost::RELATED_COST_WARNING);
+        human(observed_cost::RELATED_LIMIT_WARNING);
     }
     let walkthrough = walkthrough && !omit_walkthrough;
     let walkthrough_result = if walkthrough {

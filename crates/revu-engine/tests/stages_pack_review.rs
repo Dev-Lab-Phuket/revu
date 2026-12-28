@@ -1663,7 +1663,12 @@ fn stages_pack_review_malformed_ids_and_lens_references() {
         (Some(json!([1, 2])), String::new(), true),
         (Some(Value::Null), unknown.into(), false),
         (Some(json!(7)), replaced.into(), false),
-        (Some(json!(replaced)), replaced.into(), true),
+        (
+            Some(json!(replaced.to_ascii_uppercase())),
+            replaced.into(),
+            true,
+        ),
+        (Some(json!(replaced)), replaced.to_ascii_uppercase(), true),
         (Some(json!(unknown)), known.into(), true),
         (Some(json!(unknown)), "unmatched".into(), false),
         (None, String::new(), false),

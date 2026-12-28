@@ -730,8 +730,35 @@ async fn stages_gate_verify_salvages_only_unique_valid_objects_from_final_respon
             assert_eq!(disposition.source, VerifySource::FailOpen);
             assert!(disposition.verdict.is_none() && !disposition.cache_eligible);
         }
-        assert_eq!(memo.writes.borrow().len(), usize::from(resolved.is_some()));
+        assert!(memo.writes.borrow().is_empty());
     }
+}
+
+#[tokio::test]
+async fn stages_gate_verify_rejected_repair_is_partial_even_when_all_findings_resolve() {
+    let root = tempfile::tempdir().unwrap();
+    fs::write(root.path().join("a.rs"), "one\n").unwrap();
+    let findings = [finding("1", "a.rs", 1)];
+    let mut runner = FakeRunner::new([
+        FakeRunner::text("[]"),
+        FakeRunner::text(
+            json!([verdict("1", "real", 1), verdict("foreign", "real", 1)]).to_string(),
+        ),
+    ]);
+    let cancel = CancellationToken::new();
+    let result = run_verify_stage(
+        &review_input(root.path()),
+        &findings,
+        &mut [&mut runner],
+        &opts(&cancel),
+    )
+    .await
+    .unwrap();
+    assert_eq!(result.dispositions["1"].kind, VerifyKind::Real);
+    assert!(!result.complete);
+    assert_eq!(result.task_counts.failed, 1);
+    assert_eq!(result.failures.len(), 1);
+    assert!(result.failures[0].ids.is_empty());
 }
 
 #[tokio::test]

@@ -97,8 +97,8 @@ pub(crate) fn guard(
     ))
 }
 
-pub(crate) const RELATED_COST_WARNING: &str =
-    "Walkthrough skipped: related duplicate checking reached the cost guard.";
+pub(crate) const RELATED_LIMIT_WARNING: &str =
+    "Walkthrough skipped: related duplicate checking reached a budget or quota limit.";
 
 /// Related attempts count for display and admission, but not review refusal.
 pub(crate) fn after_equivalence(
@@ -106,10 +106,11 @@ pub(crate) fn after_equivalence(
     required: Option<&AccountingTotals>,
     force: bool,
     cap: Option<f64>,
+    related_limited: bool,
 ) -> (Option<CostGuardDecision>, bool) {
     let refusal = guard(required.unwrap_or(full), force, cap, true);
-    let omit_walkthrough =
-        required.is_some() && refusal.is_none() && guard(full, force, cap, true).is_some();
+    let omit_walkthrough = refusal.is_none()
+        && (related_limited || required.is_some() && guard(full, force, cap, false).is_some());
     (refusal, omit_walkthrough)
 }
 
@@ -163,15 +164,31 @@ mod tests {
         let required = totals(0.6, true);
         let over = totals(1.2, true);
         let unknown = totals(0.9, false);
+        let unpriced = AccountingTotals {
+            unpriced_models: ["related-model".to_owned()].into_iter().collect(),
+            ..unknown.clone()
+        };
         for (full, snapshot, refused, skip) in [
             (&over, Some(&required), false, true),
             (&unknown, Some(&required), false, true),
+            (&unpriced, Some(&required), false, true),
             (&required, Some(&required), false, false),
             (&over, Some(&over), true, false),
             (&over, None, true, false),
         ] {
-            let (decision, omit_walkthrough) = after_equivalence(full, snapshot, false, Some(1.0));
+            let (decision, omit_walkthrough) =
+                after_equivalence(full, snapshot, false, Some(1.0), false);
             assert_eq!((decision.is_some(), omit_walkthrough), (refused, skip));
+        }
+    }
+
+    #[test]
+    fn related_limit_skips_walkthrough_without_refusing_review() {
+        let totals = AccountingTotals::default();
+        for limited in [false, true] {
+            let (refusal, omit) = after_equivalence(&totals, None, false, None, limited);
+            assert!(refusal.is_none());
+            assert_eq!(omit, limited);
         }
     }
 

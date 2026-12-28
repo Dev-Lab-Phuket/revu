@@ -186,7 +186,7 @@ fn validate_lens_list(
             id = id.strip_suffix(' ').unwrap_or(id);
         }
         first = false;
-        if replaced_ids.is_some_and(|ids| ids.contains(id)) {
+        if replaced_ids.is_some_and(|ids| ids.contains(&id.to_ascii_lowercase())) {
             continue;
         }
         if !FINDING_ID.is_match(id) {
@@ -229,7 +229,7 @@ fn parse_review_array(
                 if let Some(id) = row.get("id") {
                     let originals = replaced_ids.get_or_insert_with(BTreeSet::new);
                     if let Some(id) = id.as_str().filter(|id| UUID_REFERENCE.is_match(id)) {
-                        originals.insert(id.to_owned());
+                        originals.insert(id.to_ascii_lowercase());
                     }
                 }
                 let digest = chunk::sha256(json!([row, index]).to_string());

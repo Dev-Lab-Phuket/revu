@@ -59,6 +59,7 @@ pub struct DuplicateCheck {
     pub requests: usize,
     /// Verifier accounting after nearby work, before any related attempt.
     pub required_accounting: Option<StageAccounting>,
+    pub related_limited: bool,
     pub same: usize,
     pub different: usize,
     pub unsure: usize,
@@ -100,6 +101,7 @@ pub async fn coordinate_finding_equivalence(
             omitted_pairs: 0,
             requests: 0,
             required_accounting: None,
+            related_limited: false,
             same: 0,
             different: 0,
             unsure: 0,
@@ -200,8 +202,10 @@ pub async fn coordinate_finding_equivalence(
     let mut related_judgments = HashMap::new();
     let nearby_requests = requests;
     let required_accounting = (!related.is_empty()).then(|| execution.verifier.clone());
+    let mut related_limited = false;
     for batch in related.chunks(EQUIVALENCE_LIMITS.batch_pairs) {
         if !execution.admit(1, requests, runner.billing_for_model(options.model)) {
+            related_limited = true;
             break;
         }
         let result = run_equivalence_stage(batch, runner, options).await;
@@ -214,6 +218,7 @@ pub async fn coordinate_finding_equivalence(
             execution.account(options.model, outcome);
         }
         let result = result?;
+        related_limited |= result.related_limited;
         related_judgments.extend(result.judgments);
         if !result.complete {
             break;
@@ -263,6 +268,7 @@ pub async fn coordinate_finding_equivalence(
         omitted_pairs: pairs.omitted + found - answered,
         requests,
         required_accounting: required_accounting.filter(|_| requests != nearby_requests),
+        related_limited,
         same: judgments
             .values()
             .filter(|v| **v == PairVerdict::Same)

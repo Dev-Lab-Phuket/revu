@@ -1454,7 +1454,8 @@ pub async fn run_verify_stage(
                             _ => (),
                         }
                     }
-                    if verdict.line == finding.line
+                    if failure.is_none()
+                        && verdict.line == finding.line
                         && let (Some(mut memo), Some(context)) = (entry.memo.clone(), &options.memo)
                     {
                         memo.verdict = verdict.verdict;
@@ -1471,8 +1472,7 @@ pub async fn run_verify_stage(
                     }
                 }
             }
-            // A response rejected only for a foreign row still resolves every finding.
-            if let Some((_, message)) = failure.filter(|_| !unresolved.is_empty()) {
+            if let Some((_, message)) = failure {
                 result.failures.push(VerifyFailure {
                     ids: unresolved,
                     message,
@@ -1488,7 +1488,6 @@ pub async fn run_verify_stage(
                 result.task_counts.successful += 1;
             } else {
                 result.task_counts.failed += 1;
-                result.complete = false;
             }
         }
         if let Some(error) =

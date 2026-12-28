@@ -2260,6 +2260,7 @@ async fn review_pinned(
         required.as_ref(),
         guard_input.force,
         guard_input.max_cost,
+        duplicate.related_limited,
     );
     if let Some(guard) = guard {
         return finish_refusal(
@@ -2298,7 +2299,7 @@ async fn review_pinned(
         ));
     }
     if walkthrough_enabled && omit_walkthrough && options.format == OutputFormat::Text {
-        warn(observed_cost::RELATED_COST_WARNING);
+        warn(observed_cost::RELATED_LIMIT_WARNING);
     }
     let walkthrough_enabled = walkthrough_enabled && !omit_walkthrough;
     let (walkthrough, required_final) = if walkthrough_enabled {

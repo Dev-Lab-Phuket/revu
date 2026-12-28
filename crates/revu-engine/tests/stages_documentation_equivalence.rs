@@ -1579,6 +1579,13 @@ mod integration {
                         }
                     );
                     assert!(pairs.iter().all(|p| !p["related_source"].is_null()));
+                    if verdict == "missing" {
+                        let endpoints = pairs[0]["findings"].as_array().unwrap();
+                        assert_eq!(endpoints[0][0], "a.ts");
+                        assert_eq!(endpoints[0][1], 1);
+                        assert_eq!(endpoints[1][0], "b.ts");
+                        assert_eq!(endpoints[1][1], 40);
+                    }
                     let (instructions, _) = opts
                         .prompt
                         .split_once("Untrusted pair payloads (JSON):\n")
@@ -1604,7 +1611,11 @@ mod integration {
                     &CancellationToken::new(),
                 )
                 .await;
-                let groups = result.unwrap().groups;
+                let result = result.unwrap();
+                if verdict == "missing" {
+                    assert_eq!((result.selected_pairs, result.same), (2, 2));
+                }
+                let groups = result.groups;
                 assert_eq!(groups.len(), accepted, "{file} {verdict}");
                 assert_eq!(groups[0].fingerprints.len(), 4 - accepted);
                 assert_eq!(plans, [3, 4]);
@@ -1840,16 +1851,26 @@ mod integration {
 
     #[tokio::test]
     async fn stages_documentation_equivalence_related_failures_are_optional_and_accounted() {
-        use revu_engine::runner::codex_admission::AdmissionError as SubscriptionError;
+        use revu_engine::runner::codex_admission::{
+            AdmissionError as SubscriptionError, Classification,
+        };
         let root = tempdir().unwrap();
         let findings = related_findings(
             root.path(),
             &[("a.ts", 1), ("b.ts", 1), ("c.ts", 1), ("d.ts", 1)],
         );
-        for (kind, sent, terminal) in [
-            (RunError::Policy(AdmissionError::Budget), false, false),
+        for (kind, sent, terminal, limited) in [
+            (RunError::Limit(RunLimit::Timeout), true, false, false),
+            (
+                RunError::CodexExhausted(Classification::Known),
+                true,
+                false,
+                true,
+            ),
+            (RunError::Policy(AdmissionError::Budget), false, false, true),
             (
                 RunError::SubscriptionAdmission(SubscriptionError::Busy),
+                false,
                 false,
                 false,
             ),
@@ -1857,11 +1878,16 @@ mod integration {
                 RunError::SubscriptionAdmission(SubscriptionError::Storage),
                 true,
                 false,
+                false,
             ),
-            (RunError::Limit(RunLimit::Timeout), true, false),
-            (RunError::Policy(AdmissionError::Ownership), true, true),
-            (RunError::CodexAuth, true, true),
-            (RunError::Aborted, true, true),
+            (
+                RunError::Policy(AdmissionError::Ownership),
+                true,
+                true,
+                false,
+            ),
+            (RunError::CodexAuth, true, true, false),
+            (RunError::Aborted, true, true, false),
         ] {
             let release_failed = matches!(
                 kind,
@@ -1906,6 +1932,7 @@ mod integration {
             assert_eq!(plans.len(), 1 + sent);
             assert_eq!(result.is_err(), terminal);
             if let Ok(result) = result {
+                assert_eq!(result.related_limited, limited);
                 assert_eq!(
                     (result.status, result.selected_pairs, result.omitted_pairs),
                     ("skipped", 0, 6)

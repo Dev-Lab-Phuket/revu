@@ -24,7 +24,9 @@ use crate::{
     input::chunk::sha256,
     runner::{
         admission::AdmissionError,
+        codex_admission::AdmissionError as SubscriptionError,
         contracts::{RunError, RunFailure, RunLimit, RunOptions, Runner},
+        http::TransportError,
         json_fence::extract_json,
         telemetry::RunTelemetry,
     },
@@ -117,6 +119,7 @@ pub struct EquivalenceRequest {
 #[derive(Debug)]
 pub struct EquivalenceStageResult {
     pub(super) admission_refused: bool,
+    pub(super) related_limited: bool,
     pub judgments: HashMap<String, PairVerdict>,
     pub requests: Vec<EquivalenceRequest>,
     pub accounting: StageAccounting,
@@ -150,6 +153,7 @@ pub async fn run_equivalence_stage(
         .take(LIMITS.requests);
     let mut output = EquivalenceStageResult {
         admission_refused: false,
+        related_limited: false,
         judgments: HashMap::new(),
         requests: Vec::new(),
         accounting: StageAccounting::default(),
@@ -229,6 +233,17 @@ pub async fn run_equivalence_stage(
             Err(mut error) => {
                 let refused = admission_refused(&error, related);
                 output.admission_refused |= refused;
+                output.related_limited |= related
+                    && matches!(
+                        error.kind,
+                        RunError::Policy(AdmissionError::Budget)
+                            | RunError::SubscriptionAdmission(SubscriptionError::Deferred(_))
+                            | RunError::CodexExhausted(_)
+                            | RunError::Transport(TransportError::Http { status: 429, .. })
+                            | RunError::Transport(TransportError::Protocol(
+                                "Codex request rate_limit"
+                            ))
+                    );
                 if related && refused {
                     output.task_counts.planned -= 1;
                     output.complete = false;
