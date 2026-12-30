@@ -104,6 +104,7 @@ impl Update {
                     reused: event.kind() == TaskReused || v["reused"] == true,
                     tokens,
                     cost: v["cost_usd"].as_f64(),
+                    cost_incomplete: v["cost_complete"] == false,
                     duration_ms: if completed { n("duration_ms") } else { 0 },
                     eta_ms: if completed { n("remaining_est_ms") } else { 0 },
                     progress: Progress {

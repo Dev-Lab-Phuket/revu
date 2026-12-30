@@ -1,7 +1,7 @@
 use std::{collections::BTreeMap, time::Duration};
 
 use revu_core::{
-    cost::UsageCostTotals,
+    cost::{Prices, UsageCostTotals, aggregate_instance_costs},
     cost_guard::CostGuardDecision,
     types::{
         CacheAccounting, EffectiveProfile, ModelStats, ReviewInput, StaticCheckStat, TaskCounts,
@@ -432,6 +432,7 @@ pub(crate) fn review_task_events(
     cache: &LocalCachePlan<'_, '_>,
     planned: &PlannedReviews<'_>,
     options: &crate::stages::review::ReviewRunOptions<'_>,
+    (models, prices): (&ModelStats, &Prices),
     include_cache_hits: bool,
     mut emit: impl FnMut(Value) -> Result<(), crate::output::protocol::ProtocolError>,
 ) -> Result<(), crate::output::protocol::ProtocolError> {
@@ -508,7 +509,15 @@ pub(crate) fn review_task_events(
             };
             event["failure"] = json!({ "stage": "review", "task_id": row.task_id, "model": row.model, "reason_code": reason });
         }
-        event["cost_usd"] = json!(instance.cost_reported);
+        let totals =
+            aggregate_instance_costs(std::slice::from_ref(instance), models, prices).totals;
+        event["cost_usd"] = json!(
+            totals
+                .unpriced_models
+                .is_empty()
+                .then_some(totals.cost.cost_usd)
+        );
+        event["cost_complete"] = json!(totals.cost.cost_complete);
         event["tokens_est"] = json!(instance.tokens_est);
         copy(&mut event, &["cached_input_tokens"]);
         event["remaining_est_ms"] = json!(0);

@@ -1090,7 +1090,7 @@ fn tui_render_run_statuses_and_clipped_terminal_counts() {
     assert_eq!(cells[(2, 6)].fg, theme.terminal("warning"));
     let lines = frame(&mut viewer, 110, 30);
     assert!(lines.contains("mean task time: 1.0s   ETA: 2.0s"));
-    assert!(lines.contains("tokens: 22   cost: $0.2500 (partial, unpriced model present)"));
+    assert!(lines.contains("tokens: 22   cost: $0.2500 (partial, some task costs unavailable)"));
     for (outcome, skip, status, counts, tasks_token) in [
         (
             Outcome::Completed {

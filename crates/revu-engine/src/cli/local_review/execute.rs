@@ -1417,6 +1417,7 @@ pub(super) async fn review(
                     &cache,
                     &planned,
                     &run_options,
+                    (&models, &prices),
                     true,
                     |event| events.emit(event),
                 )?;
@@ -1425,9 +1426,15 @@ pub(super) async fn review(
             }
             Err(error) => return Err(error.into()),
         };
-        outcome::review_task_events(&result, &cache, &planned, &run_options, true, |event| {
-            events.emit(event)
-        })?;
+        outcome::review_task_events(
+            &result,
+            &cache,
+            &planned,
+            &run_options,
+            (&models, &prices),
+            true,
+            |event| events.emit(event),
+        )?;
         progress("review", "end");
         events.stage("review", "completed", Some(result.findings.len()))?;
         let accounting =

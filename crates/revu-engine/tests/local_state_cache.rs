@@ -1752,6 +1752,84 @@ async fn local_state_cache_review_guards_and_threshold_use_real_work() {
     fixture.assert_clean();
 }
 
+#[tokio::test]
+async fn reviewer_task_events_match_final_cost_accounting() {
+    let fixture = Fixture::new();
+    fs::write(
+        fixture.context.repo.join("other.ts"),
+        "export const other = 1;\n",
+    )
+    .unwrap();
+    fixture.git_write(&["add", "other.ts"]);
+    let endpoint = Endpoint::start_with(false, |index| {
+        let mut response: Value = serde_json::from_str(RESPONSE).unwrap();
+        if index % 2 == 1 {
+            response["cost_reported"] = json!(0.25);
+        }
+        response.to_string()
+    });
+    let config = format!(
+        "{}\n[review]\nchunk_max_files = 1\nmax_parallel = 1\ngate = 'off'\n",
+        CONFIG.replace(
+            "@ENDPOINT@",
+            &format!("http://127.0.0.1:{}/v1", endpoint.port)
+        )
+    );
+    let models = ModelStats::new();
+    for (priced, prices) in [
+        (true, "[prices.fixture-model]\ninput = 1\noutput = 1"),
+        (false, ""),
+    ] {
+        let config = parse_config(
+            &format!("{config}{prices}"),
+            Some(&fixture.context.home),
+            &fixture.context.repo,
+        )
+        .unwrap();
+        let mut opts = fixture.options(&config, &models, Mode::Staged);
+        opts.no_cache = true;
+        let mut stdout = Vec::new();
+        run_local(
+            &opts,
+            CallbackInput {
+                run_id: if priced { "priced" } else { "unpriced" },
+                state: None,
+                cancel: &CancellationToken::new(),
+            },
+            &mut stdout,
+            &|m| panic!("{m}"),
+        )
+        .await
+        .unwrap();
+        let events = stream(&stdout);
+        let tasks: Vec<_> = events
+            .iter()
+            .filter(|e| e["type"] == "task.completed")
+            .collect();
+        assert_eq!(tasks.len(), 2);
+        assert!(tasks.iter().all(|task| task["reviewer"] == "correctness"));
+        let (reported, estimated): (Vec<_>, Vec<_>) =
+            tasks.into_iter().partition(|task| task["cost_usd"] == 0.25);
+        assert_eq!(reported.len(), 1);
+        assert_eq!(reported[0]["cost_complete"], true);
+        assert_eq!(estimated.len(), 1);
+        assert_eq!(estimated[0]["cost_complete"], priced);
+        if priced {
+            let estimate = estimated[0]["cost_usd"].as_f64().unwrap();
+            assert!((estimate - 0.000002).abs() < 1e-12);
+            let final_cost = events.last().unwrap()["stats"]["cost_usd"]
+                .as_f64()
+                .unwrap();
+            assert!(
+                (estimate + reported[0]["cost_usd"].as_f64().unwrap() - final_cost).abs() < 1e-12
+            );
+        } else {
+            assert!(estimated[0]["cost_usd"].is_null());
+        }
+    }
+    assert_eq!(endpoint.finish().len(), 4);
+}
+
 // Use a separate documentation chunk so every run has one actual routing skip.
 async fn check_local_reviewer_metadata(id: &str, invalid: bool, partial: bool) {
     let fixture = Fixture::new();

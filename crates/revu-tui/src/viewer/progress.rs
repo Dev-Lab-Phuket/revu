@@ -48,6 +48,7 @@ pub struct Task {
     pub reused: bool,
     pub tokens: u64,
     pub cost: Option<f64>,
+    pub cost_incomplete: bool,
     pub duration_ms: u64,
     pub eta_ms: u64,
     pub progress: Progress,
@@ -247,11 +248,11 @@ impl ProgressState {
             if !task.reused {
                 totals.tokens += task.tokens;
             }
-            if let Some(cost) = task.cost.or(task.reused.then_some(0.)) {
+            let cost = if task.reused { Some(0.) } else { task.cost };
+            if let Some(cost) = cost {
                 *totals.cost.get_or_insert(0.) += cost;
-            } else {
-                totals.cost_complete = false;
             }
+            totals.cost_complete &= task.reused || (cost.is_some() && !task.cost_incomplete);
             duration += task.duration_ms as f64;
         }
         if !self.tasks.is_empty() {
@@ -366,7 +367,7 @@ pub fn progress_rows(state: &ProgressState, width: usize, height: usize) -> Vec<
         let suffix = if totals.cost_complete {
             ""
         } else {
-            " (partial, unpriced model present)"
+            " (partial, some task costs unavailable)"
         };
         format!("   cost: ${cost:.4}{suffix}")
     });
