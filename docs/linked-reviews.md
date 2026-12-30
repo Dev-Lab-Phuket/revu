@@ -39,7 +39,7 @@ entries in order, skipping repeated paths to the same checkout. It searches up t
 25 targets and retains at most five matches per target per checkout, 20 per
 checkout, and 60 total. Routes and identifiers each get half the available
 checkout slots, with unused slots going to the other kind. Each checkout's
-search is bounded to five seconds and 256,000 output bytes; in mixed searches
+search is bounded to 30 seconds and 16 MiB of output; in mixed searches
 the HTTP pass can spend at most half of each budget, leaving capacity for
 identifiers. If one pass fails, results from
 the other pass remain available as partial evidence. HTTP candidate validation

@@ -39,8 +39,12 @@ pub const LINKED_MAX_DIAGNOSTICS: usize = 10;
 pub const LINKED_MAX_MATCHES_PER_SYMBOL: usize = 5;
 pub const LINKED_RENDER_MAX_BYTES: usize = 8000;
 pub(crate) use discovery::MAX_HTTP_PATH_BYTES as LINKED_MAX_HTTP_PATH_BYTES;
-pub const LINKED_SEARCH_MAX_BYTES: usize = 256_000;
-pub const LINKED_TIMEOUT: Duration = Duration::from_secs(5);
+// Search rows arrive in no fixed order; stopping a normal search early would
+// make the retained evidence depend on timing, before sorting can stabilize it.
+pub const LINKED_SEARCH_MAX_BYTES: usize = 16 * 1024 * 1024;
+pub const LINKED_TIMEOUT: Duration = Duration::from_secs(30);
+const LINKED_GIT_MAX_BYTES: usize = 256_000;
+const LINKED_GIT_TIMEOUT: Duration = Duration::from_secs(5);
 const LINKED_MAX_HTTP_SOURCE_FILES: usize = 256;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -279,6 +283,7 @@ pub struct LinkedOptions<'a> {
     pub git: &'a Git,
     pub rg: &'a OsStr,
     pub env: &'a ChildEnv,
+    pub search_timeout: Duration,
     pub cancelled: Cancel<'a>,
 }
 
@@ -360,7 +365,7 @@ pub(crate) fn collect_with_outcomes(
             }
             command
         };
-        let result = search_candidates(command, &out.symbols, opts.cancelled);
+        let result = search_candidates(command, &out.symbols, opts.search_timeout, opts.cancelled);
         check(opts.cancelled)?;
         match result {
             Ok(SearchCandidates {
@@ -464,6 +469,7 @@ struct SearchCandidates {
 fn search_candidates(
     command: impl Fn() -> Command,
     symbols: &[String],
+    timeout: Duration,
     cancel: Cancel<'_>,
 ) -> io::Result<SearchCandidates> {
     let start = Instant::now();
@@ -519,9 +525,9 @@ fn search_candidates(
         }
         let reserve = http && has_identifiers;
         let limit = if reserve { remaining / 2 } else { remaining };
-        let mut time = LINKED_TIMEOUT.saturating_sub(start.elapsed());
+        let mut time = timeout.saturating_sub(start.elapsed());
         if reserve {
-            time = time.min(LINKED_TIMEOUT / 2);
+            time = time.min(timeout / 2);
         }
         let captured = capture(command.args(["--", "."]), time, limit, cancel).and_then(
             |(status, stdout, capped)| {
@@ -571,9 +577,9 @@ fn provenance(repo: &str, opts: &LinkedOptions<'_>) -> Result<LinkedProvenance, 
     }
     let git_options = GitOptions {
         cancelled: opts.cancelled,
-        stdout_limit: Some(LINKED_SEARCH_MAX_BYTES),
-        stderr_limit: Some(LINKED_SEARCH_MAX_BYTES),
-        timeout: Some(LINKED_TIMEOUT),
+        stdout_limit: Some(LINKED_GIT_MAX_BYTES),
+        stderr_limit: Some(LINKED_GIT_MAX_BYTES),
+        timeout: Some(LINKED_GIT_TIMEOUT),
         ..GitOptions::default()
     };
     let text = |args: &[&str], message| match opts.git.text(cwd, args, git_options) {

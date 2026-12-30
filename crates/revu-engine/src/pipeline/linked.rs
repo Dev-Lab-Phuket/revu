@@ -11,7 +11,8 @@ use tokio_util::sync::CancellationToken;
 
 use crate::{
     context::linked::{
-        LinkedCollection, LinkedOptions, LinkedSkipReason, collect_targets, render_linked_status,
+        LINKED_TIMEOUT, LinkedCollection, LinkedOptions, LinkedSkipReason, collect_targets,
+        render_linked_status,
     },
     input::git::Git,
     stages::linked::run_linked_stage_with_outcomes,
@@ -192,6 +193,7 @@ pub(crate) async fn collect(
                 git: &Git::new(&env),
                 rg: OsStr::new("rg"),
                 env: &env,
+                search_timeout: LINKED_TIMEOUT,
                 cancelled: Some(&cancelled),
             },
         )

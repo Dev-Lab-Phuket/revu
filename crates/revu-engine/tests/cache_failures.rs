@@ -21,6 +21,7 @@ use revu_engine::{
         },
         local_cache_fresh::{BuildFreshCacheGroups, FreshCacheGroups, build_fresh_cache_groups},
     },
+    context::linked::{LinkedConsumer, LinkedEvidence, LinkedStatus},
     input::chunk_cache::{
         AnchorError, ChunkCacheKeyComponents, anchor_finding, rebase_cached_group,
     },
@@ -174,6 +175,38 @@ async fn cache_failures_primary_lookup_discards_hits_baseline_error_does_not() {
         (plan.accounting.tasks_reused, plan.accounting.tasks_total),
         (0, 2)
     );
+}
+
+#[tokio::test]
+async fn linked_evidence_change_changes_chunk_cache_key() {
+    let (_ctx, db) = seeded(PROD_DB);
+    let input = review_input(20);
+    let profile = profile();
+    let rules = BTreeMap::new();
+    let chunks = chunks(&input, &rules);
+    let routing = ReviewRouting::default();
+    let decision = DecisionCancellation::default();
+    let cancel = CancellationToken::new();
+    let planned = tasks(&chunks, &profile, &routing, &decision).await;
+    let mut evidence = LinkedEvidence::empty(LinkedStatus::Ok);
+    evidence.symbols.push("findWidget".into());
+    evidence.consumers.push(LinkedConsumer {
+        repo: "/fixture/linked".into(),
+        symbol: "findWidget".into(),
+        file: "consumer.ts".into(),
+        line: 1,
+    });
+    let key = |evidence: &LinkedEvidence| {
+        let mut settings = args(&input, &rules, &profile, &db, &cancel);
+        settings.fresh = true;
+        settings.context.linked = Some(evidence);
+        let mut plan = prepare_local_cache(&planned, &settings, |_| panic!()).unwrap();
+        assert_eq!(plan.groups.len(), 1);
+        plan.groups.pop().unwrap().key
+    };
+    let before = key(&evidence);
+    evidence.consumers[0].line = 2;
+    assert_ne!(before, key(&evidence));
 }
 
 #[tokio::test]

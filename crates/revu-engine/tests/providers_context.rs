@@ -15,7 +15,7 @@ use revu_engine::{
     context::{
         ContextProvider, GitContextProvider, LEAN_CTX_HINTS, bound_provider_text,
         gitnexus::GitNexusContextProvider,
-        linked::{LinkedOptions, LinkedStatus},
+        linked::{LINKED_SEARCH_MAX_BYTES, LINKED_TIMEOUT, LinkedOptions, LinkedStatus},
         mcp::{McpError, McpSession},
         qmd::{QmdOptions, QmdScope, qmd_evidence, qmd_evidence_observing_spawn, qmd_retrieve},
         snapshot::{
@@ -2291,6 +2291,7 @@ exec grep -HnE -- "$patterns" $files"#,
             git: &git,
             rg: rg.as_os_str(),
             env: &env,
+            search_timeout: LINKED_TIMEOUT,
             cancelled: None,
         },
     )
@@ -2620,6 +2621,7 @@ fn providers_context_linked_http_ambiguous_search_path_is_partial() {
             git: &git,
             rg: rg.as_os_str(),
             env: &env,
+            search_timeout: LINKED_TIMEOUT,
             cancelled: None,
         },
     )
@@ -2631,6 +2633,50 @@ fn providers_context_linked_http_ambiguous_search_path_is_partial() {
         evidence.diagnostics.is_empty(),
         "{:?}",
         evidence.diagnostics
+    );
+}
+
+#[test]
+fn providers_context_linked_large_search_is_order_independent() {
+    let s = Sandbox::new();
+    let cwd = s.checkout();
+    init(&s, &cwd);
+    fs::write(cwd.join("consumer.ts"), "findWidget();\nfindWidget();\n").unwrap();
+    let head = commit(&s, &cwd, "consumer");
+    let mut review = input(&cwd, &head, &head, &["api.ts"]);
+    review.hunks = vec![hunk("api.ts", "+export function findWidget() {}", 1)];
+    let env = env(&s);
+    let git = Git::new(&env).with_executable("/usr/bin/git");
+    let repos = [cwd.display().to_string()];
+    let huge = "printf 'bundle.js:1:findWidget();%300000s\\n' x";
+    let ordinary = "grep -HnF findWidget consumer.ts";
+    let collect = |name, body: &str| {
+        let rg = s.fake(name, body);
+        run_linked_stage(
+            &review,
+            &repos,
+            LinkedOptions {
+                git: &git,
+                rg: rg.as_os_str(),
+                env: &env,
+                search_timeout: LINKED_TIMEOUT,
+                cancelled: None,
+            },
+        )
+        .unwrap()
+    };
+    let huge_first = collect("linked-huge-first", &format!("{huge}\n{ordinary}"));
+    let huge_last = collect("linked-huge-last", &format!("{ordinary}\n{huge}"));
+    assert_eq!(huge_first, huge_last);
+    assert!(!huge_first.truncated, "{:?}", huge_first.diagnostics);
+    assert!(huge_first.diagnostics.is_empty());
+    assert_eq!(
+        huge_first
+            .consumers
+            .iter()
+            .map(|row| (row.file.as_str(), row.line))
+            .collect::<Vec<_>>(),
+        [("bundle.js", 1), ("consumer.ts", 1), ("consumer.ts", 2)]
     );
 }
 
@@ -2654,6 +2700,10 @@ fn providers_context_linked_mixed_search_retains_partial_results() {
     let env = env(&s);
     let git = Git::new(&env).with_executable("/usr/bin/git");
     let repos = [cwd.display().to_string()];
+    let capped_route = format!(
+        "grep -HnF /api/widget consumer.ts; printf '%{}s' x",
+        LINKED_SEARCH_MAX_BYTES / 2 + 1
+    );
     for (name, route_pass, identifier_pass, expected, truncated, diagnostic) in [
         (
             "identifier-fails",
@@ -2673,7 +2723,7 @@ fn providers_context_linked_mixed_search_retains_partial_results() {
         ),
         (
             "route-caps",
-            "grep -HnF /api/widget consumer.ts; printf '%300000s' x",
+            capped_route.as_str(),
             "grep -HnF findWidget consumer.ts",
             &["/api/widget", "findWidget"],
             true,
@@ -2709,6 +2759,11 @@ fn providers_context_linked_mixed_search_retains_partial_results() {
                 git: &git,
                 rg: rg.as_os_str(),
                 env: &env,
+                search_timeout: if name == "route-times-out" {
+                    Duration::from_secs(2)
+                } else {
+                    LINKED_TIMEOUT
+                },
                 cancelled: None,
             },
         )
@@ -2765,6 +2820,7 @@ fn providers_context_linked_checkout() {
         git: &git_runner,
         rg: rg.as_os_str(),
         env: &env,
+        search_timeout: LINKED_TIMEOUT,
         cancelled: None,
     };
     let repos = [linked.display().to_string()];
@@ -2834,6 +2890,7 @@ fn providers_context_linked_checkout() {
             &repos,
             LinkedOptions {
                 rg: rg.as_os_str(),
+                search_timeout: Duration::from_secs(1),
                 ..opts()
             },
         )
@@ -4810,6 +4867,7 @@ fn providers_context_linked_limits_and_cancellation() {
         git: &git_runner,
         rg: rg.as_os_str(),
         env: &env,
+        search_timeout: LINKED_TIMEOUT,
         cancelled: None,
     };
     let alias = s.path("same-checkout");
@@ -4903,6 +4961,7 @@ fn providers_context_linked_mixed_consumer_limit_shares_checkout_slots() {
                 git: &git,
                 rg: rg.as_os_str(),
                 env: &env,
+                search_timeout: LINKED_TIMEOUT,
                 cancelled: None,
             },
         )
@@ -4966,6 +5025,7 @@ fn providers_context_linked_global_consumer_limit() {
             git: &git,
             rg: rg.as_os_str(),
             env: &env,
+            search_timeout: LINKED_TIMEOUT,
             cancelled: None,
         },
     )
@@ -5010,6 +5070,7 @@ fn providers_context_linked_cancels_during_discovery() {
             git: &git,
             rg: std::ffi::OsStr::new("unused-search"),
             env: &env,
+            search_timeout: LINKED_TIMEOUT,
             cancelled: Some(&cancel),
         },
     )
