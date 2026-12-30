@@ -40,7 +40,7 @@ use revu_core::{
         AttemptOutcome, AttemptPurpose, Effort, FindingKind, FindingSource, Learning, LineRange,
         ReviewInput, ReviewTestsPolicy, ReviewerAttemptProvenance, ReviewerInstanceStats,
         ReviewerTaskKind, ReviewerTaskLocation, ReviewerTaskProvenance, SeenIn, Severity,
-        TaskCounts,
+        TaskCounts, Verdict,
     },
 };
 use serde_json::Value;
@@ -383,18 +383,21 @@ fn decode_review_finding(
                 Value::String(text) => Some(text),
                 _ => None,
             }),
-        confidence: required(
+        // Neutral confidence loses duplicate tie-breaks to typical stated scores.
+        confidence: optional(
             fields.remove("confidence"),
             index,
             "confidence",
             "number in 0..=1",
-        )?,
-        verdict: required(
+        )?
+        .unwrap_or(0.5),
+        verdict: optional(
             fields.remove("verdict"),
             index,
             "verdict",
             "real, false, unsure or n/a",
-        )?,
+        )?
+        .unwrap_or(Verdict::NA),
         fingerprint: optional(fields.remove("fingerprint"), index, "fingerprint", "string")?,
         seen_in: fields
             .remove("seen_in")
