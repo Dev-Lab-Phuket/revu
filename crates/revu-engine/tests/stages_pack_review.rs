@@ -1522,6 +1522,53 @@ fn wrapper(extra: &str) -> String {
     )
 }
 
+#[tokio::test]
+async fn stages_pack_review_defaults_missing_fields_without_repair() {
+    use revu_core::types::Verdict;
+
+    let (_, input, _) = fixture();
+    let chunk = chunk(input);
+    let mut rows: Vec<Value> =
+        serde_json::from_str(&row("src/example.ts", "maintainability", "bug")).unwrap();
+    rows[0]["severity"] = json!("medium");
+    let mut stated = rows[0].clone();
+    stated["id"] = json!("d247d7da-a690-4446-a599-d9e61c83ddcc");
+    stated["line"] = json!(2);
+    stated["verdict"] = json!("unsure");
+    let omitted = rows[0].as_object_mut().unwrap();
+    omitted.remove("confidence");
+    omitted.remove("verdict");
+    rows.push(stated);
+
+    let mut runner = FakeRunner::new([FakeRunner::text(json!(rows).to_string())]);
+    let result = run_review_task(
+        &mut runner,
+        ReviewExecution {
+            chunk: &chunk,
+            source: FindingSource::Maintainability,
+            model: "maintainability/model",
+            variant: None,
+            timeout: Duration::from_secs(1),
+            max_turns: None,
+            tool_budget: None,
+            cache_key: None,
+            allow_missing_ids: false,
+            security_lens: false,
+            cancel: &CancellationToken::new(),
+            on_output: None,
+        },
+        "review pack",
+    )
+    .await;
+    assert!(result.complete, "{:?}", result.diagnostic);
+    assert_eq!(runner.calls.len(), 1);
+    assert_eq!(result.findings.len(), 2);
+    assert_eq!(result.findings[0].confidence, 0.5);
+    assert_eq!(result.findings[0].verdict, Verdict::NA);
+    assert_eq!(result.findings[1].confidence, 0.9);
+    assert_eq!(result.findings[1].verdict, Verdict::Unsure);
+}
+
 #[test]
 fn stages_pack_review_specific_field_diagnostics() {
     const PRIVATE: &str = "model-controlled-sentinel";
@@ -1585,6 +1632,12 @@ fn stages_pack_review_specific_field_diagnostics() {
             "confidence",
             Some(json!(PRIVATE)),
             "expected number in 0..=1",
+        ),
+        ("confidence", Some(Value::Null), "expected number in 0..=1"),
+        (
+            "verdict",
+            Some(Value::Null),
+            "expected real, false, unsure or n/a",
         ),
         ("end_line", Some(Value::Null), "expected positive integer"),
         ("rule_id", Some(Value::Null), "expected string"),
