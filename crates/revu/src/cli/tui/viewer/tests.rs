@@ -288,6 +288,52 @@ fn tui_replay_follows_terminal_appended_after_the_run_row_finishes() {
 }
 
 #[test]
+fn tui_live_cost_respects_task_completeness() {
+    use revu_tui::viewer::progress_rows;
+
+    let task = |sample| {
+        json!({"type":"task.completed","reviewer":"correctness","chunk":0,
+        "sample":sample,"completed":sample,"total":2,"duration_ms":0,"findings_n":0,"remaining_est_ms":0})
+    };
+    for (cost, complete, expected) in [
+        (json!(0.25), true, "cost: $0.7500"),
+        (
+            Value::Null,
+            true,
+            "cost: $0.5000 (partial, some task costs unavailable)",
+        ),
+        (
+            json!(0.25),
+            false,
+            "cost: $0.7500 (partial, some task costs unavailable)",
+        ),
+    ] {
+        let mut state = ProgressState::default();
+        let mut legacy = task(1);
+        legacy["cost_usd"] = json!(0.5);
+        let mut current = task(2);
+        let expected_complete = cost.is_number() && complete;
+        current["cost_usd"] = cost;
+        current["cost_complete"] = json!(complete);
+        let reused = json!({"type":"task.reused","reviewer":"guidelines","chunk":0,"sample":0});
+        for payload in [start(), legacy, current, reused] {
+            reduce(
+                &mut state,
+                &OutputEvent::from_json(&raw(payload, ID)).unwrap(),
+            )
+            .unwrap();
+        }
+        assert_eq!(state.totals().cost_complete, expected_complete);
+        let rows = progress_rows(&state, 100, 24);
+        let row = rows
+            .iter()
+            .find(|row| row.text.starts_with("tokens:"))
+            .unwrap();
+        assert_eq!(row.text, format!("tokens: 0   {expected}"));
+    }
+}
+
+#[test]
 fn tui_qmd_renders_status_and_only_sanitized_metrics() {
     use revu_tui::viewer::progress_rows;
     for (status, label, returned, included, truncated) in [

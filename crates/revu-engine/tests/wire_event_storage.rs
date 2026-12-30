@@ -50,6 +50,17 @@ fn wire_protocol_schema_distinguishes_final_json_and_ndjson() {
         assert!(branches[i].is_valid(value));
         assert!(!branches[1 - i].is_valid(value));
     }
+    for (cost, complete) in [
+        (json!(0.25), true),
+        (json!(0.25), false),
+        (Value::Null, false),
+    ] {
+        let task = json!({"type":"task.completed","ts":TS,"run_id":"r","reviewer":"correctness",
+            "chunk":1,"sample":1,"completed":1,"total":1,"duration_ms":0,"findings_n":0,
+            "remaining_est_ms":0,"cost_usd":cost,"cost_complete":complete});
+        assert!(validator.is_valid(&task));
+        assert!(OutputEvent::from_json(&task.to_string()).is_ok());
+    }
     // Paired counts are a reference runtime invariant the checked-in schema does not enforce.
     let mut invalid_pair = final_result.clone();
     invalid_pair["stats"]["tasks_reused"] = json!(1);

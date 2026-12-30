@@ -1890,6 +1890,7 @@ async fn review_pinned(
         &cache,
         &planned,
         &review_options,
+        (&models, &prices),
         false,
         |event| events.emit(&event),
     )?;
