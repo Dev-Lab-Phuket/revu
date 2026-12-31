@@ -790,6 +790,16 @@ fn wire_comments_sticky_summary_and_whole_section_fallbacks() {
         }),
         summary
     );
+    let notice = "Review rule files: 1 added, 2 changed, 3 deleted. This review uses the merge base; rule changes take effect after merge.";
+    let summary = render_pr_summary(&PrSummaryInput {
+        findings: &many,
+        inline_overflow: &many,
+        rule_change_notice: Some(notice),
+        ..Default::default()
+    });
+    assert!(summary.contains("Summary truncated to GitHub comment limit."));
+    assert!(summary.contains(notice));
+    assert!(summary.len() <= GITHUB_COMMENT_BODY_LIMIT);
 }
 
 #[test]

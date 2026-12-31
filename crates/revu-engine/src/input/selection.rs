@@ -3,7 +3,7 @@
 use super::git::{Git, GitError, git_options};
 use crate::rules::config::{
     ConfigCache, PathGlob, collapse_diagnostic, js_sort, missing_base_file, parse_yaml,
-    read_base_file, shadowed,
+    read_base_file, read_base_rule, shadowed,
 };
 use regex::Regex;
 use revu_core::control::js_whitespace;
@@ -150,6 +150,15 @@ pub fn select_review_input(
     for file in &files {
         let cfg = cache
             .resolve(file, |path| {
+                if input.mode == ReviewMode::Pr {
+                    return Ok(read_base_rule(
+                        git,
+                        Path::new(&input.cwd),
+                        &input.base_sha,
+                        path,
+                        &mut diagnostics,
+                    ));
+                }
                 Ok(
                     match read_base_file(git, Path::new(&input.cwd), &input.base_sha, path) {
                         Ok(text) => Some(text),

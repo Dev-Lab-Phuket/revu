@@ -7,12 +7,14 @@ use revu_engine::diff::map::{
     DiffSide, LineMapStatus, MapStatus, MappedLine, map_blob_to_blob, map_old_to_new,
 };
 use revu_engine::input::git::{Git, GitOptions};
+use revu_engine::input::pack::{InputPackContext, assemble_input_pack};
 use revu_engine::input::reviewed_source::REVIEWED_SOURCE_BYTES;
 use revu_engine::input::selection::{
     FileClassification, SelectionOptions, TrivialReason, detect_trivial_change, select_review_input,
 };
 use revu_engine::rules::coderabbit::{
-    MatchRulesOptions, coderabbit_nitpicks, effective_nitpicks, match_rules_with_diagnostics,
+    MatchRulesOptions, RuleSource, coderabbit_nitpicks, effective_nitpicks,
+    match_rules_with_diagnostics,
 };
 use revu_engine::rules::config::{REPO_CONFIG_FILES, resolve_repo_config};
 use revu_engine::rules::custom_agents::{
@@ -251,8 +253,9 @@ fn repo_rules_three_views_and_shadowing() {
         &selected.input.changed_files,
         4_000,
         MatchRulesOptions {
+            source: RuleSource::Checkout,
             base_sha: Some(&base),
-            ..MatchRulesOptions::default()
+            agents_md_rules: None,
         },
     )
     .unwrap();
@@ -275,12 +278,33 @@ fn repo_rules_three_views_and_shadowing() {
         format!("{}/AGENTS.md@{base}", reviewed.display())
     );
     assert_eq!(matched.rules["root.ts"][0].instructions, "Root policy");
+    let pack = assemble_input_pack(
+        &selected.input,
+        &matched.rules,
+        &InputPackContext::default(),
+    );
+    for marker in [
+        "Reviewed policy",
+        "yaml:**/*.ts#reviewed-policy",
+        "Base AGENTS",
+    ] {
+        assert!(pack.contains(marker), "{marker} missing from pack");
+    }
+    for marker in [
+        "Base policy",
+        "Head AGENTS",
+        "Shadow alternate",
+        "Live policy",
+    ] {
+        assert!(!pack.contains(marker), "{marker} leaked into pack");
+    }
     let opted_out = match_rules_with_diagnostics(
         &git,
         &reviewed,
         &selected.input.changed_files,
         4_000,
         MatchRulesOptions {
+            source: RuleSource::Checkout,
             base_sha: Some(&base),
             agents_md_rules: Some(false),
         },
@@ -488,7 +512,7 @@ fn repo_rules_docs_bounds_and_rule_errors() {
     put(
         root,
         "app/.revu.yml",
-        "reviews:\n  path_instructions:\n    - path: '*.ts'\n      instructions: 'Read a.md (b.md) and a.md ../outside.md /etc/abs.md huge.md link.md'\n",
+        "reviews:\n  path_instructions:\n    - path: '*.ts'\n      instructions: 'Read a.md (b.md) and a.md ../outside.md /etc/abs.md huge.md link.md docs/nested.md head-only.md'\n",
     );
     put(root, "app/a.md", "1234567890abcdefghi");
     put(root, "app/b.md", "second");
@@ -506,6 +530,52 @@ fn repo_rules_docs_bounds_and_rule_errors() {
         [("app/a.md", "1234567890ab"), ("app/b.md", "second")]
     );
     assert!(result.rules["app/inner/b.ts"].is_empty());
+
+    put(root, "app/docs/nested.md", "base 🦊 text beyond budget");
+    let base = commit(&git, root);
+    put(root, "app/docs/nested.md", "changed doc at head");
+    fs::remove_file(root.join("app/b.md")).unwrap();
+    put(root, "app/head-only.md", "head-only sentinel");
+    let head = commit(&git, root);
+    let pinned = match_rules_with_diagnostics(
+        &git,
+        root,
+        &files,
+        3,
+        MatchRulesOptions {
+            source: RuleSource::BaseCommit(&base),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let review = input(root, &base, &head, &["app/a.ts"]);
+    let pack = assemble_input_pack(&review, &pinned.rules, &InputPackContext::default());
+    assert!(
+        pack.contains("### app/docs/nested.md\n```text\nbase 🦊 text\n```"),
+        "{pack}"
+    );
+    assert!(pack.contains("### app/b.md\n```text\nsecond\n```"));
+    for marker in [
+        "beyond budget",
+        "changed doc",
+        "head-only se",
+        "outside sent",
+        "### app/head-only.md",
+        "### outside.md",
+        "### app/link.md",
+        "### app/huge.md",
+    ] {
+        assert!(!pack.contains(marker), "{marker} leaked into pack");
+    }
+    let checkout =
+        match_rules_with_diagnostics(&git, root, &files, 3, MatchRulesOptions::default()).unwrap();
+    let pack = assemble_input_pack(&review, &checkout.rules, &InputPackContext::default());
+    assert!(
+        pack.contains("### app/docs/nested.md\n```text\nchanged doc \n```"),
+        "{pack}"
+    );
+    assert!(!pack.contains("### app/b.md"));
+
     for (yaml, expected) in [
         ("reviews: [", "invalid YAML:"),
         (
@@ -814,6 +884,137 @@ fn repo_rules_diff_rename_delete_binary_and_blobs() {
         let mapped = map_blob_to_blob(&git, root, &old_blob, &bad);
         assert_eq!(mapped.status, LineMapStatus::Unknown);
         assert!(mapped.diff_position(DiffSide::Right, 1).is_none());
+    }
+}
+
+#[test]
+fn repo_rules_pr_entry_checks_fail_open_to_the_base_fallback() {
+    let (context, git) = setup();
+    let root = &context.repo;
+    put(
+        root,
+        ".revu.yaml",
+        "reviews:\n  path_filters: ['!app/skip.ts']\n  path_instructions: [{path: '**/*.ts', instructions: Base fallback; read AGENTS.md}]\n",
+    );
+    put(root, "AGENTS.md", "unreadable convention and rule document");
+    put(
+        root,
+        "app/.revu.yaml",
+        "reviews: {path_filters: ['!app/keep.ts']}",
+    );
+    symlink(
+        "reviews: {path_filters: ['!keep.ts']}",
+        root.join("app/.revu.yml"),
+    )
+    .unwrap();
+    put(root, "app/.coderabbit.yaml", "x".repeat(1024 * 1024 + 1));
+    put(root, "app/AGENTS.md/ordinary", "entry is a directory");
+    symlink("symlink convention payload", root.join("app/CLAUDE.md")).unwrap();
+    let base = commit(&git, root);
+    put(
+        root,
+        "app/.coderabbit.yml",
+        "reviews: {path_instructions: [{path: '**', instructions: Head only}]}",
+    );
+    let head = commit(&git, root);
+    let trace = context.root().join("base-rule-trace");
+    let script = context.root().join("controlled-git");
+    shell_fixture(
+        &script,
+        format!(
+            r#"#!/bin/sh
+shift 6
+printf '%s\n' "$*" >> '{}'
+case "$1:$2" in
+  show:*:app/.revu.yaml|show:*:AGENTS.md) echo 'forced blob error' >&2; exit 2;;
+esac
+exec /usr/bin/git "$@"
+"#,
+            trace.display()
+        ),
+    )
+    .unwrap();
+    let git = git.with_executable(script);
+    let mut input = input(
+        root,
+        &base,
+        &head,
+        &["app/keep.ts", "app/also.ts", "app/skip.ts"],
+    );
+    input.mode = ReviewMode::Pr;
+    let selected = select_review_input(&git, &input, SelectionOptions::default());
+    assert_eq!(selected.input.changed_files, ["app/also.ts", "app/keep.ts"]);
+    assert_eq!(selected.input.hunks.len(), 2);
+    let matched = match_rules_with_diagnostics(
+        &git,
+        root,
+        &selected.input.changed_files,
+        4_000,
+        MatchRulesOptions {
+            source: RuleSource::BaseCommit(&base),
+            base_sha: Some(&base),
+            agents_md_rules: None,
+        },
+    )
+    .unwrap();
+    let pack = assemble_input_pack(
+        &selected.input,
+        &matched.rules,
+        &InputPackContext::default(),
+    );
+    assert!(pack.contains("Base fallback"));
+    assert!(!pack.contains("Head only"));
+    assert!(!pack.contains("symlink convention payload"));
+    assert!(!pack.contains("unreadable convention and rule document"));
+    assert_eq!(selected.diagnostics.len(), 2, "{:?}", selected.diagnostics);
+    assert_eq!(matched.diagnostics.len(), 4, "{:?}", matched.diagnostics);
+    assert_eq!(
+        matched
+            .diagnostics
+            .iter()
+            .filter(|note| note.starts_with("base rule AGENTS.md")
+                && note.contains("forced blob error"))
+            .count(),
+        1
+    );
+    for diagnostics in [&selected.diagnostics, &matched.diagnostics] {
+        assert!(
+            diagnostics
+                .iter()
+                .any(|note| note.contains("app/.revu.yaml") && note.contains("forced blob error"))
+        );
+        assert!(
+            diagnostics
+                .iter()
+                .any(|note| note.contains("app/.coderabbit.yaml") && note.contains("read limit"))
+        );
+    }
+    assert!(
+        matched
+            .diagnostics
+            .iter()
+            .any(|note| note.contains("app/AGENTS.md") && note.contains("not a regular file"))
+    );
+    let trace = fs::read_to_string(trace).unwrap();
+    for (path, calls) in [
+        ("app/.revu.yaml", 2),
+        ("app/.coderabbit.yaml", 2),
+        ("AGENTS.md", 1),
+    ] {
+        let lookup = format!("ls-tree --full-tree -z {base} -- :(literal){path}");
+        let read = format!("show {base}:{path}");
+        assert_eq!(trace.lines().filter(|line| *line == lookup).count(), calls);
+        assert_eq!(trace.lines().filter(|line| *line == read).count(), calls);
+        assert!(trace.find(&lookup).unwrap() < trace.find(&read).unwrap());
+    }
+    for path in [
+        "app/.revu.yml",
+        "app/.coderabbit.yml",
+        "app/CLAUDE.md",
+        "app/AGENTS.md",
+    ] {
+        assert!(trace.contains(&format!(":(literal){path}")));
+        assert!(!trace.contains(&format!("show {base}:{path}")));
     }
 }
 

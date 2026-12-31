@@ -8,7 +8,12 @@ use std::{
 };
 
 use cache_support::*;
-use revu_core::{config::parse_config, test_support::TestContext};
+use revu_core::{
+    config::parse_config,
+    input::ReviewMode,
+    test_support::TestContext,
+    types::{MatchedRule, RuleDoc},
+};
 use revu_engine::{
     cli::{
         local_cache::{
@@ -94,21 +99,34 @@ base_url = "http://127.0.0.1:9161/v1"
     runner
         .freeze_routes(&[REVIEWERS[0].model, "openai/verifier"])
         .unwrap();
-    let input = review_input(10);
+    let mut input = review_input(10);
+    input.mode = ReviewMode::Pr;
+    input.pr = Some(7);
     let profile = profile();
-    let rules = BTreeMap::new();
-    let chunks = chunks(&input, &rules);
+    let rule = MatchedRule {
+        rule_id: "yaml:**#fixture".into(),
+        path: "**".into(),
+        source: ".revu.yaml".into(),
+        instructions: "Old head instructions; see policy.md".into(),
+        docs: vec![RuleDoc {
+            path: "policy.md".into(),
+            text: "Old doc".into(),
+        }],
+    };
+    let file = &input.changed_files[0];
+    let rules = BTreeMap::from([(file.clone(), vec![rule.clone()])]);
+    let original_chunks = chunks(&input, &rules);
     let routing = ReviewRouting::default();
     let decision = DecisionCancellation::default();
     let cancel = CancellationToken::new();
-    let planned = tasks(&chunks, &profile, &routing, &decision).await;
+    let planned = tasks(&original_chunks, &profile, &routing, &decision).await;
     let state = StateDb::open(&ctx.state).unwrap();
     let settings = args(&input, &rules, &profile, &state, &cancel);
     let run = ReviewRunOptions {
         input: &input,
         rules: &rules,
         profile: &profile,
-        pack: settings.context,
+        pack: Default::default(),
         run_id: Some("cache-admission"),
         cancel: &cancel,
         timeout: Duration::from_secs(1),
@@ -175,8 +193,8 @@ base_url = "http://127.0.0.1:9161/v1"
         .start_run(StartRun {
             id: "cache-admission",
             repo: &input.repo,
-            pr: None,
-            mode: "staged",
+            pr: Some(7),
+            mode: "pr",
             started_at: Some(STAMP),
             pid: None,
             metrics: Default::default(),
@@ -218,6 +236,81 @@ base_url = "http://127.0.0.1:9161/v1"
     assert_eq!(admitted.load(Ordering::Relaxed), 1);
     assert_eq!(dispatched.load(Ordering::Relaxed), 1);
 
+    let mut updated = rule;
+    for (run_id, instructions, doc) in [
+        (
+            "base-instruction",
+            "Pinned base instructions; see policy.md",
+            "Old doc",
+        ),
+        (
+            "base-document",
+            "Pinned base instructions; see policy.md",
+            "Pinned base doc",
+        ),
+    ] {
+        updated.instructions = instructions.into();
+        updated.docs[0].text = doc.into();
+        let rules = BTreeMap::from([(file.clone(), vec![updated.clone()])]);
+        let chunks = chunks(&input, &rules);
+        let planned = tasks(&chunks, &profile, &routing, &decision).await;
+        let settings = args(&input, &rules, &profile, &state, &cancel);
+        let run = ReviewRunOptions {
+            rules: &rules,
+            run_id: Some(run_id),
+            ..run
+        };
+        let miss =
+            prepare_cache_for_runner(&planned, &settings, &runner, |w| panic!("{w}")).unwrap();
+        assert!(miss.active && miss.hits.is_empty(), "{run_id}");
+        let review = run_cached_reviews(&miss, &runner, &run).await.unwrap();
+        assert_eq!(review.attempts, 1, "{run_id}");
+        let verify = verify_cached_reviews(&input, &review, &runner, &verify_options)
+            .await
+            .unwrap();
+        let completion = build_cache_for_runner(
+            &miss,
+            &BuildFreshCacheGroups {
+                run_id,
+                review: &review,
+                verify: &verify,
+                ..build
+            },
+            &runner,
+        )
+        .unwrap();
+        persist_cache_for_runner(
+            &miss,
+            &PersistLocalCache {
+                repo: &input.repo,
+                run_id,
+                created_at: STAMP,
+                completion: &completion,
+                state: &state,
+                configured_signature: None,
+                execution_signature: None,
+                cancel: &cancel,
+            },
+            &runner,
+            |w| panic!("{w}"),
+        )
+        .unwrap();
+    }
+    let mut rows = state
+        .connection()
+        .prepare("SELECT run_id FROM chunk_results ORDER BY run_id")
+        .unwrap();
+    let origins: Vec<String> = rows
+        .query_map([], |row| row.get(0))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    assert_eq!(
+        origins,
+        ["base-document", "base-instruction", "cache-admission"]
+    );
+    assert_eq!(dispatched.load(Ordering::Relaxed), 3);
+
     let mut refused = runner.fork().unwrap();
     cancel.cancel();
     let rejected = refused
@@ -245,5 +338,5 @@ base_url = "http://127.0.0.1:9161/v1"
             .is_none()
     );
     assert!(runner.signature(REVIEWERS[0].model, "reviewer").is_some());
-    assert_eq!(dispatched.load(Ordering::Relaxed), 1);
+    assert_eq!(dispatched.load(Ordering::Relaxed), 3);
 }

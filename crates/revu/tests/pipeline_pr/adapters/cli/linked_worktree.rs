@@ -173,31 +173,35 @@ fn assert_inherited_consumer_and_cache_status(fixture: &Fixture) {
         );
         let mut calls = 0;
         let deadline = Instant::now() + Duration::from_secs(20);
-        while cached.try_wait().unwrap().is_none() {
-            assert!(Instant::now() < deadline, "cache replay timed out");
-            match endpoint.accept() {
-                Ok((stream, _)) => {
-                    stream.set_nonblocking(false).unwrap();
-                    stream
-                        .set_read_timeout(Some(Duration::from_secs(3)))
-                        .unwrap();
-                    calls += usize::from(
-                        handle_request(
-                            stream,
-                            &mut Some(|_: &Value| {
-                                json!({"message":{"content":format!("{LENSES}\n```json\n[]\n```")},"finish_reason":"stop"})
-                            }),
-                        )
-                        .is_some(),
-                    );
+        let stderr = thread::scope(|scope| {
+            // Drain the bounded child output queue while servicing any unexpected model calls.
+            let output = scope.spawn(|| assert_text(&mut cached, &statuses));
+            while !output.is_finished() {
+                assert!(Instant::now() < deadline, "cache replay timed out");
+                match endpoint.accept() {
+                    Ok((stream, _)) => {
+                        stream.set_nonblocking(false).unwrap();
+                        stream
+                            .set_read_timeout(Some(Duration::from_secs(3)))
+                            .unwrap();
+                        calls += usize::from(
+                            handle_request(
+                                stream,
+                                &mut Some(|_: &Value| {
+                                    json!({"message":{"content":format!("{LENSES}\n```json\n[]\n```")},"finish_reason":"stop"})
+                                }),
+                            )
+                            .is_some(),
+                        );
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(5))
+                    }
+                    Err(e) => panic!("{e}"),
                 }
-                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                    thread::sleep(Duration::from_millis(5))
-                }
-                Err(e) => panic!("{e}"),
             }
-        }
-        let stderr = assert_text(&mut cached, &statuses);
+            output.join().unwrap()
+        });
         assert_eq!(calls, 0, "{command:?}: {stderr}");
         let db = StateDb::open(cached.root().join("state.db")).unwrap();
         let reused: i64 = db

@@ -1,7 +1,6 @@
 use revu_core::child_env::ChildEnv;
 use revu_core::input::repo_contracts::{BaseTreeReadOutcome, ChangeStatus};
-use revu_core::test_support::shell_fixture;
-use revu_core::test_support::{ChildLimits, TestContext};
+use revu_core::test_support::{ChildLimits, TEST_WATCHDOG, TestContext, shell_fixture};
 use revu_engine::diff::parse::{DiffParseError, changed_paths, parse_unified_diff};
 use revu_engine::input::git::{Git, GitError, GitOptions};
 use revu_engine::input::reviewed_source::{BaseTreeReader, ReviewedSource, read_reviewed_source};
@@ -398,7 +397,8 @@ fn repo_git_diff_metadata_and_pinned_source() {
         cwd: repo,
         tree: &head,
     };
-    let deadline = Duration::from_secs(2);
+    // This checks pinned bytes, not latency across the three Git subprocesses.
+    let deadline = TEST_WATCHDOG;
     assert_eq!(
         reader.read("a.txt", 4, deadline, None).unwrap(),
         BaseTreeReadOutcome::Blob {

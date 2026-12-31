@@ -147,6 +147,7 @@ pub struct PrSummaryInput<'a> {
     pub risk: Option<&'a RiskReport>,
     pub failures: &'a [StageFailure],
     pub diagnostics: &'a [String],
+    pub rule_change_notice: Option<&'a str>,
     pub recall: Option<&'a RecallSummary>,
     pub outcome_suppressed: u64,
     pub profile: ProfileOptions<'a>,
@@ -474,6 +475,9 @@ fn render_summary(
         String::new(),
         format!("Inline comments: {}", input.inline.len()),
     ]);
+    if let Some(notice) = input.rule_change_notice {
+        lines.extend([String::new(), escape_text(notice)]);
+    }
     if let Some(s) = input.since_last_review {
         lines.extend(strings(["", "### Since last review", ""]));
         lines.push(format!(
@@ -611,6 +615,9 @@ fn bound_summary(input: &PrSummaryInput<'_>) -> String {
         String::new(),
         format!("Inline comments: {}", input.inline.len()),
     ]);
+    if let Some(notice) = input.rule_change_notice {
+        lines.extend([String::new(), escape_text(notice)]);
+    }
     if !input.failures.is_empty() {
         lines.extend([String::new(),format!("Review incomplete: {} stage failure(s). Findings do not represent a complete review.",input.failures.len())]);
     }

@@ -20,6 +20,7 @@ use revu_core::{
     config::{Config, resolve_repo_runtime_config},
     cost::{Prices, UsageCostTotals, aggregate_run_costs},
     cost_guard::CostGuardInput,
+    input::repo_contracts::{ChangeStatus, PreparedChange},
     model_overrides::{model_for_reviewer, resolve_effective_models},
     output::wire::OutputFormat,
     path::parse_github_origin,
@@ -96,7 +97,10 @@ use crate::{
         walkthrough as walkthrough_output,
     },
     providers::{build_github_vcs_provider, recall_review},
-    rules::coderabbit::{MatchRulesOptions, match_rules_with_diagnostics},
+    rules::{
+        coderabbit::{MatchRulesOptions, RuleSource, match_rules_with_diagnostics},
+        config::{REPO_CONFIG_FILES, push_base_rule_diagnostic},
+    },
     runner::{contracts::Runner, decision::DecisionCancellation, direct::create_runner},
     stages::{
         accounting::StageAccounting,
@@ -551,6 +555,7 @@ async fn review_pinned(
     let repo = &pinned.reference.repo;
     let input = &selected.input;
     let raw = &pinned.prepared.input;
+    let rule_change_notice = pending_rule_notice(&pinned.prepared.prepared_changes);
     if options.cancel.is_cancelled() {
         return Err(ABORTED.into());
     }
@@ -585,6 +590,10 @@ async fn review_pinned(
         events.enable_qmd_diagnostics();
     }
     let no_op = pinned.scope == PrScope::Incremental && input.hunks.is_empty();
+    let mut diagnostics = Vec::new();
+    for note in &selected.diagnostics {
+        push_base_rule_diagnostic(&mut diagnostics, note);
+    }
     let profile = profile_for(
         options,
         repository,
@@ -623,12 +632,24 @@ async fn review_pinned(
         let mut stats = measured.stats(0);
         stats["skipped_reason"] = json!(reason);
         stats["chunks_reused"] = json!(0);
+        if !diagnostics.is_empty() {
+            stats["selection_diagnostics"] = json!(diagnostics);
+        }
+        if let Some(notice) = &rule_change_notice {
+            stats["rule_change_notice"] = json!(notice);
+        }
         record_approval(
             &mut stats,
             approval_for(options, ApprovalRunStatus::Completed, &[]).as_ref(),
         );
         if options.format == OutputFormat::Text {
             warn(reason);
+            for note in &diagnostics {
+                warn(note);
+            }
+            if let Some(notice) = &rule_change_notice {
+                warn(notice);
+            }
             if let Some(links) = &links {
                 warn(&links.render_status(None, linked_context::skip_reason(input, false)));
             }
@@ -664,6 +685,7 @@ async fn review_pinned(
         &input.changed_files,
         review_cfg["doc_inline_tokens"].as_u64().unwrap_or(4_000) as usize,
         MatchRulesOptions {
+            source: RuleSource::BaseCommit(&input.base_sha),
             base_sha: Some(&input.base_sha),
             agents_md_rules: review_cfg["agents_md_rules"].as_bool(),
         },
@@ -2438,7 +2460,13 @@ async fn review_pinned(
     stats["steps"] = json!(measured.usage.turns);
     stats["models"] = json!(models);
     stats["excluded"] = json!(selected.excluded);
-    stats["selection_diagnostics"] = json!(selected.diagnostics);
+    for note in &rules.diagnostics {
+        push_base_rule_diagnostic(&mut diagnostics, note);
+    }
+    stats["selection_diagnostics"] = json!(diagnostics);
+    if let Some(notice) = &rule_change_notice {
+        stats["rule_change_notice"] = json!(notice);
+    }
     stats["fix_checks"] = json!(fix.completed);
     stats["timed_out"] = json!(
         review
@@ -2508,8 +2536,6 @@ async fn review_pinned(
                 .len() as u64,
             total_files: input.changed_files.len() as u64,
         };
-        let mut diagnostics = selected.diagnostics.clone();
-        diagnostics.extend(rules.diagnostics.iter().cloned());
         diagnostics.extend(fix.diagnostics.iter().cloned());
         diagnostics.push(format!(
             "Duplicate checking: {}; {} request(s), {} selected pair(s), {} omitted, {} merged. ",
@@ -2603,6 +2629,7 @@ async fn review_pinned(
                     unverified: &unverified,
                     approval: approval.as_ref(),
                     diagnostics: &diagnostics,
+                    rule_change_notice: rule_change_notice.as_deref(),
                     since_last_review: (!fix.decisions.is_empty()).then_some(&since),
                     static_tools: Some(&static_tools),
                     static_checks: &static_checks,
@@ -2671,6 +2698,9 @@ async fn review_pinned(
         }
     }
     if !should_post && options.format == OutputFormat::Text {
+        for note in &diagnostics {
+            warn(note);
+        }
         if let Some(reason) = skipped {
             stdout.extend_from_slice(format!("Skipped review: {reason}\n\n").as_bytes());
         }
@@ -2680,6 +2710,10 @@ async fn review_pinned(
             filtered.overflow.len(),
             profile.verify,
         );
+        if let Some(notice) = &rule_change_notice {
+            text.push_str("\n\n");
+            text.push_str(notice);
+        }
         if verified.reused > 0 {
             text.push_str(&format!("\n\nVerifier memo reused: {}", verified.reused));
         }
@@ -2979,6 +3013,30 @@ fn scope_name(scope: PrScope) -> &'static str {
         PrScope::Full => "full",
         PrScope::Incremental => "incremental",
     }
+}
+
+fn pending_rule_notice(changes: &[PreparedChange]) -> Option<String> {
+    let is_rule = |path: Option<&str>| {
+        path.and_then(|path| path.rsplit('/').next())
+            .is_some_and(|name| REPO_CONFIG_FILES.contains(&name))
+    };
+    let (mut added, mut changed, mut deleted) = (0, 0, 0);
+    for change in changes {
+        let old = is_rule(change.old_path.as_deref());
+        let new = is_rule(change.new_path.as_deref());
+        match change.status {
+            ChangeStatus::Added | ChangeStatus::Copied => added += usize::from(new),
+            ChangeStatus::Modified => changed += usize::from(new),
+            ChangeStatus::Deleted => deleted += usize::from(old),
+            ChangeStatus::Renamed => {
+                added += usize::from(new);
+                deleted += usize::from(old);
+            }
+        }
+    }
+    (added + changed + deleted > 0).then(|| format!(
+        "Review rule files: {added} added, {changed} changed, {deleted} deleted. This review uses the merge base; rule changes take effect after merge."
+    ))
 }
 
 fn dry_run_text(findings: &[Finding], inline: usize, overflow: usize, verify: bool) -> String {

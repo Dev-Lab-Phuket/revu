@@ -66,7 +66,7 @@ use crate::{
         walkthrough as walkthrough_output,
     },
     providers::{build_memory_provider, recall_review, review_context_provider},
-    rules::coderabbit::{MatchRulesOptions, match_rules_with_diagnostics},
+    rules::coderabbit::{MatchRulesOptions, RuleSource, match_rules_with_diagnostics},
     runner::{
         admission::AdmissionGuards, contracts::Runner, decision::DecisionCancellation,
         direct::create_runner,
@@ -188,6 +188,7 @@ pub(super) async fn review(
             .as_u64()
             .unwrap_or_default() as usize,
         MatchRulesOptions {
+            source: RuleSource::Checkout,
             base_sha: Some(&input.base_sha),
             agents_md_rules: config["review"]["agents_md_rules"].as_bool(),
         },

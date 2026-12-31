@@ -15,7 +15,7 @@ use super::learnings::{LearningError, LearningStore};
 use crate::{
     feedback::classify::{Classifier, parse_fenced},
     input::git::{Git, GitOptions},
-    rules::coderabbit::{DEFAULT_DOC_TOKEN_BUDGET, MatchRulesOptions, match_rules},
+    rules::coderabbit::{DEFAULT_DOC_TOKEN_BUDGET, MatchRulesOptions, RuleSource, match_rules},
     runner::contracts::Runner,
 };
 
@@ -244,6 +244,7 @@ pub fn effective_rules(git: &Git, repo: &Path) -> Result<(Vec<MatchedRule>, bool
         &paths,
         DEFAULT_DOC_TOKEN_BUDGET,
         MatchRulesOptions {
+            source: RuleSource::Checkout,
             base_sha: None,
             agents_md_rules: Some(false),
         },
