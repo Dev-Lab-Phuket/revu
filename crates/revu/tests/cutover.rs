@@ -105,6 +105,10 @@ fn cutover_inventory_ci_and_docs_use_rust() {
 
     let mut rust_steps = BTreeSet::new();
     let legacy_step = Regex::new(r"(?i)\b(?:bunx?|node(?:js)?|npm|npx)\b").unwrap();
+    let action_pin = Regex::new(
+        r#"(?:^\s*(?:-\s+)?|[,{]\s*)(?:uses|"uses"|'uses')\s*:\s*["']?([^\s@#,'"{}]+@[0-9a-fA-F]{40})["']?(?:\s*[,}][^#]*)?\s+#\s+v\S+\s*$"#,
+    )
+    .unwrap();
     for entry in fs::read_dir(root().join(".github/workflows")).unwrap() {
         let path = entry.unwrap().path();
         if !matches!(
@@ -119,10 +123,37 @@ fn cutover_inventory_ci_and_docs_use_rust() {
             "legacy CI setup or command in {}",
             path.display()
         );
-        rust_steps.extend(
-            body.lines()
-                .filter_map(|line| line.trim().strip_prefix("- run: cargo ").map(str::to_owned)),
+        // YAML finds every action use, including flow mappings. Only the
+        // release comments need to be checked against the source text.
+        let workflow: serde_yaml_ng::Value = serde_yaml_ng::from_str(&body)
+            .unwrap_or_else(|error| panic!("invalid YAML in {}: {error}", path.display()));
+        let mut actions: Vec<_> = workflow["jobs"]
+            .as_mapping()
+            .unwrap()
+            .values()
+            .flat_map(|job| {
+                std::iter::once(job).chain(job["steps"].as_sequence().into_iter().flatten())
+            })
+            .filter_map(|step| step.get("uses"))
+            .map(|action| action.as_str().expect("uses must be a string"))
+            .collect();
+        let mut pins: Vec<_> = body
+            .lines()
+            .filter_map(|line| action_pin.captures(line).map(|pin| pin.extract::<1>().1[0]))
+            .collect();
+        actions.sort_unstable();
+        pins.sort_unstable();
+        assert_eq!(
+            actions,
+            pins,
+            "expected a full action commit SHA and release comment for each use in {}",
+            path.display()
         );
+        for line in body.lines() {
+            if let Some(step) = line.trim().strip_prefix("- run: cargo ") {
+                rust_steps.insert(step.to_owned());
+            }
+        }
     }
     for step in [
         "fmt --all -- --check",
@@ -133,6 +164,93 @@ fn cutover_inventory_ci_and_docs_use_rust() {
     }
     let harness = fs::read_to_string(root().join("ci/accept.sh")).unwrap();
     assert!(harness.contains("cargo test --locked") && !legacy_step.is_match(&harness));
+}
+
+fn workflow_run_steps(workflow: &str) -> BTreeSet<String> {
+    let workflow: serde_yaml_ng::Value = serde_yaml_ng::from_str(workflow).unwrap();
+    // Count direct commands in workflow steps, not text inside a shell script.
+    workflow["jobs"]
+        .as_mapping()
+        .expect("expected CI jobs")
+        .values()
+        .flat_map(|job| job["steps"].as_sequence().into_iter().flatten())
+        .filter_map(|step| step.get("run"))
+        .map(|run| run.as_str().expect("run must be a string").trim())
+        .filter(|run| !run.contains('\n'))
+        .map(str::to_owned)
+        .collect()
+}
+
+#[test]
+fn cutover_inventory_ci_does_not_count_shell_text_as_a_step() {
+    let workflow = "\
+jobs:
+  acceptance:
+    steps:
+      - run: ci/accept.sh providers_context
+      - run: |
+          cat <<'EOF'
+          - run: ci/accept.sh providers_vcs
+          EOF
+";
+    assert_eq!(
+        workflow_run_steps(workflow),
+        BTreeSet::from(["ci/accept.sh providers_context".to_owned()])
+    );
+}
+
+#[test]
+fn cutover_inventory_ci_runs_release_and_acceptance_checks() {
+    let workflow = fs::read_to_string(root().join(".github/workflows/lint.yml")).unwrap();
+    let steps = workflow_run_steps(&workflow);
+    for step in [
+        "cargo build --release --locked -p revu",
+        r#"cp target/release/revu "$RUNNER_TEMP/revu-release""#,
+        "ci/accept.sh release_smoke -p revu --release --test release_smoke",
+    ] {
+        assert!(steps.contains(step), "missing CI step: {step}");
+    }
+    assert!(
+        workflow.lines().any(|line| line.trim()
+            == "REVU_RELEASE_SMOKE_BINARY: ${{ runner.temp }}/revu-release"),
+        "CI release smoke must exercise the saved release binary"
+    );
+
+    // Read only the case arms that map a filter to an inventory.
+    let harness = fs::read_to_string(root().join("ci/accept.sh")).unwrap();
+    let (_, cases) = harness.split_once("\ncase $filter in\n").unwrap();
+    let (cases, _) = cases.split_once("\nesac\n").unwrap();
+    let filters: Vec<_> = cases
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty() && !line.starts_with('#'))
+        .map(|line| {
+            let (patterns, assignment) = line
+                .split_once(')')
+                .unwrap_or_else(|| panic!("unrecognized inventory arm in ci/accept.sh: {line}"));
+            assert!(
+                assignment.trim_start().starts_with("inventory="),
+                "unrecognized inventory assignment in ci/accept.sh: {line}"
+            );
+            patterns
+        })
+        .flat_map(|patterns| patterns.split('|').map(str::trim))
+        .collect();
+    assert!(
+        !filters.is_empty(),
+        "no acceptance inventories in ci/accept.sh"
+    );
+    let ci_filters: BTreeSet<_> = steps
+        .iter()
+        .filter_map(|step| step.strip_prefix("ci/accept.sh "))
+        .filter_map(|args| args.split_whitespace().next())
+        .collect();
+    for filter in filters {
+        assert!(
+            ci_filters.contains(filter),
+            "missing CI inventory: {filter}"
+        );
+    }
 }
 
 #[test]

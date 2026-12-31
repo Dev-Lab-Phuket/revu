@@ -7,7 +7,10 @@ cargo fmt --all -- --check
 cargo clippy --workspace --all-targets --locked -- -D warnings
 cargo test --workspace --locked
 cargo build --release --locked -p revu
-ci/accept.sh release_smoke -p revu --test release_smoke
+# Save the release binary before Cargo can relink it for the tests.
+cp target/release/revu target/release/revu-smoke
+REVU_RELEASE_SMOKE_BINARY="$PWD/target/release/revu-smoke" \
+  ci/accept.sh release_smoke -p revu --release --test release_smoke
 # Optional: explicitly install a local lint hook
 sh scripts/install-lint-hook.sh
 ```
@@ -26,10 +29,13 @@ tree rather than an isolated index snapshot. The shared copy also runs on older
 branches, which may not have the Cargo workspace. Git's `--no-verify` option
 bypasses any local hook; it does not bypass CI.
 
-CI runs format, Clippy, and workspace tests on Linux and macOS with locked
-Cargo dependencies and default features (`onnx` is opt-in). CI has read-only
-repository permissions and no saved checkout credentials or supplied secrets. Tests use mock model/OAuth boundaries and
-isolated state. Administrators must configure required checks separately.
+CI runs format, Clippy, workspace tests, the named acceptance inventories, and
+the release build and smoke test on Linux and macOS with locked Cargo dependencies
+and default features (`onnx` is opt-in). A separate RustSec advisory check runs
+on dependency or advisory configuration changes and daily. CI has read-only
+repository permissions and no saved checkout credentials or supplied secrets.
+Tests use mock model/OAuth boundaries and isolated state. Administrators must
+configure required checks separately.
 
 The installer and hook can be exercised with disposable Git repositories and
 fake Cargo, without installing anything into your checkout:

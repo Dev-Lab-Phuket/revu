@@ -90,6 +90,8 @@ Preserve finding/fingerprint identities, filtered incremental scope, cache corre
 
 For each change, record the exact checks run and relevant limitations in the pull request. Run focused regression tests while implementing, then the full workspace tests, format check, Clippy and release build after reconciling changes. Keep private source, account information, provider transcripts and operational logs out of public evidence. Offline tests do not substitute for a completed required self-review, and a guard refusal must not be reported as success.
 
+CI runs the named acceptance inventories and the locked release build and smoke test on Linux and macOS. A separate RustSec advisory check runs on dependency or advisory configuration changes and daily.
+
 <!-- gitnexus:start -->
 # GitNexus — Code Intelligence
 

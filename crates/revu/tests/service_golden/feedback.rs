@@ -1,6 +1,6 @@
 use std::{ffi::OsStr, fs};
 
-use revu_core::test_support::{ChildLimits, TestContext};
+use revu_core::test_support::{ChildLimits, TEST_WATCHDOG, TestContext};
 use revu_engine::feedback::{
     command_delivery::{command_reply_marker, marked_command_reply},
     command_executor::{AdmittedCommand, command_intent},
@@ -118,9 +118,9 @@ fn service_feedback_cli_classifies_resolves_and_does_not_replay() {
     let root = &fixture.repo;
     let tcp = TcpListener::bind("127.0.0.1:0").unwrap();
     let address = tcp.local_addr().unwrap();
-    let worker = std::thread::spawn(move || {
+    let serve_classifier = move || {
         tcp.set_nonblocking(true).unwrap();
-        let until = std::time::Instant::now() + Duration::from_secs(20);
+        let until = std::time::Instant::now() + TEST_WATCHDOG;
         let mut line = String::new();
         let mut request = loop {
             assert!(std::time::Instant::now() < until, "no classifier request");
@@ -175,7 +175,7 @@ fn service_feedback_cli_classifies_resolves_and_does_not_replay() {
         let response = serde_json::json!({"choices":[{"message":{"content":"```json\n{\"outcome\":\"accepted\",\"confidence\":0.9}\n```"},"finish_reason":"stop"}],"usage":{"prompt_tokens":10,"completion_tokens":4}}).to_string();
         write!(request.get_mut(),"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{response}",response.len()).unwrap();
         tcp
-    });
+    };
     let path = concat!(
         env!("CARGO_MANIFEST_DIR"),
         "/../../parity/service/service_feedback/thread-fixture.sh"
@@ -261,6 +261,8 @@ fn service_feedback_cli_classifies_resolves_and_does_not_replay() {
             .output()
             .unwrap()
     };
+    // Start the classifier watchdog only after the Git and state fixtures are ready.
+    let worker = std::thread::spawn(serve_classifier);
     let first = run();
     assert_eq!(
         first.status.code().map(i64::from),

@@ -5,8 +5,14 @@ use std::{
     path::{Path, PathBuf},
 };
 
-const BINARY: &str = env!("CARGO_BIN_EXE_revu");
 const ROOT: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../..");
+
+fn binary() -> PathBuf {
+    // Cargo may relink the CLI with dev-dependency features when building tests.
+    std::env::var_os("REVU_RELEASE_SMOKE_BINARY")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(env!("CARGO_BIN_EXE_revu")))
+}
 
 #[test]
 fn release_smoke_standalone_cli() {
@@ -18,7 +24,7 @@ fn release_smoke_standalone_cli() {
     // inherit the writable executable descriptor from this test process.
     assert!(
         std::process::Command::new("/bin/cp")
-            .arg(BINARY)
+            .arg(binary())
             .arg(&executable)
             .status()
             .unwrap()
@@ -104,7 +110,7 @@ fn files_under(dir: &Path) -> Vec<PathBuf> {
 fn release_smoke_embedded_assets_match_repository_bytes() {
     // Search the executable, not the integration-test binary: compiling a second
     // copy into the test could pass even if the shipped executable omitted it.
-    let binary = fs::read(BINARY).unwrap();
+    let binary = fs::read(binary()).unwrap();
     let root = Path::new(ROOT);
     let mut assets = Vec::new();
     for dir in ["agents", "prompts", "themes", "skills"] {
