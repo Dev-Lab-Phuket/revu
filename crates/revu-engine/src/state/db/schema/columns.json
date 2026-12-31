@@ -125,6 +125,20 @@
       "notnull": 0,
       "dflt_value": null,
       "pk": 0
+    },
+    {
+      "name": "summary_run_id",
+      "type": "TEXT",
+      "notnull": 0,
+      "dflt_value": null,
+      "pk": 0
+    },
+    {
+      "name": "summary_head_sha",
+      "type": "TEXT",
+      "notnull": 0,
+      "dflt_value": null,
+      "pk": 0
     }
   ],
   "findings": [

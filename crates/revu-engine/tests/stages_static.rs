@@ -477,6 +477,43 @@ async fn stages_static_artifact_refuses_corrupt_and_excess_entry_archives() {
 }
 
 #[tokio::test]
+async fn stages_static_artifact_keeps_good_report_when_a_member_checksum_is_wrong() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut bytes = zip_bytes(&[
+        ("damaged.json", eslint_report("damaged.ts")),
+        ("valid.json", eslint_report("valid.ts")),
+    ]);
+    // Change the bad member's CRC in both headers without altering its payload.
+    for (signature, offset) in [(b"PK\x03\x04", 14), (b"PK\x01\x02", 16)] {
+        let crc = bytes
+            .windows(4)
+            .position(|window| window == signature)
+            .unwrap()
+            + offset;
+        bytes[crc] ^= 1;
+    }
+    let vcs = Vcs::new(CheckStatus::Ok, Download::Archive(bytes));
+    let rows = run_static_stage(
+        &[artifact_tool()],
+        &input(temp.path(), ReviewMode::Pr, &[]),
+        StaticStageOptions {
+            vcs: Some(&vcs),
+            temp_root: Some(temp.path()),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(rows[0].status, StaticStatus::Failed);
+    let detail = rows[0].detail.as_deref().unwrap();
+    assert!(detail.starts_with("Partial coverage: 1 unread"), "{detail}");
+    assert!(detail.contains("1 unread ZIP members"), "{detail}");
+    assert!(detail.contains("damaged.json"), "{detail}");
+    assert_eq!(rows[0].findings.len(), 1);
+    assert_eq!(rows[0].findings[0].file, "valid.ts");
+}
+
+#[tokio::test]
 async fn stages_static_artifact_rejects_underreported_expansion() {
     let temp = tempfile::tempdir().unwrap();
     let mut report = eslint_report("oversized.ts");
@@ -509,9 +546,59 @@ async fn stages_static_artifact_rejects_underreported_expansion() {
     assert!(rows[0].findings.is_empty());
     let detail = rows[0].detail.as_deref().unwrap();
     assert!(
-        detail.contains("byte cap exceeded") || detail.contains("ZIP corrupt"),
+        detail.starts_with("Partial coverage: 1 unread") && detail.contains("report.json"),
         "{detail}"
     );
+}
+
+#[tokio::test]
+async fn stages_static_artifact_charges_underreported_bytes_to_the_total_cap() {
+    let temp = tempfile::tempdir().unwrap();
+    let padded_report = |file, len| {
+        let mut report = eslint_report(file);
+        report.push_str(&" ".repeat(len - report.len()));
+        report
+    };
+    let empty_report = "[]".to_owned() + &" ".repeat(999_998);
+    let mut archive = zip_bytes(&[
+        ("0-damaged.json", "[]".into()),
+        ("1.json", padded_report("kept.ts", 999_800)),
+        ("2.json", empty_report.clone()),
+        ("3.json", empty_report.clone()),
+        ("4.json", empty_report.clone()),
+        ("5.json", empty_report),
+        ("6.json", padded_report("over-cap.ts", 200)),
+    ]);
+    // The two decoded bytes do not fit in the one byte declared by this member.
+    for (signature, offset) in [(b"PK\x03\x04", 22), (b"PK\x01\x02", 24)] {
+        let index = archive
+            .windows(4)
+            .position(|window| window == signature)
+            .unwrap()
+            + offset;
+        archive[index..index + 4].copy_from_slice(&1u32.to_le_bytes());
+    }
+    let vcs = Vcs::new(CheckStatus::Ok, Download::Archive(archive));
+    let rows = run_static_stage(
+        &[artifact_tool()],
+        &input(temp.path(), ReviewMode::Pr, &[]),
+        StaticStageOptions {
+            vcs: Some(&vcs),
+            temp_root: Some(temp.path()),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(rows[0].status, StaticStatus::Failed);
+    assert_eq!(
+        rows[0].detail.as_deref(),
+        Some(
+            "Partial coverage: 2 unread (0 file limit, 1 byte cap, 1 unread ZIP members; first: \"0-damaged.json\"), 0 parse errors"
+        )
+    );
+    assert_eq!(rows[0].findings.len(), 1);
+    assert_eq!(rows[0].findings[0].file, "kept.ts");
 }
 
 #[tokio::test]

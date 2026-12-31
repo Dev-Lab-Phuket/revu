@@ -54,6 +54,11 @@ fn migrate_locked(conn: &mut Connection) -> Result<(), StateError> {
     } else {
         upgrade(&tx, version)?;
     }
+    add(
+        &tx,
+        "prs",
+        &[("summary_run_id", "TEXT"), ("summary_head_sha", "TEXT")],
+    )?;
     schema::verify(&tx, true)?;
     if version < SCHEMA_VERSION {
         tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;

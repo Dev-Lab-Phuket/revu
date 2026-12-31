@@ -49,6 +49,17 @@ pub enum GhError {
 }
 
 impl GhError {
+    pub(crate) fn is_request_failure(&self) -> bool {
+        !matches!(
+            self,
+            Self::Malformed(_)
+                | Self::OutputLimit
+                | Self::Invalid(_)
+                | Self::NotDispatched(_)
+                | Self::Cancelled
+        )
+    }
+
     pub fn not_dispatched(&self) -> bool {
         matches!(self, Self::NotDispatched(_))
     }

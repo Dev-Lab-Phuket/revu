@@ -105,6 +105,7 @@ pub struct StaticStageOptions<'a> {
     pub osv_packages: &'a [String],
     pub osv_transport: Option<&'a dyn OsvTransport>,
     pub vcs: Option<&'a dyn ActionsProvider>,
+    pub retry_ci_request_errors: bool,
     pub repo_slug: Option<&'a str>,
     pub process: Option<&'a ProcessSettings>,
     pub temp_root: Option<&'a Path>,
@@ -207,6 +208,12 @@ async fn run_ci(
     let skipped = |detail: &str| result(&tool.name, StaticStatus::Skipped, Some(detail), vec![]);
     let failed = |detail: &str| result(&tool.name, StaticStatus::Failed, Some(detail), vec![]);
     let fetch_failed = |error: ProviderError| match error.downcast_ref::<crate::vcs::GhError>() {
+        Some(error) if options.retry_ci_request_errors && error.is_request_failure() => result(
+            &tool.name,
+            StaticStatus::Pending,
+            Some("CI evidence request failed"),
+            vec![],
+        ),
         Some(crate::vcs::GhError::Exit { .. }) => failed("CI evidence request failed"),
         _ => failed(&error.to_string()),
     };

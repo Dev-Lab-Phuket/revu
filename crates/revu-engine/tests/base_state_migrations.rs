@@ -198,6 +198,32 @@ fn base_state_backfills_latest_attempted_head_on_v31_and_v32() {
 }
 
 #[test]
+fn base_state_adds_summary_identity_without_changing_existing_rows() {
+    let fixture = TestContext::new().unwrap();
+    let db = StateDb::open(&fixture.state).unwrap();
+    db.connection()
+        .execute_batch(
+            "ALTER TABLE prs DROP COLUMN summary_run_id;
+             ALTER TABLE prs DROP COLUMN summary_head_sha;
+             INSERT INTO prs(repo,number,last_reviewed_sha,summary_comment_id,summary_markdown,static_pending,updated_at)
+             VALUES ('owner/repo',1,'head','77','existing summary',1,'2026-01-01');",
+        )
+        .unwrap();
+    drop(db);
+    let preview = StateDb::open_read_only(&fixture.state).unwrap();
+    let db = StateDb::open(&fixture.state).unwrap();
+    for state in [preview.state(), &db] {
+        let row = state.get_pr_state("owner/repo", 1).unwrap().unwrap();
+        assert_eq!(row.last_reviewed_sha.as_deref(), Some("head"));
+        assert_eq!(row.summary_comment_id.as_deref(), Some("77"));
+        assert_eq!(row.summary_markdown.as_deref(), Some("existing summary"));
+        assert!(row.static_pending);
+        assert_eq!(row.summary_run_id, None);
+        assert_eq!(row.summary_head_sha, None);
+    }
+}
+
+#[test]
 fn base_state_repairs_stale_tui_action_before_unique_index() {
     let fixture = TestContext::new().unwrap();
     let db = StateDb::open(&fixture.state).unwrap();

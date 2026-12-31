@@ -950,12 +950,9 @@ pub(super) async fn review(
             config_syntax: checks["config_syntax"].as_bool(),
             secrets: checks["secrets"].as_bool(),
             osv_packages: &strings(&checks["osv_packages"]),
-            osv_transport: None,
-            vcs: None,
-            repo_slug: None,
-            process: None,
             temp_root: Some(opts.tmp),
             cancel: Some(run.cancel),
+            ..Default::default()
         },
     )
     .await

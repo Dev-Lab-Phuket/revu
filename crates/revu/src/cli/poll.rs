@@ -747,10 +747,7 @@ impl Poll<'_> {
                 .record_successful_post(SuccessfulPost {
                     repo: &reference.repo,
                     pr: number,
-                    head_sha: prior
-                        .as_ref()
-                        .and_then(|row| row.last_reviewed_sha.as_deref())
-                        .unwrap_or(head),
+                    head_sha: head,
                     summary_comment_id: &posted.summary_id,
                     run_id: &id,
                     findings: &[],
@@ -1549,6 +1546,84 @@ mod tests {
             Some("<!-- revu:summary -->")
         );
         assert!(row.static_pending);
+    }
+
+    #[tokio::test]
+    async fn oversized_refusal_records_the_live_head_without_advancing_reviewed_head() {
+        let ctx = TestContext::new().unwrap();
+        let config_path = ctx.repo.join("config.toml");
+        fs::write(&config_path, "").unwrap();
+        let settings = Configured {
+            config: load_config(
+                Some(&config_path),
+                Some(&ctx.home),
+                Some(&ctx.xdg_config),
+                &ctx.repo,
+            )
+            .unwrap(),
+            home: Some(ctx.home.clone()),
+            cwd: ctx.repo.clone(),
+            config_dir: ctx.xdg_config.clone(),
+        };
+        let gh = ctx.repo.join("gh");
+        shell_fixture(
+            &gh,
+            r#"#!/bin/sh
+case "$*" in
+    'api user --jq .login') printf '%s\n' 'revu[bot]' ;;
+    'api repos/owner/repo/issues/1/comments --paginate --slurp') printf '%s\n' '[[]]' ;;
+    'api repos/owner/repo/issues/1/comments --method POST --input -')
+        /bin/cat > "${0%/*}/posted.json"
+        printf '%s\n' '{"id":77}' ;;
+    *) exit 42 ;;
+esac
+"#,
+        )
+        .unwrap();
+        let env = ChildEnv::new();
+        let provider = Gh::new(gh, &env);
+        let db = StateDb::open(&ctx.state).unwrap();
+        let old_head = "b".repeat(40);
+        db.connection()
+            .execute(
+                "INSERT INTO prs(repo,number,last_reviewed_sha,updated_at)
+                 VALUES (?1,1,?2,'2026-01-01T00:00:00.000Z')",
+                (REPO, &old_head),
+            )
+            .unwrap();
+        let poll = Poll {
+            settings: &settings,
+            path: &ctx.state,
+            env: &env,
+            overrides: &ModelStats::new(),
+            git: Git::new(&env),
+            provider: Some(&provider),
+            cancel: &CancellationToken::new(),
+            state: RefCell::new(db),
+            warnings: RefCell::new(HashSet::new()),
+        };
+        let reference = PrRef {
+            repo: REPO.into(),
+            number: 1,
+        };
+        let refusal = serde_json::json!({"planned": 2, "max": 1});
+        poll.oversized(&provider, &reference, HEAD, &refusal, &|| true)
+            .await
+            .unwrap();
+
+        let state = poll.state.borrow();
+        let row = state.get_pr_state(REPO, 1).unwrap().unwrap();
+        assert_eq!(row.last_reviewed_sha.as_deref(), Some(old_head.as_str()));
+        assert_eq!(row.summary_head_sha.as_deref(), Some(HEAD));
+        assert_eq!(row.summary_comment_id.as_deref(), Some("77"));
+        let posted: Value =
+            serde_json::from_slice(&fs::read(ctx.repo.join("posted.json")).unwrap()).unwrap();
+        assert_eq!(posted["body"].as_str(), row.summary_markdown.as_deref());
+        let run = state
+            .get_run(row.summary_run_id.as_deref().unwrap())
+            .unwrap()
+            .unwrap();
+        assert_eq!(run.status, "refused");
     }
 
     fn command_for_test(id: u64, body: &str, at: &str) -> Value {

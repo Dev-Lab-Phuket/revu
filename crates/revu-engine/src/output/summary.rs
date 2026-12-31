@@ -241,30 +241,6 @@ pub fn render_footer(footer: Option<&FooterOptions>, format: FooterFormat) -> Op
     Some(format!("<sub>{line}{install}</sub>"))
 }
 
-pub(crate) fn summary_run_prefix(summary: &str) -> Option<&str> {
-    let (_, tail) = summary.rsplit_once("\n---\n<sub>Reviewed by ")?;
-    let mut lines = tail.lines();
-    let footer = lines.next()?.strip_suffix("</sub>")?;
-    // Refresh can append a missing CI table after the generated footer.
-    if lines
-        .find(|line| !line.is_empty())
-        .is_some_and(|line| !matches!(line, "### Static tools" | "### Static checks"))
-    {
-        return None;
-    }
-    let footer = footer
-        .split_once(" · <a href=\"")
-        .map_or(footer, |(by, _)| by);
-    let (by, prefix) = footer.rsplit_once(" · run ")?;
-    (by.contains(" · revu ")
-        && !prefix.is_empty()
-        && prefix.len() <= 8
-        && prefix
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b"_-".contains(&b)))
-    .then_some(prefix)
-}
-
 pub fn render_walkthrough_table(rows: &[WalkthroughRow]) -> String {
     if rows.is_empty() {
         return String::new();

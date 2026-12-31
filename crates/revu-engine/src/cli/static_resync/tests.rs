@@ -1,5 +1,8 @@
 use super::*;
-use crate::stages::r#static::CiSource;
+use crate::{
+    stages::r#static::CiSource,
+    state::db::transactions::{FinishRun, RunStatus, SuccessfulPost},
+};
 use revu_core::{
     child_env::ChildEnv,
     test_support::{TestContext, shell_fixture},
@@ -17,6 +20,7 @@ struct Fixture {
     ctx: TestContext,
     pr: PrInfo,
     gh: Gh,
+    ci_tool: &'static str,
 }
 
 impl Fixture {
@@ -43,6 +47,7 @@ pause_at() {
 case "$*" in
     *check-runs*check_name=lint)
         pause_at ci
+        if [ -f "$base/ci-error" ]; then exit 1; fi
         if [ -f "$base/ci" ]; then /bin/cat "$base/ci"; else
             printf '%s\n' '{"check_runs":[{"id":5,"name":"lint","status":"completed","conclusion":"success","output":{"annotations_count":0}}]}'
         fi ;;
@@ -62,7 +67,12 @@ case "$*" in
 esac
 "#).unwrap();
         let gh = Gh::new(bin, &ChildEnv::new()).with_timeout(Duration::from_secs(2));
-        let fixture = Self { ctx, pr, gh };
+        let fixture = Self {
+            ctx,
+            pr,
+            gh,
+            ci_tool: "lint",
+        };
         fixture.db().connection().execute(
             "INSERT INTO prs(repo,number,last_reviewed_sha,summary_comment_id,summary_markdown,static_pending,updated_at)
              VALUES (?1,1,?2,'77',?3,1,'2026-01-01T00:00:00.000Z')",
@@ -163,7 +173,7 @@ esac
         let prior = state.get_pr_state(REPO, 1).unwrap().unwrap();
         let tools = [
             StaticToolConfig {
-                name: "lint".into(),
+                name: self.ci_tool.into(),
                 runner: StaticRunnerKind::Ci,
                 source: Some(source),
                 check: Some("lint".into()),
@@ -218,47 +228,27 @@ esac
     }
 }
 
-fn anchored_summary(f: &Fixture, template: &str) -> String {
-    use crate::output::summary::{FooterApp, FooterOptions, PrSummaryInput, render_pr_summary};
-    let rendered = render_pr_summary(&PrSummaryInput {
-        footer: Some(&FooterOptions {
-            enabled: true,
-            label: "Revu · <bot>".into(),
-            run_id: "1234abcd-posted".into(),
-            app: Some(FooterApp {
-                html_url: Some("https://example.invalid/app".into()),
-                ..Default::default()
-            }),
-            ..Default::default()
-        }),
-        ..Default::default()
-    });
-    let (_, footer) = rendered.split_once("\n\n<details>").unwrap();
-    // A footer-shaped string in earlier content cannot anchor expiry.
-    let decoy = rendered.replace("1234abcd", "deadbeef");
-    assert_eq!(
-        summary_run_prefix(&format!("{decoy}{rendered}")),
-        Some("1234abcd")
-    );
-    let (without_footer, footer_only) = rendered.rsplit_once("\n\n---\n").unwrap();
-    assert_eq!(
-        summary_run_prefix(&format!("{decoy}{without_footer}")),
-        None
-    );
-    assert_eq!(
-        summary_run_prefix(&format!("\n---\n{footer_only}\n### Static checks\n")),
-        Some("1234abcd")
-    );
-    let body = template.replace("\nFooter\n", &format!("\n<details>{footer}"));
+fn post_summary(f: &Fixture, run: &str, head: &str, status: RunStatus, body: &str) {
+    seed_run(f, run, "running", None);
     f.db()
-        .connection()
-        .execute(
-            "UPDATE prs SET summary_markdown = ?1, updated_at = ?2",
-            (&body, CUTOFF),
-        )
+        .record_successful_post(SuccessfulPost {
+            repo: REPO,
+            pr: 1,
+            head_sha: head,
+            summary_comment_id: "77",
+            run_id: run,
+            findings: &[],
+            static_pending: true,
+            summary_markdown: Some(body),
+            continuity: Default::default(),
+            finish: FinishRun {
+                status,
+                finished_at: Some(FINISHED),
+                ..Default::default()
+            },
+        })
         .unwrap();
-    f.remote(&[comment(77, &body, "revu[bot]")]);
-    body
+    f.remote(&[comment(77, body, "revu[bot]")]);
 }
 
 fn seed_run(f: &Fixture, id: &str, status: &str, finished: Option<&str>) {
@@ -296,9 +286,15 @@ async fn static_resync_ages_from_the_posted_run_and_expires_only_pending_rows() 
         ),
     ] {
         let f = Fixture::new();
-        let original = anchored_summary(&f, &template);
-        seed_run(&f, "1234abcd-posted", "completed", Some(FINISHED));
-        seed_run(&f, "5678abcd-unrelated", "completed", Some(CUTOFF));
+        let original = template.replace("\nFooter\n", "\n");
+        post_summary(
+            &f,
+            "1234abcd-posted",
+            &f.pr.head_sha,
+            RunStatus::Completed,
+            &original,
+        );
+        seed_run(&f, "1234abcd-unrelated", "completed", Some(CUTOFF));
         f.write("ci", r#"{"check_runs":[]}"#);
 
         f.refresh_at("2026-06-01T23:59:59.999Z", &mut |note| panic!("{note}"))
@@ -308,7 +304,11 @@ async fn static_resync_ages_from_the_posted_run_and_expires_only_pending_rows() 
         assert!(f.calls().contains("check_name=lint"));
         assert!(f.patched_body().contains("check run not created yet"));
         // Restore the receipt with a final row in one table and a pending row in the other.
-        anchored_summary(&f, &template);
+        f.db()
+            .connection()
+            .execute("UPDATE prs SET summary_markdown = ?", [&original])
+            .unwrap();
+        f.remote(&[comment(77, &original, "revu[bot]")]);
         f.write("calls", "");
 
         f.refresh_at(CUTOFF, &mut |note| panic!("{note}"))
@@ -331,25 +331,97 @@ async fn static_resync_ages_from_the_posted_run_and_expires_only_pending_rows() 
 }
 
 #[tokio::test]
+async fn static_resync_updates_and_expires_partial_or_refused_posts_on_a_new_head() {
+    for status in [RunStatus::Partial, RunStatus::Refused] {
+        let f = Fixture::new();
+        let old_head = "c".repeat(40);
+        post_summary(&f, "completed", &old_head, RunStatus::Completed, SUMMARY);
+        f.refresh().await.unwrap();
+        assert!(f.calls().is_empty(), "old summary must not be refreshed");
+        assert!(f.row().static_pending);
+
+        post_summary(&f, "new-post", &f.pr.head_sha, status, SUMMARY);
+        assert_eq!(
+            f.row().last_reviewed_sha.as_deref(),
+            Some(old_head.as_str())
+        );
+        assert_eq!(f.row().summary_run_id.as_deref(), Some("new-post"));
+        assert_eq!(
+            f.row().summary_head_sha.as_deref(),
+            Some(f.pr.head_sha.as_str())
+        );
+        f.write(
+            "ci",
+            r#"{"check_runs":[{"name":"lint","status":"queued"}]}"#,
+        );
+        f.refresh_at("2026-06-01T23:59:59.999Z", &mut |note| panic!("{note}"))
+            .await
+            .unwrap();
+        let pending = f.apply_patch();
+        assert!(pending.contains("check run not completed yet"));
+        assert!(f.row().static_pending);
+
+        f.refresh().await.unwrap();
+        assert!(
+            f.patched_body()
+                .contains("CI refresh stopped after 24 hours")
+        );
+        assert!(!f.row().static_pending);
+        assert_eq!(f.row().summary_run_id.as_deref(), Some("new-post"));
+        assert_eq!(
+            f.row().summary_head_sha.as_deref(),
+            Some(f.pr.head_sha.as_str())
+        );
+        f.writes(2);
+    }
+}
+
+#[tokio::test]
+async fn static_resync_expires_ci_row_with_same_name_as_final_builtin() {
+    let mut f = Fixture::new();
+    f.ci_tool = "osv";
+    let summary = SUMMARY.replace("| lint |", "| osv |").replace(
+        "| builtin | skipped | 0 | retained check |",
+        "| osv | ok | 0 | retained check |",
+    );
+    post_summary(&f, "posted", &f.pr.head_sha, RunStatus::Completed, &summary);
+
+    f.refresh().await.unwrap();
+    let expected = summary.replace(
+        "| osv | pending | 0 |  |",
+        "| osv | skipped | 0 | CI refresh stopped after 24 hours |",
+    );
+    assert_eq!(f.patched_body(), expected);
+    assert_eq!(f.row().summary_markdown.as_deref(), Some(expected.as_str()));
+    assert!(!f.row().static_pending);
+    f.writes(1);
+}
+
+#[tokio::test]
 async fn static_resync_expiry_respects_the_comment_body_limit() {
     let pending = "| lint | pending | 0 | check run not created yet |";
     let skipped = "| lint | skipped | 0 | CI refresh stopped after 24 hours |";
     let template = SUMMARY.replace("| lint | pending | 0 |  |", pending);
     for (size, patch) in [(59_984, true), (59_990, false)] {
         let f = Fixture::new();
-        let base = anchored_summary(&f, &template);
-        let original = anchored_summary(
-            &f,
-            &template.replace(
-                "Keep this review text.",
-                &format!("Keep this review text.{}", "x".repeat(size - base.len())),
+        let original = template.replace(
+            "Keep this review text.",
+            &format!(
+                "Keep this review text.{}",
+                "x".repeat(size - template.len())
             ),
+        );
+        post_summary(
+            &f,
+            "1234abcd-posted",
+            &f.pr.head_sha,
+            RunStatus::Completed,
+            &original,
         );
         assert_eq!(original.len(), size);
         assert_eq!(original.matches(pending).count(), 2);
         let expired = original.replace(pending, skipped);
         assert_eq!(expired.len(), size + 16);
-        seed_run(&f, "1234abcd-posted", "completed", Some(FINISHED));
 
         let mut notes = Vec::new();
         f.head(&"c".repeat(40));
@@ -388,20 +460,20 @@ async fn static_resync_expiry_respects_the_comment_body_limit() {
 }
 
 #[tokio::test]
-async fn static_resync_missing_ambiguous_or_invalid_finish_keeps_polling() {
-    for (status, finished, collision) in [
-        (None, None, false),
-        (Some("completed"), Some("invalid"), false),
-        (Some("running"), Some(FINISHED), false),
-        (Some("completed"), Some(FINISHED), true),
+async fn static_resync_missing_id_run_or_valid_finish_keeps_polling() {
+    for (id, run) in [
+        (None, None),
+        (Some("posted"), None),
+        (Some("posted"), Some(("completed", Some("invalid")))),
+        (Some("posted"), Some(("running", None))),
     ] {
         let f = Fixture::new();
-        anchored_summary(&f, SUMMARY);
-        if let Some(status) = status {
-            seed_run(&f, "1234abcd-posted", status, finished);
-        }
-        if collision {
-            seed_run(&f, "1234abcd-other", "running", None);
+        f.db()
+            .connection()
+            .execute("UPDATE prs SET summary_run_id = ?", [id])
+            .unwrap();
+        if let Some((status, finished)) = run {
+            seed_run(&f, "posted", status, finished);
         }
         f.write(
             "ci",
@@ -411,7 +483,7 @@ async fn static_resync_missing_ambiguous_or_invalid_finish_keeps_polling() {
         f.refresh_at(CUTOFF, &mut |note| notes.push(note.to_owned()))
             .await
             .unwrap();
-        assert!(notes[0].contains("no unique completed run"));
+        assert!(notes[0].contains("no posted run with a valid finish time"));
         assert!(f.calls().contains("check_name=lint"));
         assert!(!f.calls().contains("/annotations"));
         let body = f.patched_body();
@@ -424,6 +496,83 @@ async fn static_resync_missing_ambiguous_or_invalid_finish_keeps_polling() {
         assert!(f.row().static_pending);
         f.writes(1);
     }
+}
+
+#[tokio::test]
+async fn static_resync_retries_a_failed_check_request_that_initial_review_reports_failed() {
+    let f = Fixture::new();
+    post_summary(&f, "posted", &f.pr.head_sha, RunStatus::Completed, SUMMARY);
+    f.write("ci-error", "");
+    let tool = StaticToolConfig {
+        name: "lint".into(),
+        runner: StaticRunnerKind::Ci,
+        source: Some(CiSource::Annotations),
+        check: Some("lint".into()),
+        cmd: None,
+        image: None,
+        artifact: None,
+        format: None,
+    };
+    let input = ReviewInput {
+        repo: REPO.into(),
+        cwd: f.ctx.repo.to_string_lossy().into_owned(),
+        mode: ReviewMode::Pr,
+        pr: Some(1),
+        base_sha: f.pr.base_sha.clone(),
+        head_sha: f.pr.head_sha.clone(),
+        hunks: vec![],
+        changed_files: vec![],
+        author_instructions: None,
+        source_snapshot: None,
+    };
+    let rows = run_static_stage(
+        &[tool],
+        &input,
+        StaticStageOptions {
+            vcs: Some(&f.gh),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(rows[0].status, StaticStatus::Failed);
+    assert_eq!(
+        rows[0].detail.as_deref(),
+        Some("CI evidence request failed")
+    );
+
+    let now = "2026-06-01T12:00:00Z";
+    f.refresh_at(now, &mut |note| panic!("{note}"))
+        .await
+        .unwrap();
+    let pending = f.apply_patch();
+    assert!(pending.contains("| lint | pending | 0 | CI evidence request failed |"));
+    assert!(f.row().static_pending);
+    fs::remove_file(f.ctx.repo.join("ci-error")).unwrap();
+    f.refresh_at(now, &mut |note| panic!("{note}"))
+        .await
+        .unwrap();
+    let completed = f.patched_body();
+    assert!(completed.contains("| lint | ok | 0 |  |"));
+    assert_eq!(
+        f.row().summary_markdown.as_deref(),
+        Some(completed.as_str())
+    );
+    assert!(!f.row().static_pending);
+    f.writes(2);
+}
+
+#[tokio::test]
+async fn static_resync_malformed_check_response_is_failed() {
+    let f = Fixture::new();
+    f.write("ci", "{");
+    f.refresh().await.unwrap();
+    assert!(
+        f.patched_body()
+            .contains("| lint | failed | 0 | gh malformed response: check runs |")
+    );
+    assert!(!f.row().static_pending);
+    f.writes(1);
 }
 
 #[tokio::test]
@@ -463,8 +612,14 @@ async fn static_resync_artifact_pending_and_missing_match_the_initial_stage() {
 #[tokio::test]
 async fn static_resync_expiry_without_rows_clears_only_the_flag_and_checks_head() {
     let f = Fixture::new();
-    let original = anchored_summary(&f, "<!-- revu:summary -->\n\nNo CI rows.\n\nFooter\n");
-    seed_run(&f, "1234abcd-posted", "completed", Some(FINISHED));
+    let original = "<!-- revu:summary -->\n\nNo CI rows.\n";
+    post_summary(
+        &f,
+        "1234abcd-posted",
+        &f.pr.head_sha,
+        RunStatus::Completed,
+        original,
+    );
     f.head(&"c".repeat(40));
     assert!(
         f.refresh()
@@ -476,7 +631,7 @@ async fn static_resync_expiry_without_rows_clears_only_the_flag_and_checks_head(
     assert!(f.row().static_pending);
     f.head(&f.pr.head_sha);
     f.refresh().await.unwrap();
-    assert_eq!(f.row().summary_markdown.as_deref(), Some(original.as_str()));
+    assert_eq!(f.row().summary_markdown.as_deref(), Some(original));
     assert!(!f.row().static_pending);
     assert!(!f.calls().contains("check_name="));
     f.writes(0);
@@ -503,20 +658,22 @@ async fn static_resync_oversized_refresh_keeps_the_body_and_updates_pending() {
         ),
     ] {
         let f = Fixture::new();
-        let base = anchored_summary(&f, SUMMARY);
-        let original = anchored_summary(
-            &f,
-            &SUMMARY.replace(
-                "Keep this review text.",
-                &format!(
-                    "Keep this review text.{}",
-                    "x".repeat(GITHUB_COMMENT_BODY_LIMIT - base.len())
-                ),
+        let original = SUMMARY.replace(
+            "Keep this review text.",
+            &format!(
+                "Keep this review text.{}",
+                "x".repeat(GITHUB_COMMENT_BODY_LIMIT - SUMMARY.len())
             ),
         );
         assert_eq!(original.len(), GITHUB_COMMENT_BODY_LIMIT);
         assert!(original.replace(stored_row, updated_row).len() > GITHUB_COMMENT_BODY_LIMIT);
-        seed_run(&f, "1234abcd-posted", "completed", Some(FINISHED));
+        post_summary(
+            &f,
+            "1234abcd-posted",
+            &f.pr.head_sha,
+            RunStatus::Completed,
+            &original,
+        );
         f.write("ci", ci);
 
         let mut notes = Vec::new();
@@ -575,6 +732,7 @@ async fn static_resync_requires_a_pinned_snapshot_before_ci() {
     for change in [
         "last_reviewed_sha = NULL",
         "last_reviewed_sha = 'other'",
+        "summary_head_sha = 'other'",
         "summary_comment_id = NULL",
         "summary_markdown = NULL",
     ] {

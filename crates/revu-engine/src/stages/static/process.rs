@@ -392,7 +392,7 @@ fn parse_artifact_zip(
         };
         if let Some(path) = regular_path(&entry) {
             let key = path.to_string_lossy().encode_utf16().collect::<Vec<_>>();
-            if files.insert(key, (index, entry.size())).is_some() {
+            if files.insert(key, (index, entry.size(), path)).is_some() {
                 return failed("artifact ZIP refused: duplicate entry names");
             }
         }
@@ -403,30 +403,25 @@ fn parse_artifact_zip(
     let mut findings = Vec::new();
     let file_limit = files.len().saturating_sub(ARTIFACT_COUNT_LIMIT);
     let (mut byte_limit, mut parse_errors, mut first_error) = (0, 0, None);
+    let (mut unread_members, mut first_unread) = (0, None);
     let mut total = 0_u64;
-    for (index, size) in files.into_values().take(ARTIFACT_COUNT_LIMIT) {
+    for (index, size, path) in files.into_values().take(ARTIFACT_COUNT_LIMIT) {
         let cap = ARTIFACT_FILE_LIMIT.min(ARTIFACT_TOTAL_LIMIT.saturating_sub(total));
-        // Preserve the old selection and accounting for oversized files, but
-        // never trust the advertised size as the bound on decompression.
         if size > cap || total > ARTIFACT_TOTAL_LIMIT {
             total = total.saturating_add(size);
             byte_limit += 1;
             continue;
         }
-        let Ok(entry) = archive.by_index(index) else {
-            return failed("artifact ZIP corrupt or unsupported");
-        };
         let mut data = Vec::new();
-        if entry.take(cap + 1).read_to_end(&mut data).is_err() {
-            return failed("artifact ZIP corrupt or unsupported");
-        }
+        // ZIP's read_to_end retains up to size + 1 bytes even on a size error.
+        let read = archive
+            .by_index(index)
+            .is_ok_and(|mut entry| entry.read_to_end(&mut data).is_ok());
         total = total.saturating_add(data.len() as u64);
-        if data.len() as u64 > cap {
-            byte_limit += 1;
+        if !read || data.len() as u64 != size {
+            unread_members += 1;
+            first_unread.get_or_insert(path);
             continue;
-        }
-        if data.len() as u64 != size {
-            return failed("artifact ZIP corrupt or unsupported");
         }
         let text = String::from_utf8_lossy(&data);
         match parse_static_output(&tool.name, tool.format.as_deref(), &text, &input.cwd) {
@@ -437,12 +432,15 @@ fn parse_artifact_zip(
             }
         }
     }
-    let unread = file_limit + byte_limit;
+    let unread = file_limit + byte_limit + unread_members;
     if unread == 0 && parse_errors == 0 {
         return result(&tool.name, StaticStatus::Ok, None, findings);
     }
+    let damage = first_unread.map_or_else(String::new, |path| {
+        format!(", {unread_members} unread ZIP members; first: {path:?}")
+    });
     let mut detail = format!(
-        "Partial coverage: {unread} unread ({file_limit} file limit, {byte_limit} byte cap), {parse_errors} parse errors"
+        "Partial coverage: {unread} unread ({file_limit} file limit, {byte_limit} byte cap{damage}), {parse_errors} parse errors"
     );
     if let Some(error) = first_error {
         detail.push_str(": ");

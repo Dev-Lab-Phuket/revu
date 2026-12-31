@@ -9,10 +9,7 @@ use crate::{
     cli::poll,
     output::{
         github::GITHUB_COMMENT_BODY_LIMIT,
-        summary::{
-            StaticContext, ci_only_summary_change, expire_ci_sections, replace_ci_sections,
-            summary_run_prefix,
-        },
+        summary::{StaticContext, ci_only_summary_change, expire_ci_sections, replace_ci_sections},
     },
     stages::r#static::{
         StaticRunnerKind, StaticStageOptions, StaticToolConfig, project_static_checks,
@@ -46,7 +43,11 @@ pub struct StaticResync<'a> {
 pub async fn resync_static_summary(options: StaticResync<'_>) -> Result<(), ProviderError> {
     let pr = options.pr;
     let prior = options.prior;
-    if !prior.static_pending || prior.last_reviewed_sha.as_deref() != Some(pr.head_sha.as_str()) {
+    let summary_head = prior
+        .summary_head_sha
+        .as_deref()
+        .or(prior.last_reviewed_sha.as_deref());
+    if !prior.static_pending || summary_head != Some(pr.head_sha.as_str()) {
         return Ok(());
     }
     let (Some(summary), Some(summary_id)) = (&prior.summary_markdown, &prior.summary_comment_id)
@@ -64,16 +65,15 @@ pub async fn resync_static_summary(options: StaticResync<'_>) -> Result<(), Prov
         number: pr.number,
     };
     let number = i64::try_from(pr.number)?;
-    let finished = match summary_run_prefix(summary) {
-        Some(prefix) => options
+    let finished: Option<chrono::DateTime<chrono::Utc>> = match &prior.summary_run_id {
+        Some(id) => options
             .state
-            .completed_pr_run_at(&pr.repo, number, prefix)?,
+            .get_run(id)?
+            .and_then(|run| run.finished_at?.parse().ok()),
         None => None,
     };
     if finished.is_none() {
-        (options.diagnostic)(
-            "CI summary expiry deferred: no unique completed run with a valid finish time",
-        );
+        (options.diagnostic)("CI summary expiry deferred: no posted run with a valid finish time");
     }
     let expired = finished.is_some_and(|time| options.now - time >= chrono::Duration::hours(24));
     if tools.is_empty() && !expired {
@@ -100,6 +100,7 @@ pub async fn resync_static_summary(options: StaticResync<'_>) -> Result<(), Prov
             &input,
             StaticStageOptions {
                 vcs: Some(options.provider),
+                retry_ci_request_errors: true,
                 temp_root: Some(options.tmp),
                 cancel: Some(options.cancel),
                 ..StaticStageOptions::default()
@@ -162,7 +163,7 @@ pub async fn resync_static_summary(options: StaticResync<'_>) -> Result<(), Prov
         let remote = provider
             .summary_for_refresh(&reference, summary_id, cancel)
             .await?;
-        if ci_only_summary_change(summary, &remote, &ci_tools) != Some(true) {
+        if remote != *summary && ci_only_summary_change(summary, &remote, &ci_tools) != Some(true) {
             return Err(
                 "CI summary refresh deferred: GitHub summary differs outside CI rows".into(),
             );
@@ -239,6 +240,8 @@ fn matches_snapshot(
         .get_pr_state(lease.repo, lease.pr)?
         .is_some_and(|row| {
             row.last_reviewed_sha == prior.last_reviewed_sha
+                && row.summary_run_id == prior.summary_run_id
+                && row.summary_head_sha == prior.summary_head_sha
                 && row.summary_comment_id == prior.summary_comment_id
                 && row.summary_markdown == prior.summary_markdown
                 && row.static_pending == prior.static_pending
