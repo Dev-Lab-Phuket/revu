@@ -48,7 +48,8 @@ esac"#;
         dumped.extend((0..markers).map(
             |index| json!({"id":11+index,"body":SUMMARY_MARKER,"user":{"login":"Revu-Fixture"}}),
         ));
-        fs::write(fake.path("markers"), json!([dumped]).to_string()).unwrap();
+        let pages: Vec<_> = dumped.into_iter().map(|comment| vec![comment]).collect();
+        fs::write(fake.path("markers"), json!(pages).to_string()).unwrap();
         if let Some(receipts) = receipts {
             let listed: Vec<_> = (0..receipts)
                 .map(|index| json!({"id":300+index,"body":comment.body}))

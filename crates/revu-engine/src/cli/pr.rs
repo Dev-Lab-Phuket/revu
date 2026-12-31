@@ -106,8 +106,8 @@ use crate::{
         recall::{build_incremental_recall_queries, build_scoped_recall_queries},
         review::{ReviewConfig, ReviewPlanInput, ReviewRunOptions},
         r#static::{
-            StaticStageOptions, StaticToolConfig, has_failed_builtin, prioritize_pr_checks,
-            project_static_checks, run_static_stage,
+            StaticRunnerKind, StaticStageOptions, StaticToolConfig, has_failed_builtin,
+            prioritize_pr_checks, project_static_checks, run_static_stage,
         },
     },
     state::{
@@ -2546,6 +2546,11 @@ async fn review_pinned(
             new: filtered.findings.len(),
             needs_a_look: Vec::new(),
         };
+        let ci_tools: Vec<_> = static_tools
+            .iter()
+            .filter(|tool| tool.runner == StaticRunnerKind::Ci)
+            .map(|tool| tool.name.as_str())
+            .collect();
         let static_tools = summary_static(&static_results);
         let recall = recall.as_ref().map(|result| RecallSummary {
             status: enum_text(result.status),
@@ -2589,6 +2594,7 @@ async fn review_pinned(
                 profile: &profile.name,
                 partial,
                 static_pending,
+                ci_tools: &ci_tools,
                 overflow: &comments(&filtered.overflow),
                 event_findings: &routed(&filtered.findings),
                 finish,

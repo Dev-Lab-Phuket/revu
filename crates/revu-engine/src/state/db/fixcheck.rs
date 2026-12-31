@@ -5,7 +5,7 @@ use super::{
     transactions::{TransactionError, oid, pr_number, provider_id, repo, sha, stamp},
 };
 use revu_core::state::normalize_identity_path;
-use rusqlite::params;
+use rusqlite::{OptionalExtension, params};
 
 #[derive(Clone, Copy, Debug)]
 pub struct PullLease<'a> {
@@ -101,6 +101,22 @@ impl StateDb {
              ON CONFLICT(repo, pr) DO UPDATE SET owner = excluded.owner,
              claimed_at = excluded.claimed_at, renewed_at = excluded.renewed_at WHERE {table}.renewed_at < ?5"
         ), params![repo, pr, owner, now, stale_before])? == 1)
+    }
+
+    pub(crate) fn pull_lease_owner(
+        &self,
+        lease: PullLease<'_>,
+    ) -> Result<Option<String>, TransactionError> {
+        let table = lease.kind.table();
+        let (repo, pr, _) = lease.key()?;
+        Ok(self
+            .conn
+            .query_row(
+                &format!("SELECT owner FROM {table} WHERE repo = ?1 AND pr = ?2"),
+                params![repo, pr],
+                |row| row.get(0),
+            )
+            .optional()?)
     }
 
     pub fn renew_pull_lease(

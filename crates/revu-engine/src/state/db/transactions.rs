@@ -13,7 +13,10 @@ use rusqlite::types::Value;
 use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, params, params_from_iter};
 use serde::{Deserialize, Serialize};
 
-use super::StateDb;
+use super::{
+    StateDb,
+    fixcheck::{LeaseKind, PullLease},
+};
 use crate::input::git::is_git_object_id;
 
 #[derive(Debug, thiserror::Error)]
@@ -421,13 +424,28 @@ impl StateDb {
 
     pub fn update_static_summary(
         &self,
-        repository: &str,
-        number: i64,
+        lease: PullLease<'_>,
+        prior: &PrState,
         markdown: &str,
-        clear_pending: bool,
-    ) -> Result<(), TransactionError> {
-        self.conn.execute("UPDATE prs SET summary_markdown = ?, static_pending = ?, updated_at = ? WHERE repo = ? AND number = ?", params![markdown, !clear_pending, now(), repo(repository)?, pr_number(number)?])?;
-        Ok(())
+        pending: bool,
+    ) -> Result<bool, TransactionError> {
+        let repository = repo(lease.repo)?;
+        let pr = pr_number(lease.pr)?;
+        if !matches!(lease.kind, LeaseKind::Review)
+            || prior.repo != repository
+            || prior.number != pr
+        {
+            return Ok(false);
+        }
+        Ok(self.conn.execute(
+            "UPDATE prs SET summary_markdown = ?1, static_pending = ?2, updated_at = ?3
+             WHERE repo = ?4 AND number = ?5 AND last_reviewed_sha = ?6 AND summary_comment_id = ?7
+               AND summary_markdown = ?8 AND static_pending = ?9
+               AND EXISTS (SELECT 1 FROM pr_review_leases WHERE repo = ?4 AND pr = ?5 AND owner = ?10)",
+            params![markdown, pending, now(), repository, pr, prior.last_reviewed_sha,
+                prior.summary_comment_id, prior.summary_markdown, prior.static_pending,
+                provider_id(lease.owner, "lease owner")?],
+        )? == 1)
     }
 
     pub fn mark_polled(

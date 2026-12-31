@@ -337,22 +337,28 @@ fn pr_review_publication_fences_and_receipts() {
     for (scenario, writes, code) in [
         ("partial-post", "review\nsticky\n", 1),
         ("continuity-race", "", 1),
+        ("ci-summary-race", "review\nsticky\n", 0),
+        ("non-ci-summary-race", "", 1),
         ("stable-suggestion", "review\nsticky\n", 0),
         ("head-race", "review\nsticky\n", 0),
         ("unverified-post", "review\nsticky\n", 0),
         ("trivial-static", "review\nsticky\n", 0),
     ] {
         let mut args = vec!["7", "--post", "--output-format", "stream-json"];
-        if scenario == "unverified-post" {
+        if scenario == "unverified-post" || summary_race(scenario) {
             args.extend(["--profile", "triage"]);
+        }
+        if summary_race(scenario) {
+            args.push("--full");
         }
         let spec = json!({"name":scenario,"scenario":scenario,"args":args,"writes":writes});
         let (output, _) = run(&spec);
         assert_eq!(
             output.status.code(),
             Some(code),
-            "{scenario}: {}",
-            String::from_utf8_lossy(&output.stderr)
+            "{scenario}: {}\n{}",
+            String::from_utf8_lossy(&output.stderr),
+            String::from_utf8_lossy(&output.stdout),
         );
     }
 }
@@ -717,6 +723,20 @@ fn seed(root: &Path, rejected: bool) {
     }
 }
 
+const PRIOR_CI_SUMMARY: &str = "<!-- revu:summary -->\n\nPrior review\n\n### Static tools\n\n| Tool | Status | Findings | Detail |\n| --- | --- | ---: | --- |\n| fixture-ci | pending | 0 |  |\n";
+
+fn summary_race(scenario: &str) -> bool {
+    matches!(scenario, "ci-summary-race" | "non-ci-summary-race")
+}
+
+fn racing_summary(scenario: &str) -> String {
+    if scenario == "ci-summary-race" {
+        PRIOR_CI_SUMMARY.replace("| pending |", "| ok |")
+    } else {
+        PRIOR_CI_SUMMARY.replace("Prior review", "Competing non-CI review text")
+    }
+}
+
 fn run(spec: &Value) -> (std::process::Output, Vec<Value>) {
     let _slot = super::fixture_slot();
     let fixture = TestContext::new().unwrap();
@@ -839,6 +859,13 @@ fn run(spec: &Value) -> (std::process::Output, Vec<Value>) {
                     })
                     .unwrap();
             }
+            if summary_race(&scenario) && requests.len() == 1 {
+                let db = StateDb::open(root.join("state.db")).unwrap();
+                assert_eq!(db.connection().execute(
+                    "UPDATE prs SET summary_markdown = ?1, static_pending = 0 WHERE repo = 'owner/repo' AND number = 7 AND static_pending = 1",
+                    [racing_summary(&scenario)],
+                ).unwrap(), 1);
+            }
             if scenario == "head-race" {
                 fs::write(root.join("reviewer-started"), "").unwrap();
             }
@@ -910,7 +937,7 @@ fn run(spec: &Value) -> (std::process::Output, Vec<Value>) {
                         model_response(1, true)
                     }
                 }
-                "unverified-post" | "rejected" => model_response(1, false),
+                "unverified-post" | "rejected" | "ci-summary-race" | "non-ci-summary-race" => model_response(1, false),
                 "verify-cap" => model_response(11, false),
                 _ => EMPTY_RESPONSE.to_owned(),
             };
@@ -960,7 +987,11 @@ fn run(spec: &Value) -> (std::process::Output, Vec<Value>) {
     root_tx.send((root.clone(), child.id())).unwrap();
     if matches!(
         spec["scenario"].as_str().unwrap(),
-        "early-fix-refusal" | "late-fix-refusal" | "rejected"
+        "early-fix-refusal"
+            | "late-fix-refusal"
+            | "rejected"
+            | "ci-summary-race"
+            | "non-ci-summary-race"
     ) {
         let deadline = Instant::now() + Duration::from_secs(15);
         while !root.join("needs-seed").exists() {
@@ -980,7 +1011,17 @@ fn run(spec: &Value) -> (std::process::Output, Vec<Value>) {
             }
             thread::sleep(Duration::from_millis(10));
         }
-        seed(&root, spec["scenario"] == "rejected");
+        if summary_race(spec["scenario"].as_str().unwrap()) {
+            let metadata: Value =
+                serde_json::from_slice(&fs::read(root.join("pr.json")).unwrap()).unwrap();
+            StateDb::open(root.join("state.db")).unwrap().connection().execute(
+                "INSERT INTO prs (repo, number, last_reviewed_sha, summary_comment_id, summary_markdown, static_pending, updated_at)
+                 VALUES ('owner/repo', 7, ?1, '101', ?2, 1, '2026-01-01T00:00:00.000Z')",
+                (metadata["headRefOid"].as_str().unwrap(), PRIOR_CI_SUMMARY),
+            ).unwrap();
+        } else {
+            seed(&root, spec["scenario"] == "rejected");
+        }
         fs::write(root.join("seeded"), "").unwrap();
     }
     let output = child.wait_output();
@@ -1035,6 +1076,32 @@ fn run(spec: &Value) -> (std::process::Output, Vec<Value>) {
         assert_eq!(receipt.metrics.prefix_cache_hits, Some(0));
         assert_eq!(receipt.metrics.prefix_cache_measured, Some(1));
         assert_eq!(db.list_open_findings("owner/repo", 7).unwrap().len(), 1);
+    } else if summary_race(spec["scenario"].as_str().unwrap()) {
+        let db = StateDb::open(root.join("state.db")).unwrap();
+        let row = db.get_pr_state("owner/repo", 7).unwrap().unwrap();
+        let metadata: Value =
+            serde_json::from_slice(&fs::read(root.join("pr.json")).unwrap()).unwrap();
+        assert_eq!(
+            row.last_reviewed_sha.as_deref(),
+            metadata["headRefOid"].as_str()
+        );
+        assert_eq!(row.summary_comment_id.as_deref(), Some("101"));
+        assert!(!row.static_pending);
+        if spec["scenario"] == "ci-summary-race" {
+            let sticky: Value =
+                serde_json::from_slice(&fs::read(root.join("sticky-request")).unwrap()).unwrap();
+            assert_eq!(row.summary_markdown.as_deref(), sticky["body"].as_str());
+            assert_ne!(
+                row.summary_markdown.as_deref(),
+                Some(racing_summary("ci-summary-race").as_str())
+            );
+        } else {
+            assert_eq!(
+                row.summary_markdown.as_deref(),
+                Some(racing_summary("non-ci-summary-race").as_str())
+            );
+            assert!(String::from_utf8_lossy(&output.stderr).contains("continuity changed"));
+        }
     } else if spec["name"] == "continuity-race" {
         let db = StateDb::open(root.join("state.db")).unwrap();
         let row = db.get_pr_state("owner/repo", 7).unwrap().unwrap();

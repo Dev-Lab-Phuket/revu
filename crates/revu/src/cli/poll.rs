@@ -427,29 +427,23 @@ impl Poll<'_> {
                 Err(error) => log(diagnostics, repo_key, Some(number), "review", error),
             }
         }
-        if !reviewed && !self.cancel.is_cancelled() {
+        if post && !reviewed && !self.cancel.is_cancelled() {
             let static_result = async {
-                let state = StateDb::open(self.path)?;
+                let mut state = StateDb::open(self.path)?;
                 let Some(latest) = state
                     .get_pr_state(repo_key, pr_number)?
                     .filter(|row| row.static_pending)
                 else {
-                    return Ok(false);
-                };
-                let (Some(summary), Some(summary_id)) =
-                    (&latest.summary_markdown, &latest.summary_comment_id)
-                else {
-                    return Ok(false);
+                    return Ok(());
                 };
                 let tools: Vec<StaticToolConfig> = serde_json::from_value(repo["static"].clone())?;
                 resync_static_summary(StaticResync {
                     checkout,
                     pr: &pr.info,
                     provider,
-                    state: &state,
+                    state: &mut state,
                     tools: &tools,
-                    summary,
-                    summary_id,
+                    prior: &latest,
                     tmp: &env::temp_dir(),
                     cancel: self.cancel,
                 })
@@ -1469,6 +1463,89 @@ mod tests {
 
     const REPO: &str = "owner/repo";
     const HEAD: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+
+    #[tokio::test]
+    async fn disabled_post_keeps_pending_summary_and_skips_refresh() {
+        let ctx = TestContext::new().unwrap();
+        let config_path = ctx.repo.join("config.toml");
+        // A failing App identity lookup ends ordinary feedback without invoking models.
+        fs::write(&config_path, "[github]\nauth = 'app'\napp_id = 1\n").unwrap();
+        let config = load_config(
+            Some(&config_path),
+            Some(&ctx.home),
+            Some(&ctx.xdg_config),
+            &ctx.repo,
+        )
+        .unwrap();
+        let settings = Configured {
+            config,
+            home: Some(ctx.home.clone()),
+            cwd: ctx.repo.clone(),
+            config_dir: ctx.xdg_config.clone(),
+        };
+        let gh = ctx.repo.join("gh");
+        shell_fixture(
+            &gh,
+            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"${0%/*}/calls\"\nexit 42\n",
+        )
+        .unwrap();
+        let env = ChildEnv::new();
+        let provider = Gh::new(gh, &env);
+        let db = StateDb::open(&ctx.state).unwrap();
+        db.connection().execute(
+            "INSERT INTO prs(repo,number,last_reviewed_sha,last_polled_sha,summary_comment_id,summary_markdown,static_pending,updated_at)
+             VALUES (?1,1,?2,?2,'77','<!-- revu:summary -->',1,'2026-01-01T00:00:00.000Z')",
+            (REPO, HEAD),
+        ).unwrap();
+        let poll = Poll {
+            settings: &settings,
+            path: &ctx.state,
+            env: &env,
+            overrides: &ModelStats::new(),
+            git: Git::new(&env),
+            provider: Some(&provider),
+            cancel: &CancellationToken::new(),
+            state: RefCell::new(db),
+            warnings: RefCell::new(HashSet::new()),
+        };
+        let pr = PullRequest {
+            info: PrInfo {
+                repo: REPO.into(),
+                number: 1,
+                head_sha: HEAD.into(),
+                base_sha: "b".repeat(40),
+                base_ref: "main".into(),
+            },
+            head_repo: Some(REPO.into()),
+            head_ref: "feature".into(),
+            author: "alice".into(),
+            is_cross_repository: Some(false),
+            is_draft: Some(false),
+            state: Some("OPEN".into()),
+        };
+        let repo = serde_json::json!({"post":false,"static":[{"name":"lint","runner":"ci","source":"annotations","check":"lint"}]});
+        let (mut lines, mut diagnostics) = (Vec::new(), Vec::new());
+        Box::pin(poll.pr(
+            &repo,
+            &ctx.repo,
+            &provider,
+            &pr,
+            &mut lines,
+            &mut diagnostics,
+        ))
+        .await;
+        assert_eq!(
+            fs::read_to_string(ctx.repo.join("calls")).unwrap(),
+            "api user --jq .login\n"
+        );
+        assert!(diagnostics.is_empty());
+        let row = poll.state.borrow().get_pr_state(REPO, 1).unwrap().unwrap();
+        assert_eq!(
+            row.summary_markdown.as_deref(),
+            Some("<!-- revu:summary -->")
+        );
+        assert!(row.static_pending);
+    }
 
     fn command_for_test(id: u64, body: &str, at: &str) -> Value {
         serde_json::json!({

@@ -34,8 +34,7 @@ use revu_engine::output::{
     },
     summary::{
         FooterOptions, PrSummaryInput, ProfileOptions, StaticContext, WalkthroughRow,
-        render_pr_summary, render_walkthrough_table, replace_static_checks_section,
-        replace_static_section,
+        render_pr_summary, render_walkthrough_table, replace_ci_sections,
     },
 };
 use serde::Deserialize;
@@ -798,7 +797,7 @@ fn wire_comments_static_sections_replace_insert_and_repeat() {
     let header = "| Tool | Status | Findings | Detail |\n| --- | --- | ---: | --- |";
     let original = |title| {
         format!(
-            "{start}\n\n### {title}\n\n{header}\n| Z | pending | 0 | wait |\n| Keep | ok | 8 | untouched |\n\nFooter\n"
+            "{start}\n\n### {title}\n\n{header}\n| Z | invalid | not a count | raw | detail\n| Keep | ok | 8 | untouched |\n\nFooter\n"
         )
     };
     let expected = |title| {
@@ -840,35 +839,109 @@ fn wire_comments_static_sections_replace_insert_and_repeat() {
             findings: vec![],
         },
     ];
-    let refreshed = replace_static_section(&original("Static tools"), &tools);
-    compare("comments/static-tools-refresh.md", refreshed.as_bytes());
-    assert_eq!(refreshed, expected("Static tools"));
+    let ci = ["Z", "a"];
+    for (title, tools, checks, golden) in [
+        (
+            "Static tools",
+            &tools[..],
+            &[][..],
+            "comments/static-tools-refresh.md",
+        ),
+        (
+            "Static checks",
+            &[][..],
+            &checks[..],
+            "comments/static-checks-refresh.md",
+        ),
+    ] {
+        let refreshed = replace_ci_sections(&original(title), &ci, tools, checks).unwrap();
+        compare(golden, refreshed.as_bytes());
+        assert_eq!(refreshed, expected(title));
+        assert_eq!(
+            replace_ci_sections(&refreshed, &ci, tools, checks),
+            Some(refreshed.clone())
+        );
+        let stripped = replace_ci_sections(&refreshed, &ci, &[], &[]).unwrap();
+        assert_eq!(
+            stripped,
+            format!(
+                "{start}\n\n### {title}\n\n{header}\n| Keep | ok | 8 | untouched |\n\nFooter\n"
+            )
+        );
+        let keep = "| Keep | ok | 8 | untouched |";
+        let duplicate_non_ci =
+            "| osv | ok | 8 | C:\\repo\\ |\n| osv | skipped | 0 | Builtin\\\\|detail |";
+        assert_eq!(
+            replace_ci_sections(
+                &original(title).replace(keep, duplicate_non_ci),
+                &ci,
+                tools,
+                checks,
+            ),
+            Some(expected(title).replace(keep, duplicate_non_ci))
+        );
+        assert_eq!(
+            replace_ci_sections(&refreshed.replace(keep, duplicate_non_ci), &ci, &[], &[]),
+            Some(stripped.replace(keep, duplicate_non_ci))
+        );
+    }
+    let header_only = |title| format!("{start}\n\n### {title}\n\n{header}\n\nFooter\n");
+    let empty_tools = header_only("Static tools");
     assert_eq!(
-        replace_static_section(&expected("Static tools"), &tools),
-        expected("Static tools")
+        replace_ci_sections(&empty_tools, &ci, &[], &[]).as_deref(),
+        Some(empty_tools.as_str())
     );
-    let refreshed = replace_static_checks_section(&original("Static checks"), &checks);
-    compare("comments/static-checks-refresh.md", refreshed.as_bytes());
-    assert_eq!(refreshed, expected("Static checks"));
+    assert!(replace_ci_sections(&header_only("Static checks"), &ci, &[], &[]).is_none());
+    for suffix in ["", "\n", "  \n\n\n"] {
+        let original = format!("{start}{suffix}");
+        let (content, trailing) = original.split_at(original.trim_end_matches('\n').len());
+        let inserted = replace_ci_sections(&original, &ci, &tools, &checks).unwrap();
+        assert!(inserted.contains(&format!(
+            "\n\n### Static tools\n\n{header}\n| a | failed | 0 |  |\n| Z | ok | 1 | a\\|b |"
+        )));
+        assert!(inserted.contains("\n\n### Static checks\n"));
+        assert_eq!(
+            replace_ci_sections(&inserted, &ci, &[], &[]),
+            Some(format!(
+                "{content}\n\n### Static tools\n\n{header}\n\n### Static checks\n\n{header}{trailing}",
+            )),
+        );
+    }
+    let prefix = "🧪".repeat(48);
+    let name = format!(r"{prefix}<\|>tail");
+    let projected = format!(r"{prefix}<\|>");
+    let escaped = format!(r"{prefix}&lt;\\|&gt;");
+    let inserted = replace_ci_sections(
+        start,
+        &[&name],
+        &[],
+        &[StaticCheckStat {
+            tool: projected,
+            status: StaticStatus::Ok,
+            detail: None,
+            findings_n: 0,
+        }],
+    )
+    .unwrap();
+    assert!(inserted.contains(&format!("| {escaped} | ok |")));
     assert_eq!(
-        replace_static_checks_section(&expected("Static checks"), &checks),
-        expected("Static checks")
+        replace_ci_sections(&inserted, &[&name], &[], &[]).as_deref(),
+        Some(format!("{start}\n\n### Static checks\n\n{header}").as_str())
     );
-    assert_eq!(
-        replace_static_checks_section("untouched\n\n", &[]),
-        "untouched\n\n"
-    );
-    let inserted = |title| {
-        format!("{start}\n### {title}\n\n{header}\n| a | failed | 0 |  |\n| Z | ok | 1 | a\\|b |\n")
-    };
-    assert_eq!(
-        replace_static_section(start, &tools),
-        inserted("Static tools")
-    );
-    assert_eq!(
-        replace_static_checks_section(start, &checks),
-        inserted("Static checks")
-    );
+    for malformed in [
+        format!("{start}\n\n### Static tools\n\nwrong header\n"),
+        format!("{}\n{}", original("Static tools"), original("Static tools")),
+        original("Static tools").replace("| Keep | ok | 8 | untouched |", "not a table row"),
+        original("Static checks").replace(
+            "| Keep | ok | 8 | untouched |",
+            "| Z | ok | 8 | duplicate |",
+        ),
+    ] {
+        assert!(
+            replace_ci_sections(&malformed, &ci, &[], &[]).is_none(),
+            "{malformed}"
+        );
+    }
 }
 
 #[test]
