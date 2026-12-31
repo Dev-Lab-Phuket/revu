@@ -203,16 +203,26 @@ jobs:
 fn cutover_inventory_ci_runs_release_and_acceptance_checks() {
     let workflow = fs::read_to_string(root().join(".github/workflows/lint.yml")).unwrap();
     let steps = workflow_run_steps(&workflow);
+    let smoke_run = "ci/accept.sh release_smoke -p revu --release --test release_smoke";
     for step in [
         "cargo build --release --locked -p revu",
         r#"cp target/release/revu "$RUNNER_TEMP/revu-release""#,
-        "ci/accept.sh release_smoke -p revu --release --test release_smoke",
+        smoke_run,
     ] {
         assert!(steps.contains(step), "missing CI step: {step}");
     }
+    let workflow: serde_yaml_ng::Value = serde_yaml_ng::from_str(&workflow).unwrap();
     assert!(
-        workflow.lines().any(|line| line.trim()
-            == "REVU_RELEASE_SMOKE_BINARY: ${{ runner.temp }}/revu-release"),
+        workflow["jobs"]
+            .as_mapping()
+            .expect("expected CI jobs")
+            .values()
+            .flat_map(|job| job["steps"].as_sequence().into_iter().flatten())
+            .any(|step| {
+                step["run"].as_str().map(str::trim) == Some(smoke_run)
+                    && step["env"]["REVU_RELEASE_SMOKE_BINARY"].as_str()
+                        == Some("${{ runner.temp }}/revu-release")
+            }),
         "CI release smoke must exercise the saved release binary"
     );
 
