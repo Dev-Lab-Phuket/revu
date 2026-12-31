@@ -346,7 +346,7 @@ pub async fn parse_downloaded_artifact(
             return Ok(result(
                 &tool.name,
                 StaticStatus::Skipped,
-                Some("artifact missing"),
+                Some("artifact missing from completed workflows"),
                 vec![],
             ));
         }
@@ -354,7 +354,7 @@ pub async fn parse_downloaded_artifact(
             return Ok(result(
                 &tool.name,
                 StaticStatus::Pending,
-                Some("workflow run pending"),
+                Some("workflow or artifact listing not ready"),
                 vec![],
             ));
         }
@@ -401,7 +401,8 @@ fn parse_artifact_zip(
         return failed("artifact contained no regular files");
     }
     let mut findings = Vec::new();
-    let mut errors = Vec::new();
+    let file_limit = files.len().saturating_sub(ARTIFACT_COUNT_LIMIT);
+    let (mut byte_limit, mut parse_errors, mut first_error) = (0, 0, None);
     let mut total = 0_u64;
     for (index, size) in files.into_values().take(ARTIFACT_COUNT_LIMIT) {
         let cap = ARTIFACT_FILE_LIMIT.min(ARTIFACT_TOTAL_LIMIT.saturating_sub(total));
@@ -409,7 +410,7 @@ fn parse_artifact_zip(
         // never trust the advertised size as the bound on decompression.
         if size > cap || total > ARTIFACT_TOTAL_LIMIT {
             total = total.saturating_add(size);
-            errors.push("artifact byte cap exceeded".into());
+            byte_limit += 1;
             continue;
         }
         let Ok(entry) = archive.by_index(index) else {
@@ -421,7 +422,7 @@ fn parse_artifact_zip(
         }
         total = total.saturating_add(data.len() as u64);
         if data.len() as u64 > cap {
-            errors.push("artifact byte cap exceeded".into());
+            byte_limit += 1;
             continue;
         }
         if data.len() as u64 != size {
@@ -430,16 +431,24 @@ fn parse_artifact_zip(
         let text = String::from_utf8_lossy(&data);
         match parse_static_output(&tool.name, tool.format.as_deref(), &text, &input.cwd) {
             Ok(parsed) => findings.extend(parsed),
-            Err(error) => errors.push(bound(&error.to_string())),
+            Err(error) => {
+                parse_errors += 1;
+                first_error.get_or_insert_with(|| bound(&error.to_string()));
+            }
         }
     }
-    let status = if findings.is_empty() && !errors.is_empty() {
-        StaticStatus::Failed
-    } else {
-        StaticStatus::Ok
-    };
-    let detail = (!errors.is_empty()).then(|| errors.join("; "));
-    result(&tool.name, status, detail.as_deref(), findings)
+    let unread = file_limit + byte_limit;
+    if unread == 0 && parse_errors == 0 {
+        return result(&tool.name, StaticStatus::Ok, None, findings);
+    }
+    let mut detail = format!(
+        "Partial coverage: {unread} unread ({file_limit} file limit, {byte_limit} byte cap), {parse_errors} parse errors"
+    );
+    if let Some(error) = first_error {
+        detail.push_str(": ");
+        detail.push_str(&error);
+    }
+    result(&tool.name, StaticStatus::Failed, Some(&detail), findings)
 }
 
 fn regular_path(entry: &zip::read::ZipFileEntry<'_>) -> Option<PathBuf> {

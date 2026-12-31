@@ -446,6 +446,10 @@ impl Poll<'_> {
                     prior: &latest,
                     tmp: &env::temp_dir(),
                     cancel: self.cancel,
+                    now: Utc::now(),
+                    diagnostic: &mut |message| {
+                        log(diagnostics, repo_key, Some(number), "review", message)
+                    },
                 })
                 .await
             }

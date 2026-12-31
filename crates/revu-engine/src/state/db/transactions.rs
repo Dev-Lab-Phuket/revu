@@ -393,6 +393,24 @@ impl StateDb {
             .optional()?)
     }
 
+    pub(crate) fn completed_pr_run_at(
+        &self,
+        repository: &str,
+        number: i64,
+        prefix: &str,
+    ) -> Result<Option<DateTime<Utc>>, TransactionError> {
+        // Count all matching PR runs before checking completion, so a collision
+        // with a newer unfinished run is still ambiguous.
+        let finished: Option<String> = self.conn.query_row(
+            "SELECT CASE WHEN count(*) = 1 AND max(status) = 'completed' THEN max(finished_at) END
+             FROM (SELECT status, finished_at FROM runs WHERE repo = ?1 AND pr = ?2
+                   AND mode = 'pr' AND substr(id, 1, 8) = ?3 LIMIT 2)",
+            params![repo(repository)?, pr_number(number)?, prefix],
+            |row| row.get(0),
+        )?;
+        Ok(finished.and_then(|stamp| stamp.parse().ok()))
+    }
+
     pub fn get_pending_static_prs(
         &self,
         repository: &str,

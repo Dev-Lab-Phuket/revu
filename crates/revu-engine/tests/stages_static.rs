@@ -168,11 +168,15 @@ async fn stages_static_ci_status_and_scope_use_reviewed_head_even_when_filtered_
             StaticStatus::Failed,
             Some("check run failed or incomplete"),
         ),
-        (CheckStatus::Pending, StaticStatus::Pending, None),
+        (
+            CheckStatus::Pending,
+            StaticStatus::Pending,
+            Some("check run not completed yet"),
+        ),
         (
             CheckStatus::Missing,
-            StaticStatus::Skipped,
-            Some("no matching check run"),
+            StaticStatus::Pending,
+            Some("check run not created yet"),
         ),
     ] {
         let vcs = Vcs::new(status, Download::Missing);
@@ -205,7 +209,9 @@ async fn stages_static_ci_status_and_scope_use_reviewed_head_even_when_filtered_
                 "head-check".into()
             )]
         );
-        assert_eq!(project_static_checks(&results)[0].tool, "check");
+        let checks = project_static_checks(&results, &["check"]);
+        assert_eq!(checks[0].tool, "check");
+        assert_eq!(checks[0].detail.as_deref(), detail);
     }
     let vcs = Vcs::new(CheckStatus::Ok, Download::Missing);
     let artifact = StaticToolConfig {
@@ -268,12 +274,12 @@ async fn stages_static_artifacts_all_formats_mixed_limits_and_cleanup() {
             (
                 Download::Missing,
                 StaticStatus::Skipped,
-                Some("artifact missing"),
+                Some("artifact missing from completed workflows"),
             ),
             (
                 Download::Pending,
                 StaticStatus::Pending,
-                Some("workflow run pending"),
+                Some("workflow or artifact listing not ready"),
             ),
             (
                 Download::Error,
@@ -293,7 +299,7 @@ async fn stages_static_artifacts_all_formats_mixed_limits_and_cleanup() {
             (
                 Download::Files(vec![("bad.json", "{".into())]),
                 StaticStatus::Failed,
-                Some("EOF"),
+                Some("Partial coverage: 0 unread (0 file limit, 0 byte cap), 1 parse errors: EOF"),
             ),
             (
                 Download::Files(vec![
@@ -301,11 +307,11 @@ async fn stages_static_artifacts_all_formats_mixed_limits_and_cleanup() {
                     ("b.json", "{".into()),
                     ("c.json", "x".repeat(1_000_001)),
                 ]),
-                StaticStatus::Ok,
-                Some("artifact byte cap exceeded"),
+                StaticStatus::Failed,
+                Some("Partial coverage: 1 unread (0 file limit, 1 byte cap), 1 parse errors: EOF"),
             ),
         ] {
-            let mixed = detail == Some("artifact byte cap exceeded");
+            let mixed = detail.is_some_and(|text| text.starts_with("Partial coverage: 1 unread"));
             let vcs = Vcs::new(CheckStatus::Ok, contents);
             let results = run_static_stage(
                 std::slice::from_ref(&tool),
@@ -370,13 +376,12 @@ async fn stages_static_artifacts_all_formats_mixed_limits_and_cleanup() {
         .await
         .unwrap();
         assert_eq!(results[0].findings.len(), 1);
-        assert!(
-            results[0]
-                .detail
-                .as_ref()
-                .unwrap()
-                .contains("artifact byte cap exceeded")
+        assert_eq!(results[0].status, StaticStatus::Failed);
+        assert_eq!(
+            results[0].detail.as_deref(),
+            Some("Partial coverage: 2 unread (0 file limit, 2 byte cap), 0 parse errors")
         );
+        assert!(!vcs.dirs.borrow()[0].exists());
     }
 }
 
@@ -588,8 +593,12 @@ async fn stages_static_artifact_selects_first_fifty_sorted_reports() {
     )
     .await
     .unwrap();
-    assert_eq!(rows[0].status, StaticStatus::Ok);
-    assert!(rows[0].detail.is_none());
+    assert_eq!(rows[0].status, StaticStatus::Failed);
+    assert_eq!(
+        rows[0].detail.as_deref(),
+        Some("Partial coverage: 1 unread (1 file limit, 0 byte cap), 0 parse errors")
+    );
+    assert!(!vcs.dirs.borrow()[0].exists());
     let actual: Vec<_> = rows[0].findings.iter().map(|f| f.file.as_str()).collect();
     assert_eq!(actual, paths[..50]);
 }
@@ -608,7 +617,7 @@ async fn stages_static_gh_artifact_uses_pinned_head_and_bounded_reports() {
     )
     .unwrap();
     let head = "a".repeat(40);
-    let runs = json!([{"total_count":2,"workflow_runs":[{"id":8,"head_sha":"b".repeat(40)},{"id":9,"head_sha":head}]}]);
+    let runs = json!([{"total_count":2,"workflow_runs":[{"id":8,"head_sha":"b".repeat(40)},{"id":9,"head_sha":head,"status":"completed"}]}]);
     fake(
         &bin,
         &format!(
@@ -616,7 +625,7 @@ async fn stages_static_gh_artifact_uses_pinned_head_and_bounded_reports() {
 case "$*" in
   'api repos/fixture/revu/actions/runs?head_sha={head}&per_page=100 --paginate --slurp') printf '%s' '{runs}';;
   'api repos/fixture/revu/actions/runs/9/artifacts?per_page=100 --paginate --slurp')
-    printf '%s' '[{{"artifacts":[{{"id":17,"name":"revu-static-bundle","expired":true}},{{"id":18,"name":"other","expired":false}},{{"id":19,"name":"revu-static-bundle","expired":false}}]}}]';;
+    printf '%s' '[{{"total_count":3,"artifacts":[{{"id":17,"name":"revu-static-bundle","expired":true}},{{"id":18,"name":"other","expired":false}},{{"id":19,"name":"revu-static-bundle","expired":false}}]}}]';;
   'api repos/fixture/revu/actions/artifacts/19/zip') /bin/cat '{}';;
   *) printf 'unexpected gh arguments\n' >&2; exit 90;;
 esac"#,
@@ -635,10 +644,10 @@ esac"#,
     )
     .await
     .unwrap();
-    assert_eq!(rows[0].status, StaticStatus::Ok);
+    assert_eq!(rows[0].status, StaticStatus::Failed);
     assert_eq!(
         rows[0].detail.as_deref(),
-        Some("artifact byte cap exceeded")
+        Some("Partial coverage: 1 unread (0 file limit, 1 byte cap), 0 parse errors")
     );
     assert_eq!(rows[0].findings.len(), 1);
     assert_eq!(rows[0].findings[0].file, "hit.ts");
@@ -1304,7 +1313,7 @@ fn stages_static_projection_matches_reference_at_and_above_cap() {
         (&rows[..100], "coverageAtCap"),
         (&rows[..], "coverageAboveCap"),
     ] {
-        let actual = project_static_checks(input);
+        let actual = project_static_checks(input, &[]);
         assert_eq!(
             json!({"length":actual.len(),"first":actual.first(),"last":actual.last()}),
             fixture[name]
@@ -1314,7 +1323,7 @@ fn stages_static_projection_matches_reference_at_and_above_cap() {
             assert_eq!(row.detail.is_some(), i % 2 == 0);
         }
     }
-    let huge: Vec<_> = rows
+    let mut huge: Vec<_> = rows
         .into_iter()
         .take(100)
         .map(|r| StaticResult {
@@ -1323,7 +1332,7 @@ fn stages_static_projection_matches_reference_at_and_above_cap() {
             ..r
         })
         .collect();
-    let projected = project_static_checks(&huge);
+    let projected = project_static_checks(&huge, &[]);
     assert!(serde_json::to_vec(&projected).unwrap().len() <= 64 * 1024);
     assert_eq!(projected.len(), 100);
     assert!(projected[0].detail.is_none());
@@ -1338,4 +1347,39 @@ fn stages_static_projection_matches_reference_at_and_above_cap() {
             .count(),
         500
     );
+    huge[0].builtin = false;
+    huge[0].status = StaticStatus::Pending;
+    let projected = project_static_checks(&huge, &["tool-0"]);
+    assert_eq!(
+        projected[0].detail.as_deref(),
+        Some("界".repeat(500).as_str())
+    );
+    assert!(projected[1].detail.is_none());
+    assert!(serde_json::to_vec(&projected).unwrap().len() <= 64 * 1024);
+}
+
+#[test]
+fn stages_static_projection_trims_the_omission_detail_before_ci_details() {
+    let detail = "界".repeat(500);
+    let rows: Vec<_> = (0..101)
+        .map(|i| StaticResult {
+            tool: format!("tool-{i}"),
+            status: StaticStatus::Pending,
+            detail: Some(detail.clone()),
+            findings: vec![],
+            builtin: false,
+        })
+        .collect();
+    let ci_tools: Vec<_> = rows.iter().map(|row| row.tool.as_str()).collect();
+    let projected = project_static_checks(&rows, &ci_tools);
+    assert_eq!(projected.len(), 100);
+    for (projected, original) in projected[..99].iter().zip(&rows) {
+        assert_eq!(projected.tool, original.tool);
+        assert_eq!(projected.status, original.status);
+    }
+    assert_eq!(projected[99].tool, "static-checks");
+    assert_eq!(projected[99].status, StaticStatus::Failed);
+    assert!(projected[99].detail.is_none());
+    assert_eq!(projected[98].detail.as_deref(), Some(detail.as_str()));
+    assert!(serde_json::to_vec(&projected).unwrap().len() <= 64 * 1024);
 }

@@ -965,7 +965,7 @@ pub(super) async fn review(
     {
         diagnostic(&note);
     }
-    let static_checks = project_static_checks(&static_results);
+    let static_checks = project_static_checks(&static_results, &[]);
     progress("static", "end");
     events.stage("static", "completed", None)?;
     let classes = selected

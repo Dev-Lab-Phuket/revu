@@ -792,6 +792,47 @@ fn wire_comments_sticky_summary_and_whole_section_fallbacks() {
 }
 
 #[test]
+fn wire_comments_initial_ci_reasons_are_escaped_and_bounded() {
+    use revu_core::types::StaticResult;
+    use revu_engine::stages::r#static::project_static_checks;
+
+    let detail = format!(
+        "Partial coverage: <report>|\n{}not-rendered",
+        "x".repeat(500)
+    );
+    let checks = project_static_checks(
+        &[StaticResult {
+            tool: "artifact".into(),
+            status: StaticStatus::Failed,
+            detail: Some(detail.clone()),
+            findings: vec![],
+            builtin: false,
+        }],
+        &["artifact"],
+    );
+    let body = render_pr_summary(&PrSummaryInput {
+        static_tools: Some(&[StaticContext {
+            tool: "artifact".into(),
+            status: StaticStatus::Failed,
+            detail: Some(detail),
+            findings: vec![],
+        }]),
+        static_checks: &checks,
+        ..Default::default()
+    });
+    let rows: Vec<_> = body
+        .lines()
+        .filter(|line| {
+            line.starts_with("| artifact | failed | 0 | Partial coverage: &lt;report&gt;\\| ")
+        })
+        .collect();
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0], rows[1]);
+    assert!(rows[0].ends_with("… |"));
+    assert!(!body.contains("not-rendered"));
+}
+
+#[test]
 fn wire_comments_static_sections_replace_insert_and_repeat() {
     let start = "<!-- revu:summary -->\n\nExisting";
     let header = "| Tool | Status | Findings | Detail |\n| --- | --- | ---: | --- |";

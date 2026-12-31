@@ -61,7 +61,7 @@ fn providers_vcs_artifact_raw_bytes_and_download_cap() {
         r#"
 case "$*" in
   'api repos/example/project/actions/runs?head_sha='*'&per_page=100 --paginate --slurp') /bin/cat workflow;;
-  'api repos/example/project/actions/runs/42/artifacts?per_page=100 --paginate --slurp') printf '%s' '[{"artifacts":[{"id":2,"name":"reports","expired":true},{"id":3,"name":"ignored","expired":false}]},{"artifacts":[{"id":4,"name":"reports","expired":false,"archive_download_url":"https://invalid.example/never-use"}]}]';;
+  'api repos/example/project/actions/runs/42/artifacts?per_page=100 --paginate --slurp') printf '%s' '[{"total_count":3,"artifacts":[{"id":2,"name":"reports","expired":true},{"id":3,"name":"ignored","expired":false}]},{"total_count":3,"artifacts":[{"id":4,"name":"reports","expired":false,"archive_download_url":"https://invalid.example/never-use"}]}]';;
   'api repos/example/project/actions/artifacts/4/zip') /bin/cat archive;;
   *) exit 90;;
 esac"#,
@@ -69,7 +69,7 @@ esac"#,
     let commit = "a".repeat(40);
     fs::write(
         fake.path("workflow"),
-        json!([{"total_count":1,"workflow_runs":[{"id":42,"head_sha":commit}]}]).to_string(),
+        json!([{"total_count":1,"workflow_runs":[{"id":42,"head_sha":commit,"status":"completed"}]}]).to_string(),
     )
     .unwrap();
     let archive = fake.path("archive");
@@ -114,8 +114,8 @@ fn providers_vcs_artifact_disappears_before_download() {
         r#"
 case "$2" in
   */actions/runs'?head_sha='*) /bin/cat workflow;;
-  */runs/42/artifacts*) printf '%s' '[{"artifacts":[{"id":4,"name":"reports","expired":false}]}]';;
-  */runs/43/artifacts*) printf '%s' '[{"artifacts":[{"id":5,"name":"reports","expired":false}]}]';;
+  */runs/42/artifacts*) printf '%s' '[{"total_count":1,"artifacts":[{"id":4,"name":"reports","expired":false}]}]';;
+  */runs/43/artifacts*) printf '%s' '[{"total_count":1,"artifacts":[{"id":5,"name":"reports","expired":false}]}]';;
   */artifacts/4/zip) printf 'gh: Gone (HTTP 410)' >&2; exit 1;;
   */artifacts/5/zip) printf 'report';;
   *) exit 90;;
@@ -124,7 +124,7 @@ esac"#,
     let commit = "a".repeat(40);
     fs::write(
         fake.path("workflow"),
-        json!([{"total_count":2,"workflow_runs":[{"id":42,"head_sha":commit},{"id":43,"head_sha":commit}]}]).to_string(),
+        json!([{"total_count":2,"workflow_runs":[{"id":42,"head_sha":commit,"status":"completed"},{"id":43,"head_sha":commit,"status":"completed"}]}]).to_string(),
     )
     .unwrap();
     let destination = fake.path("download.zip");

@@ -240,6 +240,31 @@ pub fn render_footer(footer: Option<&FooterOptions>, format: FooterFormat) -> Op
         });
     Some(format!("<sub>{line}{install}</sub>"))
 }
+
+pub(crate) fn summary_run_prefix(summary: &str) -> Option<&str> {
+    let (_, tail) = summary.rsplit_once("\n---\n<sub>Reviewed by ")?;
+    let mut lines = tail.lines();
+    let footer = lines.next()?.strip_suffix("</sub>")?;
+    // Refresh can append a missing CI table after the generated footer.
+    if lines
+        .find(|line| !line.is_empty())
+        .is_some_and(|line| !matches!(line, "### Static tools" | "### Static checks"))
+    {
+        return None;
+    }
+    let footer = footer
+        .split_once(" · <a href=\"")
+        .map_or(footer, |(by, _)| by);
+    let (by, prefix) = footer.rsplit_once(" · run ")?;
+    (by.contains(" · revu ")
+        && !prefix.is_empty()
+        && prefix.len() <= 8
+        && prefix
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"_-".contains(&b)))
+    .then_some(prefix)
+}
+
 pub fn render_walkthrough_table(rows: &[WalkthroughRow]) -> String {
     if rows.is_empty() {
         return String::new();
@@ -400,6 +425,37 @@ pub fn replace_ci_sections(
         check_keys,
         check_rows(checks),
     )?;
+    Some(lines.join("\n"))
+}
+
+pub(crate) fn expire_ci_sections(summary: &str, ci_tools: &[&str]) -> Option<String> {
+    let mut lines: Vec<_> = summary.split('\n').map(str::to_owned).collect();
+    // Work on each existing table separately: a row can be absent from one of them.
+    for (title, projected) in [("### Static tools", false), ("### Static checks", true)] {
+        let Some(start) = table_start(&lines, title)? else {
+            continue;
+        };
+        for &name in ci_tools {
+            let tool = if projected {
+                utf16_prefix(name, 100)
+            } else {
+                name.into()
+            };
+            let prefix = format!("| {} | pending | ", cell(&tool));
+            for line in lines[start + 4..]
+                .iter_mut()
+                .take_while(|line| !line.is_empty())
+                .filter(|line| line.starts_with(&prefix))
+            {
+                *line = static_row(
+                    &tool,
+                    StaticStatus::Skipped,
+                    0,
+                    Some("CI refresh stopped after 24 hours"),
+                );
+            }
+        }
+    }
     Some(lines.join("\n"))
 }
 

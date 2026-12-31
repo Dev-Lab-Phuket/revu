@@ -801,7 +801,12 @@ async fn review_pinned(
         warn(&note);
     }
     prioritize_pr_checks(&static_tools, &mut static_results);
-    let static_checks = project_static_checks(&static_results);
+    let ci_tools: Vec<_> = static_tools
+        .iter()
+        .filter(|tool| tool.runner == StaticRunnerKind::Ci)
+        .map(|tool| tool.name.as_str())
+        .collect();
+    let static_checks = project_static_checks(&static_results, &ci_tools);
     measured.static_checks.clone_from(&static_checks);
     let static_pending = static_results.iter().any(|result| {
         result.status == revu_core::types::StaticStatus::Pending
@@ -2546,11 +2551,6 @@ async fn review_pinned(
             new: filtered.findings.len(),
             needs_a_look: Vec::new(),
         };
-        let ci_tools: Vec<_> = static_tools
-            .iter()
-            .filter(|tool| tool.runner == StaticRunnerKind::Ci)
-            .map(|tool| tool.name.as_str())
-            .collect();
         let static_tools = summary_static(&static_results);
         let recall = recall.as_ref().map(|result| RecallSummary {
             status: enum_text(result.status),

@@ -8,6 +8,8 @@ use serde_json::{Value, json};
 use std::{fs, time::Duration};
 
 const REPO: &str = "owner/repo";
+const FINISHED: &str = "2026-06-01T00:00:00Z";
+const CUTOFF: &str = "2026-06-02T00:00:00Z";
 const PATCH: &str = "api repos/owner/repo/issues/comments/77 --method PATCH --input -";
 const SUMMARY: &str = "<!-- revu:summary -->\n\nKeep this review text.\n\n### Static tools\n\n| Tool | Status | Findings | Detail |\n| --- | --- | ---: | --- |\n| docker-lint | ok | 0 | Docker result |\n| lint | pending | 0 |  |\n\n### Static checks\n\n| Tool | Status | Findings | Detail |\n| --- | --- | ---: | --- |\n| builtin | skipped | 0 | retained check |\n| lint | pending | 0 |  |\n\nFooter\n";
 
@@ -41,8 +43,12 @@ pause_at() {
 case "$*" in
     *check-runs*check_name=lint)
         pause_at ci
-        printf '%s\n' '{"check_runs":[{"id":5,"name":"lint","status":"completed","conclusion":"success","output":{"annotations_count":0}}]}' ;;
+        if [ -f "$base/ci" ]; then /bin/cat "$base/ci"; else
+            printf '%s\n' '{"check_runs":[{"id":5,"name":"lint","status":"completed","conclusion":"success","output":{"annotations_count":0}}]}'
+        fi ;;
     'api repos/owner/repo/check-runs/5/annotations --paginate --slurp') printf '%s\n' '[[]]' ;;
+    *actions/runs?head_sha=*) /bin/cat "$base/workflow" ;;
+    *actions/runs/5/artifacts?*) printf '%s\n' '[{"total_count":0,"artifacts":[]}]' ;;
     'api user --jq .login') printf '%s\n' 'revu[bot]' ;;
     'api repos/owner/repo/issues/1/comments --paginate --slurp') /bin/cat "$base/remote" ;;
     'pr view 1 --repo owner/repo --json '*) pause_at head; /bin/cat "$base/head" ;;
@@ -135,13 +141,31 @@ esac
     }
 
     async fn refresh(&self) -> Result<(), ProviderError> {
+        self.refresh_at(CUTOFF, &mut |_| {}).await
+    }
+
+    async fn refresh_at(
+        &self,
+        now: &str,
+        diagnostic: &mut dyn FnMut(&str),
+    ) -> Result<(), ProviderError> {
+        self.refresh_source(now, diagnostic, CiSource::Annotations)
+            .await
+    }
+
+    async fn refresh_source(
+        &self,
+        now: &str,
+        diagnostic: &mut dyn FnMut(&str),
+        source: CiSource,
+    ) -> Result<(), ProviderError> {
         let mut state = self.db();
         let prior = state.get_pr_state(REPO, 1).unwrap().unwrap();
         let tools = [
             StaticToolConfig {
                 name: "lint".into(),
                 runner: StaticRunnerKind::Ci,
-                source: Some(CiSource::Annotations),
+                source: Some(source),
                 check: Some("lint".into()),
                 cmd: None,
                 image: None,
@@ -168,6 +192,8 @@ esac
             prior: &prior,
             tmp: self.ctx.root(),
             cancel: &CancellationToken::new(),
+            now: now.parse().unwrap(),
+            diagnostic,
         }))
         .await
     }
@@ -192,8 +218,327 @@ esac
     }
 }
 
+fn anchored_summary(f: &Fixture, template: &str) -> String {
+    use crate::output::summary::{FooterApp, FooterOptions, PrSummaryInput, render_pr_summary};
+    let rendered = render_pr_summary(&PrSummaryInput {
+        footer: Some(&FooterOptions {
+            enabled: true,
+            label: "Revu · <bot>".into(),
+            run_id: "1234abcd-posted".into(),
+            app: Some(FooterApp {
+                html_url: Some("https://example.invalid/app".into()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        }),
+        ..Default::default()
+    });
+    let (_, footer) = rendered.split_once("\n\n<details>").unwrap();
+    // A footer-shaped string in earlier content cannot anchor expiry.
+    let decoy = rendered.replace("1234abcd", "deadbeef");
+    assert_eq!(
+        summary_run_prefix(&format!("{decoy}{rendered}")),
+        Some("1234abcd")
+    );
+    let (without_footer, footer_only) = rendered.rsplit_once("\n\n---\n").unwrap();
+    assert_eq!(
+        summary_run_prefix(&format!("{decoy}{without_footer}")),
+        None
+    );
+    assert_eq!(
+        summary_run_prefix(&format!("\n---\n{footer_only}\n### Static checks\n")),
+        Some("1234abcd")
+    );
+    let body = template.replace("\nFooter\n", &format!("\n<details>{footer}"));
+    f.db()
+        .connection()
+        .execute(
+            "UPDATE prs SET summary_markdown = ?1, updated_at = ?2",
+            (&body, CUTOFF),
+        )
+        .unwrap();
+    f.remote(&[comment(77, &body, "revu[bot]")]);
+    body
+}
+
+fn seed_run(f: &Fixture, id: &str, status: &str, finished: Option<&str>) {
+    f.db()
+        .connection()
+        .execute(
+            "INSERT INTO runs (id,repo,pr,mode,status,started_at,updated_at,finished_at)
+         VALUES (?1,?2,1,'pr',?3,?4,?4,?5)",
+            (id, REPO, status, FINISHED, finished),
+        )
+        .unwrap();
+}
+
+#[tokio::test]
+async fn static_resync_ages_from_the_posted_run_and_expires_only_pending_rows() {
+    let (tools, checks) = SUMMARY.split_once("### Static checks").unwrap();
+    let pending = "| lint | pending | 0 |  |";
+    let pending_with_findings = "| lint | pending | 2 |  |";
+    let terminal = "| lint | failed | 1 | Keep terminal evidence |";
+    for (template, pending_row) in [
+        (
+            format!(
+                "{}### Static checks{}",
+                tools.replace(pending, pending_with_findings),
+                checks.replace(pending, terminal)
+            ),
+            pending_with_findings,
+        ),
+        (
+            format!(
+                "{}### Static checks{checks}",
+                tools.replace(pending, terminal)
+            ),
+            pending,
+        ),
+    ] {
+        let f = Fixture::new();
+        let original = anchored_summary(&f, &template);
+        seed_run(&f, "1234abcd-posted", "completed", Some(FINISHED));
+        seed_run(&f, "5678abcd-unrelated", "completed", Some(CUTOFF));
+        f.write("ci", r#"{"check_runs":[]}"#);
+
+        f.refresh_at("2026-06-01T23:59:59.999Z", &mut |note| panic!("{note}"))
+            .await
+            .unwrap();
+        assert!(f.row().static_pending);
+        assert!(f.calls().contains("check_name=lint"));
+        assert!(f.patched_body().contains("check run not created yet"));
+        // Restore the receipt with a final row in one table and a pending row in the other.
+        anchored_summary(&f, &template);
+        f.write("calls", "");
+
+        f.refresh_at(CUTOFF, &mut |note| panic!("{note}"))
+            .await
+            .unwrap();
+        let expected = original.replace(
+            pending_row,
+            "| lint | skipped | 0 | CI refresh stopped after 24 hours |",
+        );
+        assert_eq!(f.patched_body(), expected);
+        assert_eq!(f.row().summary_markdown.as_deref(), Some(expected.as_str()));
+        assert!(!f.row().static_pending);
+        assert_eq!(f.owner(), None);
+        assert!(!f.calls().contains("check_name="));
+        f.writes(1);
+        let calls = f.calls();
+        f.refresh().await.unwrap();
+        assert_eq!(f.calls(), calls);
+    }
+}
+
+#[tokio::test]
+async fn static_resync_expiry_respects_the_comment_body_limit() {
+    let pending = "| lint | pending | 0 | check run not created yet |";
+    let skipped = "| lint | skipped | 0 | CI refresh stopped after 24 hours |";
+    let template = SUMMARY.replace("| lint | pending | 0 |  |", pending);
+    for (size, patch) in [(59_984, true), (59_990, false)] {
+        let f = Fixture::new();
+        let base = anchored_summary(&f, &template);
+        let original = anchored_summary(
+            &f,
+            &template.replace(
+                "Keep this review text.",
+                &format!("Keep this review text.{}", "x".repeat(size - base.len())),
+            ),
+        );
+        assert_eq!(original.len(), size);
+        assert_eq!(original.matches(pending).count(), 2);
+        let expired = original.replace(pending, skipped);
+        assert_eq!(expired.len(), size + 16);
+        seed_run(&f, "1234abcd-posted", "completed", Some(FINISHED));
+
+        let mut notes = Vec::new();
+        f.head(&"c".repeat(40));
+        let error = f.refresh_at(CUTOFF, &mut |_| {}).await.unwrap_err();
+        let reason = if patch {
+            "beforeWrite rejected"
+        } else {
+            "PR head moved"
+        };
+        assert!(error.to_string().contains(reason), "{size}: {error}");
+        assert_eq!(f.calls().matches("pr view 1").count(), 1);
+        assert!(f.row().static_pending);
+        f.writes(0);
+        f.head(&f.pr.head_sha);
+        f.refresh_at(CUTOFF, &mut |note| notes.push(note.to_owned()))
+            .await
+            .unwrap();
+
+        let expected = if patch {
+            assert_eq!(f.patched_body(), expired);
+            assert!(notes.is_empty());
+            expired
+        } else {
+            assert!(notes.iter().any(|note| note.contains("body limit")));
+            original
+        };
+        assert_eq!(f.row().summary_markdown.as_deref(), Some(expected.as_str()));
+        assert!(!f.row().static_pending);
+        assert_eq!(f.owner(), None);
+        assert!(!f.calls().contains("check_name="));
+        f.writes(usize::from(patch));
+        let calls = f.calls();
+        f.refresh().await.unwrap();
+        assert_eq!(f.calls(), calls);
+    }
+}
+
+#[tokio::test]
+async fn static_resync_missing_ambiguous_or_invalid_finish_keeps_polling() {
+    for (status, finished, collision) in [
+        (None, None, false),
+        (Some("completed"), Some("invalid"), false),
+        (Some("running"), Some(FINISHED), false),
+        (Some("completed"), Some(FINISHED), true),
+    ] {
+        let f = Fixture::new();
+        anchored_summary(&f, SUMMARY);
+        if let Some(status) = status {
+            seed_run(&f, "1234abcd-posted", status, finished);
+        }
+        if collision {
+            seed_run(&f, "1234abcd-other", "running", None);
+        }
+        f.write(
+            "ci",
+            r#"{"check_runs":[{"name":"lint","status":"queued"}]}"#,
+        );
+        let mut notes = Vec::new();
+        f.refresh_at(CUTOFF, &mut |note| notes.push(note.to_owned()))
+            .await
+            .unwrap();
+        assert!(notes[0].contains("no unique completed run"));
+        assert!(f.calls().contains("check_name=lint"));
+        assert!(!f.calls().contains("/annotations"));
+        let body = f.patched_body();
+        assert_eq!(
+            body.matches("| lint | pending | 0 | check run not completed yet |")
+                .count(),
+            2
+        );
+        assert_eq!(f.row().summary_markdown.as_deref(), Some(body.as_str()));
+        assert!(f.row().static_pending);
+        f.writes(1);
+    }
+}
+
+#[tokio::test]
+async fn static_resync_artifact_pending_and_missing_match_the_initial_stage() {
+    for (status, pending) in [
+        (None, true),
+        (Some("in_progress"), true),
+        (Some("completed"), false),
+    ] {
+        let f = Fixture::new();
+        let runs: Vec<_> = status
+            .into_iter()
+            .map(|status| json!({"id":5,"head_sha":f.pr.head_sha,"status":status}))
+            .collect();
+        f.write(
+            "workflow",
+            &json!([{"total_count":runs.len(),"workflow_runs":runs}]).to_string(),
+        );
+        f.refresh_source(CUTOFF, &mut |_| {}, CiSource::Artifact)
+            .await
+            .unwrap();
+        let row = if pending {
+            "| lint | pending | 0 | workflow or artifact listing not ready |"
+        } else {
+            "| lint | skipped | 0 | artifact missing from completed workflows |"
+        };
+        let body = f.patched_body();
+        assert_eq!(body.matches(row).count(), 2);
+        assert_eq!(f.row().static_pending, pending);
+        assert_eq!(f.row().summary_markdown.as_deref(), Some(body.as_str()));
+        assert_eq!(f.calls().contains("runs/5/artifacts"), !pending);
+        assert!(!f.calls().contains("/zip"));
+        f.writes(1);
+    }
+}
+
+#[tokio::test]
+async fn static_resync_expiry_without_rows_clears_only_the_flag_and_checks_head() {
+    let f = Fixture::new();
+    let original = anchored_summary(&f, "<!-- revu:summary -->\n\nNo CI rows.\n\nFooter\n");
+    seed_run(&f, "1234abcd-posted", "completed", Some(FINISHED));
+    f.head(&"c".repeat(40));
+    assert!(
+        f.refresh()
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("head moved")
+    );
+    assert!(f.row().static_pending);
+    f.head(&f.pr.head_sha);
+    f.refresh().await.unwrap();
+    assert_eq!(f.row().summary_markdown.as_deref(), Some(original.as_str()));
+    assert!(!f.row().static_pending);
+    assert!(!f.calls().contains("check_name="));
+    f.writes(0);
+}
+
 fn comment(id: u64, body: &str, login: &str) -> Value {
     json!({"id":id,"body":body,"user":{"login":login}})
+}
+
+#[tokio::test]
+async fn static_resync_oversized_refresh_keeps_the_body_and_updates_pending() {
+    let now = "2026-06-01T23:59:59.999Z";
+    let stored_row = "| lint | pending | 0 |  |";
+    for (ci, updated_row, pending) in [
+        (
+            r#"{"check_runs":[{"id":5,"name":"lint","status":"completed","conclusion":"failure","output":{"annotations_count":0}}]}"#,
+            "| lint | failed | 0 | check run failed or incomplete |",
+            false,
+        ),
+        (
+            r#"{"check_runs":[]}"#,
+            "| lint | pending | 0 | check run not created yet |",
+            true,
+        ),
+    ] {
+        let f = Fixture::new();
+        let base = anchored_summary(&f, SUMMARY);
+        let original = anchored_summary(
+            &f,
+            &SUMMARY.replace(
+                "Keep this review text.",
+                &format!(
+                    "Keep this review text.{}",
+                    "x".repeat(GITHUB_COMMENT_BODY_LIMIT - base.len())
+                ),
+            ),
+        );
+        assert_eq!(original.len(), GITHUB_COMMENT_BODY_LIMIT);
+        assert!(original.replace(stored_row, updated_row).len() > GITHUB_COMMENT_BODY_LIMIT);
+        seed_run(&f, "1234abcd-posted", "completed", Some(FINISHED));
+        f.write("ci", ci);
+
+        let mut notes = Vec::new();
+        f.refresh_at(now, &mut |note| notes.push(note.to_owned()))
+            .await
+            .unwrap();
+
+        assert_eq!(notes.len(), 1);
+        assert!(notes[0].contains("body limit"));
+        assert_eq!(f.row().summary_markdown.as_deref(), Some(original.as_str()));
+        assert_eq!(f.row().static_pending, pending);
+        assert_eq!(f.calls().matches("pr view 1").count(), 1);
+        assert_eq!(f.owner(), None);
+        f.writes(0);
+
+        f.refresh_at(now, &mut |_| {}).await.unwrap();
+        assert_eq!(
+            f.calls().matches("check_name=lint").count(),
+            1 + usize::from(pending)
+        );
+        f.writes(0);
+    }
 }
 
 #[tokio::test]

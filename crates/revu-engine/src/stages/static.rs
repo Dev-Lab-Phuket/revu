@@ -28,8 +28,6 @@ use self::{
     process::{ProcessSettings, parse_downloaded_artifact, run_configured_process},
 };
 
-pub const CHECK_RUN_NOT_FOUND_DETAIL: &str = "no matching check run";
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum StaticRunnerKind {
@@ -208,6 +206,10 @@ async fn run_ci(
 ) -> StaticResult {
     let skipped = |detail: &str| result(&tool.name, StaticStatus::Skipped, Some(detail), vec![]);
     let failed = |detail: &str| result(&tool.name, StaticStatus::Failed, Some(detail), vec![]);
+    let fetch_failed = |error: ProviderError| match error.downcast_ref::<crate::vcs::GhError>() {
+        Some(crate::vcs::GhError::Exit { .. }) => failed("CI evidence request failed"),
+        _ => failed(&error.to_string()),
+    };
     if input.mode != ReviewMode::Pr {
         return skipped("ci static is only available in pr mode");
     }
@@ -230,7 +232,7 @@ async fn run_ci(
             let name = tool.artifact.as_deref().unwrap_or(&fallback);
             match parse_downloaded_artifact(tool, input, vcs, repo, name, options.temp_root).await {
                 Ok(result) => result,
-                Err(error) => failed(&error.to_string()),
+                Err(error) => fetch_failed(error),
             }
         }
         CiSource::Annotations => {
@@ -239,10 +241,18 @@ async fn run_ci(
                 .check_run_annotations(repo, &input.head_sha, check)
                 .await
             {
-                Err(error) => failed(&error.to_string()),
+                Err(error) => fetch_failed(error),
                 Ok(data) => match data.status {
-                    CheckStatus::Missing => skipped(CHECK_RUN_NOT_FOUND_DETAIL),
-                    CheckStatus::Pending => result(&tool.name, StaticStatus::Pending, None, vec![]),
+                    CheckStatus::Missing | CheckStatus::Pending => result(
+                        &tool.name,
+                        StaticStatus::Pending,
+                        Some(if data.status == CheckStatus::Missing {
+                            "check run not created yet"
+                        } else {
+                            "check run not completed yet"
+                        }),
+                        vec![],
+                    ),
                     status => match parsers::parse_check_run_annotations(
                         &tool.name,
                         &data.annotations,
@@ -321,10 +331,15 @@ pub(crate) fn prioritize_pr_checks(configs: &[StaticToolConfig], results: &mut V
     results.extend(configured.into_iter().map(|(_, row)| row));
 }
 
-pub fn project_static_checks(results: &[StaticResult]) -> Vec<StaticCheckStat> {
-    let mut rows: Vec<_> = results
+pub fn project_static_checks(results: &[StaticResult], ci_tools: &[&str]) -> Vec<StaticCheckStat> {
+    let is_ci = |row: &StaticResult| !row.builtin && ci_tools.contains(&row.tool.as_str());
+    let visible = if results.len() > 100 {
+        &results[..99]
+    } else {
+        results
+    };
+    let mut rows: Vec<_> = visible
         .iter()
-        .take(100)
         .map(|row| StaticCheckStat {
             tool: utf16_prefix(&row.tool, 100),
             status: row.status,
@@ -332,20 +347,25 @@ pub fn project_static_checks(results: &[StaticResult]) -> Vec<StaticCheckStat> {
             detail: row
                 .detail
                 .as_ref()
-                .filter(|d| row.builtin && !d.is_empty())
+                .filter(|d| (row.builtin || is_ci(row)) && !d.is_empty())
                 .map(|d| utf16_prefix(d, 500)),
         })
         .collect();
-    if results.len() > 100 {
-        rows[99] = StaticCheckStat {
+    if visible.len() < results.len() {
+        rows.push(StaticCheckStat {
             tool: "static-checks".into(),
             status: StaticStatus::Failed,
-            detail: Some(format!("{} rows omitted", results.len() - 99)),
+            detail: Some(format!("{} rows omitted", results.len() - visible.len())),
             findings_n: 0,
-        };
+        });
     }
     while serde_json::to_vec(&rows).is_ok_and(|json| json.len() > 64 * 1024) {
-        let Some(row) = rows.iter_mut().find(|r| r.detail.is_some()) else {
+        let Some((_, row)) = rows
+            .iter_mut()
+            .enumerate()
+            .filter(|(_, row)| row.detail.is_some())
+            .min_by_key(|(i, _)| visible.get(*i).is_some_and(is_ci))
+        else {
             break;
         };
         row.detail = None;
@@ -428,7 +448,7 @@ mod tests {
 
         let mut ci_only = rows.clone();
         prioritize_pr_checks(&configs, &mut ci_only);
-        assert_eq!(project_static_checks(&ci_only)[start].tool, "biome");
+        assert_eq!(project_static_checks(&ci_only, &[])[start].tool, "biome");
         assert_eq!(ci_only[start + 1].tool, "tsc");
 
         configs.insert(0, tool("docker-skipped", StaticRunnerKind::Docker));
@@ -442,7 +462,7 @@ mod tests {
             result("docker-ran", StaticStatus::Ok, None, vec![]),
         );
         prioritize_pr_checks(&configs, &mut rows);
-        let projected = project_static_checks(&rows);
+        let projected = project_static_checks(&rows, &[]);
         let names: Vec<_> = projected[start..start + 4]
             .iter()
             .map(|row| row.tool.as_str())

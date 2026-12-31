@@ -7,10 +7,16 @@ use tokio_util::sync::CancellationToken;
 
 use crate::{
     cli::poll,
-    output::summary::{StaticContext, ci_only_summary_change, replace_ci_sections},
+    output::{
+        github::GITHUB_COMMENT_BODY_LIMIT,
+        summary::{
+            StaticContext, ci_only_summary_change, expire_ci_sections, replace_ci_sections,
+            summary_run_prefix,
+        },
+    },
     stages::r#static::{
-        CHECK_RUN_NOT_FOUND_DETAIL, StaticRunnerKind, StaticStageOptions, StaticToolConfig,
-        project_static_checks, run_static_stage,
+        StaticRunnerKind, StaticStageOptions, StaticToolConfig, project_static_checks,
+        run_static_stage,
     },
     state::{
         StateDb,
@@ -33,6 +39,8 @@ pub struct StaticResync<'a> {
     pub prior: &'a PrState,
     pub tmp: &'a Path,
     pub cancel: &'a CancellationToken,
+    pub now: chrono::DateTime<chrono::Utc>,
+    pub diagnostic: &'a mut dyn FnMut(&str),
 }
 
 pub async fn resync_static_summary(options: StaticResync<'_>) -> Result<(), ProviderError> {
@@ -51,71 +59,92 @@ pub async fn resync_static_summary(options: StaticResync<'_>) -> Result<(), Prov
         .filter(|tool| tool.runner == StaticRunnerKind::Ci)
         .cloned()
         .collect();
-    if tools.is_empty() {
-        return Ok(());
-    }
     let reference = PrRef {
         repo: pr.repo.clone(),
         number: pr.number,
     };
-    let input = ReviewInput {
-        repo: pr.repo.clone(),
-        cwd: options.checkout.to_string_lossy().into_owned(),
-        mode: ReviewMode::Pr,
-        pr: Some(pr.number),
-        base_sha: pr.base_sha.clone(),
-        head_sha: pr.head_sha.clone(),
-        hunks: vec![],
-        changed_files: vec![],
-        author_instructions: None,
-        source_snapshot: None,
+    let number = i64::try_from(pr.number)?;
+    let finished = match summary_run_prefix(summary) {
+        Some(prefix) => options
+            .state
+            .completed_pr_run_at(&pr.repo, number, prefix)?,
+        None => None,
     };
-    let mut results = Box::pin(run_static_stage(
-        &tools,
-        &input,
-        StaticStageOptions {
-            vcs: Some(options.provider),
-            temp_root: Some(options.tmp),
-            cancel: Some(options.cancel),
-            ..StaticStageOptions::default()
-        },
-    ))
-    .await?;
+    if finished.is_none() {
+        (options.diagnostic)(
+            "CI summary expiry deferred: no unique completed run with a valid finish time",
+        );
+    }
+    let expired = finished.is_some_and(|time| options.now - time >= chrono::Duration::hours(24));
+    if tools.is_empty() && !expired {
+        return Ok(());
+    }
+    let ci_tools: Vec<_> = tools.iter().map(|tool| tool.name.as_str()).collect();
+    let (next, pending) = if expired {
+        (expire_ci_sections(summary, &ci_tools), false)
+    } else {
+        let input = ReviewInput {
+            repo: pr.repo.clone(),
+            cwd: options.checkout.to_string_lossy().into_owned(),
+            mode: ReviewMode::Pr,
+            pr: Some(pr.number),
+            base_sha: pr.base_sha.clone(),
+            head_sha: pr.head_sha.clone(),
+            hunks: vec![],
+            changed_files: vec![],
+            author_instructions: None,
+            source_snapshot: None,
+        };
+        let results = Box::pin(run_static_stage(
+            &tools,
+            &input,
+            StaticStageOptions {
+                vcs: Some(options.provider),
+                temp_root: Some(options.tmp),
+                cancel: Some(options.cancel),
+                ..StaticStageOptions::default()
+            },
+        ))
+        .await?;
+        let display: Vec<_> = results
+            .iter()
+            .map(|result| StaticContext {
+                tool: result.tool.clone(),
+                status: result.status,
+                detail: result.detail.clone(),
+                findings: result.findings.clone(),
+            })
+            .collect();
+        let next = replace_ci_sections(
+            summary,
+            &ci_tools,
+            &display,
+            &project_static_checks(&results, &ci_tools),
+        );
+        (
+            next,
+            results
+                .iter()
+                .any(|row| row.status == StaticStatus::Pending),
+        )
+    };
     if options.cancel.is_cancelled() {
         return Err("static stage aborted".into());
     }
-    for result in &mut results {
-        if result.status == StaticStatus::Skipped
-            && result.detail.as_deref() == Some(CHECK_RUN_NOT_FOUND_DETAIL)
-        {
-            result.status = StaticStatus::Pending;
-            result.detail = Some("check run not created yet".into());
-        }
-    }
-    let display: Vec<_> = results
-        .iter()
-        .map(|result| StaticContext {
-            tool: result.tool.clone(),
-            status: result.status,
-            detail: result.detail.clone(),
-            findings: result.findings.clone(),
-        })
-        .collect();
-    let ci_tools: Vec<_> = tools.iter().map(|tool| tool.name.as_str()).collect();
-    let next = replace_ci_sections(
-        summary,
-        &ci_tools,
-        &display,
-        &project_static_checks(&results),
-    )
-    .ok_or("CI summary refresh deferred: stored tables are ambiguous")?;
-    let pending = results
-        .iter()
-        .any(|row| row.status == StaticStatus::Pending);
+    let next = next.ok_or("CI summary refresh deferred: stored tables are ambiguous")?;
+    let oversized = next.len() > GITHUB_COMMENT_BODY_LIMIT;
+    let next = if oversized {
+        (options.diagnostic)(
+            "CI summary refresh: updated rows would exceed the comment body limit",
+        );
+        summary
+    } else {
+        &next
+    };
     let owner = format!("{CI_REFRESH_LEASE_PREFIX}{}", uuid::Uuid::new_v4());
     let lease = PullLease {
         repo: &pr.repo,
-        pr: i64::try_from(pr.number)?,
+        pr: number,
         owner: &owner,
         kind: LeaseKind::Review,
     };
@@ -161,19 +190,21 @@ pub async fn resync_static_summary(options: StaticResync<'_>) -> Result<(), Prov
                 Ok(())
             })
         };
-        if remote != next {
+        // An oversized refresh or unchanged expiry may only update the local flag.
+        let keep_body = oversized || (expired && summary == next);
+        if !keep_body && remote != *next {
             provider
                 .patch_summary(
                     &reference,
                     summary_id,
-                    &next,
+                    next,
                     WriteOptions {
                         cancellation: Some(cancel),
                         before_write: Some(&before),
                     },
                 )
                 .await?;
-        } else if *summary != next || prior.static_pending != pending {
+        } else if oversized || summary != next || prior.static_pending != pending {
             before().await?;
         } else {
             return Ok(());
@@ -181,7 +212,7 @@ pub async fn resync_static_summary(options: StaticResync<'_>) -> Result<(), Prov
         if !state
             .lock()
             .map_err(|_| fence_lost())?
-            .update_static_summary(lease, prior, &next, pending)?
+            .update_static_summary(lease, prior, next, pending)?
         {
             return Err(fence_lost().into());
         }
