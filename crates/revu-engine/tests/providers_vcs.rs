@@ -1,6 +1,14 @@
 #![cfg(unix)]
 
-use revu_engine::{state, vcs::*};
+use revu_engine::{
+    cli::static_resync::{StaticResync, resync_static_summary},
+    stages::r#static::{CiSource, StaticRunnerKind, StaticToolConfig},
+    state::{
+        self, StateDb,
+        db::transactions::{FinishRun, RunStatus, StartRun, SuccessfulPost},
+    },
+    vcs::*,
+};
 mod provider_vcs_cases;
 mod providers_support;
 
@@ -57,15 +65,24 @@ fn providers_vcs_gh_adapter() {
 
 #[test]
 fn providers_vcs_artifact_raw_bytes_and_download_cap() {
-    let fake = Fake::new(
+    const LIMIT: usize = 1024;
+    const FINISHED: &str = "2026-06-01T00:00:00Z";
+    let mut fake = Fake::new(
         r#"
 case "$*" in
   'api repos/example/project/actions/runs?head_sha='*'&per_page=100 --paginate --slurp') /bin/cat workflow;;
   'api repos/example/project/actions/runs/42/artifacts?per_page=100 --paginate --slurp') printf '%s' '[{"total_count":3,"artifacts":[{"id":2,"name":"reports","expired":true},{"id":3,"name":"ignored","expired":false}]},{"total_count":3,"artifacts":[{"id":4,"name":"reports","expired":false,"archive_download_url":"https://invalid.example/never-use"}]}]';;
   'api repos/example/project/actions/artifacts/4/zip') /bin/cat archive;;
+  'api user --jq .login') printf '%s' 'revu[bot]';;
+  'api repos/example/project/issues/12/comments --paginate --slurp') /bin/cat remote;;
+  'pr view 12 --repo example/project --json '*) /bin/cat head;;
+  'api repos/example/project/issues/comments/77 --method PATCH --input -')
+    /bin/cat > patch.json
+    printf '%s' '{"id":77}';;
   *) exit 90;;
 esac"#,
     );
+    fake.gh = fake.gh.with_test_artifact_zip_limit(LIMIT);
     let commit = "a".repeat(40);
     fs::write(
         fake.path("workflow"),
@@ -90,22 +107,108 @@ esac"#,
     );
     assert_eq!(fs::read(&destination).unwrap(), bytes);
     fs::remove_file(&destination).unwrap();
-    fs::File::create(&archive)
-        .unwrap()
-        .set_len(50 * 1024 * 1024 + 1)
-        .unwrap();
-    assert!(
-        run(fake
-            .gh
-            .download_artifact("example/project", &commit, "reports", &destination))
-        .unwrap_err()
-        .to_string()
-        .contains("50 MiB")
-    );
+    fs::write(&archive, [0; LIMIT + 1]).unwrap();
+    let error = run(fake
+        .gh
+        .download_artifact("example/project", &commit, "reports", &destination))
+    .unwrap_err();
+    assert!(matches!(error, GhError::Malformed(_)));
+    assert!(error.to_string().contains("50 MiB"));
     assert!(!destination.exists());
     assert_eq!(fake.calls().matches("/actions/artifacts/4/zip").count(), 2);
     assert!(!fake.calls().contains("invalid.example"));
     assert!(!fake.calls().contains("run download"));
+
+    let pr = PrInfo {
+        repo: "example/project".into(),
+        number: 12,
+        head_sha: commit,
+        base_sha: "b".repeat(40),
+        base_ref: "main".into(),
+    };
+    let summary = "<!-- revu:summary -->\n\n### Static tools\n\n| Tool | Status | Findings | Detail |\n| --- | --- | ---: | --- |\n| reports | pending | 0 |  |\n\n### Static checks\n\n| Tool | Status | Findings | Detail |\n| --- | --- | ---: | --- |\n| reports | pending | 0 |  |\n";
+    fs::write(
+        fake.path("remote"),
+        json!([[{"id":77,"body":summary,"user":{"login":"revu[bot]"}}]]).to_string(),
+    )
+    .unwrap();
+    fs::write(
+        fake.path("head"),
+        json!({"number":12,"baseRefName":pr.base_ref,"baseRefOid":pr.base_sha,
+            "headRefName":"feature","headRefOid":pr.head_sha,"author":{"login":"alice"}})
+        .to_string(),
+    )
+    .unwrap();
+    let mut db = StateDb::open(fake.path("state.db")).unwrap();
+    db.start_run(StartRun {
+        id: "posted",
+        repo: &pr.repo,
+        pr: Some(12),
+        mode: "pr",
+        started_at: Some(FINISHED),
+        pid: None,
+        metrics: Default::default(),
+    })
+    .unwrap();
+    db.record_successful_post(SuccessfulPost {
+        repo: &pr.repo,
+        pr: 12,
+        head_sha: &pr.head_sha,
+        summary_comment_id: "77",
+        run_id: "posted",
+        findings: &[],
+        static_pending: true,
+        summary_markdown: Some(summary),
+        continuity: Default::default(),
+        finish: FinishRun {
+            status: RunStatus::Completed,
+            finished_at: Some(FINISHED),
+            ..Default::default()
+        },
+    })
+    .unwrap();
+    let tools = [StaticToolConfig {
+        name: "reports".into(),
+        runner: StaticRunnerKind::Ci,
+        source: Some(CiSource::Artifact),
+        cmd: None,
+        image: None,
+        artifact: Some("reports".into()),
+        format: None,
+        check: None,
+    }];
+    let refresh = |db: &mut StateDb| {
+        let prior = db.get_pr_state(&pr.repo, 12).unwrap().unwrap();
+        run(Box::pin(resync_static_summary(StaticResync {
+            checkout: fake.dir.path(),
+            pr: &pr,
+            provider: &fake.gh,
+            state: db,
+            tools: &tools,
+            prior: &prior,
+            tmp: fake.dir.path(),
+            cancel: &Cancellation::new(),
+            now: "2026-06-01T12:00:00Z".parse().unwrap(),
+            diagnostic: &mut |note| panic!("{note}"),
+        })))
+        .unwrap();
+    };
+
+    refresh(&mut db);
+    let patch: Value = serde_json::from_slice(&fs::read(fake.path("patch.json")).unwrap()).unwrap();
+    let body = patch["body"].as_str().unwrap();
+    let row = "| reports | failed | 0 | gh malformed response: artifact ZIP exceeds 50 MiB |";
+    assert_eq!(body.matches(row).count(), 2, "{body}");
+    let updated = db.get_pr_state(&pr.repo, 12).unwrap().unwrap();
+    assert_eq!(updated.summary_markdown.as_deref(), Some(body));
+    assert!(!updated.static_pending);
+    let calls = fake.calls();
+    assert_eq!(calls.matches("--method PATCH").count(), 1);
+    assert!(!calls.contains("--method POST"));
+    assert_eq!(calls.matches("/actions/artifacts/4/zip").count(), 3);
+
+    refresh(&mut db);
+    assert_eq!(fake.calls(), calls);
 }
 
 #[test]

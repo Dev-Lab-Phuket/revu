@@ -111,6 +111,12 @@ impl Gh {
         })
     }
 
+    #[cfg(feature = "test-support")]
+    pub fn with_test_artifact_zip_limit(mut self, limit: usize) -> Self {
+        self.test_artifact_zip_limit = Some(limit);
+        self
+    }
+
     /// Download the matching non-expired artifact as a ZIP to a caller-owned file.
     pub async fn download_artifact(
         &self,
@@ -206,6 +212,10 @@ impl Gh {
                         let args = ["api", &endpoint];
                         let mut request = Request::new(&args, Some(&repo));
                         request.output_limit = Some(ARTIFACT_ZIP_LIMIT);
+                        #[cfg(feature = "test-support")]
+                        if let Some(limit) = self.test_artifact_zip_limit {
+                            request.output_limit = Some(limit);
+                        }
                         let bytes = match self.exec_bytes(request).await {
                             Ok(bytes) => bytes,
                             Err(GhError::Exit { detail, .. })
@@ -218,7 +228,7 @@ impl Gh {
                                 continue;
                             }
                             Err(GhError::OutputLimit) => {
-                                return Err(GhError::Failed("artifact ZIP exceeds 50 MiB"));
+                                return Err(GhError::Malformed("artifact ZIP exceeds 50 MiB"));
                             }
                             // A failed redirect may contain a signed storage URL.
                             Err(GhError::Exit { .. }) => {

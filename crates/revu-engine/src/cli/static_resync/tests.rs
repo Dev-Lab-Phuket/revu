@@ -398,6 +398,29 @@ async fn static_resync_expires_ci_row_with_same_name_as_final_builtin() {
 }
 
 #[tokio::test]
+async fn static_resync_accepts_already_landed_expiry_with_duplicate_tool_name() {
+    let mut f = Fixture::new();
+    f.ci_tool = "osv";
+    let summary = SUMMARY.replace("| lint |", "| osv |").replace(
+        "| builtin | skipped | 0 | retained check |",
+        "| osv | ok | 0 | retained check |",
+    );
+    post_summary(&f, "posted", &f.pr.head_sha, RunStatus::Completed, &summary);
+    let expired = summary.replace(
+        "| osv | pending | 0 |  |",
+        "| osv | skipped | 0 | CI refresh stopped after 24 hours |",
+    );
+    f.remote(&[comment(77, &expired, "revu[bot]")]);
+
+    f.refresh().await.unwrap();
+
+    assert_eq!(f.row().summary_markdown.as_deref(), Some(expired.as_str()));
+    assert!(!f.row().static_pending);
+    assert_eq!(f.calls().matches("pr view 1").count(), 1);
+    f.writes(0);
+}
+
+#[tokio::test]
 async fn static_resync_expiry_respects_the_comment_body_limit() {
     let pending = "| lint | pending | 0 | check run not created yet |";
     let skipped = "| lint | skipped | 0 | CI refresh stopped after 24 hours |";

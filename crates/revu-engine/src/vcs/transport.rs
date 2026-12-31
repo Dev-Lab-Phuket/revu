@@ -121,6 +121,8 @@ pub struct Gh {
     pub(super) default_repo: Option<String>,
     timeout: Duration,
     user: tokio::sync::OnceCell<String>,
+    #[cfg(feature = "test-support")]
+    pub(super) test_artifact_zip_limit: Option<usize>,
 }
 
 pub(super) struct Request<'a, 'op> {
@@ -156,6 +158,8 @@ impl Gh {
             default_repo: None,
             timeout: TIMEOUT,
             user: Default::default(),
+            #[cfg(feature = "test-support")]
+            test_artifact_zip_limit: None,
         }
     }
 

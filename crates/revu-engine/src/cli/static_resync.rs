@@ -163,7 +163,10 @@ pub async fn resync_static_summary(options: StaticResync<'_>) -> Result<(), Prov
         let remote = provider
             .summary_for_refresh(&reference, summary_id, cancel)
             .await?;
-        if remote != *summary && ci_only_summary_change(summary, &remote, &ci_tools) != Some(true) {
+        if remote != *summary
+            && remote != *next
+            && ci_only_summary_change(summary, &remote, &ci_tools) != Some(true)
+        {
             return Err(
                 "CI summary refresh deferred: GitHub summary differs outside CI rows".into(),
             );
