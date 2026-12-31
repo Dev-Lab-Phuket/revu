@@ -3035,7 +3035,7 @@ fn pending_rule_notice(changes: &[PreparedChange]) -> Option<String> {
         }
     }
     (added + changed + deleted > 0).then(|| format!(
-        "Review rule files: {added} added, {changed} changed, {deleted} deleted. This review uses the merge base; rule changes take effect after merge."
+        "Review rule files: {added} added, {changed} changed, {deleted} deleted. Path filters, path instructions and their documents come from the merge base; changes to them take effect after merge."
     ))
 }
 

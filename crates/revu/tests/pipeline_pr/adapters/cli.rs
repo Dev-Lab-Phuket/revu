@@ -804,7 +804,7 @@ fn pipeline_pr_uses_merge_base_rules_and_reports_pending_rule_changes() {
     }
     git(&["checkout", "main"]);
 
-    let notice = "Review rule files: 4 added, 1 changed, 3 deleted. This review uses the merge base; rule changes take effect after merge.";
+    let notice = "Review rule files: 4 added, 1 changed, 3 deleted. Path filters, path instructions and their documents come from the merge base; changes to them take effect after merge.";
     let diagnostic =
         "base rule pkg/policy.md failed open: PR Git policy: rule entry is not a regular file";
     let selection_diagnostic =
