@@ -51,3 +51,8 @@ zip = { version = "9.10.1", default-features = false, features = ["deflate-flate
 
 [workspace.lints.rust]
 unsafe_code = "forbid"
+
+[profile.dev]
+# Keep file names and line numbers in backtraces.
+# Set CARGO_PROFILE_DEV_DEBUG=full for full debug information in a debugger session.
+debug = "line-tables-only"
