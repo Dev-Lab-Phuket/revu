@@ -72,14 +72,14 @@ Run these steps yourself in an interactive owner terminal, not through an agent 
    revu auth status openai-codex --endpoint chatgpt
    ```
 
-   Status reports login state, expiry and a masked account ID. It does not refresh tokens or make network requests. `revu auth status` lists distinct configured stores. Login/logout require `--endpoint` when multiple stores make selection ambiguous.
+   Status reports login state and expiry offline. It does not show account identifiers or tokens, refresh tokens, or make network requests. `revu auth status` lists distinct configured stores. Login/logout require `--endpoint` when multiple stores make selection ambiguous.
 4. To remove local credentials later:
 
    ```sh
    revu auth logout openai-codex --endpoint chatgpt
    ```
 
-   Logout is serialized and idempotent.
+   Logout is serialized and idempotent. It removes local credentials only and does not revoke the upstream session.
 
 During authorized review requests, credentials refresh within five minutes of expiry and once after authentication rejection. Failed refresh stops the run; it is not retried in a loop.
 

@@ -222,9 +222,10 @@ Login requires an interactive owner terminal outside CI; logout is serialized/id
 
 - `revu auth login openai-codex` runs native loopback OAuth login (browser PKCE)
   and writes credentials to `auth_file`.
-- `revu auth status`: per provider, logged in or not, token expiry, and a
-  masked account id (last 4 characters). It never prints tokens.
-- `revu auth logout openai-codex` deletes the credentials file.
+- `revu auth status` reports login state and token expiry offline. It never
+  prints account identifiers or tokens.
+- `revu auth logout openai-codex` removes local credentials only. It does not
+  revoke the upstream session, even on a repeated logout.
 
 ### 5.2 Storage
 
@@ -259,7 +260,11 @@ refresh under the same auth/admission/deadline policy. The shipped lifecycle is:
   rename.
 - **Failure.** A failed refresh is fatal for the run, with the message
   "ChatGPT login expired; run `revu auth login openai-codex`". It is never
-  retried in a loop.
+  retried in a loop. A validated rotation is saved even if the caller cancels.
+  If saving fails, the task stops and asks the owner to check private storage
+  and sign in again. Before rename, the old record remains and may be stale;
+  after rename, the new record may be visible without confirmed durability.
+  There is no automatic recovery from that failure.
 
 ## 6. Runtime behaviour
 

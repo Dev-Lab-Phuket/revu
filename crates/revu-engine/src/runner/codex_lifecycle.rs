@@ -8,9 +8,11 @@ use tokio_util::sync::CancellationToken;
 
 use super::{
     codex_adapter::{Attempt, AttemptError},
-    codex_admission::{AdmissionError, ProviderFailure, SubscriptionCoordinator},
+    codex_admission::{
+        AdmissionError, ProviderFailure, SubscriptionCoordinator, SubscriptionLease,
+    },
     codex_credentials::{CodexCredentialSnapshot, CodexCredentialStore},
-    codex_refresh::CodexAuthTask,
+    codex_refresh::{CodexAuthTask, RefreshError},
     codex_response::{NativeResponse, ResponseError},
     codex_route::CodexHost,
     codex_secrets::CodexSecrets,
@@ -62,15 +64,14 @@ impl CodexTask {
         &self.session
     }
 
-    fn remember(&mut self, snapshot: &CodexCredentialSnapshot) {
+    fn remember(secrets: &mut CodexSecrets, snapshot: &CodexCredentialSnapshot) {
         let c = &snapshot.credentials;
-        self.secrets
-            .observe(&c.access, &c.refresh, c.account_id.as_deref());
+        secrets.observe(&c.access, &c.refresh, c.account_id.as_deref());
     }
 
     fn remember_current(&mut self) -> Result<(), RunError> {
         if let Some(snapshot) = self.store.snapshot().map_err(|_| auth_failure())? {
-            self.remember(&snapshot);
+            Self::remember(&mut self.secrets, &snapshot);
         }
         Ok(())
     }
@@ -97,25 +98,34 @@ impl CodexTask {
         let mut retries = 0;
         check(deadline, cancel)?;
         self.remember_current()?;
-        let mut current = self
+        let current = self
             .auth
             .acquire(auth_deadline, cancel)
             .await
-            .map_err(|_| auth_or_interrupt(auth_deadline, cancel))?;
-        self.remember(&current);
+            .map_err(|error| auth_or_interrupt(error, auth_deadline, cancel))?;
+        Self::remember(&mut self.secrets, &current);
         loop {
-            check(deadline, cancel)?;
-            let mut lease = self
-                .coordinator
-                .admit(deadline.saturating_duration_since(Instant::now()), cancel)
-                .await
-                .map_err(|error| match error {
-                    AdmissionError::Aborted => RunError::Aborted,
-                    AdmissionError::Busy if Instant::now() >= deadline => {
-                        RunError::Limit(RunLimit::Timeout)
-                    }
-                    error => error.into(),
-                })?;
+            let (mut lease, mut current) =
+                admit_with_credentials(&self.coordinator, &self.store, deadline, cancel).await?;
+            let mut now_ms = self.http.codex_retry_now_ms();
+            if current.credentials.expires <= now_ms as f64 {
+                lease.release()?;
+                Self::remember(&mut self.secrets, &current);
+                let refreshed = self
+                    .auth
+                    .acquire(auth_deadline, cancel)
+                    .await
+                    .map_err(|error| auth_or_interrupt(error, auth_deadline, cancel))?;
+                Self::remember(&mut self.secrets, &refreshed);
+                (lease, current) =
+                    admit_with_credentials(&self.coordinator, &self.store, deadline, cancel)
+                        .await?;
+                now_ms = self.http.codex_retry_now_ms();
+                if current.credentials.expires <= now_ms as f64 {
+                    return Err(auth_failure());
+                }
+            }
+            Self::remember(&mut self.secrets, &current);
             let request_timeout = Duration::from_millis(
                 route.endpoint()["request_timeout_ms"]
                     .as_u64()
@@ -125,7 +135,7 @@ impl CodexTask {
                 body,
                 credentials: &current.credentials,
                 secrets: &self.secrets,
-                now_ms: unix_ms(),
+                now_ms,
                 deadline: RequestDeadline::new(Instant::now(), deadline, request_timeout),
                 cancel,
             }
@@ -185,12 +195,12 @@ impl CodexTask {
                 }
                 check(deadline, cancel)?;
                 self.remember_current()?;
-                current = self
+                let refreshed = self
                     .auth
                     .rejected(&current, auth_deadline, cancel)
                     .await
-                    .map_err(|_| auth_or_interrupt(auth_deadline, cancel))?;
-                self.remember(&current);
+                    .map_err(|error| auth_or_interrupt(error, auth_deadline, cancel))?;
+                Self::remember(&mut self.secrets, &refreshed);
                 if let Some(report) = on_retry {
                     report(RetryReason::AuthenticationRefresh);
                 }
@@ -235,12 +245,12 @@ impl CodexTask {
                     }
                     retries += 1;
                     self.remember_current()?;
-                    current = self
+                    let refreshed = self
                         .auth
                         .acquire(auth_deadline, cancel)
                         .await
-                        .map_err(|_| auth_or_interrupt(auth_deadline, cancel))?;
-                    self.remember(&current);
+                        .map_err(|error| auth_or_interrupt(error, auth_deadline, cancel))?;
+                    Self::remember(&mut self.secrets, &refreshed);
                 }
             }
         }
@@ -268,8 +278,40 @@ fn check(deadline: Instant, cancel: &CancellationToken) -> Result<(), RunError> 
     }
 }
 
-fn auth_or_interrupt(deadline: Instant, cancel: &CancellationToken) -> RunError {
-    check(deadline, cancel).err().unwrap_or_else(auth_failure)
+async fn admit_with_credentials<'a>(
+    coordinator: &'a SubscriptionCoordinator,
+    store: &CodexCredentialStore,
+    deadline: Instant,
+    cancel: &CancellationToken,
+) -> Result<(SubscriptionLease<'a>, CodexCredentialSnapshot), RunError> {
+    check(deadline, cancel)?;
+    let lease = coordinator
+        .admit(deadline.saturating_duration_since(Instant::now()), cancel)
+        .await
+        .map_err(|error| match error {
+            AdmissionError::Aborted => RunError::Aborted,
+            AdmissionError::Busy if Instant::now() >= deadline => {
+                RunError::Limit(RunLimit::Timeout)
+            }
+            error => error.into(),
+        })?;
+    check(deadline, cancel)?;
+    let current = store
+        .snapshot()
+        .map_err(|_| auth_failure())?
+        .ok_or_else(auth_failure)?;
+    Ok((lease, current))
+}
+
+fn auth_or_interrupt(
+    error: RefreshError,
+    deadline: Instant,
+    cancel: &CancellationToken,
+) -> RunError {
+    match error {
+        RefreshError::SaveRotation => RunError::CodexRotationSave,
+        _ => check(deadline, cancel).err().unwrap_or_else(auth_failure),
+    }
 }
 
 fn auth_failure() -> RunError {

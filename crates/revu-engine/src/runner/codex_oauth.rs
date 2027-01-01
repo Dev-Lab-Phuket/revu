@@ -225,11 +225,15 @@ struct Reply {
 }
 fn parse_reply(body: &[u8], now: i64) -> Result<CodexCredentials, OAuthError> {
     let reply: Reply = serde_json::from_slice(body).map_err(|_| OAuthError::Reply)?;
+    let expires = now as f64 + reply.expires_in * 1000.0;
+    if !reply.expires_in.is_finite() || reply.expires_in <= 0.0 || expires <= now as f64 {
+        return Err(OAuthError::Reply);
+    }
     let account_id = account_claim(&reply.access_token).ok_or(OAuthError::Reply)?;
     let credentials = CodexCredentials {
         access: reply.access_token,
         refresh: reply.refresh_token,
-        expires: now as f64 + reply.expires_in * 1000.0,
+        expires,
         account_id: Some(account_id),
     };
     credentials

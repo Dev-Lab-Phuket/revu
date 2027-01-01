@@ -236,7 +236,7 @@ impl HttpClient {
     }
 
     /// The adapter owns the attempt-local accumulator; nothing is dispatched from `chunk`.
-    /// Error responses are also bounded and available for typed quota classification.
+    /// Auth failures need only headers; other error bodies are bounded for quota classification.
     pub async fn codex_responses(
         &self,
         args: CodexHttpRequest<'_>,
@@ -281,6 +281,9 @@ impl HttpClient {
                     status: response.status().as_u16(),
                     retry_after,
                 };
+                if matches!(head.status, 401 | 403) {
+                    return Ok(head);
+                }
                 read_chunks(
                     response,
                     MAX_RESPONSE_BYTES,

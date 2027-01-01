@@ -124,6 +124,8 @@ pub enum RunError {
     Transport(#[from] TransportError),
     #[error("ChatGPT login expired; run `revu auth login openai-codex`")]
     CodexAuth,
+    #[error("{}", super::codex_refresh::ROTATION_SAVE_FAILURE)]
+    CodexRotationSave,
     #[error("Codex subscription exhausted or uncertain; no fallback after admission")]
     CodexExhausted(super::codex_admission::Classification),
     #[error(transparent)]
@@ -137,6 +139,7 @@ impl RunError {
 
         match self {
             Self::CodexAuth
+            | Self::CodexRotationSave
             | Self::Transport(
                 TransportError::Authentication
                 | TransportError::Http {

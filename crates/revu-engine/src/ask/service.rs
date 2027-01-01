@@ -786,7 +786,9 @@ fn runner_error(error: &RunFailure, cancel: &CancellationToken) -> Failure {
     }
     match &error.kind {
         RunError::Policy(_) => Failure::Refused(error.to_string()),
-        RunError::Authority | RunError::CodexAuth => Failure::Failed(error.to_string()),
+        RunError::Authority | RunError::CodexAuth | RunError::CodexRotationSave => {
+            Failure::Failed(error.to_string())
+        }
         RunError::Limit(RunLimit::Timeout) | RunError::Transport(TransportError::Timeout) => {
             Failure::Failed("direct runner timed out".into())
         }

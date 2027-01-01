@@ -353,6 +353,7 @@ fn probe_error(error: RunError) -> &'static str {
             _ => "protocol",
         },
         RunError::SubscriptionAdmission(_) => "subscription unavailable",
+        RunError::CodexRotationSave => revu_engine::runner::codex_refresh::ROTATION_SAVE_FAILURE,
         _ => "configuration/auth unavailable",
     }
 }
