@@ -389,6 +389,43 @@ async fn codex_auth_invalid_or_refused_refresh_does_not_replace_record_or_retry(
 }
 
 #[tokio::test]
+async fn codex_auth_saves_rotation_even_if_access_expires_before_use() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let f = fixture::CodexFixture::new().unwrap();
+    seed(&f, 0);
+    let store = auth(&f);
+    let server = fixture::http::Fixture::bind().await;
+    let reads = AtomicUsize::new(0);
+    let client = HttpClient::with_codex_fixture_origin(&server.url())
+        .unwrap()
+        .with_codex_fixture_clock(move || {
+            // Keep the initial read and reply validation at NOW; then expire the reply.
+            if reads.fetch_add(1, Ordering::Relaxed) < 2 {
+                NOW
+            } else {
+                NOW + 1000
+            }
+        });
+    let task = CodexAuthTask::new(store.clone(), Arc::new(client));
+    let cancel = CancellationToken::new();
+    let reply = token_reply(serde_json::json!(1));
+    let (result, ()) = tokio::join!(task.acquire(deadline(), &cancel), async {
+        let (mut socket, request) = fixture::accept(&server).await;
+        assert_eq!(request.path, "/oauth/token");
+        fixture::http::reply(&mut socket, "200 OK", "", &reply)
+            .await
+            .unwrap();
+    });
+    assert!(matches!(result, Err(RefreshError::Expired)));
+    let saved = store.snapshot().unwrap().unwrap().credentials;
+    let reply: serde_json::Value = serde_json::from_slice(&reply).unwrap();
+    assert_eq!(saved.access, reply["access_token"]);
+    assert_eq!(saved.refresh, reply["refresh_token"]);
+    assert_eq!(saved.expires, (NOW + 1000) as f64);
+}
+
+#[tokio::test]
 async fn codex_auth_truncated_and_stalled_token_replies_are_bounded() {
     for stalled in [false, true] {
         let f = fixture::CodexFixture::new().unwrap();

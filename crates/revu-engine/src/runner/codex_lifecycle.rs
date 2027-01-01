@@ -119,13 +119,7 @@ impl CodexTask {
                 Self::remember(&mut self.secrets, &refreshed);
                 (lease, current) =
                     admit_with_credentials(&self.coordinator, &self.store, deadline, cancel)
-                        .await
-                        .map_err(|error| match error {
-                            RunError::SubscriptionAdmission(_) => {
-                                check(deadline, cancel).err().unwrap_or_else(auth_failure)
-                            }
-                            error => error,
-                        })?;
+                        .await?;
                 now_ms = self.http.codex_retry_now_ms();
                 if current.credentials.expires <= now_ms as f64 {
                     return Err(auth_failure());
@@ -314,10 +308,10 @@ fn auth_or_interrupt(
     deadline: Instant,
     cancel: &CancellationToken,
 ) -> RunError {
-    check(deadline, cancel).err().unwrap_or(match error {
+    match error {
         RefreshError::SaveRotation => RunError::CodexRotationSave,
-        _ => auth_failure(),
-    })
+        _ => check(deadline, cancel).err().unwrap_or_else(auth_failure),
+    }
 }
 
 fn auth_failure() -> RunError {

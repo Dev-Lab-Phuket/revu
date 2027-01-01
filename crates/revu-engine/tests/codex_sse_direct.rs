@@ -60,6 +60,7 @@ async fn codex_sse_rotation_save_failure_is_fatal_without_dispatch_or_fallback()
         let (mut exchange, request) = accept(&world).await;
         assert_eq!(request.path, "/oauth/token");
         fs::set_permissions(dir, fs::Permissions::from_mode(0o750)).unwrap();
+        cancel.cancel();
         http::reply(&mut exchange, "200 OK", "", rotation_reply().1.as_bytes())
             .await
             .unwrap();
@@ -78,7 +79,7 @@ async fn codex_sse_rotation_save_failure_is_fatal_without_dispatch_or_fallback()
 #[tokio::test]
 async fn codex_sse_revalidates_credentials_after_waiting_for_a_slot() {
     use revu_engine::runner::{
-        codex_admission::{Classification, SubscriptionCoordinator},
+        codex_admission::{AdmissionError, Classification, SubscriptionCoordinator},
         codex_auth_lock::CodexAuthMutation,
         codex_credentials::CodexExecutionContext,
         codex_lifecycle::{CodexTask, CodexTurn},
@@ -209,10 +210,12 @@ max_concurrency = 1
             .await;
         });
         if change == "expire-with-cooldown" {
-            assert_eq!(
-                result.err().unwrap().to_string(),
-                "ChatGPT login expired; run `revu auth login openai-codex`"
-            );
+            let error = result.err().unwrap();
+            assert!(matches!(
+                error,
+                RunError::SubscriptionAdmission(AdmissionError::Deferred(_))
+            ));
+            assert_eq!(error.fatal_code(), Some("exhausted"));
             assert_eq!(
                 store.snapshot().unwrap().unwrap().credentials.access,
                 rotation_reply().0

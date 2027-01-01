@@ -175,12 +175,12 @@ impl CodexAuthTask {
             )
             .await;
             let outcome = reply.map_err(|_| RefreshError::Expired).and_then(|next| {
-                if next.expires <= now() as f64 {
-                    return Err(RefreshError::Expired);
-                }
                 lock.write(&next).map_err(|_| RefreshError::SaveRotation)?;
                 if cancel.is_cancelled() {
                     return Err(RefreshError::Cancelled);
+                }
+                if next.expires <= now() as f64 {
+                    return Err(RefreshError::Expired);
                 }
                 if failed.load(Ordering::Acquire) {
                     return Err(RefreshError::Expired);
