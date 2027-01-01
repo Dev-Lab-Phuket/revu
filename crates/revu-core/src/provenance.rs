@@ -11,7 +11,8 @@ pub const MAX_PROVENANCE_PATH_BYTES: usize = 1024;
 pub const MAX_PROVENANCE_TOOL_NAME_LENGTH: usize = 128;
 pub const MAX_PROVENANCE_LOCATION_RANGES: usize = 128;
 pub const MAX_PROVENANCE_TOOL_EVIDENCE: usize = 20;
-pub const MAX_PROVENANCE_BYTES: usize = 64 * 1024;
+// Allow up to 406 extra JSON bytes per attempt for a full usage_gaps field.
+pub const MAX_PROVENANCE_BYTES: usize = 64 * 1024 + MAX_REVIEWER_ATTEMPTS * 406;
 
 #[derive(Debug, Error, Eq, PartialEq)]
 pub enum ProvenanceError {
@@ -209,6 +210,13 @@ fn digest(v: &Value) -> bool {
         o.get("bytes").is_some_and(is_safe_non_negative_integer) && o.get("sha256").is_some_and(hex)
     })
 }
+pub(crate) fn valid_usage_gaps(value: &Value) -> bool {
+    use serde::Deserialize;
+
+    crate::types::UsageGaps::deserialize(value)
+        .is_ok_and(|gaps| !gaps.reasons.is_empty() && gaps.reasons.values().all(|n| *n > 0))
+}
+
 fn attempt(v: &Value, ordinal: u64) -> Result<(), ProvenanceError> {
     let o = exact(
         v,
@@ -218,6 +226,7 @@ fn attempt(v: &Value, ordinal: u64) -> Result<(), ProvenanceError> {
             "outcome",
             "usage",
             "usage_complete",
+            "usage_gaps",
             "usage_detail_complete",
             "session_id",
             "application_prompt",
@@ -255,6 +264,7 @@ fn attempt(v: &Value, ordinal: u64) -> Result<(), ProvenanceError> {
             ],
         )
         || !o.get("usage_complete").is_some_and(Value::is_boolean)
+        || !optional(o, "usage_gaps", valid_usage_gaps)
         || !b.iter().all(|k| optional(o, k, Value::is_boolean))
         || !optional(o, "session_id", |v| {
             v.is_null() || bounded(v, MAX_PROVENANCE_SESSION_LENGTH)

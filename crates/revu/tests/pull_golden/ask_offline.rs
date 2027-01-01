@@ -704,7 +704,14 @@ fn run(spec: &Scenario, capture: &Value) {
                 assert_eq!(row[key].as_f64(), expected.as_f64(), "{name} receipt {key}");
             } else if key.ends_with("_json") && !expected.is_null() {
                 let decoded: Value = serde_json::from_str(row[key].as_str().unwrap()).unwrap();
-                assert_eq!(&decoded, expected, "{name} receipt {key}");
+                let mut expected = expected.clone();
+                if let Some(input) = expected.pointer_mut("/0/usage_gaps/estimated_input_tokens")
+                    && input.as_str() == Some("<first-request-input-tokens>")
+                {
+                    // The timed-out request body includes the absolute fixture path.
+                    *input = json!(requests[0].to_string().len().div_ceil(3));
+                }
+                assert_eq!(decoded, expected, "{name} receipt {key}");
             } else {
                 assert_eq!(&row[key], expected, "{name} receipt {key}");
             }

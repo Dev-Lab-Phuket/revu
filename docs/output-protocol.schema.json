@@ -330,6 +330,23 @@
       },
       "additionalProperties": false
     },
+    "usage_gaps": {
+      "type": "object",
+      "required": ["reasons", "estimated_input_tokens", "estimated_output_tokens"],
+      "properties": {
+        "reasons": {
+          "type": "object",
+          "minProperties": 1,
+          "propertyNames": {
+            "enum": ["request_timeout", "task_deadline", "network_error", "http_error", "http_5xx", "cancelled", "missing_usage", "invalid_usage"]
+          },
+          "additionalProperties": { "type": "integer", "minimum": 1 }
+        },
+        "estimated_input_tokens": { "type": "integer", "minimum": 0 },
+        "estimated_output_tokens": { "type": "integer", "minimum": 0 }
+      },
+      "additionalProperties": false
+    },
     "provenance_attempt": {
       "type": "object",
       "required": ["ordinal", "purpose", "outcome", "usage_complete"],
@@ -339,6 +356,7 @@
         "outcome": { "enum": ["success", "invalid_response", "timeout", "cancelled", "error"] },
         "usage": { "$ref": "#/definitions/usage" },
         "usage_complete": { "type": "boolean" },
+        "usage_gaps": { "$ref": "#/definitions/usage_gaps" },
         "usage_detail_complete": { "type": "boolean" },
         "session_id": { "type": ["string", "null"], "minLength": 1, "maxLength": 256 },
         "application_prompt": { "$ref": "#/definitions/provenance_prompt" },
@@ -584,6 +602,7 @@
         "usage_complete": {
           "type": "boolean"
         },
+        "usage_gaps": { "$ref": "#/definitions/usage_gaps" },
         "usage_detail_complete": { "type": "boolean" },
         "billing": {
           "enum": ["api", "subscription"]

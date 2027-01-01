@@ -5,6 +5,7 @@ use revu_core::{
         real_spend_cost,
     },
     test_support::TestContext,
+    types::UsageGapReason,
 };
 use revu_engine::{
     runner::{
@@ -274,7 +275,7 @@ fn direct_transports_usage_cost_requires_every_contributing_turn() {
     assert_eq!(total.usage.first_turn_cache_read, Some(2));
     assert_eq!(total.usage_details_complete, Some(true));
     let mut uncertain = total.clone();
-    uncertain.mark_uncertain();
+    uncertain.mark_uncertain(UsageGapReason::NetworkError, &json!({}));
     assert_eq!(uncertain.cost_reported(), None);
     assert_eq!(uncertain.usage, total.usage);
     assert_eq!(uncertain.endpoint, total.endpoint);
@@ -302,7 +303,7 @@ fn direct_transports_usage_cost_requires_every_contributing_turn() {
     assert_eq!(zero.cost_reported(), Some(0.0));
 
     let mut uncertain_first = UsageAccumulator::default();
-    uncertain_first.mark_uncertain();
+    uncertain_first.mark_uncertain(UsageGapReason::NetworkError, &json!({}));
     uncertain_first.add(&first);
     assert_eq!(uncertain_first.cost_reported(), None);
     assert_eq!(uncertain_first.usage, first.usage);

@@ -89,6 +89,7 @@ pub(super) fn attempt_cost(meta: &RunMeta, failed: bool) -> StageAttemptCost {
                 ..meta.usage.clone()
             },
             usage_complete: Some(meta.usage_complete),
+            usage_gaps: meta.usage_gaps.clone(),
             usage_detail_complete: meta.usage_details_complete,
             billing: meta.billing,
             backend: meta.backend.map(str::to_owned),

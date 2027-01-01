@@ -443,6 +443,28 @@ pub struct ReviewerTaskLocation {
     pub owned_added_truncated: Option<bool>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UsageGapReason {
+    RequestTimeout,
+    TaskDeadline,
+    NetworkError,
+    HttpError,
+    #[serde(rename = "http_5xx")]
+    Http5xx,
+    Cancelled,
+    MissingUsage,
+    InvalidUsage,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UsageGaps {
+    pub reasons: BTreeMap<UsageGapReason, u64>,
+    pub estimated_input_tokens: u64,
+    pub estimated_output_tokens: u64,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ReviewerAttemptProvenance {
@@ -453,6 +475,8 @@ pub struct ReviewerAttemptProvenance {
     pub usage: Option<RunUsage>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub usage_complete: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usage_gaps: Option<UsageGaps>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub usage_detail_complete: Option<bool>,
     #[serde(

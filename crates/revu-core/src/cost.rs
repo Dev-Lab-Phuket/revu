@@ -1,11 +1,11 @@
 //! Measured usage, pricing, and route-aware accounting. No provider calls.
 use crate::provenance::{
-    is_safe_endpoint_alias, is_safe_non_negative_integer, safe_metadata_string,
+    is_safe_endpoint_alias, is_safe_non_negative_integer, safe_metadata_string, valid_usage_gaps,
 };
 use crate::runner::RunUsage;
 use crate::types::{
-    Billing, Effort, ModelStage, ModelStats, Reviewer, ReviewerInstanceStats, optional_wire_number,
-    wire_number,
+    Billing, Effort, ModelStage, ModelStats, Reviewer, ReviewerInstanceStats, UsageGaps,
+    optional_wire_number, wire_number,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -27,6 +27,8 @@ pub struct StageAttemptCost {
     pub usage: RunUsage,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub usage_complete: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub usage_gaps: Option<UsageGaps>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub usage_detail_complete: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -184,6 +186,7 @@ fn valid_stage_cost(value: &Value) -> bool {
                 | "model"
                 | "usage"
                 | "usage_complete"
+                | "usage_gaps"
                 | "usage_detail_complete"
                 | "billing"
                 | "backend"
@@ -217,6 +220,7 @@ fn valid_stage_cost(value: &Value) -> bool {
                     })
             })
         && optional("usage_complete", Value::is_boolean)
+        && optional("usage_gaps", valid_usage_gaps)
         && optional("usage_detail_complete", Value::is_boolean)
         && optional("billing", |v| {
             matches!(v.as_str(), Some("api" | "subscription"))

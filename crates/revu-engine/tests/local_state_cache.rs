@@ -194,12 +194,12 @@ impl Endpoint {
     }
 
     fn start_with(blocking: bool, response: impl Fn(usize) -> String + Send + 'static) -> Self {
-        Self::responding(blocking, move |index, _| response(index))
+        Self::responding(blocking, move |index, _| ("200 OK", response(index)))
     }
 
     fn responding(
         blocking: bool,
-        response: impl Fn(usize, &str) -> String + Send + 'static,
+        response: impl Fn(usize, &str) -> (&'static str, String) + Send + 'static,
     ) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
@@ -221,11 +221,11 @@ impl Endpoint {
                             let _ = done.recv();
                             return;
                         }
-                        let body = response(index, &input);
+                        let (status, body) = response(index, &input);
                         index += 1;
                         let _ = write!(
                             stream,
-                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                             body.len()
                         );
                     }
@@ -1151,10 +1151,10 @@ async fn repeat_library_review(replay: Replay) {
                     .unwrap()
                     .replace("[]", &json!(findings).to_string())
             );
-            return response.to_string();
+            return ("200 OK", response.to_string());
         };
         *content = json!(format!("```json\n{rows}\n```"));
-        response.to_string()
+        ("200 OK", response.to_string())
     });
     let config = if mixed {
         parse_config(
@@ -2203,6 +2203,97 @@ async fn local_config_caller_cancellation_preserves_completed_gate_accounting() 
 }
 
 #[tokio::test]
+async fn local_usage_gaps_persist_retry_and_stage_attempt_but_not_cache_replay() {
+    let f = Fixture::new();
+    let endpoint = Endpoint::responding(false, |index, input| {
+        if !input.contains("## Role instructions") {
+            let gate = json!({"choices":[{"message":{"content":json!([{"path":"sample.ts","treatment":"full","reason":"fixture gate"}]).to_string()},"finish_reason":"stop"}]});
+            ("200 OK", gate.to_string())
+        } else if index == 1 {
+            (
+                "503 Service Unavailable",
+                "private provider response".into(),
+            )
+        } else {
+            ("200 OK", RESPONSE.into())
+        }
+    });
+    let config = parse_config(
+        &(CONFIG.replace(
+            "@ENDPOINT@",
+            &format!("http://127.0.0.1:{}/v1", endpoint.port),
+        ) + "\n[review]\ngate='shadow'\n"),
+        Some(&f.context.home),
+        &f.context.repo,
+    )
+    .unwrap();
+    let overrides = ModelStats::new();
+    let opts = f.options(&config, &overrides, Mode::Branch(Some("main")));
+    let mut state = StateDb::open(&f.context.state).unwrap();
+    // Incomplete reviewer usage is not eligible for writeback. Seed a measured
+    // result for the same task before checking replay.
+    for (id, reused) in [
+        ("usage-gaps-cold", false),
+        ("usage-gaps-seed", false),
+        ("usage-gaps-warm", true),
+    ] {
+        let mut stdout = Vec::new();
+        let result = run_local(
+            &opts,
+            CallbackInput {
+                run_id: id,
+                cancel: &CancellationToken::new(),
+                state: Some(&mut state),
+            },
+            &mut stdout,
+            &|_| {},
+        )
+        .await
+        .unwrap();
+        assert_eq!(result.status, RunStatus::Completed);
+        let events = stream(&stdout);
+        let terminal = events.last().unwrap();
+        assert_eq!(
+            terminal["stats"]["tasks_reused"],
+            u64::from(reused),
+            "{id}: {}",
+            terminal["stats"]["cache"]
+        );
+        let run = state.get_run(id).unwrap().unwrap();
+        let instances = run.metrics.instance_stats_json.unwrap();
+        if id != "usage-gaps-cold" {
+            assert!(!instances.contains("usage_gaps"));
+        } else {
+            assert_eq!(run.metrics.cost_complete, Some(false));
+            let instances: Value = serde_json::from_str(&instances).unwrap();
+            let attempts: Value =
+                serde_json::from_str(&run.metrics.stage_attempts_json.unwrap()).unwrap();
+            let reviewer = &instances[0]["provenance"]["attempts"][0]["usage_gaps"];
+            let gate = &attempts[0]["usage_gaps"];
+            assert_eq!(reviewer["reasons"], json!({"http_5xx":1}));
+            assert_eq!(gate["reasons"], json!({"missing_usage":1}));
+            assert!(events.iter().any(|event| {
+                event["type"] == "task.completed"
+                    && event["provenance"]["attempts"][0]["usage_gaps"] == *reviewer
+            }));
+            assert_eq!(terminal["stats"]["stage_attempts"][0]["usage_gaps"], *gate);
+            for gaps in [reviewer, gate] {
+                assert!(gaps["estimated_input_tokens"].as_u64().unwrap() > 0);
+                assert_eq!(gaps["estimated_output_tokens"], 2048);
+            }
+        }
+    }
+    let requests = endpoint.finish();
+    assert_eq!(
+        requests
+            .iter()
+            .filter(|body| body.contains("## Role instructions"))
+            .count(),
+        3
+    );
+}
+
+#[tokio::test]
 async fn local_state_cache_abort_cleanup() {
     let f = Fixture::new();
     let mut endpoint = Endpoint::start(true);
@@ -2231,10 +2322,12 @@ async fn local_state_cache_abort_cleanup() {
     };
     let (result, _) = tokio::join!(review, cancel_after_dispatch);
     assert!(matches!(result, Err(CallbackError::Cancelled)));
-    assert_eq!(
-        state.get_run("injected-cancel").unwrap().unwrap().status,
-        "aborted"
-    );
+    let run = state.get_run("injected-cancel").unwrap().unwrap();
+    assert_eq!(run.status, "aborted");
+    let instances: Value = serde_json::from_str(&run.metrics.instance_stats_json.unwrap()).unwrap();
+    let gaps = &instances[0]["provenance"]["attempts"][0]["usage_gaps"];
+    assert_eq!(gaps["reasons"], json!({"cancelled":1}));
+    assert_eq!(gaps["estimated_output_tokens"], 2048);
     let terminal = stream(&stdout).pop().unwrap();
     assert_eq!(terminal["type"], "run.failed");
     assert_eq!(terminal["status"], "aborted");

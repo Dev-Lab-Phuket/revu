@@ -2,7 +2,7 @@
 
 use std::{collections::BTreeMap, sync::Arc, time::Duration};
 
-use revu_core::config::Config;
+use revu_core::{config::Config, types::UsageGapReason};
 use serde_json::{Value, json};
 use tokio::time::{Instant, sleep_until};
 
@@ -435,6 +435,7 @@ impl DirectRunner {
         meta.cost_reported = usage.cost_reported();
         meta.usage = usage.usage;
         meta.usage_complete = usage.usage_complete;
+        meta.usage_gaps = usage.usage_gaps;
         meta.usage_complete_before_abort = turns.usage_complete_before_abort;
         meta.usage_details_complete = usage.usage_details_complete;
         meta.cache_read_complete = usage.cache_read_complete;
@@ -502,6 +503,7 @@ impl TurnLifecycle<'_, '_> {
         loop {
             let now = Instant::now();
             let bounds = RequestDeadline::new(now, deadline, timeout);
+            let task_bounded = bounds.remaining(now) == bounds.overall_remaining(now);
             let request = TurnRequest {
                 route,
                 body,
@@ -519,13 +521,18 @@ impl TurnLifecycle<'_, '_> {
                 )
                 .await;
             let error = match result {
-                Ok(response) => return Ok(response),
+                Ok(response) => {
+                    if let Some(reason) = response.accounting.gap_reason {
+                        self.usage.record_gap(reason, body);
+                    }
+                    return Ok(response);
+                }
                 Err(TransportError::Aborted) => {
                     if dispatched {
                         if policy.transport == ApiTransport::OpenAiCompatible {
                             self.usage_complete_before_abort = Some(self.usage.usage_complete);
                         }
-                        self.usage.mark_uncertain();
+                        self.usage.mark_uncertain(UsageGapReason::Cancelled, body);
                     }
                     return Err(RunError::Aborted);
                 }
@@ -551,7 +558,18 @@ impl TurnLifecycle<'_, '_> {
                 fastrand::f64,
             );
             if outcome.usage_incomplete && dispatched {
-                self.usage.mark_uncertain();
+                let reason = match error {
+                    TransportError::Timeout if task_bounded && remaining.is_zero() => {
+                        UsageGapReason::TaskDeadline
+                    }
+                    TransportError::Timeout => UsageGapReason::RequestTimeout,
+                    TransportError::Network => UsageGapReason::NetworkError,
+                    TransportError::Http {
+                        status: 500..=599, ..
+                    } => UsageGapReason::Http5xx,
+                    _ => UsageGapReason::HttpError,
+                };
+                self.usage.mark_uncertain(reason, body);
             } else if outcome.cache_incomplete {
                 self.usage.mark_cache_incomplete();
             }
@@ -585,7 +603,7 @@ impl TurnLifecycle<'_, '_> {
                         && (500..=599).contains(&status)
                     {
                         // This failed request may have used tokens before the handoff.
-                        self.usage.mark_uncertain();
+                        self.usage.mark_uncertain(UsageGapReason::Http5xx, body);
                     }
                     return Err(RunError::Limit(RunLimit::Timeout));
                 }

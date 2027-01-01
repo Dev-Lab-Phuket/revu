@@ -3207,6 +3207,11 @@
             "turns": 0
           },
           "usage_complete": false,
+          "usage_gaps": {
+            "reasons": { "task_deadline": 1 },
+            "estimated_input_tokens": "<first-request-input-tokens>",
+            "estimated_output_tokens": 2048
+          },
           "usage_detail_complete": false,
           "billing": "api",
           "backend": "direct",

@@ -2,7 +2,7 @@
 
 use std::{future::Future, pin::Pin, time::Duration};
 
-use revu_core::runner::RunInputDigest;
+use revu_core::{runner::RunInputDigest, types::UsageGaps};
 pub use revu_core::{runner::RunUsage, types::Billing};
 use serde_json::Value;
 use tokio_util::sync::CancellationToken;
@@ -45,6 +45,7 @@ pub struct RunMeta {
     pub steps: usize,
     pub usage: RunUsage,
     pub usage_complete: bool,
+    pub usage_gaps: Option<UsageGaps>,
     /// Prior accounting before a dispatched compatible API request was aborted.
     pub usage_complete_before_abort: Option<bool>,
     pub usage_details_complete: Option<bool>,
@@ -70,6 +71,7 @@ impl Default for RunMeta {
             steps: 0,
             usage: RunUsage::default(),
             usage_complete: true,
+            usage_gaps: None,
             usage_complete_before_abort: None,
             usage_details_complete: None,
             cache_read_complete: None,
