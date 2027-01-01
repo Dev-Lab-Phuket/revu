@@ -1,0 +1,5 @@
+[advisories]
+# Every ignored advisory needs an id, a reason and an expiry.
+ignore = [
+    { id = "RUSTSEC-2026-0543", reason = "chrono is only marked as unmaintained; no vulnerability or patched release is listed.", expiry = "2027-03-31" },
+]

@@ -17,10 +17,44 @@ jobs:
       matrix:
         os: [ubuntu-latest, macos-latest]
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           persist-credentials: false
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - run: cargo fmt --all -- --check
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - run: cargo test --workspace --locked
+      - run: ci/accept.sh providers_vcs
+      - run: ci/accept.sh providers_context
+      - run: ci/accept.sh providers_memory_docs
+      - run: ci/accept.sh local_review
+      - run: ci/accept.sh local_state_cache
+      - run: ci/accept.sh local_scan
+      - run: ci/accept.sh pr_review
+      - run: ci/accept.sh pr_fixcheck
+      - run: ci/accept.sh ask_offline
+      - run: ci/accept.sh service_feedback
+      - run: ci/accept.sh service_fix
+      - run: ci/accept.sh poll_offline
+      - run: ci/accept.sh service_webhook
+      - run: ci/accept.sh pipeline_local
+      - run: ci/accept.sh pipeline_pr
+
+  release:
+    name: Release smoke (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - run: cargo build --release --locked -p revu
+      - run: cp target/release/revu "$RUNNER_TEMP/revu-release"
+      - run: ci/accept.sh release_smoke -p revu --release --test release_smoke
+        env:
+          REVU_RELEASE_SMOKE_BINARY: ${{ runner.temp }}/revu-release

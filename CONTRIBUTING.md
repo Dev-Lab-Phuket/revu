@@ -20,6 +20,8 @@ cargo build --release --locked -p revu
 Install from the checkout with `cargo install --path crates/revu --locked`.
 Use `ci/accept.sh FILTER [CARGO_TEST_ARGS...]` for a focused check that fails if no test matches. Tests use owned temporary state and sandbox `HOME`, XDG paths and `REVU_STATE_PATH` on child processes. Never read or modify a contributor's real state or credentials. Mock provider, GitHub, OAuth, and model boundaries. CI must not run live inference or authentication.
 
+CI runs the named acceptance inventories and the locked release build and smoke test on Linux and macOS. A separate RustSec advisory check runs on dependency or advisory configuration changes and daily.
+
 See [Development checks](docs/development.md) for the optional local lint hook. Installing it is explicit; dependency installation must not change Git hooks.
 
 ## Changes and review
