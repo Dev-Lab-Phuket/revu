@@ -167,6 +167,7 @@ mod reviewer {
         NetworkError,
         Answer(Value),
         Calls(usize),
+        CallsThenMalformed(usize, bool),
         Rejected {
             at: Duration,
             status: u16,
@@ -201,6 +202,18 @@ mod reviewer {
                     requests.push((self.start.elapsed(), request.timeout, request.body.clone()));
                     requests.len()
                 };
+                let number = if matches!(self.exploration, Exploration::CallsThenMalformed(_, true))
+                {
+                    if number == 1 {
+                        return Err(TransportError::Http {
+                            status: 503,
+                            retry_after: Some("0.001".into()),
+                        });
+                    }
+                    number - 1
+                } else {
+                    number
+                };
                 let mut calls = Vec::new();
                 let text = if number == 1 {
                     let _guard = InFlight(&self.trace, "exploration", self.start);
@@ -218,7 +231,7 @@ mod reviewer {
                                 openai_compatible::decode_turn(request.route, bytes.as_bytes())
                             };
                         }
-                        Exploration::Calls(count) => {
+                        Exploration::Calls(count) | Exploration::CallsThenMalformed(count, _) => {
                             calls.extend((0..count).map(|id| ToolCall {
                                 id: id.to_string(),
                                 name: "list".into(),
@@ -243,6 +256,9 @@ mod reviewer {
                     }
                 } else {
                     assert_eq!(number, 2, "only one follow-up request");
+                    if matches!(self.exploration, Exploration::CallsThenMalformed(..)) {
+                        return Err(TransportError::Protocol("malformed mock response"));
+                    }
                     let _guard = InFlight(&self.trace, "finalizer", self.start);
                     if !self.final_delay.is_zero() {
                         sleep(self.final_delay).await;
@@ -703,6 +719,54 @@ request_timeout_ms = {}
             failure.meta.usage_gaps.unwrap().reasons,
             [(Cancelled, 1)].into()
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn direct_usage_gaps_cover_later_malformed_responses_only_after_a_gap() {
+        for prior_gap in [false, true] {
+            let (result, trace) = run(
+                "reviewer",
+                10,
+                Exploration::CallsThenMalformed(1, prior_gap),
+                0,
+                ANSWER,
+                (5, None),
+                Controls::default(),
+            )
+            .await;
+            let failure = result.unwrap_err();
+            assert!(matches!(
+                failure.kind,
+                RunError::Transport(TransportError::Protocol(_))
+            ));
+            assert_eq!(failure.meta.steps, 1);
+            assert_eq!(failure.meta.usage.input, 5);
+            assert_eq!(failure.meta.usage_complete, !prior_gap);
+            assert_eq!(failure.meta.usage_details_complete, Some(false));
+            assert_eq!(failure.meta.cache_read_complete, Some(false));
+            let requests = trace.requests.lock().unwrap();
+            assert_eq!(requests.len(), if prior_gap { 3 } else { 2 });
+            if prior_gap {
+                let gaps = failure.meta.usage_gaps.unwrap();
+                assert_eq!(
+                    gaps.reasons,
+                    [
+                        (UsageGapReason::Http5xx, 1),
+                        (UsageGapReason::MissingUsage, 1)
+                    ]
+                    .into()
+                );
+                let estimate =
+                    |index: usize| (requests[index].2.to_string().len() as u64).div_ceil(3);
+                assert_eq!(
+                    gaps.estimated_input_tokens,
+                    estimate(0) + estimate(2).max(5)
+                );
+                assert_eq!(gaps.estimated_output_tokens, 2 * 2048);
+            } else {
+                assert!(failure.meta.usage_gaps.is_none());
+            }
+        }
     }
 
     #[tokio::test(start_paused = true)]

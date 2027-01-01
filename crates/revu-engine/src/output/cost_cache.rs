@@ -6,7 +6,7 @@ use super::{
     documentation::locale_order,
     summary::{cell, enum_text, escape_text},
 };
-use revu_core::cost::{AccountingTotals, CostComponents, CostTotal, UsageCostTotals};
+use revu_core::cost::{AccountingTotals, CostComponents, UsageCostTotals};
 use revu_core::output::js_number::fixed;
 use revu_core::types::{CacheStatus, CacheSummary, Effort, ReviewerInstanceStats};
 
@@ -46,9 +46,15 @@ pub fn billing_money(
     }
 }
 
-pub(crate) fn estimated_cost_line(cost: CostTotal) -> Option<String> {
+pub(crate) fn estimated_cost_line(totals: &AccountingTotals) -> Option<String> {
+    let cost = totals.cost;
     let estimate = cost.cost_estimated_usd.filter(|v| *v > 0.0)?;
-    let amount = billing_money(cost.cost_usd, cost.cost_complete, None, Some(estimate));
+    let amount = billing_money(
+        cost.cost_usd,
+        cost.cost_complete,
+        totals.cost_components.as_ref(),
+        Some(estimate),
+    );
     Some(format!("Cost: {amount}"))
 }
 

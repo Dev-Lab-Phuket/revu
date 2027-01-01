@@ -283,7 +283,7 @@ pub fn render_terminal(
         options
             .profile
             .accounting
-            .and_then(|accounting| estimated_cost_line(accounting.totals.cost)),
+            .and_then(|accounting| estimated_cost_line(&accounting.totals)),
     );
     lines.push(format!("Report: {}", report_path.display()));
     lines.join("\n")

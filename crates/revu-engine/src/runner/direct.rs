@@ -557,7 +557,10 @@ impl TurnLifecycle<'_, '_> {
                 dispatched,
                 fastrand::f64,
             );
-            if outcome.usage_incomplete && dispatched {
+            let extra_gap = dispatched
+                && self.usage.usage_gaps.is_some()
+                && !matches!(error, TransportError::Http { status: 429, .. });
+            if dispatched && (outcome.usage_incomplete || extra_gap) {
                 let reason = match error {
                     TransportError::Timeout if task_bounded && remaining.is_zero() => {
                         UsageGapReason::TaskDeadline
@@ -567,9 +570,13 @@ impl TurnLifecycle<'_, '_> {
                     TransportError::Http {
                         status: 500..=599, ..
                     } => UsageGapReason::Http5xx,
+                    TransportError::Protocol(_) => UsageGapReason::MissingUsage,
                     _ => UsageGapReason::HttpError,
                 };
-                self.usage.mark_uncertain(reason, body);
+                self.usage.record_gap(reason, body);
+            }
+            if outcome.usage_incomplete && dispatched {
+                self.usage.mark_unmeasured();
             } else if outcome.cache_incomplete {
                 self.usage.mark_cache_incomplete();
             }
@@ -603,7 +610,10 @@ impl TurnLifecycle<'_, '_> {
                         && (500..=599).contains(&status)
                     {
                         // This failed request may have used tokens before the handoff.
-                        self.usage.mark_uncertain(UsageGapReason::Http5xx, body);
+                        if !extra_gap {
+                            self.usage.record_gap(UsageGapReason::Http5xx, body);
+                        }
+                        self.usage.mark_unmeasured();
                     }
                     return Err(RunError::Limit(RunLimit::Timeout));
                 }

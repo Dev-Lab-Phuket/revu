@@ -405,7 +405,7 @@ fn pr_review_usage_gap_obeys_the_cost_limit() {
             let text = String::from_utf8(output.stdout).unwrap();
             assert!(
                 text.lines()
-                    .any(|line| line == "Cost: ≥ $0.10 + ~$0.21 estimated"),
+                    .any(|line| line == "Cost: ≥ $0.10 + ~$0.21 estimated (API ≥ $0.10)"),
                 "{text}"
             );
             continue;

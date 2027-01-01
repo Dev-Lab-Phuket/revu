@@ -243,10 +243,18 @@ fn core_cost_stage_prices_only_detailed_gaps_and_preserves_billing() {
         billing: None,
         cost_reported: None,
     };
-    assert_eq!(
-        attempt.price("route/model", &prices).0.cost_estimated_usd,
-        None
-    );
+    let (cost, _) = attempt.price("route/model", &prices);
+    assert_eq!(cost.cost_usd, 0.0);
+    assert!(!cost.cost_complete);
+    assert_eq!(cost.cost_estimated_usd, Some(0.1));
+    let invalid = usage(9_007_199_254_740_992);
+    let (cost, _) = AttemptAccounting {
+        usage: Some(&invalid),
+        ..attempt
+    }
+    .price("route/model", &prices);
+    assert!(!cost.cost_complete);
+    assert_eq!(cost.cost_estimated_usd, None);
     let zero_price = [("zero".into(), ModelPrice::default())].into();
     let usage = RunUsage::default();
     let attempt = AttemptAccounting {

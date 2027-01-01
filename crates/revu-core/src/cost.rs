@@ -457,7 +457,9 @@ impl AttemptAccounting<'_> {
         let cost_estimated_usd = self
             .usage_gaps
             .filter(|_| {
-                self.usage_complete == Some(false) && measured && source == PriceSource::Local
+                self.usage_complete == Some(false)
+                    && (measured || self.usage.is_none())
+                    && source == PriceSource::Local
             })
             .map(|gaps| {
                 calculate_cost(

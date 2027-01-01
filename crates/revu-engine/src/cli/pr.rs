@@ -2687,7 +2687,7 @@ async fn review_pinned(
         if let Some(line) = measured
             .cost
             .as_ref()
-            .and_then(|accounting| estimated_cost_line(accounting.totals.cost))
+            .and_then(|accounting| estimated_cost_line(&accounting.totals))
         {
             text.push_str("\n\n");
             text.push_str(&line);
