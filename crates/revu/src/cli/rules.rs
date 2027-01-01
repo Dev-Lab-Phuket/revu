@@ -13,7 +13,9 @@ use revu_engine::{
         selection::{SelectionOptions, select_review_input},
     },
     rules::{
-        coderabbit::{DEFAULT_DOC_TOKEN_BUDGET, MatchRulesOptions, match_rules_with_diagnostics},
+        coderabbit::{
+            DEFAULT_DOC_TOKEN_BUDGET, MatchRulesOptions, RuleSource, match_rules_with_diagnostics,
+        },
         repo_write::ConfigRevision,
     },
 };
@@ -93,6 +95,7 @@ fn run(args: &ArgMatches) -> Result<Outcome, Box<dyn std::error::Error>> {
         &selection.input.changed_files,
         DEFAULT_DOC_TOKEN_BUDGET,
         MatchRulesOptions {
+            source: RuleSource::Checkout,
             base_sha: Some(&base),
             agents_md_rules: host.config["review"]["agents_md_rules"].as_bool(),
         },

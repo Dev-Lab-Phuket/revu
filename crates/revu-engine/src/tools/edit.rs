@@ -4,6 +4,7 @@ use std::{
     path::Path,
 };
 
+use revu_core::rules::config::REPO_CONFIG_FILES;
 use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
 
@@ -41,7 +42,10 @@ pub fn edit(
         let old = input["old_text"].as_str().ok_or("invalid input")?;
         let new = input["new_text"].as_str().ok_or("invalid input")?;
         let lower = path.to_ascii_lowercase();
-        if matches!(lower.as_str(), ".revu.yaml" | ".coderabbit.yaml")
+        if lower
+            .rsplit('/')
+            .next()
+            .is_some_and(|name| REPO_CONFIG_FILES.contains(&name))
             || matches!(lower.split('/').next(), Some(".github" | "engine"))
         {
             return Err("PATH_DENIED");

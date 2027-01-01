@@ -5,7 +5,8 @@ pub use revu_core::rules::config::{
 };
 
 use crate::{
-    input::git::{Git, GitError, git_options},
+    diff::parse::safe_tree_path,
+    input::git::{Git, GitError, git_options, is_git_object_id, tree_fields},
     tools::path::open_read_nofollow,
 };
 use globset::{GlobBuilder, GlobMatcher};
@@ -89,6 +90,76 @@ pub(crate) fn read_base_file(
         git_options(CONFIG_BYTES),
     )?
     .ok_or_else(|| GitError::Io(io::Error::other("configuration exceeds the read limit")))
+}
+
+fn read_regular_base_file(
+    git: &Git,
+    root: &Path,
+    base: &str,
+    path: &str,
+) -> Result<Option<String>, GitError> {
+    if !is_git_object_id(base) {
+        return Err(GitError::InvalidObjectId);
+    }
+    if !safe_tree_path(path) {
+        return Err(GitError::Policy("invalid rule path"));
+    }
+    let listing = git
+        .text(
+            root,
+            &[
+                "ls-tree",
+                "--full-tree",
+                "-z",
+                base,
+                "--",
+                &format!(":(literal){path}"),
+            ],
+            git_options(8_192),
+        )?
+        .ok_or(GitError::Policy("rule tree lookup exceeds the read limit"))?;
+    if listing.is_empty() {
+        return Ok(None);
+    }
+    let (mode, kind, _, _) = listing
+        .strip_suffix('\0')
+        .and_then(tree_fields)
+        .filter(|(_, _, _, found)| *found == path)
+        .ok_or(GitError::Policy("unexpected rule tree entry"))?;
+    match (mode, kind) {
+        ("100644" | "100755", "blob") => read_base_file(git, root, base, path).map(Some),
+        ("120000", "blob") => Ok(None),
+        _ => Err(GitError::Policy("rule entry is not a regular file")),
+    }
+}
+
+pub(crate) fn read_base_rule(
+    git: &Git,
+    root: &Path,
+    base: &str,
+    path: &str,
+    diagnostics: &mut Vec<String>,
+) -> Option<String> {
+    match read_regular_base_file(git, root, base, path) {
+        Ok(text) => text,
+        Err(error) => {
+            push_base_rule_diagnostic(
+                diagnostics,
+                &format!("base rule {path} failed open: {error}"),
+            );
+            None
+        }
+    }
+}
+
+pub(crate) fn push_base_rule_diagnostic(diagnostics: &mut Vec<String>, note: &str) {
+    if diagnostics.len() < 10 {
+        let safe = note.replace(|c: char| c.is_control() && !js_whitespace(c), "�");
+        let note = collapse_diagnostic(&safe);
+        if !diagnostics.contains(&note) {
+            diagnostics.push(note);
+        }
+    }
 }
 
 pub(crate) fn missing_base_file(error: &GitError) -> bool {
@@ -227,8 +298,33 @@ pub(crate) fn collapse_diagnostic(text: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::PathGlob;
+    use super::{PathGlob, push_base_rule_diagnostic};
     use serde::Deserialize;
+
+    #[test]
+    fn repo_rules_base_diagnostics_share_one_count_and_length_budget() {
+        let mut diagnostics = Vec::new();
+        let note = "base rule bell\u{7}/.revu.yaml failed open";
+        push_base_rule_diagnostic(&mut diagnostics, note);
+        push_base_rule_diagnostic(&mut diagnostics, note);
+        let dir = format!("{}/{}", "a".repeat(200), "b".repeat(200));
+        for package in 0..150 {
+            for alias in [".revu.yml", ".coderabbit.yaml", ".coderabbit.yml"] {
+                push_base_rule_diagnostic(
+                    &mut diagnostics,
+                    &format!("{package}/{dir}/.revu.yaml: ignored {package}/{dir}/{alias}"),
+                );
+            }
+        }
+        assert_eq!(diagnostics.len(), 10);
+        assert_eq!(diagnostics[0], "base rule bell�/.revu.yaml failed open");
+        assert_eq!(diagnostics[1].encode_utf16().count(), 500);
+        assert!(
+            diagnostics
+                .iter()
+                .all(|note| note.encode_utf16().count() <= 500)
+        );
+    }
 
     #[derive(Deserialize)]
     struct Capture {

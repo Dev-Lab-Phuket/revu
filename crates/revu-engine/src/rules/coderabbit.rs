@@ -1,8 +1,8 @@
-//! Review-checkout YAML instructions and pinned-base convention rules.
+//! YAML instructions and pinned-base convention rules.
 
 use super::config::{
-    CONFIG_BYTES, ConfigCache, PathGlob, js_sort, parse_yaml, read_base_file, read_checkout_config,
-    shadowed,
+    CONFIG_BYTES, ConfigCache, PathGlob, js_sort, parse_yaml, push_base_rule_diagnostic,
+    read_base_file, read_base_rule, read_checkout_config, shadowed,
 };
 use crate::{input::git::Git, tools::path::open_read_nofollow};
 use regex::Regex;
@@ -19,8 +19,16 @@ use thiserror::Error;
 
 pub const DEFAULT_DOC_TOKEN_BUDGET: usize = 4_000;
 
+#[derive(Clone, Copy, Default)]
+pub enum RuleSource<'a> {
+    #[default]
+    Checkout,
+    BaseCommit(&'a str),
+}
+
 #[derive(Default)]
 pub struct MatchRulesOptions<'a> {
+    pub source: RuleSource<'a>,
     pub base_sha: Option<&'a str>,
     pub agents_md_rules: Option<bool>,
 }
@@ -66,6 +74,19 @@ pub fn match_rules_with_diagnostics(
     let mut config = ConfigCache::default();
     let mut docs = HashMap::new();
     let mut conventions = HashMap::new();
+    // The consumers cache different renderings; share their failed/omitted reads by blob location.
+    let mut omitted_markdown = HashSet::new();
+    let mut read_markdown = |base, path: &str, diagnostics: &mut Vec<String>| {
+        let key = (base, path.to_owned());
+        if omitted_markdown.contains(&key) {
+            return None;
+        }
+        let text = read_base_rule(git, &root, base, path, diagnostics);
+        if text.is_none() {
+            omitted_markdown.insert(key);
+        }
+        text
+    };
     let mut files: Vec<_> = files.iter().map(|file| file.replace('\\', "/")).collect();
     js_sort(&mut files);
     files.dedup();
@@ -76,10 +97,25 @@ pub fn match_rules_with_diagnostics(
             continue;
         }
         let mut matched = Vec::new();
-        if let Some(cfg) = config.resolve(&file, |path| read_checkout_config(&root, path))? {
+        if let Some(cfg) = config.resolve(&file, |path| match options.source {
+            RuleSource::Checkout => read_checkout_config(&root, path),
+            RuleSource::BaseCommit(base) => Ok(read_base_rule(
+                git,
+                &root,
+                base,
+                path,
+                &mut result.diagnostics,
+            )),
+        })? {
             for note in shadowed(&cfg) {
-                if !result.diagnostics.contains(&note) {
-                    result.diagnostics.push(note);
+                match options.source {
+                    RuleSource::BaseCommit(_) => {
+                        push_base_rule_diagnostic(&mut result.diagnostics, &note)
+                    }
+                    RuleSource::Checkout if !result.diagnostics.contains(&note) => {
+                        result.diagnostics.push(note);
+                    }
+                    RuleSource::Checkout => {}
                 }
             }
             let config_path = root.join(&cfg.path);
@@ -96,6 +132,12 @@ pub fn match_rules_with_diagnostics(
                             &entry.instructions,
                             budget,
                             &mut docs,
+                            match options.source {
+                                RuleSource::Checkout => None,
+                                RuleSource::BaseCommit(base) => Some(|path: &str| {
+                                    read_markdown(base, path, &mut result.diagnostics)
+                                }),
+                            },
                         ),
                         instructions: entry.instructions,
                     });
@@ -106,13 +148,16 @@ pub fn match_rules_with_diagnostics(
             && let Some(base) = options.base_sha
         {
             append_conventions(
-                git,
                 &root,
                 &file,
                 base,
                 budget,
                 &mut conventions,
                 &mut matched,
+                |path| match options.source {
+                    RuleSource::Checkout => read_base_file(git, &root, base, path).ok(),
+                    RuleSource::BaseCommit(_) => read_markdown(base, path, &mut result.diagnostics),
+                },
             );
         }
         result.rules.insert(file, matched);
@@ -198,9 +243,17 @@ fn docs_for(
     instructions: &str,
     budget: usize,
     cache: &mut HashMap<PathBuf, Option<RuleDoc>>,
+    mut read_base: Option<impl FnMut(&str) -> Option<String>>,
 ) -> Vec<RuleDoc> {
-    let Ok(base) = base.canonicalize() else {
-        return Vec::new();
+    let checkout_base;
+    let base = if read_base.is_some() {
+        base
+    } else {
+        let Ok(canonical) = base.canonicalize() else {
+            return Vec::new();
+        };
+        checkout_base = canonical;
+        &checkout_base
     };
     let mut seen = HashSet::new();
     DOC.captures_iter(instructions)
@@ -209,10 +262,31 @@ fn docs_for(
             if !seen.insert(raw) {
                 return None;
             }
-            let absolute = safe_doc(root, &base, raw)?;
+            let absolute = if read_base.is_some() {
+                let raw = Path::new(raw);
+                if raw.is_absolute() {
+                    return None;
+                }
+                let absolute = lexical_absolute(raw, base);
+                if absolute == base || !absolute.starts_with(base) {
+                    return None;
+                }
+                absolute
+            } else {
+                safe_doc(root, base, raw)?
+            };
             cache
                 .entry(absolute.clone())
-                .or_insert_with(|| read_doc(root, &absolute, budget))
+                .or_insert_with(|| match &mut read_base {
+                    Some(read) => {
+                        let path = absolute.strip_prefix(root).ok()?.to_str()?;
+                        Some(RuleDoc {
+                            path: path.to_owned(),
+                            text: utf16_prefix(&read(path)?, budget),
+                        })
+                    }
+                    None => read_doc(root, &absolute, budget),
+                })
                 .clone()
         })
         .collect()
@@ -255,13 +329,13 @@ fn read_doc(root: &Path, path: &Path, budget: usize) -> Option<RuleDoc> {
 }
 
 fn append_conventions(
-    git: &Git,
     root: &Path,
     file: &str,
     base: &str,
     budget: usize,
     cache: &mut HashMap<String, Option<MatchedRule>>,
     rules: &mut Vec<MatchedRule>,
+    mut read: impl FnMut(&str) -> Option<String>,
 ) {
     let mut directory = String::new();
     let parent = Path::new(file)
@@ -284,7 +358,7 @@ fn append_conventions(
                 format!("{directory}/{filename}")
             };
             let rule = cache.entry(relative.clone()).or_insert_with(|| {
-                let text = read_base_file(git, root, base, &relative).ok()?;
+                let text = read(&relative)?;
                 let instructions = utf16_prefix(
                     &strip_tool_blocks(text.strip_prefix('\u{feff}').unwrap_or(&text)),
                     budget,

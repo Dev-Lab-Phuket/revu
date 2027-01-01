@@ -135,6 +135,51 @@ async fn direct_sandbox_edit_authority_and_noop() {
         fs::read_to_string(ctx.repo.join("other")).unwrap(),
         "before"
     );
+
+    let protected = [
+        "pkg/.revu.yaml",
+        "pkg/.REVU.YML",
+        "pkg/.coderabbit.yaml",
+        "pkg/.coderabbit.yml",
+        "engine/settings",
+    ];
+    let paths: Vec<_> = protected.into_iter().chain(["pkg/sibling"]).collect();
+    for path in &paths {
+        let path = ctx.repo.join(path);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, "before").unwrap();
+    }
+    let scope = worktree
+        .mint_write_scope(
+            &paths.iter().map(|p| (*p).into()).collect::<Vec<_>>(),
+            &policy(),
+        )
+        .unwrap();
+    log.0.lock().unwrap().clear();
+    let calls: Vec<_> = paths
+        .iter()
+        .map(|path| call(path, "before", "after"))
+        .collect();
+    fixture::run(&ctx, policy(), handler(), "fixer", Some(&scope), &calls)
+        .await
+        .unwrap();
+    let results = log.0.lock().unwrap();
+    assert_eq!(results.len(), paths.len());
+    for (path, result) in protected.iter().zip(results.iter()) {
+        assert_eq!(*result, json!({"ok":false,"error":"PATH_DENIED"}), "{path}");
+        assert_eq!(fs::read(ctx.repo.join(path)).unwrap(), b"before");
+    }
+    assert_eq!(results.last().unwrap(), &json!({"ok":true,"changed":true}));
+    assert_eq!(fs::read(ctx.repo.join("pkg/sibling")).unwrap(), b"after");
+    for dir in ["pkg", "engine"] {
+        assert!(!fs::read_dir(ctx.repo.join(dir)).unwrap().any(|entry| {
+            entry
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .starts_with(".revu-edit-")
+        }));
+    }
 }
 
 #[cfg(unix)]

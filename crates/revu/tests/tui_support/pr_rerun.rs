@@ -25,7 +25,25 @@ fn tui_actions_pr_rerun_keeps_the_pinned_comparison_and_never_posts() -> Result<
             "/bin/sh",
             &[
                 OsStr::new("-c"),
-                OsStr::new("export HOME=\"$1\"; shift; exec /bin/sh \"$@\""),
+                OsStr::new(r#"
+set -eu
+export HOME="$1" GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null GIT_ALLOW_PROTOCOL=''
+shift
+/bin/sh "$@"
+old_head=$(/usr/bin/git rev-parse HEAD)
+/usr/bin/git reset -q --hard HEAD^
+printf '%s\n' 'reviews: {path_instructions: [{path: source.txt, instructions: Recorded base rule; read rules.md}]}' > .revu.yaml
+printf 'Recorded base document\n' > rules.md
+/usr/bin/git add .revu.yaml rules.md
+/usr/bin/git commit -qm 'recorded rule base'
+/usr/bin/git rev-parse HEAD > "$HOME/rule-base"
+/usr/bin/git show "$old_head:source.txt" > source.txt
+printf '%s\n' 'reviews: {path_instructions: [{path: source.txt, instructions: Do not reuse head rule}]}' > .revu.yaml
+printf 'Do not reuse head document\n' > rules.md
+/usr/bin/git add source.txt .revu.yaml rules.md
+/usr/bin/git commit -qm 'reviewed head'
+/usr/bin/git rev-parse HEAD > "$HOME/rule-head"
+"#),
                 OsStr::new("tui-pr-fixture"),
                 context.home.as_os_str(),
                 assets.join("run.sh").as_os_str(),
@@ -44,8 +62,15 @@ fn tui_actions_pr_rerun_keeps_the_pinned_comparison_and_never_posts() -> Result<
         "{}",
         String::from_utf8_lossy(&setup.stderr)
     );
+    let pr_path = context.home.join("pr.json");
+    let mut pr: Value = serde_json::from_slice(&fs::read(&pr_path)?)?;
+    for (field, file) in [("baseRefOid", "rule-base"), ("headRefOid", "rule-head")] {
+        pr[field] = json!(fs::read_to_string(context.home.join(file))?.trim());
+    }
+    fs::write(pr_path, pr.to_string())?;
     let config = context.home.join("config.toml");
     let config_text = fs::read_to_string(&config)?
+        .replace("[review]\n", "[review]\nignore = ['.revu.yaml', 'rules.md']\n")
         .replace("[hindsight]\n", "[hindsight]\nenabled = false\n")
         .replace("[models]\n", "[models]\nguidelines = \"fixture/reviewer\"\nsecurity = \"fixture/reviewer\"\nmaintainability = \"fixture/reviewer\"\n");
     fs::write(&config, &config_text)?;
@@ -149,6 +174,19 @@ fn tui_actions_pr_rerun_keeps_the_pinned_comparison_and_never_posts() -> Result<
             );
         }
         if allowed {
+            assert!(
+                requests.iter().any(|request| {
+                    let text = request.to_string();
+                    text.contains("Recorded base rule; read rules.md")
+                        && text.contains("Recorded base document")
+                }),
+                "{requests:?}"
+            );
+            assert!(
+                requests
+                    .iter()
+                    .all(|request| !request.to_string().contains("Do not reuse head"))
+            );
             let rows = StateDb::open(&context.state)?.admin_runs("", None)?;
             assert_eq!(rows[0].summary["mode"], "pr");
             let db = StateDb::open(&context.state)?;
