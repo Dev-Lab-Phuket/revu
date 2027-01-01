@@ -374,6 +374,7 @@ fn direct_transports_usage_notional_cost_never_enters_actual_spend() {
         AttemptAccounting {
             usage: Some(&turn.usage),
             usage_complete: Some(turn.usage_complete),
+            usage_gaps: None,
             billing: Some(turn.billing),
             cost_reported: turn.cost_reported,
         }
@@ -394,7 +395,8 @@ fn direct_transports_usage_notional_cost_never_enters_actual_spend() {
         real_spend_cost(
             CostTotal {
                 cost_usd: 0.7,
-                cost_complete: true
+                cost_complete: true,
+                cost_estimated_usd: None,
             },
             Some(&components)
         ),

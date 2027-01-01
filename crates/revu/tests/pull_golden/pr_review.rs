@@ -381,6 +381,54 @@ fn pr_review_cancel_during_publication_keeps_receipts_unadvanced() {
 }
 
 #[test]
+fn pr_review_usage_gap_obeys_the_cost_limit() {
+    for (scenario, limit, exit_code, format) in [
+        ("usage-gap-under", 1.0, 0, "json"),
+        ("usage-gap-over", 0.25, 2, "json"),
+        ("usage-gap-unpriced", 1.0, 2, "json"),
+        ("usage-gap-under", 1.0, 0, "text"),
+    ] {
+        let spec = json!({"name":scenario,"scenario":scenario,"args":["7","--dry-run","--output-format",format],"writes":""});
+        let (output, requests) = run(&spec);
+        assert_eq!(
+            output.status.code(),
+            Some(exit_code),
+            "{scenario}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(
+            requests.len(),
+            if exit_code == 0 { 3 } else { 2 },
+            "{scenario}"
+        );
+        if format == "text" {
+            let text = String::from_utf8(output.stdout).unwrap();
+            assert!(
+                text.lines()
+                    .any(|line| line == "Cost: ≥ $0.10 + ~$0.21 estimated"),
+                "{text}"
+            );
+            continue;
+        }
+        let result: Value = serde_json::from_slice(&output.stdout).unwrap();
+        let stats = &result["stats"];
+        assert_eq!(stats["cost_complete"], false);
+        if scenario == "usage-gap-unpriced" {
+            assert!(stats.get("cost_estimated_usd").is_none());
+            assert_eq!(stats["refusal"]["reason"], "cost");
+        } else {
+            let measured = stats["cost_usd"].as_f64().unwrap();
+            let estimate = stats["cost_estimated_usd"].as_f64().unwrap();
+            assert!(
+                measured < limit
+                    && estimate < limit
+                    && (measured + estimate > limit) == (exit_code == 2)
+            );
+        }
+    }
+}
+
+#[test]
 fn pr_review_fix_check_writes_only_before_late_cost_refusal() {
     for (name, scenario, writes, requests_expected) in [
         ("early-fix-refusal", "early-fix-refusal", "", 0),
@@ -803,6 +851,20 @@ fn run(spec: &Value) -> (std::process::Output, Vec<Value>) {
                 continue;
             }
             requests.push(body);
+            if scenario.starts_with("usage-gap-") {
+                if requests.len() == 1 {
+                    stream.write_all(b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
+                    continue;
+                }
+                if requests.len() == 2 {
+                    let body =
+                        json!({"choices":[{"message":{"content":"[]"},"finish_reason":"stop"}],
+                        "usage":{"prompt_tokens":100_000,"completion_tokens":0}})
+                        .to_string();
+                    write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+                    continue;
+                }
+            }
             if scenario == "continuity-race" {
                 let metadata: Value =
                     serde_json::from_slice(&fs::read(root.join("pr.json")).unwrap()).unwrap();

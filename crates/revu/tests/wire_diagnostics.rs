@@ -41,14 +41,15 @@ fn wire_diagnostics_money_reference_bytes_and_cache_distinctions() {
     let bytes = fixture("diagnostics/money.json");
     let mut amounts: Vec<Money> = serde_json::from_slice(&bytes).unwrap();
     for amount in &mut amounts {
-        amount.complete = billing_money(amount.amount, true, None);
-        amount.partial = billing_money(amount.amount, false, None);
+        amount.complete = billing_money(amount.amount, true, None, None);
+        amount.partial = billing_money(amount.amount, false, None, None);
     }
     assert_eq!(serde_json::to_vec(&amounts).unwrap(), bytes, "money.json");
     let part = |cost_usd, cost_complete| {
         Some(CostTotal {
             cost_usd,
             cost_complete,
+            cost_estimated_usd: None,
         })
     };
     let components = CostComponents {
@@ -57,7 +58,7 @@ fn wire_diagnostics_money_reference_bytes_and_cache_distinctions() {
         unknown: part(1.125, false),
     };
     assert_eq!(
-        billing_money(2.135, false, Some(&components)),
+        billing_money(2.135, false, Some(&components), None),
         "≥ $2.13 (subscription notional $1.00; API $0.01; unclassified ≥ $1.13)"
     );
     let mut cache: CacheSummary = serde_json::from_value(json!({"status":"off", "reason":"disabled", "reused":1, "total":4, "failure":{"phase":"lookup", "cause":"io"}})).unwrap();
@@ -99,6 +100,7 @@ fn wire_diagnostics_local_and_pr_cost_sections_have_reference_bytes() {
     let cost = CostTotal {
         cost_usd: 1.125,
         cost_complete: false,
+        cost_estimated_usd: None,
     };
     for (cache_known, status, fresh, cached, suffix, notice) in [
         (
@@ -213,6 +215,36 @@ fn wire_diagnostics_local_and_pr_cost_sections_have_reference_bytes() {
                 reference("≥ $1.13 (unclassified ≥ $1.13)", "")
             )
         );
+    }
+}
+
+#[test]
+fn wire_diagnostics_summary_shows_estimate_without_hiding_incompleteness() {
+    use revu_engine::output::cost_cache::{CostLabels, cost_cache_rows};
+    let mut accounting = UsageCostTotals::default();
+    accounting.reviewers.push((
+        "correctness".into(),
+        ReviewerUsageCostTotals {
+            totals: AccountingTotals::default(),
+            model: "fixture".into(),
+            variant: None,
+            runs: 1,
+        },
+    ));
+    for (estimate, expected) in [(0.02, "≥ $0.53 + ~$0.02 estimated"), (0.0, "≥ $0.53")] {
+        accounting.totals.cost = CostTotal {
+            cost_usd: 0.53,
+            cost_complete: false,
+            cost_estimated_usd: Some(estimate),
+        };
+        for labels in [CostLabels::Inline, CostLabels::Note] {
+            let rows = cost_cache_rows(&accounting, labels);
+            let total = rows
+                .iter()
+                .find(|row| row.starts_with("| **TOTAL**"))
+                .unwrap();
+            assert!(total.ends_with(&format!("| {expected} |")), "{total}");
+        }
     }
 }
 

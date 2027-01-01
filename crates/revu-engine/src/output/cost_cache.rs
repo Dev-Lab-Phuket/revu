@@ -6,7 +6,7 @@ use super::{
     documentation::locale_order,
     summary::{cell, enum_text, escape_text},
 };
-use revu_core::cost::{AccountingTotals, CostComponents, UsageCostTotals};
+use revu_core::cost::{AccountingTotals, CostComponents, CostTotal, UsageCostTotals};
 use revu_core::output::js_number::fixed;
 use revu_core::types::{CacheStatus, CacheSummary, Effort, ReviewerInstanceStats};
 
@@ -16,8 +16,16 @@ pub enum CostLabels {
     Note,
 }
 
-pub fn billing_money(value: f64, complete: bool, parts: Option<&CostComponents>) -> String {
-    let total = money(value, complete);
+pub fn billing_money(
+    value: f64,
+    complete: bool,
+    parts: Option<&CostComponents>,
+    estimate: Option<f64>,
+) -> String {
+    let mut total = money(value, complete);
+    if let Some(estimate) = estimate.filter(|v| *v > 0.0) {
+        total.push_str(&format!(" + ~${} estimated", fixed::<2>(estimate)));
+    }
     let Some(parts) = parts else {
         return total;
     };
@@ -36,6 +44,12 @@ pub fn billing_money(value: f64, complete: bool, parts: Option<&CostComponents>)
     } else {
         format!("{total} ({})", labels.join("; "))
     }
+}
+
+pub(crate) fn estimated_cost_line(cost: CostTotal) -> Option<String> {
+    let estimate = cost.cost_estimated_usd.filter(|v| *v > 0.0)?;
+    let amount = billing_money(cost.cost_usd, cost.cost_complete, None, Some(estimate));
+    Some(format!("Cost: {amount}"))
 }
 
 pub fn money(value: f64, complete: bool) -> String {
@@ -184,7 +198,7 @@ pub fn cost_cache_rows(accounting: &UsageCostTotals, labels: CostLabels) -> Vec<
             cell(&row.model),
             row.runs
         );
-        lines.push(cost_row(&prefix, &row.totals, labels));
+        lines.push(cost_row(&prefix, &row.totals, labels, None));
     }
     let totals = &accounting.totals;
     let runs: usize = accounting.reviewers.iter().map(|(_, row)| row.runs).sum();
@@ -192,6 +206,7 @@ pub fn cost_cache_rows(accounting: &UsageCostTotals, labels: CostLabels) -> Vec<
         &format!("**TOTAL** |  |  | {runs}"),
         totals,
         labels,
+        totals.cost.cost_estimated_usd,
     ));
     let (input, read) = (
         totals.measured_cache_input.unwrap_or_default(),
@@ -241,7 +256,12 @@ pub fn cost_cache_rows(accounting: &UsageCostTotals, labels: CostLabels) -> Vec<
     lines
 }
 
-fn cost_row(prefix: &str, totals: &AccountingTotals, labels: CostLabels) -> String {
+fn cost_row(
+    prefix: &str,
+    totals: &AccountingTotals,
+    labels: CostLabels,
+    estimate: Option<f64>,
+) -> String {
     let input = |tokens: u64| {
         if totals.cache_detail_complete == Some(false) {
             "unavailable".into()
@@ -255,7 +275,12 @@ fn cost_row(prefix: &str, totals: &AccountingTotals, labels: CostLabels) -> Stri
     {
         parts = None;
     }
-    let total = billing_money(totals.cost.cost_usd, totals.cost.cost_complete, parts);
+    let total = billing_money(
+        totals.cost.cost_usd,
+        totals.cost.cost_complete,
+        parts,
+        estimate,
+    );
     format!(
         "| {prefix} | {} | {} | {} | {total} |",
         input(totals.tokens_input),

@@ -711,6 +711,17 @@ fn run(spec: &Scenario, capture: &Value) {
                     // The timed-out request body includes the absolute fixture path.
                     *input = json!(requests[0].to_string().len().div_ceil(3));
                 }
+                if let Some(estimate) = expected.pointer_mut("/api/cost_estimated_usd")
+                    && estimate.as_str() == Some("<first-request-estimated-usd>")
+                {
+                    // Use the loopback fixture's $2 input and $4 output per million tokens.
+                    let input = requests[0].to_string().len().div_ceil(3);
+                    let output = capture["receipt"]["stage_attempts_json"][0]["usage_gaps"]
+                        ["estimated_output_tokens"]
+                        .as_u64()
+                        .unwrap();
+                    *estimate = json!((input as f64 * 2.0 + output as f64 * 4.0) / 1_000_000.0);
+                }
                 assert_eq!(decoded, expected, "{name} receipt {key}");
             } else {
                 assert_eq!(&row[key], expected, "{name} receipt {key}");

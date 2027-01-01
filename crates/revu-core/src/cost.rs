@@ -62,19 +62,41 @@ pub struct CostTotal {
     #[serde(serialize_with = "wire_number")]
     pub cost_usd: f64,
     pub cost_complete: bool,
+    /// Present only when every unmeasured gap in this total is priced.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cost_estimated_usd: Option<f64>,
 }
 impl Default for CostTotal {
     fn default() -> Self {
         Self {
             cost_usd: 0.0,
             cost_complete: true,
+            cost_estimated_usd: None,
         }
     }
 }
 impl CostTotal {
     fn add(&mut self, other: Self) {
+        self.cost_estimated_usd = match (self.cost_complete, other.cost_complete) {
+            (true, true) => None,
+            (true, false) => other.cost_estimated_usd,
+            (false, true) => self.cost_estimated_usd,
+            (false, false) => self
+                .cost_estimated_usd
+                .zip(other.cost_estimated_usd)
+                .map(|(a, b)| a + b)
+                .filter(|amount| valid_amount(*amount)),
+        };
         self.cost_usd += other.cost_usd;
         self.cost_complete &= other.cost_complete;
+    }
+
+    /// Guard-only amount and coverage; does not change measured accounting.
+    pub fn for_limit(self) -> (f64, bool) {
+        (
+            self.cost_usd + self.cost_estimated_usd.unwrap_or_default(),
+            self.cost_complete || self.cost_estimated_usd.is_some(),
+        )
     }
 }
 
@@ -89,6 +111,17 @@ pub struct CostComponents {
     pub unknown: Option<CostTotal>,
 }
 impl CostComponents {
+    pub fn cost_estimated_usd(&self) -> Option<f64> {
+        let mut total = CostTotal::default();
+        for part in [self.api, self.subscription, self.unknown]
+            .into_iter()
+            .flatten()
+        {
+            total.add(part);
+        }
+        total.cost_estimated_usd
+    }
+
     fn entry(&mut self, billing: Option<Billing>) -> &mut Option<CostTotal> {
         match billing {
             Some(Billing::Api) => &mut self.api,
@@ -136,7 +169,12 @@ pub fn validate_cost_components(value: Option<&Value>) -> Result<(), CostValidat
             parts.iter().all(|(billing, part)| {
                 matches!(billing.as_str(), "api" | "subscription" | "unknown")
                     && part.as_object().is_some_and(|part| {
-                        part.len() == 2
+                        let estimate = part.get("cost_estimated_usd");
+                        part.len() == 2 + usize::from(estimate.is_some())
+                            && estimate.is_none_or(|v| {
+                                part.get("cost_complete").and_then(Value::as_bool) == Some(false)
+                                    && v.as_f64().is_some_and(valid_amount)
+                            })
                             && part
                                 .get("cost_usd")
                                 .and_then(Value::as_f64)
@@ -279,6 +317,10 @@ pub fn stage_attempt_cost(mut partial: StageAttemptCost, failed: bool) -> StageA
     let (usage, measured) = pricing_usage(Some(&partial.usage));
     partial.usage = usage;
     partial.usage_complete = Some(!failed && measured && partial.usage_complete != Some(false));
+    // Normalized counters cannot certify coverage for invalid measured usage.
+    if !measured {
+        partial.usage_gaps = None;
+    }
     partial
 }
 
@@ -294,6 +336,9 @@ pub fn stage_attempt_cost_from_wire(
     }));
     partial.usage = usage;
     partial.usage_complete = Some(!failed && measured && partial.usage_complete != Some(false));
+    if !measured {
+        partial.usage_gaps = None;
+    }
     partial
 }
 
@@ -383,6 +428,7 @@ pub fn calculate_cost(model: Option<&str>, usage: &RunUsage, prices: &Prices) ->
 pub struct AttemptAccounting<'a> {
     pub usage: Option<&'a RunUsage>,
     pub usage_complete: Option<bool>,
+    pub usage_gaps: Option<&'a UsageGaps>,
     pub billing: Option<Billing>,
     pub cost_reported: Option<f64>,
 }
@@ -408,9 +454,28 @@ impl AttemptAccounting<'_> {
                 )
             }
         };
+        let cost_estimated_usd = self
+            .usage_gaps
+            .filter(|_| {
+                self.usage_complete == Some(false) && measured && source == PriceSource::Local
+            })
+            .map(|gaps| {
+                calculate_cost(
+                    Some(model),
+                    &RunUsage {
+                        input: gaps.estimated_input_tokens,
+                        output: gaps.estimated_output_tokens,
+                        ..Default::default()
+                    },
+                    prices,
+                )
+                .cost_usd
+            })
+            .filter(|amount| valid_amount(*amount));
         (
             CostTotal {
                 cost_usd,
+                cost_estimated_usd,
                 cost_complete: measured
                     && self.usage_complete != Some(false)
                     && source != PriceSource::Unpriced,
@@ -424,6 +489,7 @@ impl<'a> From<&'a StageAttemptCost> for AttemptAccounting<'a> {
         Self {
             usage: Some(&a.usage),
             usage_complete: a.usage_complete,
+            usage_gaps: a.usage_gaps.as_ref(),
             billing: a.billing,
             cost_reported: a.cost_reported,
         }
@@ -465,6 +531,9 @@ fn item_cost<'a>(
         .into_iter()
         .flatten()
         {
+            if part.cost_complete && summed.total.cost_estimated_usd.is_some() {
+                part.cost_estimated_usd = Some(0.0);
+            }
             part.cost_complete = false;
         }
     }
@@ -573,6 +642,7 @@ pub fn aggregate_instance_costs(
         let base = AttemptAccounting {
             usage: instance.usage.as_ref(),
             usage_complete: instance.usage_complete,
+            usage_gaps: None,
             billing: instance.billing,
             cost_reported: instance.cost_reported,
         };
@@ -588,6 +658,7 @@ pub fn aggregate_instance_costs(
             attempts.into_iter().flatten().map(|a| AttemptAccounting {
                 usage: a.usage.as_ref(),
                 usage_complete: a.usage_complete,
+                usage_gaps: a.usage_gaps.as_ref(),
                 billing: a.billing,
                 cost_reported: a.cost_reported,
             }),
@@ -653,6 +724,7 @@ pub fn aggregate_run_costs(
             AttemptAccounting {
                 usage: Some(stage.usage),
                 usage_complete: stage.usage_complete,
+                usage_gaps: None,
                 billing: None,
                 cost_reported: stage.cost_reported,
             },

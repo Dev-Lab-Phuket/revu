@@ -48,6 +48,9 @@ pub(super) fn stats(
         "tokens_output": a.tokens_output, "tokens_reasoning": a.tokens_reasoning,
         "cost_usd": a.unpriced_models.is_empty().then_some(a.cost.cost_usd), "cost_complete": a.cost.cost_complete,
         "unpriced_models": a.unpriced_models, "reviewers": {} });
+    if let Some(estimate) = a.cost.cost_estimated_usd.filter(|v| *v > 0.0) {
+        stats["cost_estimated_usd"] = json!(estimate);
+    }
     if let Some(complete) = a.cache_detail_complete {
         stats["cache_detail_complete"] = json!(complete);
     }

@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 
 use revu_core::{
-    cost::{AccountingTotals, Prices, aggregate_run_costs, real_spend_cost},
+    cost::{AccountingTotals, Prices, aggregate_run_costs},
     cost_guard::{CostGuardInput, estimated_metered_review_cost, select_cost_guard},
     types::{Billing, ModelStats, TaskCounts},
 };
@@ -15,6 +15,7 @@ use super::{
     render_groups, same_edges,
 };
 use crate::{
+    pipeline::observed_cost::usage_limits,
     runner::contracts::{RunError, RunFailure, Runner},
     stages::{
         accounting::StageAccounting,
@@ -293,19 +294,20 @@ impl EquivalenceExecution<'_> {
 
     fn admit(&self, remaining: usize, started: usize, billing: Option<Billing>) -> bool {
         let observed = (self.observed)(self.verifier);
-        let spent = real_spend_cost(observed.cost, observed.cost_components.as_ref());
         let reserved = remaining + usize::from(self.walkthrough);
         let estimate =
             estimated_metered_review_cost(&[reserved], |_| billing, |_| (self.estimate)(reserved));
-        select_cost_guard(CostGuardInput {
-            planned: self.base_planned + remaining + started,
-            max_planned_runs: self.max_planned_runs,
-            estimated_cost: estimate.map(|estimate| spent.cost_usd + estimate),
-            measured_cost: Some(spent.cost_usd),
-            measured_cost_complete: Some(spent.cost_complete),
-            max_cost: self.max_cost,
-            force: false,
-        })
+        select_cost_guard(usage_limits(
+            &observed,
+            CostGuardInput {
+                planned: self.base_planned + remaining + started,
+                max_planned_runs: self.max_planned_runs,
+                max_cost: self.max_cost,
+                ..Default::default()
+            },
+            false,
+            estimate,
+        ))
         .is_none()
             && !(self.max_cost == Some(0.0) && billing != Some(Billing::Subscription))
     }

@@ -578,8 +578,11 @@
       "required": ["cost_usd", "cost_complete"],
       "properties": {
         "cost_usd": { "type": "number", "minimum": 0 },
+        "cost_estimated_usd": { "type": "number", "minimum": 0 },
         "cost_complete": { "type": "boolean" }
       },
+      "if": { "required": ["cost_estimated_usd"] },
+      "then": { "properties": { "cost_complete": { "const": false } } },
       "additionalProperties": false
     },
     "stage_cost_record": {
@@ -682,6 +685,7 @@
         "tokens_output": { "type": "integer" },
         "tokens_reasoning": { "type": "integer" },
         "cost_usd": { "type": ["number", "null"] },
+        "cost_estimated_usd": { "type": "number", "exclusiveMinimum": 0 },
         "cost_complete": { "type": "boolean" },
         "cost_components": { "$ref": "#/definitions/cost_components" },
         "stage_attempts": { "$ref": "#/definitions/stage_attempts" },
@@ -871,6 +875,10 @@
         },
         {
           "$comment": "Runtime validation additionally requires prefix_cache_hits <= prefix_cache_measured."
+        },
+        {
+          "if": { "required": ["cost_estimated_usd"] },
+          "then": { "required": ["cost_complete"], "properties": { "cost_complete": { "const": false } } }
         }
       ],
       "additionalProperties": false

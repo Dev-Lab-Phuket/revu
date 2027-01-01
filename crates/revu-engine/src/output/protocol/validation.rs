@@ -248,6 +248,12 @@ fn duplicate_check(d: &Value) -> bool {
 fn completed_stats(s: &Value) -> Result<()> {
     require(s.is_object() && count(&s["findings_n"]), "stats")?;
     costs(s)?;
+    require(
+        optional(s, "cost_estimated_usd", |v| {
+            s["cost_complete"] == false && v.as_f64().is_some_and(|n| n.is_finite() && n > 0.0)
+        }),
+        "cost_estimated_usd",
+    )?;
     require(optional(s, "task_counts", task_counts), "task_counts")?;
     require(optional(s, "static_checks", static_checks), "static_checks")?;
     require(optional(s, "approval", approval), "approval")?;

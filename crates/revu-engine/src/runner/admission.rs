@@ -26,28 +26,28 @@ pub enum AdmissionError {
 }
 
 pub fn admit_daily_budget(
-    spend: CostTotal,
+    (amount, covered): (f64, bool),
     limit: f64,
     billing: Billing,
 ) -> Result<(), AdmissionError> {
-    if spend.cost_complete && (spend.cost_usd < limit || billing == Billing::Subscription) {
+    if covered && (amount < limit || billing == Billing::Subscription) {
         Ok(())
     } else {
         Err(AdmissionError::Budget)
     }
 }
 
-/// The base database already owns the run/command schema; admission only reads it.
+/// Return the amount and coverage for the daily guard, not measured accounting.
 /// Invalid database data or a trouble reading the ledger is a closed guard.
 pub fn daily_spend(
     state: &StateDb,
     repo: &str,
     now: DateTime<Utc>,
     exclude_run_id: Option<&str>,
-) -> Result<CostTotal, AdmissionError> {
+) -> Result<(f64, bool), AdmissionError> {
     let repo = normalize_repo(repo).map_err(|_| AdmissionError::Budget)?;
     let day_start = format!("{}T00:00:00.000Z", now.date_naive());
-    let read = || -> rusqlite::Result<CostTotal> {
+    let read = || -> rusqlite::Result<(f64, bool)> {
         let conn = state.connection();
         // One read statement gives both parts of the ledger the same snapshot.
         let mut query = conn.prepare(
@@ -59,33 +59,34 @@ pub fn daily_spend(
              WHERE repo = ?1 AND cost_at >= ?2",
         )?;
         let mut rows = query.query(params![repo, day_start, exclude_run_id])?;
-        let mut total = CostTotal::default();
+        let (mut total, mut measured, mut covered) = (0.0, 0.0, true);
         while let Some(row) = rows.next()? {
             let declared: Option<f64> = row.get(0)?;
             let complete = declared.is_some_and(|cost| cost.is_finite() && cost >= 0.0)
                 && row.get::<_, i64>(1)? == 1;
             let encoded: Option<String> = row.get(2)?;
             let components = encoded.as_deref().and_then(parse_components);
-            let mut observed = real_spend_cost(
+            let observed = real_spend_cost(
                 CostTotal {
                     cost_usd: declared.unwrap_or_default(),
                     cost_complete: complete,
+                    cost_estimated_usd: None,
                 },
                 components.as_ref(),
             );
-            if encoded.is_some() && components.is_none()
+            let invalid = encoded.is_some() && components.is_none()
                 || !complete
+                    && observed.cost_estimated_usd.is_none()
                     && components.as_ref().is_some_and(|parts| {
                         (parts.api.is_some() || parts.unknown.is_some())
                             && !parts.subscription.is_some_and(|cost| !cost.cost_complete)
-                    })
-            {
-                observed.cost_complete = false;
-            }
-            total.cost_usd += observed.cost_usd;
-            total.cost_complete &= observed.cost_complete && total.cost_usd.is_finite();
+                    });
+            let (amount, row_covered) = observed.for_limit();
+            total += amount;
+            measured += observed.cost_usd;
+            covered &= !invalid && row_covered && total.is_finite();
         }
-        Ok(total)
+        Ok((if covered { total } else { measured }, covered))
     };
     read().map_err(|_| AdmissionError::Budget)
 }
@@ -106,7 +107,7 @@ pub struct AdmissionGuards<'a> {
 
 #[derive(Clone, Copy)]
 pub struct DailyBudget<'a> {
-    pub read: &'a (dyn Fn() -> Result<CostTotal, AdmissionError> + Sync),
+    pub read: &'a (dyn Fn() -> Result<(f64, bool), AdmissionError> + Sync),
     pub limit: f64,
 }
 

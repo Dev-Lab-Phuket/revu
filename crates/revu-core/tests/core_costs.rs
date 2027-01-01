@@ -1,7 +1,7 @@
 use revu_core::{
     cost::*,
     runner::RunUsage,
-    types::{Billing, ModelStats, ReviewerInstanceStats},
+    types::{Billing, ModelStats, ReviewerInstanceStats, UsageGapReason, UsageGaps},
 };
 use serde_json::{Value, json};
 
@@ -64,6 +64,7 @@ fn core_cost_pricing_and_incomplete_usage() {
     let mut base = AttemptAccounting {
         usage: Some(&usage),
         usage_complete: Some(false),
+        usage_gaps: None,
         billing: None,
         cost_reported: Some(2.0),
     };
@@ -78,7 +79,8 @@ fn core_cost_pricing_and_incomplete_usage() {
         (
             CostTotal {
                 cost_usd: 2.0,
-                cost_complete: true
+                cost_complete: true,
+                cost_estimated_usd: None,
             },
             PriceSource::ProviderReported
         )
@@ -90,7 +92,8 @@ fn core_cost_pricing_and_incomplete_usage() {
         (
             CostTotal {
                 cost_usd: 2.0,
-                cost_complete: false
+                cost_complete: false,
+                cost_estimated_usd: None,
             },
             PriceSource::ProviderReported
         )
@@ -100,7 +103,8 @@ fn core_cost_pricing_and_incomplete_usage() {
         base.price("route/model", &prices).0,
         CostTotal {
             cost_usd: 0.0,
-            cost_complete: false
+            cost_complete: false,
+            cost_estimated_usd: None,
         }
     );
     let partial = stage_attempt_cost_from_wire(
@@ -123,6 +127,163 @@ fn core_cost_pricing_and_incomplete_usage() {
     close(cost.cost_usd, 0.24);
     assert_eq!(source, PriceSource::Local);
     assert!(!cost.cost_complete);
+}
+
+#[test]
+fn core_cost_estimates_require_coverage_in_both_orders() {
+    let total = |cost_complete, cost_estimated_usd| CostTotal {
+        cost_usd: 0.5,
+        cost_complete,
+        cost_estimated_usd,
+    };
+    let complete = total(true, None);
+    let covered = total(false, Some(0.25));
+    let zero = total(false, Some(0.0));
+    let uncovered = total(false, None);
+    for (a, b, measured, estimated) in [
+        (complete, complete, true, None),
+        (complete, covered, false, Some(0.25)),
+        (covered, covered, false, Some(0.5)),
+        (complete, zero, false, Some(0.0)),
+        (complete, uncovered, false, None),
+        (covered, uncovered, false, None),
+    ] {
+        for (api, unknown) in [(a, b), (b, a)] {
+            let parts = CostComponents {
+                api: Some(api),
+                unknown: Some(unknown),
+                subscription: None,
+            };
+            let sum = real_spend_cost(CostTotal::default(), Some(&parts));
+            assert_eq!(sum.cost_usd, 1.0);
+            assert_eq!(sum.cost_complete, measured);
+            assert_eq!(sum.cost_estimated_usd, estimated);
+            assert_eq!(
+                sum.for_limit(),
+                (
+                    1.0 + estimated.unwrap_or_default(),
+                    measured || estimated.is_some()
+                )
+            );
+        }
+    }
+}
+
+fn gap() -> UsageGaps {
+    UsageGaps {
+        reasons: [(UsageGapReason::Http5xx, 1)].into(),
+        estimated_input_tokens: 10_000,
+        estimated_output_tokens: 20_000,
+    }
+}
+
+#[test]
+fn core_cost_stage_prices_only_detailed_gaps_and_preserves_billing() {
+    let mut attempts = [
+        StageAttemptCost {
+            usage: usage(100_000),
+            billing: Some(Billing::Subscription),
+            ..Default::default()
+        },
+        StageAttemptCost {
+            usage: usage(200_000),
+            billing: Some(Billing::Api),
+            ..Default::default()
+        },
+    ];
+    let prices = prices();
+    let aggregate = |model, attempts: &[StageAttemptCost]| {
+        aggregate_run_costs(
+            &[],
+            &ModelStats::new(),
+            &prices,
+            &[StageCostInput {
+                name: "verify",
+                model,
+                usage: &usage(300_000),
+                attempts: attempts.len(),
+                usage_complete: Some(false),
+                cost_reported: None,
+                attempt_costs: Some(attempts),
+            }],
+        )
+        .totals
+    };
+    let parent_only = aggregate("route/model", &attempts);
+    assert_eq!(parent_only.cost.cost_estimated_usd, None);
+    let parts = parent_only.cost_components.unwrap();
+    for part in [parts.api.unwrap(), parts.subscription.unwrap()] {
+        assert!(!part.cost_complete);
+        assert_eq!(part.cost_estimated_usd, None);
+    }
+    for (index, metered_estimate) in [(0, 0.0), (1, 0.1)] {
+        let original = attempts[index].clone();
+        attempts[index].usage_complete = Some(false);
+        attempts[index].usage_gaps = Some(gap());
+        let totals = aggregate("route/model", &attempts);
+        assert_eq!(totals.cost.cost_usd, parent_only.cost.cost_usd);
+        assert!(!totals.cost.cost_complete);
+        assert_eq!(totals.cost.cost_estimated_usd, Some(0.1));
+        let parts = totals.cost_components.unwrap();
+        assert_eq!(parts.cost_estimated_usd(), Some(0.1));
+        assert!(!parts.subscription.unwrap().cost_complete);
+        let metered = real_spend_cost(totals.cost, Some(&parts));
+        assert!(!metered.cost_complete);
+        assert_eq!(metered.cost_estimated_usd, Some(metered_estimate));
+        let unpriced = aggregate("route/unknown", &attempts);
+        assert_eq!(unpriced.cost.cost_estimated_usd, None);
+        assert_eq!(unpriced.unpriced_models, ["route/unknown"]);
+        attempts[index] = original;
+    }
+    let gaps = gap();
+    let attempt = AttemptAccounting {
+        usage: None,
+        usage_complete: Some(false),
+        usage_gaps: Some(&gaps),
+        billing: None,
+        cost_reported: None,
+    };
+    assert_eq!(
+        attempt.price("route/model", &prices).0.cost_estimated_usd,
+        None
+    );
+    let zero_price = [("zero".into(), ModelPrice::default())].into();
+    let usage = RunUsage::default();
+    let attempt = AttemptAccounting {
+        usage: Some(&usage),
+        ..attempt
+    };
+    assert_eq!(
+        attempt.price("zero", &zero_price).0.cost_estimated_usd,
+        Some(0.0)
+    );
+}
+
+#[test]
+fn core_cost_stage_invalid_measured_usage_leaves_gap_uncovered() {
+    let partial = StageAttemptCost {
+        usage: RunUsage {
+            input: 9_007_199_254_740_992,
+            output: 10_000,
+            ..Default::default()
+        },
+        usage_complete: Some(false),
+        usage_gaps: Some(gap()),
+        billing: Some(Billing::Api),
+        ..Default::default()
+    };
+    let wire = serde_json::to_value(&partial.usage).unwrap();
+    for attempt in [
+        stage_attempt_cost(partial.clone(), false),
+        stage_attempt_cost_from_wire(Some(&wire), partial, false),
+    ] {
+        let (cost, source) = AttemptAccounting::from(&attempt).price("route/model", &prices());
+        assert_eq!(source, PriceSource::Local);
+        assert!(!cost.cost_complete);
+        close(cost.cost_usd, 0.04);
+        assert_eq!(cost.cost_estimated_usd, None);
+        assert_eq!(cost.for_limit(), (cost.cost_usd, false));
+    }
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -277,6 +438,25 @@ fn core_cost_reviewer_provenance_and_historical_accounting() {
     let total = aggregate_instance_costs(&[row], &models, &prices());
     close(total.totals.cost.cost_usd, 1.124);
     assert_eq!(total.reviewer("correctness").unwrap().runs, 1);
+    let mut with_gap = base.clone();
+    with_gap["usage_complete"] = json!(false);
+    let attempt = &mut with_gap["provenance"]["attempts"][0];
+    attempt["usage_complete"] = json!(false);
+    attempt["usage_gaps"] = json!(gap());
+    let row = serde_json::from_value(with_gap).unwrap();
+    let covered = aggregate_instance_costs(&[row], &models, &prices()).totals;
+    assert_eq!(covered.cost.cost_usd, total.totals.cost.cost_usd);
+    assert!(!covered.cost.cost_complete);
+    assert_eq!(covered.cost.cost_estimated_usd, Some(0.1));
+    assert_eq!(
+        covered
+            .cost_components
+            .unwrap()
+            .api
+            .unwrap()
+            .cost_estimated_usd,
+        Some(0.0)
+    );
     let mut historical = base;
     for attempt in historical["provenance"]["attempts"].as_array_mut().unwrap() {
         attempt.as_object_mut().unwrap().remove("billing");
@@ -306,6 +486,20 @@ fn core_cost_wire_and_validation() {
     let parts: CostComponents =
         serde_json::from_value(fixture["components"]["valid"].clone()).unwrap();
     assert_eq!(json!(parts), fixture["components"]["valid"]);
+    for (complete, estimate, valid) in [
+        (false, json!(0.15), true),
+        (false, json!(0), true),
+        (false, json!(-0.15), false),
+        (true, json!(0.15), false),
+        (false, Value::Null, false),
+    ] {
+        let parts = json!({"api": {"cost_usd": 0.5, "cost_complete": complete, "cost_estimated_usd": estimate}});
+        assert_eq!(
+            validate_cost_components(Some(&parts)).is_ok(),
+            valid,
+            "{parts}"
+        );
+    }
     let records: Vec<StageCostRecord> =
         serde_json::from_value(fixture["stage_attempts"]["valid"].clone()).unwrap();
     assert_eq!(json!(records), fixture["stage_attempts"]["valid"]);

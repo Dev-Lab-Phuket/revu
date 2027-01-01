@@ -504,18 +504,16 @@ impl Poll<'_> {
         let Some(limit) = self.settings.config["poll"]["max_daily_cost_usd"].as_f64() else {
             return Ok(());
         };
-        let accounting = daily_spend(&self.state.borrow(), repo, Utc::now(), None)
+        let (amount, covered) = daily_spend(&self.state.borrow(), repo, Utc::now(), None)
             .map_err(|error| error.to_string())?;
-        if !accounting.cost_complete {
+        if !covered {
             return Err(format!(
-                "daily cost accounting incomplete: known lower bound ${:.2}; automatic spending deferred",
-                accounting.cost_usd
+                "daily cost accounting incomplete: known lower bound ${amount:.2}; automatic spending deferred"
             ));
         }
-        if accounting.cost_usd >= limit {
+        if amount >= limit {
             return Err(format!(
-                "daily cost limit reached: ${:.2} >= ${limit:.2}",
-                accounting.cost_usd
+                "daily cost limit reached: ${amount:.2} >= ${limit:.2}"
             ));
         }
         Ok(())
