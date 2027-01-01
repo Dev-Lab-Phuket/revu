@@ -18,10 +18,12 @@ The frozen DESIGN sections are unchanged; this note details current admission.
 - `selectCostGuard` accepts optional `measuredCostComplete`: absent preserves
   initial planning, not an assertion of measured completeness. Missing initial
   history alone does not refuse admission or imply that inference cost is zero.
-- With `review.max_cost_usd`, a priced but incomplete observation refuses further
-  model stages, even with a zero lower bound or `--force`. This completeness
-  check precedes the existing force shortcut and returns `reason: "cost"` with
-  `accountingIncomplete: true`. Without a cap, it adds no completeness refusal.
+- Revu records a reason and cautious token estimate for each request with missing
+  counts when the transport reports the gap. With `review.max_cost_usd`, limits
+  compare measured spend plus priced gap estimates. Estimates are not measurements
+  and never change measured cost or its completeness. An uncovered metered gap
+  still refuses further model stages before the `--force` shortcut, with
+  `reason: "cost"` and `accountingIncomplete: true`.
 - Complete zero is admissible at a zero review cap; equality is admissible.
   Numeric review refusal remains strict `>`; daily closure remains `>=`.
   Legacy `--force` bypasses numeric review-cost and planned-run-size refusals,
@@ -74,14 +76,16 @@ The frozen DESIGN sections are unchanged; this note details current admission.
 
 ## Daily snapshot and polling
 
-- `dailyRunCostAccounting` returns `{ cost_usd, cost_complete }` for the normalized
-  repository since UTC midnight: all run statuses plus recorded command amounts.
-  Every selected run needs non-null cost and explicit completeness. Running/null
-  records, zero counters or empty instances do not prove zero inference.
+- The daily guard reads all run statuses plus recorded command amounts for the
+  normalized repository since UTC midnight.
+  Metered cost must be measured or fully covered by priced estimates. A missing
+  run cost without component accounting, zero counters or empty instances do not
+  prove zero inference.
 - Empty history is complete zero. Recorded commands retain their amount-only
   contract; pending receipts/missing rows do not establish unrecorded zero spend.
 - With a daily cap, initial and dynamic command/automatic-review admission require
-  complete accounting and an amount below the cap. Feedback and CI resync continue;
+  covered accounting and measured plus estimated spend below the cap. An uncovered
+  gap still closes the limit. Feedback and CI resync continue;
   deferred heads remain eligible. Typed cost refusals neither become oversized-PR
   summaries nor suggest force; explicit size and legacy size-shaped results remain
   compatible. No daily cap adds no completeness gate.

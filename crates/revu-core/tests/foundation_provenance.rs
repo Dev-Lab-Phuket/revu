@@ -61,6 +61,89 @@ fn foundation_provenance_shape_counts_and_size() {
 }
 
 #[test]
+fn usage_gaps_round_trip_and_validation() {
+    use revu_core::cost::{StageCostRecord, validate_stage_costs};
+
+    let reviewer = r#"{"attempts":[{"ordinal":1,"purpose":"initial","outcome":"success","usage_complete":false}]}"#;
+    let stages = r#"[{"usage":{"input":0,"cache_read":0,"cache_write":0,"output":0,"reasoning":0,"turns":0},"usage_complete":false,"stage":"verifier","model":"synthetic"}]"#;
+    let read_reviewer = |text| decode_reviewer_task_provenance(serde_json::from_str(text).unwrap());
+    let read_stages = |text| serde_json::from_str::<Vec<StageCostRecord>>(text).unwrap();
+    assert_eq!(
+        serde_json::to_string(&read_reviewer(reviewer).unwrap()).unwrap(),
+        reviewer
+    );
+    assert_eq!(serde_json::to_string(&read_stages(stages)).unwrap(), stages);
+
+    let gap = json!({"reasons":{"http_5xx":1,"cancelled":2},"estimated_input_tokens":300,"estimated_output_tokens":6144});
+    let mut review: Value = serde_json::from_str(reviewer).unwrap();
+    let mut stage: Value = serde_json::from_str(stages).unwrap();
+    review["attempts"][0]["usage_gaps"] = gap.clone();
+    stage[0]["usage_gaps"] = gap.clone();
+    assert_eq!(
+        json!(decode_reviewer_task_provenance(review.clone()).unwrap()),
+        review
+    );
+    validate_stage_costs(Some(&stage)).unwrap();
+    assert_eq!(json!(read_stages(&stage.to_string())), stage);
+
+    for (key, value) in [
+        ("reasons", json!({"other":1})),
+        ("reasons", json!({"cancelled":0})),
+        ("reasons", json!({"cancelled":-1})),
+        ("estimated_input_tokens", json!(-1)),
+        ("estimated_output_tokens", json!(-1)),
+    ] {
+        let mut invalid = gap.clone();
+        invalid[key] = value;
+        review["attempts"][0]["usage_gaps"] = invalid.clone();
+        stage[0]["usage_gaps"] = invalid;
+        assert!(validate_reviewer_task_provenance(Some(&review)).is_err());
+        assert!(validate_stage_costs(Some(&stage)).is_err());
+    }
+}
+
+#[test]
+fn full_usage_gaps_fit_a_reviewer_record_at_the_legacy_size_limit() {
+    let mut evidence = tool();
+    evidence["input"]["path"] = json!("x");
+    let attempts: Vec<_> = (1..=MAX_REVIEWER_ATTEMPTS)
+        .map(|ordinal| {
+            let mut row = attempt();
+            row["ordinal"] = json!(ordinal);
+            row["tool_evidence"] = json!(vec![evidence.clone(); MAX_PROVENANCE_TOOL_EVIDENCE]);
+            row
+        })
+        .collect();
+    let mut record = json!({"attempts": attempts});
+    let legacy_limit = 64 * 1024;
+    let mut remaining = legacy_limit - record.to_string().len();
+    for row in record["attempts"].as_array_mut().unwrap() {
+        for evidence in row["tool_evidence"].as_array_mut().unwrap() {
+            // Escaped quotes consume two serialized bytes per path byte.
+            let extra = remaining.min(2 * (MAX_PROVENANCE_PATH_BYTES - 1));
+            evidence["input"]["path"] = json!(format!(
+                "x{}{}",
+                "\"".repeat(extra / 2),
+                "x".repeat(extra % 2)
+            ));
+            remaining -= extra;
+        }
+        row["usage_gaps"] = json!({
+            "reasons": {
+                "request_timeout": u64::MAX, "task_deadline": u64::MAX, "network_error": u64::MAX,
+                "http_error": u64::MAX, "http_5xx": u64::MAX, "cancelled": u64::MAX,
+                "missing_usage": u64::MAX, "invalid_usage": u64::MAX
+            },
+            "estimated_input_tokens": u64::MAX,
+            "estimated_output_tokens": u64::MAX
+        });
+    }
+    assert_eq!(remaining, 0);
+    assert_eq!(record.to_string().len(), MAX_PROVENANCE_BYTES);
+    validate_reviewer_task_provenance(Some(&record)).unwrap();
+}
+
+#[test]
 fn foundation_provenance_evidence_and_paths() {
     assert!(is_valid_tool_evidence(&tool()));
     for input in [

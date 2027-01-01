@@ -3207,6 +3207,11 @@
             "turns": 0
           },
           "usage_complete": false,
+          "usage_gaps": {
+            "reasons": { "task_deadline": 1, "http_error": 1 },
+            "estimated_input_tokens": "<request-input-token-sum>",
+            "estimated_output_tokens": 4096
+          },
           "usage_detail_complete": false,
           "billing": "api",
           "backend": "direct",
@@ -3218,7 +3223,8 @@
       "cost_components_json": {
         "api": {
           "cost_usd": 0,
-          "cost_complete": false
+          "cost_complete": false,
+          "cost_estimated_usd": "<request-sum-estimated-usd>"
         }
       },
       "model_stats_json": {

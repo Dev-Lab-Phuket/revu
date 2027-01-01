@@ -654,6 +654,7 @@ impl AskRun {
                     && meta.usage_complete_before_abort == Some(true)
                 {
                     meta.usage_complete = true;
+                    meta.usage_gaps = None;
                 }
                 self.meta = Some(meta);
             }
@@ -704,6 +705,7 @@ impl AskRun {
                 StageAttemptCost {
                     usage: meta.usage.clone(),
                     usage_complete: Some(meta.usage_complete),
+                    usage_gaps: meta.usage_gaps.clone(),
                     usage_detail_complete: meta.usage_details_complete,
                     billing: meta.billing,
                     backend: Some("direct".into()),

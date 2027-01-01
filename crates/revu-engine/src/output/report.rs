@@ -1,6 +1,7 @@
 //! Local review report rendering and persistence.
 use super::{
     approval::{ApprovalResult, format_approval},
+    cost_cache::estimated_cost_line,
     custom_agent_footer::render_custom_agent_attribution,
     documentation::{DocumentationOutput, add_local_documentation, local_citation},
     fix_prompt::locale_cmp,
@@ -278,6 +279,12 @@ pub fn render_terminal(
         lines.push("Review findings are unverified because verifier is disabled.".into());
     }
     lines.extend(format_approval(options.approval));
+    lines.extend(
+        options
+            .profile
+            .accounting
+            .and_then(|accounting| estimated_cost_line(&accounting.totals)),
+    );
     lines.push(format!("Report: {}", report_path.display()));
     lines.join("\n")
 }

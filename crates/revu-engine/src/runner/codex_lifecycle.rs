@@ -154,7 +154,7 @@ impl CodexTask {
             if result.measured {
                 usage.add_partial_native(&result.usage);
             } else {
-                usage.mark_uncertain();
+                usage.mark_unmeasured();
             }
             if let AttemptError::Response(ResponseError::Provider(ProviderFailure::Exhausted {
                 classification,

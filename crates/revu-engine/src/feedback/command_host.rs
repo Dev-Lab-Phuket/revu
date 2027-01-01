@@ -22,7 +22,6 @@ use crate::{
 use revu_core::{
     child_env::ChildEnv,
     config::Config,
-    cost::CostTotal,
     output::wire::OutputFormat,
     types::{Billing, ModelStats},
 };
@@ -39,7 +38,7 @@ use super::{
 };
 
 type Dispatch<'a> = &'a (dyn Fn(Option<&str>) -> bool + Sync);
-type Spend<'a> = &'a (dyn Fn(Option<&str>) -> Result<CostTotal, AdmissionError> + Sync);
+type Spend<'a> = &'a (dyn Fn(Option<&str>) -> Result<(f64, bool), AdmissionError> + Sync);
 
 /// Live command ownership and the first durable effect, shared by both lanes.
 #[derive(Clone, Copy, Default)]
@@ -77,7 +76,7 @@ impl CommandGuards<'_> {
 
     pub fn budget<'a>(
         self,
-        read: &'a (dyn Fn() -> Result<CostTotal, AdmissionError> + Sync),
+        read: &'a (dyn Fn() -> Result<(f64, bool), AdmissionError> + Sync),
     ) -> Option<DailyBudget<'a>> {
         self.daily_limit.map(|limit| DailyBudget { read, limit })
     }

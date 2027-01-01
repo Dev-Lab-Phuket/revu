@@ -66,7 +66,11 @@ esac
 case "$scenario" in
   early-fix-refusal) review_overrides=$(printf '%s\nmax_planned_runs = 3' "$review_overrides") ;;
   late-fix-refusal) review_overrides=$(printf '%s\nmax_cost_usd = 0.1' "$review_overrides") ;;
+  usage-gap-over) review_overrides=$(printf 'gate = "shadow"\nmax_cost_usd = 0.25') ;;
+  usage-gap-under|usage-gap-unpriced) review_overrides=$(printf 'gate = "shadow"\nmax_cost_usd = 1.0') ;;
 esac
+gate_model=''
+case "$scenario" in usage-gap-*) gate_model='gate = "fixture/reviewer"' ;; esac
 cat > "$HOME/config.toml" <<EOF
 [engine]
 task_timeout_ms = 15000
@@ -83,6 +87,7 @@ enabled = false
 [output]
 footer = false
 [models]
+$gate_model
 correctness = "fixture/reviewer"
 correctness_tests = "fixture/reviewer"
 verifier = "fixture/reviewer"
@@ -99,6 +104,8 @@ case "$scenario" in
   unsafe-static)
     printf '\n[[repos]]\npath = "%s"\n[[repos.static]]\nname = "fixture-local"\nrunner = "host"\ncmd = "./local-lint"\nformat = "sarif"\n' "$(pwd -P)" >> "$HOME/config.toml" ;;
   approval|unverified-post) printf '\n[github]\napprove = "shadow"\n' >> "$HOME/config.toml" ;;
+  usage-gap-under|usage-gap-over)
+    printf '\n[prices."fixture/reviewer"]\ninput = 1\noutput = 100\n' >> "$HOME/config.toml" ;;
 esac
 if [ "$scenario" = post-dry ] || [ "$scenario" = no-op ]; then
   printf '\n[[repos]]\npath = "%s"\npost = true\n' "$(pwd -P)" >> "$HOME/config.toml"

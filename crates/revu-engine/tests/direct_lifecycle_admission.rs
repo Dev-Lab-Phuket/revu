@@ -7,7 +7,7 @@ use std::{
 };
 
 use chrono::{DateTime, Utc};
-use revu_core::{cost::CostTotal, test_support::TestContext};
+use revu_core::test_support::TestContext;
 use revu_engine::{
     runner::{
         admission::{AdmissionError, AdmissionGuards, AdmittedRunner, DailyBudget, daily_spend},
@@ -119,7 +119,7 @@ async fn direct_lifecycle_admission_reads_live_isolated_ledger_and_effective_bil
             ..AdmissionGuards::default()
         },
     );
-    assert_eq!(read().unwrap(), CostTotal::default());
+    assert_eq!(read().unwrap(), (0.0, true));
     assert_eq!(runner.signature(A, "reviewer"), None);
     assert_eq!(runner.billing_for_model(A), None);
     runner.freeze_routes(&[A, S]).unwrap();
@@ -143,13 +143,7 @@ async fn direct_lifecycle_admission_reads_live_isolated_ledger_and_effective_bil
          VALUES ('prior', ?1, 'local', 'completed', ?2, 1.20, 1, ?3)",
         rusqlite::params![REPO, DAY, components],
     ).unwrap();
-    assert_eq!(
-        read().unwrap(),
-        CostTotal {
-            cost_usd: 0.40,
-            cost_complete: true
-        }
-    );
+    assert_eq!(read().unwrap(), (0.40, true));
     assert_eq!(runner.run(options(A, &cancel)).await.unwrap().text, "ok");
 
     // A legacy row with only a scalar cost still counts toward the limit.
@@ -191,6 +185,63 @@ async fn direct_lifecycle_admission_reads_live_isolated_ledger_and_effective_bil
     assert_eq!(runner.execution_signature(S, "reviewer"), None);
     assert_eq!(dispatches.load(Ordering::Relaxed), 3);
     assert_eq!(runner.base().calls, 3);
+}
+
+#[test]
+fn direct_lifecycle_admission_prices_stored_gaps_without_charging_subscription() {
+    use revu_engine::runner::admission::admit_daily_budget;
+    let context = TestContext::new().unwrap();
+    let state = StateDb::open(&context.state).unwrap();
+    let now = DAY.parse::<DateTime<Utc>>().unwrap();
+    state.connection().execute(
+        "INSERT INTO runs (id, repo, mode, status, started_at, cost_usd, cost_complete, cost_components_json)
+         VALUES ('prior', ?1, 'local', 'completed', ?2, 10.5, 0, ?3)",
+        rusqlite::params![REPO, DAY, r#"{
+            "api": {"cost_usd": 0.5, "cost_complete": false, "cost_estimated_usd": 0.25},
+            "subscription": {"cost_usd": 10, "cost_complete": false, "cost_estimated_usd": 3}
+        }"#],
+    ).unwrap();
+    let spend = daily_spend(&state, REPO, now, None).unwrap();
+    assert_eq!(spend, (0.75, true));
+    state
+        .connection()
+        .execute(
+            "UPDATE runs SET cost_components_json=?1 WHERE id='prior'",
+            [
+                r#"{"api":{"cost_usd":0.5,"cost_complete":false,"cost_estimated_usd":0.25},
+             "subscription":{"cost_usd":10,"cost_complete":true}}"#,
+            ],
+        )
+        .unwrap();
+    let spend = daily_spend(&state, REPO, now, None).unwrap();
+    assert_eq!(spend, (0.75, true));
+    assert_eq!(admit_daily_budget(spend, 1.0, Billing::Api), Ok(()));
+    assert_eq!(
+        admit_daily_budget(spend, 0.75, Billing::Api),
+        Err(AdmissionError::Budget)
+    );
+    assert_eq!(
+        admit_daily_budget(spend, 0.75, Billing::Subscription),
+        Ok(())
+    );
+
+    // Historical partial rows without an estimate still close the guard, even
+    // when their metered component is complete and only the parent flags a gap.
+    for complete in [true, false] {
+        let parts = serde_json::json!({"api":{"cost_usd":0.5,"cost_complete":complete}});
+        state
+            .connection()
+            .execute(
+                "UPDATE runs SET cost_components_json=?1 WHERE id='prior'",
+                [parts.to_string()],
+            )
+            .unwrap();
+        let spend = daily_spend(&state, REPO, now, None).unwrap();
+        assert_eq!(
+            admit_daily_budget(spend, 1.0, Billing::Api),
+            Err(AdmissionError::Budget)
+        );
+    }
 }
 
 #[tokio::test]
@@ -299,14 +350,14 @@ base_url = "{}/v1"
     let open = AtomicBool::new(false);
     let dispatches = AtomicUsize::new(0);
     let ledger = || {
-        Ok(CostTotal {
-            cost_usd: if open.load(Ordering::Relaxed) {
+        Ok((
+            if open.load(Ordering::Relaxed) {
                 0.0
             } else {
                 1.0
             },
-            cost_complete: true,
-        })
+            true,
+        ))
     };
     let dispatch = || {
         dispatches.fetch_add(1, Ordering::Relaxed);

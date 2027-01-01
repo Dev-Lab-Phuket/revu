@@ -704,7 +704,31 @@ fn run(spec: &Scenario, capture: &Value) {
                 assert_eq!(row[key].as_f64(), expected.as_f64(), "{name} receipt {key}");
             } else if key.ends_with("_json") && !expected.is_null() {
                 let decoded: Value = serde_json::from_str(row[key].as_str().unwrap()).unwrap();
-                assert_eq!(&decoded, expected, "{name} receipt {key}");
+                let mut expected = expected.clone();
+                // The timeout scenario's exploration and finalization bodies both include the fixture path.
+                let estimated_input = || {
+                    requests
+                        .iter()
+                        .map(|request| request.to_string().len().div_ceil(3))
+                        .sum::<usize>()
+                };
+                if let Some(input) = expected.pointer_mut("/0/usage_gaps/estimated_input_tokens")
+                    && input.as_str() == Some("<request-input-token-sum>")
+                {
+                    *input = json!(estimated_input());
+                }
+                if let Some(estimate) = expected.pointer_mut("/api/cost_estimated_usd")
+                    && estimate.as_str() == Some("<request-sum-estimated-usd>")
+                {
+                    // Use the loopback fixture's $2 input and $4 output per million tokens.
+                    let input = estimated_input();
+                    let output = capture["receipt"]["stage_attempts_json"][0]["usage_gaps"]
+                        ["estimated_output_tokens"]
+                        .as_u64()
+                        .unwrap();
+                    *estimate = json!((input as f64 * 2.0 + output as f64 * 4.0) / 1_000_000.0);
+                }
+                assert_eq!(decoded, expected, "{name} receipt {key}");
             } else {
                 assert_eq!(&row[key], expected, "{name} receipt {key}");
             }

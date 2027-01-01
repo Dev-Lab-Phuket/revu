@@ -215,6 +215,7 @@ fn terminal_stats(stats: &Value) -> Value {
         "tokens_output",
         "tokens_reasoning",
         "cost_usd",
+        "cost_estimated_usd",
         "cost_complete",
         "cost_components",
         "stage_attempts",

@@ -277,6 +277,40 @@ fn wire_comments_report_and_terminal() {
         render_terminal(&[], shown, &options),
         "No findings.\nReport: .revu/reports/x.md"
     );
+    use revu_core::cost::{AccountingTotals, CostComponents, CostTotal, UsageCostTotals};
+    for estimate in [None, Some(0.25)] {
+        let cost = CostTotal {
+            cost_usd: 0.5,
+            cost_complete: false,
+            cost_estimated_usd: estimate,
+        };
+        let accounting = UsageCostTotals {
+            totals: AccountingTotals {
+                cost,
+                cost_components: Some(CostComponents {
+                    subscription: Some(cost),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let options = ReportOptions {
+            profile: ProfileOptions {
+                accounting: Some(&accounting),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        assert_eq!(
+            render_terminal(&[], shown, &options),
+            if estimate.is_some() {
+                "No findings.\nCost: ≥ $0.50 + ~$0.25 estimated (subscription notional ≥ $0.50)\nReport: .revu/reports/x.md"
+            } else {
+                "No findings.\nReport: .revu/reports/x.md"
+            }
+        );
+    }
     assert_eq!(
         render_terminal(
             &findings,

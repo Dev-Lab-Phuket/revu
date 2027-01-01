@@ -136,13 +136,14 @@ pub(crate) fn usage_limits(
             .cost_components
             .as_ref()
             .is_none_or(|cost| cost.subscription.is_none());
-    let spend = real_spend_cost(totals.cost, totals.cost_components.as_ref());
+    let (spend, covered) =
+        real_spend_cost(totals.cost, totals.cost_components.as_ref()).for_limit();
     CostGuardInput {
-        measured_cost: Some(if skip_unpriced { 0.0 } else { spend.cost_usd }),
-        measured_cost_complete: (!skip_unpriced).then_some(spend.cost_complete),
+        measured_cost: Some(if skip_unpriced { 0.0 } else { spend }),
+        measured_cost_complete: (!skip_unpriced).then_some(covered),
         estimated_cost: additional
             .filter(|_| !skip_unpriced)
-            .map(|cost| spend.cost_usd + cost),
+            .map(|cost| spend + cost),
         ..limits
     }
 }
@@ -158,6 +159,7 @@ mod tests {
             cost: CostTotal {
                 cost_usd,
                 cost_complete,
+                cost_estimated_usd: None,
             },
             ..Default::default()
         };
@@ -198,6 +200,7 @@ mod tests {
             cost: CostTotal {
                 cost_usd,
                 cost_complete,
+                cost_estimated_usd: None,
             },
             ..Default::default()
         };
@@ -229,10 +232,12 @@ mod tests {
                 api: Some(CostTotal {
                     cost_usd: 1.0,
                     cost_complete: true,
+                    cost_estimated_usd: None,
                 }),
                 subscription: Some(CostTotal {
                     cost_usd: 9.0,
                     cost_complete: true,
+                    cost_estimated_usd: None,
                 }),
                 ..Default::default()
             }),

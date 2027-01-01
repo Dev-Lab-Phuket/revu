@@ -3,7 +3,7 @@
 mod direct_http;
 
 use direct_http::{Fixture, reply};
-use revu_core::{config::parse_config, test_support::TestContext};
+use revu_core::{config::parse_config, test_support::TestContext, types::UsageGapReason};
 use revu_engine::{
     runner::{
         contracts::{RunError, RunOptions, Runner},
@@ -267,7 +267,7 @@ base_url = "{}/v1"
     base.freeze_routes(&[MODEL]).unwrap();
     let served = async {
         let (mut normal, _) = fixture.accept().await;
-        let usage = json!({"prompt_tokens":10,"completion_tokens":5,"prompt_tokens_details":{"cached_tokens":3},"completion_tokens_details":{"reasoning_tokens":2},"cost":0.01});
+        let usage = json!({"prompt_tokens":50000,"completion_tokens":3000,"prompt_tokens_details":{"cached_tokens":300},"completion_tokens_details":{"reasoning_tokens":2000},"cost":0.01});
         let calls = json!([{"id":"t","type":"function","function":{"name":"read_file","arguments":"{\"path\":\"src/lib.rs\"}"}}]);
         let first = json!({"choices":[{"message":{"role":"assistant","content":null,"tool_calls":calls},"finish_reason":"tool_calls"}],"usage":usage});
         reply(&mut normal, "200 OK", "", first.to_string().as_bytes())
@@ -279,6 +279,7 @@ base_url = "{}/v1"
             .unwrap();
         let (mut retried, again) = fixture.accept().await;
         assert_eq!(continuation.body, again.body);
+        assert!(continuation.body.len().div_ceil(3) < 50_000);
         let last = json!({"choices":[{"message":{"content":"answer"},"finish_reason":"stop"}],"usage":usage});
         reply(&mut retried, "200 OK", "", last.to_string().as_bytes())
             .await
@@ -308,13 +309,19 @@ base_url = "{}/v1"
     assert_eq!(run.text, "answer");
     assert_eq!(run.meta.steps, 2);
     assert_eq!(reads.load(Ordering::Relaxed), 1);
-    assert_eq!(run.meta.usage.input, 14);
-    assert_eq!(run.meta.usage.first_turn_cache_read, Some(3));
+    assert_eq!(run.meta.usage.input, 99_400);
+    assert_eq!(run.meta.usage.output, 2000);
+    assert_eq!(run.meta.usage.reasoning, 4000);
+    assert_eq!(run.meta.usage.first_turn_cache_read, Some(300));
+    let gaps = run.meta.usage_gaps.unwrap();
+    assert_eq!(gaps.reasons, [(UsageGapReason::Http5xx, 1)].into());
+    assert_eq!(gaps.estimated_input_tokens, 50_000);
+    assert_eq!(gaps.estimated_output_tokens, 6000);
     assert!(!run.meta.usage_complete);
     assert_eq!(run.meta.usage_details_complete, Some(false));
     assert_eq!(run.meta.cache_read_complete, Some(false));
     assert_eq!(run.meta.cost_reported, None);
-    assert_eq!(run.meta.first_step_usage.unwrap().cache_read, 3);
+    assert_eq!(run.meta.first_step_usage.unwrap().cache_read, 300);
     assert_eq!(
         events.into_inner().unwrap(),
         [(1, "initial".into()), (2, "http 503".into())]

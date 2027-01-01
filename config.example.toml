@@ -47,8 +47,9 @@ reasoning_effort = true
 # chatgpt = "api" # actual target signatures/API billing; empty by default
 # No active-task replay, auth/unknown-quota/transient fallback; lower availability
 # is intentional. Doctor deep never uses fallback.
-# Configured prices are notional for subscription use; max_cost_usd and daily guards
-# still apply, not an invoice. Missing prices/usage remain incomplete.
+# Configured prices are notional for subscription use, not an invoice or metered spend.
+# Dollar limits include priced usage-gap estimates separately from measured cost;
+# uncovered metered gaps still close the limit.
 # Owner-only, separately authorized: REVU_LIVE_OPENAI_CODEX=1 revu doctor --deep --endpoint chatgpt
 # Ordinary doctor/status never refresh or infer; live §3 acceptance remains unknown.
 # Catalog membership is not subscription entitlement; unknown aliases fail.

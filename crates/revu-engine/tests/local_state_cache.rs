@@ -194,12 +194,12 @@ impl Endpoint {
     }
 
     fn start_with(blocking: bool, response: impl Fn(usize) -> String + Send + 'static) -> Self {
-        Self::responding(blocking, move |index, _| response(index))
+        Self::responding(blocking, move |index, _| ("200 OK", response(index)))
     }
 
     fn responding(
         blocking: bool,
-        response: impl Fn(usize, &str) -> String + Send + 'static,
+        response: impl Fn(usize, &str) -> (&'static str, String) + Send + 'static,
     ) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
@@ -221,11 +221,11 @@ impl Endpoint {
                             let _ = done.recv();
                             return;
                         }
-                        let body = response(index, &input);
+                        let (status, body) = response(index, &input);
                         index += 1;
                         let _ = write!(
                             stream,
-                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                             body.len()
                         );
                     }
@@ -1151,10 +1151,10 @@ async fn repeat_library_review(replay: Replay) {
                     .unwrap()
                     .replace("[]", &json!(findings).to_string())
             );
-            return response.to_string();
+            return ("200 OK", response.to_string());
         };
         *content = json!(format!("```json\n{rows}\n```"));
-        response.to_string()
+        ("200 OK", response.to_string())
     });
     let config = if mixed {
         parse_config(
@@ -1686,10 +1686,9 @@ async fn local_state_cache_review_guards_and_threshold_use_real_work() {
         .unwrap()
     };
     let cap = config_for("max_planned_runs = 1");
-    // Price the reviewer so this tests missing usage, not the reference's
-    // legacy post-review exception for models without a configured price.
-    let unknown_cost =
-        config_for("max_cost_usd = 3\n[prices.fixture-model]\ninput = 1\noutput = 1");
+    // Price the reviewer so the gap is estimated rather than going through
+    // the legacy exception for an unpriced model.
+    let priced_gap = config_for("max_cost_usd = 3\n[prices.fixture-model]\ninput = 1\noutput = 1");
     let models = ModelStats::new();
     let mut opts = fixture.options(&cap, &models, Mode::Branch(Some("main")));
     opts.no_cache = true;
@@ -1736,12 +1735,13 @@ async fn local_state_cache_review_guards_and_threshold_use_real_work() {
             .is_some_and(|path| path.exists())
     );
     assert_eq!(events[events.len() - 2]["type"], "finding.added");
-    opts.config = &unknown_cost;
-    let (refused, events) = run(&opts, "after-dispatch").await;
-    assert_eq!(refused.exit_code, 2);
-    assert!(refused.report_path.is_none());
-    assert!(!events.iter().any(|e| e["stage"] == "verify"));
-    assert_eq!(events.last().unwrap()["stats"]["refusal"]["reason"], "cost");
+    opts.config = &priced_gap;
+    let (threshold, events) = run(&opts, "after-dispatch").await;
+    assert_eq!(threshold.exit_code, 1);
+    assert!(threshold.report_path.is_some_and(|path| path.exists()));
+    let stats = &events.last().unwrap()["stats"];
+    assert!(stats.get("refusal").is_none());
+    assert!(stats["cost_estimated_usd"].as_f64().unwrap() > 0.0);
     assert_eq!(events.last().unwrap()["stats"]["cost_complete"], false);
     assert_eq!(events.last().unwrap()["stats"]["tokens_input"], 1);
     assert_eq!(
@@ -2203,6 +2203,265 @@ async fn local_config_caller_cancellation_preserves_completed_gate_accounting() 
 }
 
 #[tokio::test]
+async fn local_review_usage_gap_obeys_the_cost_limit() {
+    for (limit, priced, exit_code, format) in [
+        (1.0, true, 0, OutputFormat::Json),
+        (0.25, true, 2, OutputFormat::Json),
+        (1.0, false, 2, OutputFormat::Json),
+        (1.0, true, 0, OutputFormat::Text),
+    ] {
+        let f = Fixture::new();
+        let endpoint = Endpoint::responding(false, |index, _| match index {
+            0 => ("503 Service Unavailable", String::new()),
+            1 => (
+                "200 OK",
+                json!({"choices":[{"message":{"content":"[]"},"finish_reason":"stop"}],
+                "usage":{"prompt_tokens":100_000,"completion_tokens":0}})
+                .to_string(),
+            ),
+            _ => ("200 OK", RESPONSE.into()),
+        });
+        let prices = if priced {
+            "[prices.fixture-model]\ninput=1\noutput=100\n"
+        } else {
+            ""
+        };
+        let config = parse_config(
+            &format!(
+                "{}\n[review]\ngate='shadow'\nmax_cost_usd={limit}\n{prices}",
+                CONFIG.replace(
+                    "@ENDPOINT@",
+                    &format!("http://127.0.0.1:{}/v1", endpoint.port)
+                )
+            ),
+            Some(&f.context.home),
+            &f.context.repo,
+        )
+        .unwrap();
+        let overrides = ModelStats::new();
+        let mut opts = f.options(&config, &overrides, Mode::Branch(Some("main")));
+        opts.format = format;
+        let mut stdout = Vec::new();
+        let mut state = StateDb::open(&f.context.state).unwrap();
+        let result = run_local(
+            &opts,
+            CallbackInput {
+                run_id: "usage-gap-limit",
+                cancel: &CancellationToken::new(),
+                state: Some(&mut state),
+            },
+            &mut stdout,
+            &|_| {},
+        )
+        .await
+        .unwrap();
+        let requests = endpoint.finish();
+        assert_eq!(
+            result.exit_code,
+            exit_code,
+            "{limit}, {priced}: {}",
+            String::from_utf8_lossy(&stdout)
+        );
+        assert_eq!(
+            result.status,
+            if exit_code == 0 {
+                RunStatus::Completed
+            } else {
+                RunStatus::Refused
+            }
+        );
+        assert_eq!(requests.len(), if exit_code == 0 { 3 } else { 2 });
+        if format == OutputFormat::Text {
+            let text = String::from_utf8(stdout).unwrap();
+            assert!(
+                text.lines()
+                    .any(|line| line == "Cost: ≥ $0.10 + ~$0.21 estimated (API ≥ $0.10)"),
+                "{text}"
+            );
+            continue;
+        }
+        let result: Value = serde_json::from_slice(&stdout).unwrap();
+        let stats = &result["stats"];
+        assert_eq!(stats["cost_complete"], false);
+        let stored = state.get_run("usage-gap-limit").unwrap().unwrap().metrics;
+        assert_eq!(stored.cost_complete, Some(false));
+        let part: Value = serde_json::from_str(&stored.cost_components_json.unwrap()).unwrap();
+        if priced {
+            let measured = stats["cost_usd"].as_f64().unwrap();
+            let estimate = stats["cost_estimated_usd"].as_f64().unwrap();
+            assert_eq!(stored.cost_usd, Some(measured));
+            assert_eq!(part["api"]["cost_estimated_usd"], estimate);
+            assert!(
+                measured < limit
+                    && estimate < limit
+                    && (measured + estimate > limit) == (exit_code == 2)
+            );
+        } else {
+            assert!(stats.get("cost_estimated_usd").is_none());
+        }
+    }
+}
+
+#[tokio::test]
+async fn local_review_prices_gap_when_a_reviewer_fails_without_any_counts() {
+    let f = Fixture::new();
+    fs::write(f.context.repo.join("other.ts"), "export const other = 1;\n").unwrap();
+    f.git_write(&["add", "other.ts"]);
+    let endpoint = Endpoint::responding(false, |index, input| {
+        assert!(input.contains("## Role instructions"));
+        match index {
+            0 => ("200 OK", RESPONSE.into()),
+            1 => ("503 Service Unavailable", String::new()),
+            _ => ("200 OK", "{}".into()),
+        }
+    });
+    let config = parse_config(
+        &(CONFIG.replace("@ENDPOINT@", &format!("http://127.0.0.1:{}/v1", endpoint.port))
+            + "\n[review]\ngate='off'\nchunk_max_files=1\nmax_parallel=1\nmax_cost_usd=1\n[prices.fixture-model]\ninput=1\noutput=1\n"),
+        Some(&f.context.home),
+        &f.context.repo,
+    )
+    .unwrap();
+    let overrides = ModelStats::new();
+    let mut opts = f.options(&config, &overrides, Mode::Staged);
+    opts.format = OutputFormat::Json;
+    let mut stdout = Vec::new();
+    let mut state = StateDb::open(&f.context.state).unwrap();
+    let result = run_local(
+        &opts,
+        CallbackInput {
+            run_id: "reviewer-gap-no-counts",
+            cancel: &CancellationToken::new(),
+            state: Some(&mut state),
+        },
+        &mut stdout,
+        &|_| {},
+    )
+    .await
+    .unwrap();
+    assert_eq!(endpoint.finish().len(), 3);
+    assert_eq!(
+        result.status,
+        RunStatus::Partial,
+        "{}",
+        String::from_utf8_lossy(&stdout)
+    );
+    let stats = &serde_json::from_slice::<Value>(&stdout).unwrap()["stats"];
+    assert_eq!(stats["cost_complete"], false);
+    let estimate = stats["cost_estimated_usd"].as_f64().unwrap();
+    assert!(estimate > 0.0 && stats["cost_usd"].as_f64().unwrap() + estimate < 1.0);
+    let run = state.get_run("reviewer-gap-no-counts").unwrap().unwrap();
+    let instances: Value = serde_json::from_str(&run.metrics.instance_stats_json.unwrap()).unwrap();
+    let attempt = instances
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|instance| &instance["provenance"]["attempts"][0])
+        .find(|attempt| attempt["outcome"] == "error")
+        .unwrap();
+    assert!(attempt["usage"].is_null());
+    assert_eq!(attempt["usage_complete"], false);
+    assert_eq!(attempt["usage_gaps"]["reasons"]["http_5xx"], 1);
+}
+
+#[tokio::test]
+async fn local_usage_gaps_persist_retry_and_stage_attempt_but_not_cache_replay() {
+    let f = Fixture::new();
+    let endpoint = Endpoint::responding(false, |index, input| {
+        if !input.contains("## Role instructions") {
+            let gate = json!({"choices":[{"message":{"content":json!([{"path":"sample.ts","treatment":"full","reason":"fixture gate"}]).to_string()},"finish_reason":"stop"}]});
+            ("200 OK", gate.to_string())
+        } else if index == 1 {
+            (
+                "503 Service Unavailable",
+                "private provider response".into(),
+            )
+        } else {
+            ("200 OK", RESPONSE.into())
+        }
+    });
+    let config = parse_config(
+        &(CONFIG.replace(
+            "@ENDPOINT@",
+            &format!("http://127.0.0.1:{}/v1", endpoint.port),
+        ) + "\n[review]\ngate='shadow'\nmax_cost_usd=1\n[prices.fixture-model]\ninput=1\noutput=1\n"),
+        Some(&f.context.home),
+        &f.context.repo,
+    )
+    .unwrap();
+    let overrides = ModelStats::new();
+    let opts = f.options(&config, &overrides, Mode::Branch(Some("main")));
+    let mut state = StateDb::open(&f.context.state).unwrap();
+    // Incomplete reviewer usage is not eligible for writeback. Seed a measured
+    // result for the same task before checking replay.
+    for (id, reused) in [
+        ("usage-gaps-cold", false),
+        ("usage-gaps-seed", false),
+        ("usage-gaps-warm", true),
+    ] {
+        let mut stdout = Vec::new();
+        let result = run_local(
+            &opts,
+            CallbackInput {
+                run_id: id,
+                cancel: &CancellationToken::new(),
+                state: Some(&mut state),
+            },
+            &mut stdout,
+            &|_| {},
+        )
+        .await
+        .unwrap();
+        assert_eq!(result.status, RunStatus::Completed);
+        let events = stream(&stdout);
+        let terminal = events.last().unwrap();
+        assert_eq!(
+            terminal["stats"]["tasks_reused"],
+            u64::from(reused),
+            "{id}: {}",
+            terminal["stats"]["cache"]
+        );
+        let run = state.get_run(id).unwrap().unwrap();
+        let instances = run.metrics.instance_stats_json.unwrap();
+        if id != "usage-gaps-cold" {
+            assert!(!instances.contains("usage_gaps"));
+        } else {
+            assert_eq!(run.metrics.cost_complete, Some(false));
+            let instances: Value = serde_json::from_str(&instances).unwrap();
+            let attempts: Value =
+                serde_json::from_str(&run.metrics.stage_attempts_json.unwrap()).unwrap();
+            let reviewer = &instances[0]["provenance"]["attempts"][0]["usage_gaps"];
+            let gate = &attempts[0]["usage_gaps"];
+            assert_eq!(reviewer["reasons"], json!({"http_5xx":1}));
+            assert_eq!(gate["reasons"], json!({"missing_usage":1}));
+            assert!(events.iter().any(|event| {
+                event["type"] == "task.completed"
+                    && event["provenance"]["attempts"][0]["usage_gaps"] == *reviewer
+            }));
+            assert_eq!(terminal["stats"]["stage_attempts"][0]["usage_gaps"], *gate);
+            let estimate: f64 = [reviewer, gate]
+                .into_iter()
+                .map(|gaps| {
+                    let input = gaps["estimated_input_tokens"].as_u64().unwrap();
+                    assert!(input > 0);
+                    assert_eq!(gaps["estimated_output_tokens"], 2048);
+                    (input + 2048) as f64 / 1_000_000.0
+                })
+                .sum();
+            assert_eq!(terminal["stats"]["cost_estimated_usd"], estimate);
+        }
+    }
+    let requests = endpoint.finish();
+    assert_eq!(
+        requests
+            .iter()
+            .filter(|body| body.contains("## Role instructions"))
+            .count(),
+        3
+    );
+}
+
+#[tokio::test]
 async fn local_state_cache_abort_cleanup() {
     let f = Fixture::new();
     let mut endpoint = Endpoint::start(true);
@@ -2231,10 +2490,12 @@ async fn local_state_cache_abort_cleanup() {
     };
     let (result, _) = tokio::join!(review, cancel_after_dispatch);
     assert!(matches!(result, Err(CallbackError::Cancelled)));
-    assert_eq!(
-        state.get_run("injected-cancel").unwrap().unwrap().status,
-        "aborted"
-    );
+    let run = state.get_run("injected-cancel").unwrap().unwrap();
+    assert_eq!(run.status, "aborted");
+    let instances: Value = serde_json::from_str(&run.metrics.instance_stats_json.unwrap()).unwrap();
+    let gaps = &instances[0]["provenance"]["attempts"][0]["usage_gaps"];
+    assert_eq!(gaps["reasons"], json!({"cancelled":1}));
+    assert_eq!(gaps["estimated_output_tokens"], 2048);
     let terminal = stream(&stdout).pop().unwrap();
     assert_eq!(terminal["type"], "run.failed");
     assert_eq!(terminal["status"], "aborted");

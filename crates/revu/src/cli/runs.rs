@@ -101,6 +101,16 @@ fn list(
 
 fn project(row: StoredAdminRun) -> (Value, Vec<ReviewerMetric>) {
     let mut run = row.summary;
+    if run["cost_complete"] == false
+        && let Some(estimate) = run
+            .get("cost_components")
+            .cloned()
+            .and_then(|parts| serde_json::from_value::<CostComponents>(parts).ok())
+            .and_then(|parts| parts.cost_estimated_usd())
+            .filter(|v| *v > 0.0)
+    {
+        run["cost_estimated_usd"] = json!(estimate);
+    }
     run["skipped"] = json!(
         row.skipped
             .as_object()
@@ -373,7 +383,12 @@ fn table_row(run: &Value) -> String {
         |value| {
             let components: Option<CostComponents> =
                 serde_json::from_value(run["cost_components"].clone()).ok();
-            billing_money(value, run["cost_complete"] == true, components.as_ref())
+            billing_money(
+                value,
+                run["cost_complete"] == true,
+                components.as_ref(),
+                run["cost_estimated_usd"].as_f64(),
+            )
         },
     );
     for route in run["fallbacks"].as_array().into_iter().flatten() {
@@ -407,4 +422,45 @@ fn table_row(run: &Value) -> String {
         field("status"),
     ]
     .join("\t")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use revu_core::test_support::TestContext;
+
+    #[test]
+    fn runs_show_estimate_separately_in_table_and_json() {
+        let context = TestContext::new().unwrap();
+        let state = StateDb::open(&context.state).unwrap();
+        for estimate in [0.02, 0.0] {
+            let parts = json!({"api":{"cost_usd":0.53,"cost_complete":false,"cost_estimated_usd":estimate}});
+            state.connection().execute(
+                "INSERT OR REPLACE INTO runs (id, repo, mode, status, started_at, cost_usd, cost_complete, cost_components_json)
+                 VALUES ('test', 'owner/repo', 'local', 'completed', '2026-01-02', 0.53, 0, ?1)",
+                [parts.to_string()],
+            ).unwrap();
+            let output = list(&state, "2026-01-01", None, false).unwrap();
+            let cost = output
+                .stdout
+                .lines()
+                .nth(1)
+                .unwrap()
+                .split('\t')
+                .nth(13)
+                .unwrap();
+            let output = list(&state, "2026-01-01", None, true).unwrap();
+            let data: Value = serde_json::from_str(&output.stdout).unwrap();
+            let run = &data["runs"][0];
+            assert_eq!(run["cost_usd"], 0.53);
+            assert_eq!(run["cost_complete"], false);
+            if estimate > 0.0 {
+                assert_eq!(cost, "≥ $0.53 + ~$0.02 estimated (API ≥ $0.53)");
+                assert_eq!(run["cost_estimated_usd"], estimate);
+            } else {
+                assert_eq!(cost, "≥ $0.53 (API ≥ $0.53)");
+                assert!(run.get("cost_estimated_usd").is_none());
+            }
+        }
+    }
 }

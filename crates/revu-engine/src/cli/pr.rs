@@ -71,6 +71,7 @@ use crate::{
             ApprovalDecision, ApprovalMode, ApprovalReason, ApprovalResult, ApprovalRunStatus,
             decide_approval,
         },
+        cost_cache::estimated_cost_line,
         debug_artifacts::{ApplicationPrompt, DebugArtifactSink},
         documentation::documentation_output,
         fix_prompt::{FixPromptInput, render_terminal_fix_prompt, terminal_line},
@@ -2723,6 +2724,14 @@ async fn review_pinned(
         if verified.reused > 0 {
             text.push_str(&format!("\n\nVerifier memo reused: {}", verified.reused));
         }
+        if let Some(line) = measured
+            .cost
+            .as_ref()
+            .and_then(|accounting| estimated_cost_line(&accounting.totals))
+        {
+            text.push_str("\n\n");
+            text.push_str(&line);
+        }
         if options.fix_prompt {
             let prompt = render_terminal_fix_prompt(&FixPromptInput {
                 repo,
@@ -3217,6 +3226,9 @@ impl Accounting {
                 stats["cached_input_tokens"] = json!(total.tokens_cache_read);
             }
             stats["cost_complete"] = json!(total.cost.cost_complete);
+            if let Some(estimate) = total.cost.cost_estimated_usd.filter(|v| *v > 0.0) {
+                stats["cost_estimated_usd"] = json!(estimate);
+            }
             stats["unpriced_models"] = json!(total.unpriced_models);
             if let Some(components) = &total.cost_components {
                 stats["cost_components"] = json!(components);

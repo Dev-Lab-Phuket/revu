@@ -822,6 +822,7 @@ impl ReviewAttempt {
             usage_complete: Some(
                 measured && meta.usage_complete && outcome != AttemptOutcome::Cancelled,
             ),
+            usage_gaps: meta.usage_gaps.clone(),
             usage_detail_complete: meta.usage_details_complete,
             session_id: meta.session_id.clone().map(Some),
             application_prompt: meta.application_prompt.clone(),

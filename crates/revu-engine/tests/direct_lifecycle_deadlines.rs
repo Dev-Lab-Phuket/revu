@@ -131,7 +131,7 @@ async fn direct_lifecycle_deadline_classifies_stalled_requests_and_stops_at_the_
 
 mod reviewer {
     use super::*;
-    use revu_core::{config::parse_config, test_support::TestContext};
+    use revu_core::{config::parse_config, test_support::TestContext, types::UsageGapReason};
     use revu_engine::{
         runner::{contracts::*, direct::DirectRunner, usage::TurnAccounting},
         tools::policy::{ToolContext, ToolHandler, ToolPolicy, Worktree},
@@ -164,7 +164,10 @@ mod reviewer {
 
     enum Exploration {
         Stall,
+        NetworkError,
+        Answer(Value),
         Calls(usize),
+        CallsThenMalformed(usize, bool),
         Rejected {
             at: Duration,
             status: u16,
@@ -199,12 +202,36 @@ mod reviewer {
                     requests.push((self.start.elapsed(), request.timeout, request.body.clone()));
                     requests.len()
                 };
+                let number = if matches!(self.exploration, Exploration::CallsThenMalformed(_, true))
+                {
+                    if number == 1 {
+                        return Err(TransportError::Http {
+                            status: 503,
+                            retry_after: Some("0.001".into()),
+                        });
+                    }
+                    number - 1
+                } else {
+                    number
+                };
                 let mut calls = Vec::new();
                 let text = if number == 1 {
                     let _guard = InFlight(&self.trace, "exploration", self.start);
                     match self.exploration {
                         Exploration::Stall => pending().await,
-                        Exploration::Calls(count) => {
+                        Exploration::NetworkError => return Err(TransportError::Network),
+                        Exploration::Answer(ref value) => {
+                            use revu_engine::runner::{
+                                anthropic, http::ApiTransport, openai_compatible,
+                            };
+                            let bytes = value.to_string();
+                            return if request.route.transport() == Some(ApiTransport::Anthropic) {
+                                anthropic::decode_turn(request.route, bytes.as_bytes())
+                            } else {
+                                openai_compatible::decode_turn(request.route, bytes.as_bytes())
+                            };
+                        }
+                        Exploration::Calls(count) | Exploration::CallsThenMalformed(count, _) => {
                             calls.extend((0..count).map(|id| ToolCall {
                                 id: id.to_string(),
                                 name: "list".into(),
@@ -229,6 +256,9 @@ mod reviewer {
                     }
                 } else {
                     assert_eq!(number, 2, "only one follow-up request");
+                    if matches!(self.exploration, Exploration::CallsThenMalformed(..)) {
+                        return Err(TransportError::Protocol("malformed mock response"));
+                    }
                     let _guard = InFlight(&self.trace, "finalizer", self.start);
                     if !self.final_delay.is_zero() {
                         sleep(self.final_delay).await;
@@ -281,6 +311,7 @@ mod reviewer {
     struct Controls<'a> {
         stall_tool: bool,
         anthropic: bool,
+        request_timeout: Option<u64>,
         cancel: Option<&'a CancellationToken>,
     }
 
@@ -307,9 +338,10 @@ models = {{ "provider/model" = "gateway" }}
 [engine.direct.endpoints.gateway]
 transport = "{transport}"
 base_url = "http://127.0.0.1:1/v1"
-request_timeout_ms = 900000
+request_timeout_ms = {}
 {extra}
-"#
+"#,
+                controls.request_timeout.unwrap_or(900_000),
             ),
             Some(&root.home),
             &root.repo,
@@ -420,6 +452,19 @@ request_timeout_ms = 900000
         assert_eq!(failure.meta.limit, Some(RunLimit::Timeout));
         assert!(failure.meta.finalizer_timed_out);
         assert_eq!(failure.meta.steps, 0);
+        let gaps = failure.meta.usage_gaps.unwrap();
+        assert_eq!(gaps.reasons, [(UsageGapReason::TaskDeadline, 2)].into());
+        assert_eq!(gaps.estimated_output_tokens, 4096);
+        assert_eq!(
+            gaps.estimated_input_tokens,
+            trace
+                .requests
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|(_, _, body)| (body.to_string().len() as u64).div_ceil(3))
+                .sum::<u64>(),
+        );
         assert_requests(&trace, [0, 780], [780, 120]);
         assert_eq!(
             *trace.dropped.lock().unwrap(),
@@ -521,6 +566,13 @@ request_timeout_ms = 900000
             assert_eq!(result.meta.limit, Some(RunLimit::Timeout));
             assert_eq!(result.meta.usage.input, 5);
             assert_eq!(result.meta.usage_complete, usage_complete, "HTTP {status}");
+            if usage_complete {
+                assert!(result.meta.usage_gaps.is_none());
+            } else {
+                let gaps = result.meta.usage_gaps.unwrap();
+                assert_eq!(gaps.reasons, [(UsageGapReason::Http5xx, 1)].into());
+                assert_eq!(gaps.estimated_output_tokens, 1000);
+            }
             assert_requests(&trace, [0, 790], [780, 110]);
         }
     }
@@ -573,9 +625,202 @@ request_timeout_ms = 900000
                 cancel.cancel();
             },
         );
-        assert!(result.unwrap_err().kind.is_aborted());
+        let failure = result.unwrap_err();
+        assert!(failure.kind.is_aborted());
+        assert!(failure.meta.usage_gaps.is_none());
         assert_eq!(start.elapsed(), secs(775));
         assert_eq!(trace.requests.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn cancelling_during_server_error_retry_keeps_only_the_http_gap() {
+        // The retry at 778s fits before the 780s exploration deadline; cancel at 775s.
+        let cancel = CancellationToken::new();
+        let ((result, trace), ()) = tokio::join!(
+            run(
+                "reviewer",
+                900,
+                Exploration::Rejected {
+                    at: secs(770),
+                    status: 503,
+                    retry_after: Some(8),
+                },
+                0,
+                ANSWER,
+                (5, None),
+                Controls {
+                    cancel: Some(&cancel),
+                    ..Controls::default()
+                },
+            ),
+            async {
+                sleep(secs(775)).await;
+                cancel.cancel();
+            },
+        );
+        let failure = result.unwrap_err();
+        assert!(failure.kind.is_aborted());
+        assert!(!failure.meta.usage_complete);
+        assert_eq!(trace.requests.lock().unwrap().len(), 1);
+        let gaps = failure.meta.usage_gaps.unwrap();
+        assert_eq!(gaps.reasons, [(UsageGapReason::Http5xx, 1)].into());
+        assert_eq!(gaps.estimated_output_tokens, 2048);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn direct_usage_gaps_request_timeout_network_and_in_flight_cancellation() {
+        use UsageGapReason::*;
+        for (exploration, reason) in [
+            (Exploration::Stall, RequestTimeout),
+            (Exploration::NetworkError, NetworkError),
+        ] {
+            let (result, trace) = run(
+                "verifier",
+                10,
+                exploration,
+                0,
+                ANSWER,
+                (5, None),
+                Controls {
+                    request_timeout: Some(1000),
+                    ..Controls::default()
+                },
+            )
+            .await;
+            let gaps = result.unwrap().meta.usage_gaps.unwrap();
+            assert_eq!(gaps.reasons, [(reason, 1)].into());
+            let requests = trace.requests.lock().unwrap();
+            assert_eq!(requests.len(), 2);
+            assert_eq!(requests[0].2, requests[1].2);
+        }
+        let cancel = CancellationToken::new();
+        let ((result, trace), ()) = tokio::join!(
+            run(
+                "verifier",
+                10,
+                Exploration::Stall,
+                0,
+                ANSWER,
+                (5, None),
+                Controls {
+                    cancel: Some(&cancel),
+                    ..Controls::default()
+                }
+            ),
+            async {
+                sleep(secs(1)).await;
+                cancel.cancel();
+            },
+        );
+        let failure = result.unwrap_err();
+        assert!(failure.kind.is_aborted());
+        assert_eq!(trace.requests.lock().unwrap().len(), 1);
+        assert_eq!(
+            failure.meta.usage_gaps.unwrap().reasons,
+            [(Cancelled, 1)].into()
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn direct_usage_gaps_cover_later_malformed_responses_only_after_a_gap() {
+        for prior_gap in [false, true] {
+            let (result, trace) = run(
+                "reviewer",
+                10,
+                Exploration::CallsThenMalformed(1, prior_gap),
+                0,
+                ANSWER,
+                (5, None),
+                Controls::default(),
+            )
+            .await;
+            let failure = result.unwrap_err();
+            assert!(matches!(
+                failure.kind,
+                RunError::Transport(TransportError::Protocol(_))
+            ));
+            assert_eq!(failure.meta.steps, 1);
+            assert_eq!(failure.meta.usage.input, 5);
+            assert_eq!(failure.meta.usage_complete, !prior_gap);
+            assert_eq!(failure.meta.usage_details_complete, Some(false));
+            assert_eq!(failure.meta.cache_read_complete, Some(false));
+            let requests = trace.requests.lock().unwrap();
+            assert_eq!(requests.len(), if prior_gap { 3 } else { 2 });
+            if prior_gap {
+                let gaps = failure.meta.usage_gaps.unwrap();
+                assert_eq!(
+                    gaps.reasons,
+                    [
+                        (UsageGapReason::Http5xx, 1),
+                        (UsageGapReason::MissingUsage, 1)
+                    ]
+                    .into()
+                );
+                let estimate =
+                    |index: usize| (requests[index].2.to_string().len() as u64).div_ceil(3);
+                assert_eq!(
+                    gaps.estimated_input_tokens,
+                    estimate(0) + estimate(2).max(5)
+                );
+                assert_eq!(gaps.estimated_output_tokens, 2 * 2048);
+            } else {
+                assert!(failure.meta.usage_gaps.is_none());
+            }
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn direct_usage_gaps_missing_and_impossible_counts_preserve_measurements() {
+        use UsageGapReason::*;
+        for (anthropic, response, reason, measured) in [
+            (
+                false,
+                json!({"choices":[{"message":{"content":"answer"},"finish_reason":"stop"}]}),
+                MissingUsage,
+                0,
+            ),
+            (
+                false,
+                json!({"choices":[{"message":{"content":"answer"},"finish_reason":"stop"}],"usage":{"prompt_tokens":7,"completion_tokens":2,"prompt_cache_hit_tokens":8}}),
+                InvalidUsage,
+                7,
+            ),
+            (
+                true,
+                json!({"type":"message","role":"assistant","content":[{"type":"text","text":"answer"}],"stop_reason":"end_turn","usage":{"input_tokens":7,"output_tokens":-1,"cache_read_input_tokens":0,"cache_creation_input_tokens":0}}),
+                InvalidUsage,
+                7,
+            ),
+        ] {
+            let (result, trace) = run(
+                "verifier",
+                10,
+                Exploration::Answer(response),
+                0,
+                ANSWER,
+                (5, None),
+                Controls {
+                    anthropic,
+                    ..Controls::default()
+                },
+            )
+            .await;
+            let meta = result.unwrap().meta;
+            assert_eq!(meta.usage.input, measured);
+            assert!(!meta.usage_complete);
+            let gaps = meta.usage_gaps.unwrap();
+            assert_eq!(gaps.reasons, [(reason, 1)].into());
+            let requests = trace.requests.lock().unwrap();
+            assert_eq!(requests.len(), 1);
+            assert_eq!(
+                gaps.estimated_input_tokens,
+                (requests[0].2.to_string().len() as u64).div_ceil(3)
+            );
+            assert_eq!(
+                gaps.estimated_output_tokens,
+                if anthropic { 1000 } else { 2048 }
+            );
+        }
     }
 
     #[tokio::test(start_paused = true)]
