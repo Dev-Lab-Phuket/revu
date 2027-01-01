@@ -6,9 +6,9 @@ use base64::{
     engine::general_purpose::{STANDARD_NO_PAD, URL_SAFE_NO_PAD},
 };
 use revu_engine::runner::{
-    codex_auth::{LoginUi, login},
+    codex_auth::{AuthError, LoginUi, login},
     codex_auth_lock::CodexAuthMutation,
-    codex_credentials::{CodexCredentialStore, CodexExecutionContext},
+    codex_credentials::{CodexCredentialStore, CodexExecutionContext, PersistenceStep},
     codex_oauth::{CLIENT_ID, OAuthError, REDIRECT_URI, ROTATION_WARNING},
     codex_refresh::{CodexAuthTask, RefreshError},
     http::HttpClient,
@@ -342,11 +342,16 @@ async fn codex_auth_invalid_or_refused_refresh_does_not_replace_record_or_retry(
         ),
         ("200 OK", "", vec![b'x'; 65_537]),
     ];
-    for (status, headers, reply) in cases {
+    let cases = cases.map(|(status, headers, reply)| (status, headers, reply, false));
+    let save_failure = ("200 OK", "", token_reply(serde_json::json!(600)), true);
+    for (status, headers, reply, fail_save) in cases.into_iter().chain([save_failure]) {
         let f = fixture::CodexFixture::new().unwrap();
         seed(&f, 0);
-        let store = auth(&f);
-        let before = store.snapshot().unwrap().unwrap();
+        let mut store = auth(&f);
+        if fail_save {
+            store = store.with_fault(|step| step == PersistenceStep::Rename);
+        }
+        let before = std::fs::read(&f.auth_file).unwrap();
         let server = fixture::http::Fixture::bind().await;
         let task = CodexAuthTask::new(
             store.clone(),
@@ -358,8 +363,19 @@ async fn codex_auth_invalid_or_refused_refresh_does_not_replace_record_or_retry(
             let (mut socket, _) = fixture::accept(&server).await;
             let _ = fixture::http::reply(&mut socket, status, headers, &reply).await;
         });
-        assert!(matches!(result, Err(RefreshError::Expired)));
-        assert!(store.snapshot().unwrap().unwrap().same_generation(&before));
+        if fail_save {
+            let Err(error @ RefreshError::SaveRotation) = result else {
+                panic!("expected save failure")
+            };
+            assert!(
+                error
+                    .to_string()
+                    .contains("run `revu auth login openai-codex`")
+            );
+        } else {
+            assert!(matches!(result, Err(RefreshError::Expired)));
+        }
+        assert_eq!(std::fs::read(&f.auth_file).unwrap(), before);
         assert!(matches!(
             task.acquire(deadline(), &cancel).await,
             Err(RefreshError::Expired)
@@ -424,7 +440,7 @@ async fn codex_auth_truncated_and_stalled_token_replies_are_bounded() {
 }
 
 #[tokio::test]
-async fn codex_auth_cancellation_waits_for_dispatched_refresh_and_prevents_uncertain_retry() {
+async fn codex_auth_cancellation_preserves_dispatched_rotation() {
     let f = fixture::CodexFixture::new().unwrap();
     seed(&f, 0);
     let store = auth(&f);
@@ -450,11 +466,23 @@ async fn codex_auth_cancellation_waits_for_dispatched_refresh_and_prevents_uncer
     lock.finish::<_, revu_engine::runner::codex_auth_lock::LockError>(Ok(()))
         .await
         .unwrap();
-    let before = store.snapshot().unwrap().unwrap();
-    let cancel = CancellationToken::new();
-    let (dispatched, ()) = tokio::join!(task.acquire(deadline(), &cancel), async {
-        let (mut socket, _) = fixture::accept(&server).await;
-        cancel.cancel();
+    for drop_waiter in [false, true] {
+        if drop_waiter {
+            std::fs::remove_file(&f.auth_file).unwrap();
+            seed(&f, 0);
+        }
+        let before = store.snapshot().unwrap().unwrap();
+        let cancel = CancellationToken::new();
+        let mut waiter = Box::pin(task.acquire(deadline(), &cancel));
+        let (mut socket, request) = tokio::select! {
+            request = fixture::accept(&server) => request,
+            _ = &mut waiter => panic!("rotation completed before POST"),
+        };
+        assert_eq!(request.path, "/oauth/token");
+        if !drop_waiter {
+            cancel.cancel();
+        }
+        let waiter = (!drop_waiter).then_some(waiter);
         assert!(
             CodexAuthMutation::acquire(
                 &store,
@@ -464,30 +492,59 @@ async fn codex_auth_cancellation_waits_for_dispatched_refresh_and_prevents_uncer
             .await
             .is_err()
         );
-        fixture::http::reply(
-            &mut socket,
-            "200 OK",
-            "",
-            &token_reply(serde_json::json!(600)),
-        )
-        .await
-        .unwrap();
-    });
-    assert!(matches!(dispatched, Err(RefreshError::Expired)));
-    assert!(store.snapshot().unwrap().unwrap().same_generation(&before));
-    assert!(matches!(
-        task.acquire(deadline(), &CancellationToken::new()).await,
-        Err(RefreshError::Expired)
-    ));
-    let lock = CodexAuthMutation::acquire(&store, deadline(), &CancellationToken::new())
-        .await
-        .unwrap();
-    lock.finish::<_, revu_engine::runner::codex_auth_lock::LockError>(Ok(()))
-        .await
-        .unwrap();
-    assert!(
-        timeout(Duration::from_millis(30), server.accept())
+        let reply = token_reply(serde_json::json!(600));
+        fixture::http::reply(&mut socket, "200 OK", "", &reply)
             .await
-            .is_err()
+            .unwrap();
+        if let Some(waiter) = waiter {
+            assert!(matches!(waiter.await, Err(RefreshError::Cancelled)));
+        }
+        let after = task
+            .acquire(deadline(), &CancellationToken::new())
+            .await
+            .unwrap();
+        assert!(!after.same_generation(&before));
+        let reply: serde_json::Value = serde_json::from_slice(&reply).unwrap();
+        assert_eq!(after.credentials.access, reply["access_token"]);
+        assert_eq!(after.credentials.refresh, reply["refresh_token"]);
+        assert!(
+            timeout(Duration::from_millis(30), server.accept())
+                .await
+                .is_err()
+        );
+    }
+}
+
+#[tokio::test]
+async fn codex_auth_login_rejects_already_expired_reply_without_replacing_saved_login() {
+    let f = fixture::CodexFixture::new().unwrap();
+    seed(&f, 600_000);
+    let before = std::fs::read(&f.auth_file).unwrap();
+    let store = auth(&f);
+    let server = fixture::http::Fixture::bind().await;
+    let client = HttpClient::with_codex_fixture_origin(&server.url()).unwrap();
+    let cancel = CancellationToken::new();
+    let listener = local_listener().await;
+    let ui = Ui::new(
+        Mode::Callback,
+        listener.local_addr().unwrap(),
+        Some(listener),
     );
+    let (result, ()) = tokio::join!(
+        login(&store, &client, &ui, deadline(), &cancel, now, None),
+        async {
+            let (mut socket, request) = fixture::accept(&server).await;
+            assert_eq!(decode(&request.body)["grant_type"], "authorization_code");
+            fixture::http::reply(
+                &mut socket,
+                "200 OK",
+                "",
+                &token_reply(serde_json::json!(0)),
+            )
+            .await
+            .unwrap();
+        }
+    );
+    assert!(matches!(result, Err(AuthError::OAuth(OAuthError::Reply))));
+    assert_eq!(std::fs::read(&f.auth_file).unwrap(), before);
 }

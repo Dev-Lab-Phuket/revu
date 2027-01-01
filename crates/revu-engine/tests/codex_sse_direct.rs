@@ -24,6 +24,224 @@ use revu_engine::{
 use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
 
+fn rotation_reply() -> (String, String) {
+    use base64::{Engine, engine::general_purpose::STANDARD_NO_PAD};
+    let payload = STANDARD_NO_PAD
+        .encode(br#"{"https://api.openai.com/auth":{"chatgpt_account_id":"account-canary-789"}}"#);
+    let bearer = format!("x.{payload}.x");
+    let reply =
+        json!({"access_token": bearer, "refresh_token": "synthetic-rotation", "expires_in": 3600});
+    (bearer, reply.to_string())
+}
+
+async fn assert_no_request(world: &http::Fixture) {
+    assert!(
+        tokio::time::timeout(Duration::from_millis(40), world.accept())
+            .await
+            .is_err()
+    );
+}
+
+#[tokio::test]
+async fn codex_sse_rotation_save_failure_is_fatal_without_dispatch_or_fallback() {
+    use std::{fs, os::unix::fs::PermissionsExt};
+
+    let fixture = CodexFixture::new().unwrap();
+    fixture.seed_credentials(br#"{"access":"old","refresh":"synthetic-original","expires":0,"accountId":"synthetic-owner"}"#).unwrap();
+    let before = fs::read(&fixture.auth_file).unwrap();
+    let dir = fixture.auth_file.parent().unwrap();
+    let world = http::Fixture::bind().await;
+    let mut runner = runner(&fixture, &world, 300_000, None);
+    runner.freeze_routes(&[MODEL]).unwrap();
+    let cancel = CancellationToken::new();
+    let mut opts = options(&cancel);
+    opts.transport_retries = true;
+    let (result, ()) = tokio::join!(runner.run(opts), async {
+        let (mut exchange, request) = accept(&world).await;
+        assert_eq!(request.path, "/oauth/token");
+        fs::set_permissions(dir, fs::Permissions::from_mode(0o750)).unwrap();
+        http::reply(&mut exchange, "200 OK", "", rotation_reply().1.as_bytes())
+            .await
+            .unwrap();
+    });
+    fs::set_permissions(dir, fs::Permissions::from_mode(0o700)).unwrap();
+    let failure = result.unwrap_err();
+    assert_eq!(failure.kind.fatal_code(), Some("auth"));
+    assert_eq!(
+        failure.to_string(),
+        "Could not save rotated Codex credentials; check private storage and run `revu auth login openai-codex`"
+    );
+    assert_eq!(fs::read(&fixture.auth_file).unwrap(), before);
+    assert_no_request(&world).await;
+}
+
+#[tokio::test]
+async fn codex_sse_revalidates_credentials_after_waiting_for_a_slot() {
+    use revu_engine::runner::{
+        codex_admission::{Classification, SubscriptionCoordinator},
+        codex_auth_lock::CodexAuthMutation,
+        codex_credentials::CodexExecutionContext,
+        codex_lifecycle::{CodexTask, CodexTurn},
+        codex_route::CodexHost,
+        http::HttpClient,
+        routing::TrustedRoutes,
+        usage::UsageAccumulator,
+    };
+    use revu_engine::state::subscription::unix_ms;
+    use std::sync::{Arc, atomic::AtomicI64};
+    use tokio::{sync::Notify, time::Instant};
+    for change in ["logout", "replace", "expire", "expire-with-cooldown"] {
+        let fixture = CodexFixture::new().unwrap();
+        seed_runner_credentials(&fixture);
+        let world = http::Fixture::bind().await;
+        let config = revu_core::config::parse_config(
+            &format!(
+                r#"
+[engine.direct.endpoints.codex]
+transport = "openai-codex"
+auth_file = {:?}
+max_concurrency = 1
+[engine.direct.endpoints.codex.model_map]
+"fixture/review" = "gpt-5.1-codex-mini"
+"#,
+                fixture.auth_file
+            ),
+            Some(&fixture.context.home),
+            &fixture.context.repo,
+        )
+        .unwrap();
+        let host = CodexHost::new(
+            &config,
+            fixture.context.home.clone(),
+            Some(&fixture.context.repo),
+            CodexExecutionContext::OwnerLocal,
+        );
+        let route = TrustedRoutes::from_config(&config)
+            .explicit_codex(MODEL, "codex")
+            .unwrap();
+        let store = host.store(route.endpoint()).unwrap();
+        let clock = Arc::new(AtomicI64::new(unix_ms()));
+        let initial_read = Arc::new(Notify::new());
+        let client = HttpClient::with_codex_fixture_origin(&world.url())
+            .unwrap()
+            .with_codex_fixture_clock({
+                let (clock, initial_read) = (clock.clone(), initial_read.clone());
+                move || {
+                    initial_read.notify_one();
+                    clock.load(Ordering::Relaxed)
+                }
+            });
+        let mut task = CodexTask::new(&host, &route, Arc::new(client)).unwrap();
+        let slots = SubscriptionCoordinator::new(&fixture.auth_file, 1).unwrap();
+        let cancel = CancellationToken::new();
+        let wait = Duration::from_secs(3);
+        let deadline = Instant::now() + wait;
+        let occupied = slots.admit(wait, &cancel).await.unwrap();
+        let body = json!({"prompt_cache_key": task.session()});
+        let mut usage = UsageAccumulator::default();
+        let run = task.complete(
+            CodexTurn {
+                route: &route,
+                body: &body,
+                deadline,
+                reserved_deadline: None,
+                cancel: &cancel,
+                retries: false,
+                on_retry: None,
+                on_protocol: None,
+            },
+            &mut usage,
+        );
+        let (result, ()) = tokio::join!(run, async {
+            tokio::time::timeout(wait, initial_read.notified())
+                .await
+                .unwrap();
+            let lock = CodexAuthMutation::acquire(&store, deadline, &cancel)
+                .await
+                .unwrap();
+            let mut replacement = lock.snapshot().unwrap().unwrap().credentials;
+            let mut bearer = "synthetic-replacement".to_owned();
+            match change {
+                "logout" => lock.logout().unwrap(),
+                "replace" => {
+                    replacement.access = bearer.clone();
+                    lock.write(&replacement).unwrap();
+                }
+                _ => clock.store(replacement.expires as i64, Ordering::Relaxed),
+            }
+            lock.finish::<_, revu_engine::runner::codex_auth_lock::LockError>(Ok(()))
+                .await
+                .unwrap();
+            occupied.release().unwrap();
+            if change == "logout" {
+                return;
+            }
+            if matches!(change, "expire" | "expire-with-cooldown") {
+                let (mut exchange, request) = accept(&world).await;
+                assert_eq!(request.path, "/oauth/token");
+                let mut lease = slots
+                    .admit(Duration::from_millis(200), &cancel)
+                    .await
+                    .unwrap();
+                if change == "expire-with-cooldown" {
+                    lease
+                        .observe_exhaustion(Classification::Known, None, unix_ms(), wait, &cancel)
+                        .await
+                        .unwrap();
+                }
+                let (rotated, reply) = rotation_reply();
+                bearer = rotated;
+                http::reply(&mut exchange, "200 OK", "", reply.as_bytes())
+                    .await
+                    .unwrap();
+                lease.release().unwrap();
+                if change == "expire-with-cooldown" {
+                    return;
+                }
+            }
+            let (mut socket, request) = accept(&world).await;
+            assert_eq!(request.path, "/backend-api/codex/responses");
+            assert_eq!(request.headers["authorization"], format!("Bearer {bearer}"));
+            reply_sse(
+                &mut socket,
+                &frame(json!({"type":"response.completed", "response":{"output":[message("ok")]}})),
+            )
+            .await;
+        });
+        if change == "expire-with-cooldown" {
+            assert_eq!(
+                result.err().unwrap().to_string(),
+                "ChatGPT login expired; run `revu auth login openai-codex`"
+            );
+            assert_eq!(
+                store.snapshot().unwrap().unwrap().credentials.access,
+                rotation_reply().0
+            );
+            let reset = slots
+                .cooldown(unix_ms(), wait, &cancel)
+                .await
+                .unwrap()
+                .unwrap()
+                .resets_at;
+            slots
+                .admit_with_clock(wait, &cancel, move || reset)
+                .await
+                .unwrap()
+                .release()
+                .unwrap();
+        } else {
+            if change == "logout" {
+                assert!(matches!(result, Err(RunError::CodexAuth)));
+                assert!(!fixture.auth_file.exists());
+            } else {
+                assert!(result.is_ok());
+            }
+            slots.admit(wait, &cancel).await.unwrap().release().unwrap();
+        }
+        assert_no_request(&world).await;
+    }
+}
+
 #[tokio::test]
 async fn codex_sse_direct_returns_typed_auth_without_misclassifying_protocol_errors() {
     let fixture = CodexFixture::new().unwrap();
@@ -486,7 +704,6 @@ enum RefreshCase {
 }
 
 async fn reactive_refresh_at_cutoff(case: RefreshCase) {
-    use base64::{Engine, engine::general_purpose::STANDARD_NO_PAD};
     use tokio::time::{Instant, advance};
 
     let fixture = CodexFixture::new().unwrap();
@@ -508,11 +725,7 @@ async fn reactive_refresh_at_cutoff(case: RefreshCase) {
         RefreshCase::TaskDeadline | RefreshCase::NoReserve => Duration::from_secs(21),
         _ => Duration::from_secs(17),
     };
-    let payload = STANDARD_NO_PAD
-        .encode(br#"{"https://api.openai.com/auth":{"chatgpt_account_id":"account-canary-789"}}"#);
-    let access = format!("x.{payload}.x");
-    let token_reply =
-        json!({"access_token":access,"refresh_token":"rotated-fixture","expires_in":3600});
+    let (access, token_reply) = rotation_reply();
 
     // Keep paused time stable during loopback I/O, advancing only at the
     // checkpoints below. The original task deadline is 20s, cutoff 16s.
@@ -526,14 +739,26 @@ async fn reactive_refresh_at_cutoff(case: RefreshCase) {
         let first_body: Value = serde_json::from_slice(&request.body).unwrap();
         assert_eq!(first_body["tool_choice"], "auto");
         advance(refresh_at).await;
-        http::reply(
-            &mut first,
-            "401 Unauthorized",
-            "content-type: application/json\r\n",
-            b"{}",
-        )
-        .await
-        .unwrap();
+        match case {
+            RefreshCase::Retry => {
+                use revu_engine::runner::http::MAX_RESPONSE_BYTES;
+                let _ = http::reply(
+                    &mut first,
+                    "403 Forbidden",
+                    "",
+                    &vec![b'x'; MAX_RESPONSE_BYTES + 1],
+                )
+                .await;
+            }
+            RefreshCase::Finalize => {
+                use tokio::io::AsyncWriteExt;
+                first.write_all(b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 100\r\nConnection: close\r\n\r\n{").await.unwrap();
+            }
+            _ => http::reply(&mut first, "401 Unauthorized", "", b"{}")
+                .await
+                .unwrap(),
+        }
+        drop(first);
         let (mut refresh, request) = accept(&world).await;
         assert_eq!(request.path, "/oauth/token");
         assert!(
@@ -559,7 +784,7 @@ async fn reactive_refresh_at_cutoff(case: RefreshCase) {
                 &mut refresh,
                 "200 OK",
                 "content-type: application/json\r\n",
-                token_reply.to_string().as_bytes(),
+                token_reply.as_bytes(),
             )
             .await
             .unwrap();

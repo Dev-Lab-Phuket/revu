@@ -17,7 +17,6 @@ use super::{
     deadline::RequestDeadline,
     http::HttpClient,
 };
-use crate::state::subscription::unix_ms;
 
 const REFRESH_WINDOW_MS: f64 = 300_000.0;
 const MAX_ATTEMPT: Duration = Duration::from_secs(60);
@@ -26,7 +25,9 @@ const MAX_ATTEMPT: Duration = Duration::from_secs(60);
 pub enum RefreshError {
     #[error("ChatGPT login expired; run `revu auth login openai-codex`")]
     Expired,
-    #[error("Codex authentication cancelled before refresh")]
+    #[error("{}", ROTATION_SAVE_FAILURE)]
+    SaveRotation,
+    #[error("Codex authentication cancelled")]
     Cancelled,
     #[error(transparent)]
     Lock(#[from] LockError),
@@ -34,10 +35,12 @@ pub enum RefreshError {
     Credentials(#[from] CredentialError),
 }
 
+pub const ROTATION_SAVE_FAILURE: &str = "Could not save rotated Codex credentials; check private storage and run `revu auth login openai-codex`";
+
 pub struct CodexAuthTask {
     store: CodexCredentialStore,
     http: Arc<HttpClient>,
-    now: fn() -> i64,
+    clock: Option<fn() -> i64>,
     reactive_used: AtomicBool,
     failed: Arc<AtomicBool>,
 }
@@ -47,7 +50,7 @@ impl CodexAuthTask {
         Self {
             store,
             http,
-            now: unix_ms,
+            clock: None,
             reactive_used: AtomicBool::new(false),
             failed: Arc::new(AtomicBool::new(false)),
         }
@@ -55,7 +58,7 @@ impl CodexAuthTask {
 
     #[cfg(feature = "test-support")]
     pub fn with_clock(mut self, now: fn() -> i64) -> Self {
-        self.now = now;
+        self.clock = Some(now);
         self
     }
 
@@ -140,7 +143,9 @@ impl CodexAuthTask {
         if self.failed.load(Ordering::Acquire) {
             return lock.finish(Err(RefreshError::Expired)).await;
         }
-        let now = (self.now)() as f64;
+        let now =
+            self.clock
+                .map_or_else(|| self.http.codex_retry_now_ms(), |clock| clock()) as f64;
         if (observed
             .as_ref()
             .is_some_and(|old| !old.same_generation(&current))
@@ -152,8 +157,9 @@ impl CodexAuthTask {
         let http = Arc::clone(&self.http);
         let cancel = cancel.clone();
         let failed = Arc::clone(&self.failed);
-        let now = self.now;
+        let clock = self.clock;
         tokio::spawn(async move {
+            let now = || clock.map_or_else(|| http.codex_retry_now_ms(), |clock| clock());
             if cancel.is_cancelled() || Instant::now() >= deadline {
                 return lock.finish(Err(RefreshError::Cancelled)).await;
             }
@@ -169,20 +175,20 @@ impl CodexAuthTask {
             )
             .await;
             let outcome = reply.map_err(|_| RefreshError::Expired).and_then(|next| {
-                if cancel.is_cancelled()
-                    || next.expires <= now() as f64
-                    || failed.load(Ordering::Acquire)
-                {
+                if next.expires <= now() as f64 {
                     return Err(RefreshError::Expired);
                 }
-                lock.write(&next).map_err(|_| RefreshError::Expired)?;
+                lock.write(&next).map_err(|_| RefreshError::SaveRotation)?;
                 if cancel.is_cancelled() {
+                    return Err(RefreshError::Cancelled);
+                }
+                if failed.load(Ordering::Acquire) {
                     return Err(RefreshError::Expired);
                 }
                 lock.snapshot().ok().flatten().ok_or(RefreshError::Expired)
             });
             // Poison before releasing the lock, including if the waiting future was dropped.
-            if outcome.is_err() {
+            if !matches!(outcome, Ok(_) | Err(RefreshError::Cancelled)) {
                 failed.store(true, Ordering::Release);
             }
             lock.finish(outcome).await

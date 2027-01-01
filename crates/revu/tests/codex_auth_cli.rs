@@ -8,6 +8,7 @@ use std::{
 };
 
 const STORAGE: &str = "Codex auth storage unavailable or unsafe; verify ownership, a private directory (0700; chmod 700) and single-link regular file (0600; chmod 600); no symlinks or repository paths";
+const LOCAL_LOGOUT: &str = "openai-codex: local credentials removed; upstream session not revoked";
 const SIGNED_OUT: &str = "openai-codex: not logged in (optional; API reviews are unaffected)";
 
 fn cli(context: &TestContext, xdg: &Path, args: &[&str]) -> Output {
@@ -122,7 +123,7 @@ fn codex_auth_default_is_home_relative_and_never_uses_environment_or_xdg_credent
         expect(
             cli(&context, &xdg, &["auth", "logout", "openai-codex"]),
             0,
-            "openai-codex: logged out",
+            LOCAL_LOGOUT,
         );
     }
     assert!(!home_path.exists());
@@ -157,10 +158,20 @@ auth_file = "~/other/auth.json"
     write(&primary, "corrupt selected record");
     write(
         &other,
-        r#"{"access":"fixture","refresh":"fixture","expires":0}"#,
+        r#"{"access":"private-access-canary","refresh":"private-refresh-canary","expires":0,"accountId":"private-account-Z9Y8"}"#,
     );
+    let status = cli(&context, &xdg, &["auth", "status"]);
+    let stdout = std::str::from_utf8(&status.stdout).unwrap();
+    for canary in [
+        "private-account-Z9Y8",
+        "Z9Y8",
+        "private-access-canary",
+        "private-refresh-canary",
+    ] {
+        assert!(!stdout.contains(canary));
+    }
     expect(
-        cli(&context, &xdg, &["auth", "status"]),
+        status,
         1,
         &format!(
             "[one, alias] {STORAGE}\n[other] openai-codex: logged in; expiry 1970-01-01T00:00:00.000Z (expired); permissions owned 0700 directory / 0600 file"
@@ -180,15 +191,20 @@ auth_file = "~/other/auth.json"
         1,
         "Unknown openai-codex endpoint; select a trusted configured --endpoint",
     );
-    expect(
-        cli(
-            &context,
-            &xdg,
-            &["auth", "logout", "openai-codex", "--endpoint", "alias"],
-        ),
-        0,
-        "openai-codex: logged out",
-    );
+    let other_before = fs::read(&other).unwrap();
+    for _ in 0..2 {
+        expect(
+            cli(
+                &context,
+                &xdg,
+                &["auth", "logout", "openai-codex", "--endpoint", "alias"],
+            ),
+            0,
+            LOCAL_LOGOUT,
+        );
+        assert!(!primary.exists());
+        assert_eq!(fs::read(&other).unwrap(), other_before);
+    }
     expect(
         cli(
             &context,
@@ -198,5 +214,4 @@ auth_file = "~/other/auth.json"
         0,
         SIGNED_OUT,
     );
-    assert!(!primary.exists() && other.is_file());
 }

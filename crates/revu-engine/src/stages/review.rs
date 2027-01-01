@@ -779,6 +779,7 @@ impl ReviewAttempt {
                         RunError::Aborted
                             | RunError::Authority
                             | RunError::CodexAuth
+                            | RunError::CodexRotationSave
                             | RunError::SubscriptionAdmission(_)
                             | RunError::Limit(_)
                             | RunError::Transport(

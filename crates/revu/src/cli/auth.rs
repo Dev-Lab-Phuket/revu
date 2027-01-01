@@ -211,7 +211,10 @@ fn execute(command: &str, endpoint: Option<&str>, stores: Vec<Store>) -> Outcome
         };
     }
     match codex_auth::owner_logout(&store) {
-        Ok(()) => finish(true, "openai-codex: logged out"),
+        Ok(()) => finish(
+            true,
+            "openai-codex: local credentials removed; upstream session not revoked",
+        ),
         Err(AuthError::Storage(error @ CredentialError::Logout)) => finish(false, error),
         Err(_) => finish(
             false,
