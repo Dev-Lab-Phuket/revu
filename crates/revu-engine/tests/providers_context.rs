@@ -42,6 +42,16 @@ use std::{
     time::{Duration, Instant},
 };
 
+fn assert_env_names(path: &Path, expected: &[&str]) {
+    let names = fs::read_to_string(path).unwrap();
+    let mut actual: Vec<_> = names
+        .lines()
+        .filter(|name| !matches!(*name, "PWD" | "SHLVL" | "_"))
+        .collect();
+    actual.sort_unstable();
+    assert_eq!(actual, expected);
+}
+
 fn env(sandbox: &Sandbox) -> revu_core::child_env::ChildEnv {
     let mut env = sandbox.env();
     env.insert(
@@ -167,12 +177,28 @@ fn providers_context_git() {
     input
         .hunks
         .push(hunk("api.ts", "+export function changed() {}", 2));
-    let rg = sandbox.fake(
+    sandbox.fake(
         "rg",
-        "if [ \"$1\" = --version ]; then exit 0; fi\nprintf './api.ts\\0001\\n./caller.ts\\0001\\n'",
+        "if [ \"$1\" = --version ]; then /usr/bin/env | /usr/bin/cut -d= -f1 > \"$HOME/rg-env\"; exit 0; fi\nprintf './api.ts\\0001\\n./caller.ts\\0001\\n'",
     );
-    let provider = GitContextProvider::new(&env(&sandbox)).with_executables("/usr/bin/git", rg);
+    let mut env = env(&sandbox);
+    for key in ["LANG", "LC_ALL", "MODEL_KEY", "RIPGREP_CONFIG_PATH"] {
+        env.insert(key.into(), "C".into());
+    }
+    let shadow = cwd.join("rg");
+    revu_core::test_support::shell_fixture(&shadow, "touch \"$HOME/checkout-rg\"; exit 99")
+        .unwrap();
+    let path = env.get(std::ffi::OsStr::new("PATH")).unwrap();
+    let path =
+        std::env::join_paths([cwd.clone()].into_iter().chain(std::env::split_paths(path))).unwrap();
+    env.insert("PATH".into(), path);
+    let provider = GitContextProvider::new(&env).with_executables("/usr/bin/git", "rg");
     assert_eq!(provider.check(&cwd).detail, "git and rg available");
+    assert!(!sandbox.path("home/checkout-rg").exists());
+    assert_env_names(
+        &sandbox.path("home/rg-env"),
+        &["HOME", "LANG", "LC_ALL", "PATH", "TMPDIR"],
+    );
     assert_eq!(
         provider.excerpt(&cwd, "api.ts", 2, 0).unwrap(),
         "2: export function changed() {}"
@@ -212,7 +238,7 @@ fn providers_context_git() {
     fs::remove_file(cwd.join("api.ts")).unwrap();
     symlink(&outside, cwd.join("api.ts")).unwrap();
     assert!(run_risk_stage(&input, &provider, None).findings.is_empty());
-    let failed = GitContextProvider::new(&env(&sandbox))
+    let failed = GitContextProvider::new(&env)
         .with_executables(sandbox.path("missing-git"), sandbox.path("missing-rg"));
     let report = run_risk_stage(&input, &failed, None);
     assert_eq!(report.report.status, Status::Partial);
@@ -1327,16 +1353,15 @@ fn providers_context_qmd_ranks_topical_queries_and_reports_only_counts() {
     let exe = sandbox.fake(
         "qmd",
         r#"for query do :; done
-printf '%s\n' "$query" >> "$QMD_FIXTURE/queries"
+printf '%s\n' "$query" >> "${0%/*}/../checkout/queries"
 case "$query" in
-  'qmd context') /bin/cat "$QMD_FIXTURE/context" ;;
-  'pipeline') /bin/cat "$QMD_FIXTURE/pipeline" ;;
-  'rank lexical evidence') /bin/cat "$QMD_FIXTURE/symbol" ;;
+  'qmd context') /bin/cat "${0%/*}/../checkout/context" ;;
+  'pipeline') /bin/cat "${0%/*}/../checkout/pipeline" ;;
+  'rank lexical evidence') /bin/cat "${0%/*}/../checkout/symbol" ;;
   *) exit 3 ;;
 esac"#,
     );
-    let mut env = qmd_env(&sandbox);
-    env.insert("QMD_FIXTURE".into(), cwd.clone().into_os_string());
+    let env = qmd_env(&sandbox);
     let row = |file, score, snippet| {
         json!({
             "file": format!("qmd://docs/{file}.md"), "score": score, "snippet": snippet,
@@ -1509,14 +1534,13 @@ fn providers_context_qmd_shares_deadline_and_byte_budgets() {
     let exe = sandbox.fake(
         "qmd",
         r#"for query do :; done
-if [ "$QMD_MODE" = timeout ]; then
+if [ -f "${0%/*}/delay" ]; then
     # Each search fits the budget alone, but not both together.
     /bin/sleep 1.2
 fi
-/bin/cat "$QMD_FIXTURE/$query""#,
+/bin/cat "${0%/*}/../checkout/$query""#,
     );
-    let mut env = qmd_env(&sandbox);
-    env.insert("QMD_FIXTURE".into(), cwd.clone().into_os_string());
+    let env = qmd_env(&sandbox);
     let mut input = input(&cwd, "", "", &["modules/alpha.rs"]);
     let mut diff = hunk(
         "modules/alpha.rs",
@@ -1555,13 +1579,13 @@ fi
     ] {
         fs::write(cwd.join(query), row.to_string()).unwrap();
     }
-    env.insert("QMD_MODE".into(), "timeout".into());
+    fs::write(sandbox.path("bin/delay"), "").unwrap();
     let mut timeout = run(&env, Duration::from_secs(2));
     // Separate deadlines would let both searches succeed. How many start
     // depends on scheduling, so do not assert the count.
     assert_eq!(timeout.report.status, QmdStatus::Timeout);
     assert!(timeout.for_files(&input.changed_files).is_none());
-    env.insert("QMD_MODE".into(), "bytes".into());
+    fs::remove_file(sandbox.path("bin/delay")).unwrap();
     for (query, uri) in [("alpha modules", top), ("compact event log", other)] {
         fs::write(
             cwd.join(query),
@@ -1680,18 +1704,31 @@ fn providers_context_qmd_oracle() {
         "qmd",
         r#"[ "$PWD" = / ] || exit 1
 [ "${INDEX_PATH+x}" != x ] || exit 1
-[ "$PATH" = "$QMD_BIN:/bin" ] || exit 1
-printf '%s\n' "$@" > "$QMD_FIXTURE/request"
-/bin/cat "$QMD_FIXTURE/output""#,
+printf '%s\n' "$PATH" > "$HOME/qmd-path"
+/usr/bin/env | /usr/bin/cut -d= -f1 > "$HOME/qmd-env"
+printf '%s\n' "$@" > "${0%/*}/../checkout/request"
+/bin/cat "${0%/*}/../checkout/output""#,
     );
     let mut env = qmd_env(&sandbox);
     let bin = exe.parent().unwrap();
-    env.insert("QMD_BIN".into(), bin.as_os_str().to_owned());
+    for key in [
+        "LANG",
+        "LC_ALL",
+        "MODEL_KEY",
+        "NODE_OPTIONS",
+        "QMD_CONFIG_DIR",
+    ] {
+        env.insert(key.into(), "C".into());
+    }
+    revu_core::test_support::shell_fixture(
+        &cwd.join("qmd"),
+        r#": > "$HOME/checkout-qmd"; exit 99"#,
+    )
+    .unwrap();
     env.insert(
         "PATH".into(),
-        format!(":relative:{}:./other:/bin:", bin.display()).into(),
+        std::env::join_paths([Path::new("relative"), &cwd, bin, Path::new("/bin")]).unwrap(),
     );
-    env.insert("QMD_FIXTURE".into(), cwd.clone().into_os_string());
     env.insert(
         "INDEX_PATH".into(),
         cwd.join("alternate.sqlite").into_os_string(),
@@ -1708,6 +1745,30 @@ printf '%s\n' "$@" > "$QMD_FIXTURE/request"
     let actual = qmd_evidence(&input, options(), |message| panic!("{message}"))
         .unwrap()
         .unwrap();
+    assert!(!sandbox.path("home/checkout-qmd").exists());
+    assert_eq!(
+        fs::read_to_string(sandbox.path("home/qmd-path"))
+            .unwrap()
+            .trim(),
+        format!(
+            "{}:{}",
+            bin.canonicalize().unwrap().display(),
+            Path::new("/bin").canonicalize().unwrap().display()
+        )
+    );
+    assert_env_names(
+        &sandbox.path("home/qmd-env"),
+        &[
+            "HOME",
+            "LANG",
+            "LC_ALL",
+            "PATH",
+            "QMD_CONFIG_DIR",
+            "TMPDIR",
+            "XDG_CACHE_HOME",
+            "XDG_CONFIG_HOME",
+        ],
+    );
     let expected = [
         "--index", "index", "search", "--json", "-n", "5", "-c", "docs", "-c", "extra", "--", "qmd",
     ];
@@ -1946,9 +2007,11 @@ fn providers_context_qmd_project_scope_follows_main_checkout_and_filters_folders
     let runner = Git::new(&env);
     env.insert("INDEX_PATH".into(), "other".into());
     env.insert("QMD_CONFIG_DIR".into(), "other".into());
+    fs::write(dir.join("expected-project"), "").unwrap();
+    revu_core::test_support::shell_fixture(&root.join("qmd"), "exit 99").unwrap();
     env.insert(
-        "PROJECT".into(),
-        dir.canonicalize().unwrap().into_os_string(),
+        "PATH".into(),
+        std::env::join_paths([&root, &sandbox.path("bin"), Path::new("/usr/bin")]).unwrap(),
     );
     let resolve = |cwd: &Path, expected: &str| {
         QmdScope::resolve(
@@ -1974,15 +2037,16 @@ fn providers_context_qmd_project_scope_follows_main_checkout_and_filters_folders
     );
     let scope = resolve(&linked, "owner/repo").unwrap();
     assert_eq!(scope.collections(), ["wiki"]);
-    let exe = sandbox.fake("qmd", r#"
-[ "$(pwd -P)" = "$PROJECT" ]
+    sandbox.fake("qmd", r#"
+set -e
+[ -f expected-project ]
 [ "${INDEX_PATH+x}${QMD_CONFIG_DIR+x}" = "" ]
 [ "$*" = 'search --json -n 5 -c wiki -- qmd' ]
 printf '%s\n' '[{"file":"qmd://outside/a.md","score":1,"snippet":"foreign"},{"file":"qmd://wiki/b.md","score":0.9,"snippet":"local"}]'
 "#);
     let options = QmdOptions {
         scope: &scope,
-        executable: exe.as_os_str(),
+        executable: std::ffi::OsStr::new("qmd"),
         env: &env,
         timeout: QMD_TEST_TIMEOUT,
         cancelled: None,
@@ -2094,12 +2158,11 @@ fn providers_context_qmd_reaps_timeout_cancellation_and_overflow() {
         let cwd = sandbox.checkout();
         let body = match mode {
             "overflow" => "printf '%17000s' x",
-            "cancel" => ": > \"$QMD_FIXTURE/ready\"",
+            "cancel" => ": > \"${0%/*}/../checkout/ready\"",
             _ => "",
         };
         let exe = sandbox.fake("qmd", &format!("{body}\nexec /bin/sleep 60"));
-        let mut env = qmd_env(&sandbox);
-        env.insert("QMD_FIXTURE".into(), cwd.clone().into_os_string());
+        let env = qmd_env(&sandbox);
         let mut pid = None;
         let ready = cwd.join("ready");
         let cancel = || mode == "cancel" && ready.is_file();

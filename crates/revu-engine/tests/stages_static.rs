@@ -785,16 +785,22 @@ async fn stages_static_host_mise_child_path_and_filtered_files() {
     for exe in ["check", "mise"] {
         fake(
             &bin.join(exe),
-            "printf '%s\\n' \"${0##*/}\" \"$@\" > invocation\nprintf '%s\\n' \"$PATH\" \"$HOME\" \"$LANG\" \"${UNEXPECTED:-unset}\" > environment\n/bin/cat evidence\nexit 1",
+            "printf '%s\\n' \"${0##*/}\" \"$@\" > invocation\n/usr/bin/env > environment\n/bin/cat evidence\nexit 1",
         );
+        fake(&root.join(exe), ": > checkout-started; exit 99");
     }
     let original_path = std::env::var_os("PATH");
     let settings = ProcessSettings {
         env: [
-            ("PATH", bin.clone().into_os_string()),
+            (
+                "PATH",
+                std::env::join_paths([Path::new("."), &root, &bin]).unwrap(),
+            ),
             ("HOME", temp.path().into()),
             ("LANG", "C".into()),
-            ("UNEXPECTED", "must-not-pass".into()),
+            ("LC_ALL", "C".into()),
+            ("TMPDIR", temp.path().into()),
+            ("MODEL_KEY", "must-not-pass".into()),
         ]
         .into(),
         ..ProcessSettings::default()
@@ -849,10 +855,25 @@ async fn stages_static_host_mise_child_path_and_filtered_files() {
                 expected
             );
             let environment = fs::read_to_string(root.join("environment")).unwrap();
+            let mut vars: Vec<_> = environment
+                .lines()
+                .map(|line| line.split_once('=').unwrap())
+                .filter(|(name, _)| !matches!(*name, "PWD" | "SHLVL" | "_"))
+                .collect();
+            vars.sort_unstable();
+            let home = temp.path().to_str().unwrap();
+            let path = bin.canonicalize().unwrap();
             assert_eq!(
-                environment,
-                format!("{}\n{}\nC\nunset\n", bin.display(), temp.path().display())
+                vars,
+                [
+                    ("HOME", home),
+                    ("LANG", "C"),
+                    ("LC_ALL", "C"),
+                    ("PATH", path.to_str().unwrap()),
+                    ("TMPDIR", home),
+                ]
             );
+            assert!(!root.join("checkout-started").exists());
             assert_eq!(std::env::var_os("PATH"), original_path);
         }
     }
@@ -878,6 +899,17 @@ async fn stages_static_host_mise_child_path_and_filtered_files() {
             .all(|r| r.status == StaticStatus::Skipped)
     );
     assert!(!root.join("invocation").exists());
+
+    fake(&root.join("checker"), ": > ran-local-checker");
+    let explicit = StaticToolConfig {
+        cmd: Some("./checker {files}".into()),
+        format: Some("eslint-json".into()),
+        ..config("host", StaticRunnerKind::Host)
+    };
+    let cancel = tokio_util::sync::CancellationToken::new();
+    let local = process::run_configured_process(&explicit, &filtered, &settings, &cancel).await;
+    assert_eq!(local.status, StaticStatus::Ok);
+    assert!(root.join("ran-local-checker").is_file());
 }
 
 #[test]
@@ -892,8 +924,12 @@ fn stages_static_docker_in_isolated_child() {
     fs::create_dir(&missing).unwrap();
     fake(
         &bin.join("docker"),
-        include_str!("../../revu/tests/pipeline_pr/adapters/cli/static_docker.sh"),
+        &format!(
+            "[ \"${{0##*/}}\" = docker ] || exit 99\n{}",
+            include_str!("../../revu/tests/pipeline_pr/adapters/cli/static_docker.sh"),
+        ),
     );
+    assert!(bin.join("docker").is_symlink());
     for program in ["check", "mise"] {
         fake(
             &bin.join(program),
@@ -1177,25 +1213,28 @@ async fn stages_static_docker_child() {
 #[tokio::test]
 async fn stages_static_process_distinguishes_spawn_timeout_output_and_nonzero() {
     let temp = tempfile::tempdir().unwrap();
-    let root = temp.path();
+    let root = temp.path().join("worktree");
+    let bin = temp.path().join("bin");
+    fs::create_dir(&root).unwrap();
+    fs::create_dir(&bin).unwrap();
     fs::write(root.join("source.rs"), "").unwrap();
     fake(
-        &root.join("stuck"),
+        &bin.join("stuck"),
         "printf '%s' $$ > child.pid\nwhile :; do :; done",
     );
     fake(
-        &root.join("loud"),
+        &bin.join("loud"),
         "printf '%s' $$ > child.pid\nwhile :; do printf '123456789012345678901234567890'; done",
     );
     fake(
-        &root.join("ordinary"),
+        &bin.join("ordinary"),
         "printf 'fixture nonzero diagnostic' >&2\nexit 9",
     );
-    let input = input(root, ReviewMode::Branch, &["source.rs"]);
+    let input = input(&root, ReviewMode::Branch, &["source.rs"]);
     let settings = ProcessSettings {
         timeout: Duration::from_secs(2),
         max_output_bytes: 128,
-        env: [("PATH", root.into())].into(),
+        env: [("PATH", bin.into_os_string())].into(),
     };
     for (cmd, diagnostic) in [
         ("missing", "static command failed to start or read output"),

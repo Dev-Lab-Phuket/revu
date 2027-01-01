@@ -1,12 +1,12 @@
 //! Host-trusted Docker CLI and container construction. Never invoke a shell on the host.
 use std::{
     ffi::{OsStr, OsString},
-    os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
     time::Duration,
 };
 
 use chrono::{DateTime, Utc};
+use revu_core::child_env::{allowlisted_env, checkout_root, resolve_trusted_program};
 use serde::Deserialize;
 use tokio::process::Command;
 use tokio_util::sync::CancellationToken;
@@ -15,7 +15,6 @@ use crate::tools::process::{ProcessError, ProcessOptions, ProcessResult, run_com
 
 pub(super) const LABEL: &str = "io.revu.sandbox=1";
 const ENV_KEYS: &[&str] = &[
-    "HOME",
     "DOCKER_HOST",
     "DOCKER_CONTEXT",
     "DOCKER_CONFIG",
@@ -35,34 +34,19 @@ pub(super) struct Docker {
 
 impl Docker {
     pub(super) fn resolve(checkout: &Path) -> Result<Self, String> {
+        let mut env = allowlisted_env(|key| std::env::var_os(key), ENV_KEYS);
         let path = std::env::var_os("PATH").unwrap_or_default();
-        let dirs: Vec<_> = std::env::split_paths(&path)
-            .filter(|p| p.is_absolute())
-            .filter_map(|p| p.canonicalize().ok())
-            .filter(|p| !p.starts_with(checkout))
-            .collect();
-        let executable = dirs
-            .iter()
-            .find_map(|dir| {
-                let file = dir.join("docker");
-                let target = file.canonicalize().ok()?;
-                let meta = target.metadata().ok()?;
-                // OrbStack's docker is a multicall binary: preserve argv[0].
-                (meta.is_file()
-                    && meta.permissions().mode() & 0o111 != 0
-                    && !target.starts_with(checkout))
-                .then_some(file)
-            })
-            .ok_or("Docker executable not found outside the checkout")?;
-        let mut env: Vec<_> = ENV_KEYS
-            .iter()
-            .filter_map(|key| std::env::var_os(key).map(|value| (OsString::from(key), value)))
-            .collect();
-        env.push((
-            "PATH".into(),
-            std::env::join_paths(dirs).map_err(|_| "invalid Docker PATH")?,
-        ));
-        Ok(Self { executable, env })
+        let (executable, path) =
+            resolve_trusted_program("docker".as_ref(), &path, &[&checkout_root(checkout)])
+                .ok_or("Docker executable not found outside the checkout")?;
+        env.insert("PATH", path);
+        Ok(Self {
+            executable,
+            env: env
+                .into_iter()
+                .map(|(key, value)| (key.into(), value))
+                .collect(),
+        })
     }
 
     pub(super) fn safe_for(&self, checkout: &Path) -> bool {

@@ -1,10 +1,58 @@
-use revu_core::child_env::{ChildEnv, sanitized_child_env, sanitized_git_env};
+use revu_core::child_env::{
+    ChildEnv, resolve_trusted_program, sanitized_child_env, sanitized_git_env,
+};
 use revu_core::control::{has_control, has_unsafe_text_control};
 use revu_core::path::{
     canonical_path, canonical_repo_paths, expand_path, is_repo_relative_path, parse_github_origin,
 };
 use revu_core::test_support::TestContext;
-use std::os::unix::fs::symlink;
+use std::{ffi::OsStr, fs, os::unix::fs::symlink, path::PathBuf};
+
+#[test]
+fn foundation_path_resolves_only_trusted_programs() {
+    let fixture = TestContext::new().unwrap();
+    let host = fixture.root().join("host");
+    let outside = fixture.root().join("outside");
+    fs::create_dir(&host).unwrap();
+    fs::create_dir(&outside).unwrap();
+    fs::copy("/bin/sh", host.join("tool")).unwrap();
+    fs::copy("/bin/sh", fixture.repo.join("tool")).unwrap();
+    let alias = fixture.root().join("checkout-alias");
+    symlink(&fixture.repo, &alias).unwrap();
+    symlink(fixture.repo.join("tool"), outside.join("tool")).unwrap();
+    symlink(host.join("tool"), outside.join("installed")).unwrap();
+    let up: PathBuf = std::env::current_dir()
+        .unwrap()
+        .ancestors()
+        .skip(1)
+        .map(|_| "..")
+        .collect();
+    let relative = up.join(host.strip_prefix("/").unwrap());
+    assert!(relative.join("tool").is_file());
+    let rejected = [&fixture.repo, &alias, &outside, &relative];
+    let resolve = |name, path: &[&PathBuf]| {
+        resolve_trusted_program(
+            OsStr::new(name),
+            &std::env::join_paths(path).unwrap(),
+            &[&fixture.repo],
+        )
+    };
+    assert!(resolve("tool", &rejected).is_none());
+    let (program, path) = resolve("tool", &[&fixture.repo, &alias, &outside, &relative, &host])
+        .expect("trusted program after rejected candidates");
+    assert_eq!(program, host.canonicalize().unwrap().join("tool"));
+    assert_eq!(
+        std::env::split_paths(&path).collect::<Vec<_>>(),
+        [
+            outside.canonicalize().unwrap(),
+            host.canonicalize().unwrap()
+        ]
+    );
+    assert_eq!(
+        resolve("installed", &[&outside]).map(|(program, _)| program),
+        Some(outside.canonicalize().unwrap().join("installed"))
+    );
+}
 
 #[test]
 fn foundation_path_and_control_guards() {

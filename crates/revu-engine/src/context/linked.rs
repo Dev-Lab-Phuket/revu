@@ -10,7 +10,7 @@ use crate::{
 };
 use regex::Regex;
 use revu_core::{
-    child_env::{ChildEnv, sanitized_child_env},
+    child_env::{ChildEnv, allowlisted_env, checkout_root, resolve_trusted_program},
     control::locale_cmp,
     types::ReviewInput,
 };
@@ -320,7 +320,9 @@ pub(crate) fn collect_with_outcomes(
         out.diagnostics
             .push(format!("repository cap reached: {LINKED_MAX_REPOS}"));
     }
-    let env = sanitized_child_env(opts.env);
+    let env = allowlisted_env(|key| opts.env.get(OsStr::new(key)).cloned(), &[]);
+    let reviewed = checkout_root(Path::new(&input.cwd));
+    let input_repo = Path::new(&input.repo);
     let mut degraded = false;
     let mut outcomes = Vec::new();
     let mut seen = BTreeSet::new();
@@ -346,13 +348,18 @@ pub(crate) fn collect_with_outcomes(
             ));
             continue;
         };
+        let roots = [&*checkout_root(cwd), &reviewed, input_repo];
+        let launch = env
+            .get("PATH")
+            .and_then(|path| resolve_trusted_program(opts.rg, path, &roots));
         let command = || {
-            let mut command = Command::new(opts.rg);
+            let (rg, path) = launch.as_ref().ok_or(io::ErrorKind::NotFound)?;
+            let mut command = Command::new(rg);
             command
                 .current_dir(cwd)
                 .env_clear()
                 .envs(&env)
-                .env_remove("RIPGREP_CONFIG_PATH")
+                .env("PATH", path)
                 .args(["--with-filename", "--line-number", "--no-heading"]);
             for glob in [
                 "!.git/**",
@@ -363,7 +370,7 @@ pub(crate) fn collect_with_outcomes(
             ] {
                 command.args(["--glob", glob]);
             }
-            command
+            Ok(command)
         };
         let result = search_candidates(command, &out.symbols, opts.search_timeout, opts.cancelled);
         check(opts.cancelled)?;
@@ -467,7 +474,7 @@ struct SearchCandidates {
 }
 
 fn search_candidates(
-    command: impl Fn() -> Command,
+    command: impl Fn() -> io::Result<Command>,
     symbols: &[String],
     timeout: Duration,
     cancel: Cancel<'_>,
@@ -488,7 +495,7 @@ fn search_candidates(
         if targets.peek().is_none() {
             continue;
         }
-        let mut command = command();
+        let mut command = command()?;
         if http {
             // A file type intersects the exclusion globs instead of overriding
             // normal ignore rules with a positive glob.

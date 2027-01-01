@@ -15,7 +15,7 @@ use crate::{
     output::suggestion_source::{read_source_up_to, read_suggestion_source},
 };
 use revu_core::{
-    child_env::ChildEnv,
+    child_env::{ChildEnv, trusted_path},
     types::{ReviewInput, ReviewMode},
 };
 use serde::Serialize;
@@ -1169,17 +1169,6 @@ fn absolute_canonical(path: &Path) -> Result<PathBuf, &'static str> {
 }
 fn path_text(path: &Path) -> Result<&str, &'static str> {
     path.to_str().ok_or("snapshot path must be UTF-8")
-}
-fn trusted_path(path: &OsStr, excluded: &[&Path]) -> Result<std::ffi::OsString, &'static str> {
-    let dirs: Vec<_> = std::env::split_paths(path)
-        .filter(|p| p.is_absolute())
-        .filter_map(|p| p.canonicalize().ok())
-        .filter(|p| p.is_dir() && !excluded.iter().any(|r| p.starts_with(r)))
-        .collect();
-    if dirs.is_empty() {
-        return Err("trusted PATH unavailable");
-    }
-    std::env::join_paths(dirs).map_err(|_| "trusted PATH unavailable")
 }
 fn environment(root: &Path, path: std::ffi::OsString) -> Result<ChildEnv, &'static str> {
     let mut env = ChildEnv::from([("PATH".into(), path)]);
