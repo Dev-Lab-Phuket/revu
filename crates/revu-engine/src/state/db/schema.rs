@@ -56,6 +56,12 @@ pub(super) fn verify(conn: &Connection, require_run_results: bool) -> Result<(),
             .collect::<Result<Vec<_>, _>>()?;
         for want in required {
             let Some(have) = present.iter().find(|column| column.name == want.name) else {
+                if !require_run_results
+                    && table == "prs"
+                    && matches!(want.name.as_str(), "summary_run_id" | "summary_head_sha")
+                {
+                    continue; // Read-only previews cannot migrate older databases.
+                }
                 return Err(StateError::Schema(format!(
                     "missing {table} {} column",
                     want.name

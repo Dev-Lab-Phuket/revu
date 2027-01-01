@@ -14,7 +14,7 @@ use super::{
     github::GITHUB_COMMENT_BODY_LIMIT,
 };
 use revu_core::{
-    control::{js_whitespace, utf16_prefix},
+    control::utf16_prefix,
     cost::{Prices, StageCostInput, UsageCostTotals, aggregate_run_costs},
     types::{
         CacheSummary, EffectiveProfile, Finding, FindingSource, ModelStats, Reviewer,
@@ -23,7 +23,7 @@ use revu_core::{
     },
 };
 use serde::Serialize;
-use std::collections::BTreeMap;
+use std::collections::BTreeSet;
 
 const COMMAND_HELP: &str = "<details>
 <summary>Interact with revu</summary>
@@ -241,6 +241,7 @@ pub fn render_footer(footer: Option<&FooterOptions>, format: FooterFormat) -> Op
         });
     Some(format!("<sub>{line}{install}</sub>"))
 }
+
 pub fn render_walkthrough_table(rows: &[WalkthroughRow]) -> String {
     if rows.is_empty() {
         return String::new();
@@ -307,81 +308,149 @@ fn check_rows(checks: &[StaticCheckStat]) -> Vec<(&str, String)> {
         })
         .collect()
 }
-fn first_cell(line: &str) -> Option<&str> {
-    line.strip_prefix("| ")?
-        .split_once(" |")
-        .map(|(first, _)| first)
-        .filter(|x| !x.is_empty())
+fn row_key(line: &str) -> Option<&str> {
+    let (tool, _) = line.strip_prefix("| ")?.split_once(" | ")?;
+    Some(tool)
 }
+
 fn add_rows(lines: &mut Vec<String>, title: &str, mut rows: Vec<(&str, String)>) {
     rows.sort_by(|a, b| locale_cmp(a.0, b.0));
     lines.extend(heading(title));
     lines.extend(rows.into_iter().map(|(_, row)| row));
 }
-fn replace_section(
-    summary: &str,
-    title: &str,
-    mut rows: Vec<(&str, String)>,
-    checks: bool,
-) -> String {
-    let mut lines: Vec<_> = summary
-        .trim_end_matches(js_whitespace)
-        .split('\n')
-        .map(str::to_owned)
-        .collect();
-    let Some(start) = lines.iter().position(|s| s == title) else {
-        let mut section = Vec::new();
-        add_rows(&mut section, title, rows);
-        return format!("{}{}\n", lines.join("\n"), section.join("\n"));
+
+fn table_start(lines: &[String], title: &str) -> Option<Option<usize>> {
+    let Some(start) = lines.iter().position(|line| line == title) else {
+        return Some(None);
     };
-    let start_rows = (start + 4).min(lines.len());
-    let end = start_rows
-        + lines[start_rows..]
-            .iter()
-            .take_while(|line| first_cell(line).is_some())
-            .count();
-    let replacements: BTreeMap<_, _> = rows
-        .iter()
-        .map(|(tool, row)| (cell(tool), row.clone()))
-        .collect();
-    let mut replacement = heading(title);
-    replacement.extend(lines[start_rows..end].iter().map(|line| {
-        first_cell(line)
-            .and_then(|key| replacements.get(key))
-            .unwrap_or(line)
-            .clone()
-    }));
+    if lines[start + 1..].iter().any(|line| line == title)
+        || lines.get(start + 1..start + 4)? != ["", TABLE[0], TABLE[1]]
+    {
+        return None;
+    }
+    Some(Some(start))
+}
+
+fn replace_section(
+    lines: &mut Vec<String>,
+    title: &str,
+    keys: BTreeSet<String>,
+    mut rows: Vec<(&str, String)>,
+) -> Option<()> {
+    rows.retain(|(tool, _)| keys.contains(&cell(tool)));
     rows.sort_by(|a, b| locale_cmp(a.0, b.0));
-    for (tool, row) in &rows {
-        let key = cell(tool);
-        if !replacement[5..]
-            .iter()
-            .any(|line| first_cell(line) == Some(key.as_str()))
+    let mut replacements = Vec::new();
+    let mut seen = BTreeSet::new();
+    for (_, row) in &rows {
+        let key = row_key(row)?;
+        if !seen.insert(key) {
+            return None;
+        }
+        replacements.push((key, Some(row)));
+    }
+    let Some(start) = table_start(lines, title)? else {
+        if !replacements.is_empty() {
+            let end = lines.iter().rposition(|line| !line.is_empty())? + 1;
+            let mut section = heading(title);
+            section.extend(replacements.into_iter().filter_map(|(_, row)| row.cloned()));
+            lines.splice(end..end, section);
+        }
+        return Some(());
+    };
+    let mut end = start + 4;
+    let mut kept = Vec::new();
+    seen.clear();
+    for line in lines[end..].iter().take_while(|line| !line.is_empty()) {
+        let key = row_key(line)?;
+        if !keys.contains(key) {
+            kept.push(line.clone());
+        } else if !seen.insert(key) {
+            return None;
+        } else if let Some((_, row)) = replacements.iter_mut().find(|(name, _)| *name == key)
+            && let Some(row) = row.take()
         {
-            replacement.push(if checks {
-                replacements[&key].clone()
+            kept.push(row.clone());
+        }
+        end += 1;
+    }
+    if end == start + 4 && title == "### Static checks" {
+        return None;
+    }
+    kept.extend(replacements.into_iter().filter_map(|(_, row)| row.cloned()));
+    lines.splice(start + 4..end, kept);
+    Some(())
+}
+
+/// Replace CI rows, or pass empty rows to remove them for continuity comparisons.
+/// Return `None` rather than rewriting or ignoring an ambiguous generated section.
+pub fn replace_ci_sections(
+    summary: &str,
+    ci_tools: &[&str],
+    tools: &[StaticContext],
+    checks: &[StaticCheckStat],
+) -> Option<String> {
+    let mut lines: Vec<_> = summary.split('\n').map(str::to_owned).collect();
+    let tool_keys: BTreeSet<_> = ci_tools.iter().map(|tool| cell(tool)).collect();
+    let check_keys: BTreeSet<_> = ci_tools
+        .iter()
+        .map(|tool| cell(&utf16_prefix(tool, 100)))
+        .collect();
+    replace_section(&mut lines, "### Static tools", tool_keys, tool_rows(tools))?;
+    replace_section(
+        &mut lines,
+        "### Static checks",
+        check_keys,
+        check_rows(checks),
+    )?;
+    Some(lines.join("\n"))
+}
+
+pub(crate) fn expire_ci_sections(summary: &str, ci_tools: &[&str]) -> Option<String> {
+    let mut lines: Vec<_> = summary.split('\n').map(str::to_owned).collect();
+    // Work on each existing table separately: a row can be absent from one of them.
+    for (title, projected) in [("### Static tools", false), ("### Static checks", true)] {
+        let Some(start) = table_start(&lines, title)? else {
+            continue;
+        };
+        for &name in ci_tools {
+            let tool = if projected {
+                utf16_prefix(name, 100)
             } else {
-                row.clone()
-            });
+                name.into()
+            };
+            let prefix = format!("| {} | pending | ", cell(&tool));
+            for line in lines[start + 4..]
+                .iter_mut()
+                .take_while(|line| !line.is_empty())
+                .filter(|line| line.starts_with(&prefix))
+            {
+                *line = static_row(
+                    &tool,
+                    StaticStatus::Skipped,
+                    0,
+                    Some("CI refresh stopped after 24 hours"),
+                );
+            }
         }
     }
-    let start = if start > 0 && lines[start - 1].is_empty() {
-        start - 1
-    } else {
-        start
-    };
-    lines.splice(start..end, replacement);
-    format!("{}\n", lines.join("\n"))
+    Some(lines.join("\n"))
 }
-pub fn replace_static_section(summary: &str, tools: &[StaticContext]) -> String {
-    replace_section(summary, "### Static tools", tool_rows(tools), false)
-}
-pub fn replace_static_checks_section(summary: &str, checks: &[StaticCheckStat]) -> String {
-    if checks.is_empty() {
-        summary.into()
-    } else {
-        replace_section(summary, "### Static checks", check_rows(checks), true)
+
+pub(crate) fn ci_only_summary_change(before: &str, after: &str, ci_tools: &[&str]) -> Option<bool> {
+    let mut expected = replace_ci_sections(before, ci_tools, &[], &[])?;
+    let actual = replace_ci_sections(after, ci_tools, &[], &[])?;
+    // A missing table can only be added at the end, and only with rows.
+    let mut end = expected.trim_end_matches('\n').len();
+    for title in ["### Static tools", "### Static checks"] {
+        let section = format!("\n{}", heading(title).join("\n"));
+        if !before.split('\n').any(|line| line == title)
+            && after.contains(&format!("{section}\n| "))
+        {
+            expected.insert_str(end, &section);
+            end += section.len();
+        }
     }
+    Some(expected == actual)
 }
 
 fn count_rows(lines: &mut Vec<String>, input: &PrSummaryInput<'_>) {

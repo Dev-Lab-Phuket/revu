@@ -110,8 +110,8 @@ use crate::{
         recall::{build_incremental_recall_queries, build_scoped_recall_queries},
         review::{ReviewConfig, ReviewPlanInput, ReviewRunOptions},
         r#static::{
-            StaticStageOptions, StaticToolConfig, has_failed_builtin, prioritize_pr_checks,
-            project_static_checks, run_static_stage,
+            StaticRunnerKind, StaticStageOptions, StaticToolConfig, has_failed_builtin,
+            prioritize_pr_checks, project_static_checks, run_static_stage,
         },
     },
     state::{
@@ -823,7 +823,12 @@ async fn review_pinned(
         warn(&note);
     }
     prioritize_pr_checks(&static_tools, &mut static_results);
-    let static_checks = project_static_checks(&static_results);
+    let ci_tools: Vec<_> = static_tools
+        .iter()
+        .filter(|tool| tool.runner == StaticRunnerKind::Ci)
+        .map(|tool| tool.name.as_str())
+        .collect();
+    let static_checks = project_static_checks(&static_results, &ci_tools);
     measured.static_checks.clone_from(&static_checks);
     let static_pending = static_results.iter().any(|result| {
         result.status == revu_core::types::StaticStatus::Pending
@@ -2615,6 +2620,7 @@ async fn review_pinned(
                 profile: &profile.name,
                 partial,
                 static_pending,
+                ci_tools: &ci_tools,
                 overflow: &comments(&filtered.overflow),
                 event_findings: &routed(&filtered.findings),
                 finish,

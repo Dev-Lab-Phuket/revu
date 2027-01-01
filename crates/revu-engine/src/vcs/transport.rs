@@ -49,6 +49,17 @@ pub enum GhError {
 }
 
 impl GhError {
+    pub(crate) fn is_request_failure(&self) -> bool {
+        !matches!(
+            self,
+            Self::Malformed(_)
+                | Self::OutputLimit
+                | Self::Invalid(_)
+                | Self::NotDispatched(_)
+                | Self::Cancelled
+        )
+    }
+
     pub fn not_dispatched(&self) -> bool {
         matches!(self, Self::NotDispatched(_))
     }
@@ -110,6 +121,8 @@ pub struct Gh {
     pub(super) default_repo: Option<String>,
     timeout: Duration,
     user: tokio::sync::OnceCell<String>,
+    #[cfg(feature = "test-support")]
+    pub(super) test_artifact_zip_limit: Option<usize>,
 }
 
 pub(super) struct Request<'a, 'op> {
@@ -145,6 +158,8 @@ impl Gh {
             default_repo: None,
             timeout: TIMEOUT,
             user: Default::default(),
+            #[cfg(feature = "test-support")]
+            test_artifact_zip_limit: None,
         }
     }
 

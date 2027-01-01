@@ -48,7 +48,8 @@ esac"#;
         dumped.extend((0..markers).map(
             |index| json!({"id":11+index,"body":SUMMARY_MARKER,"user":{"login":"Revu-Fixture"}}),
         ));
-        fs::write(fake.path("markers"), json!([dumped]).to_string()).unwrap();
+        let pages: Vec<_> = dumped.into_iter().map(|comment| vec![comment]).collect();
+        fs::write(fake.path("markers"), json!(pages).to_string()).unwrap();
         if let Some(receipts) = receipts {
             let listed: Vec<_> = (0..receipts)
                 .map(|index| json!({"id":300+index,"body":comment.body}))
@@ -197,9 +198,11 @@ case "$*" in
   'api repos/example/project/check-runs/8/annotations --paginate --slurp') printf '%s' '[[{"path":"c"}]]';;
   'api repos/example/project/check-runs/10/annotations --paginate --slurp') printf '%s' '[[]]';;
   'api repos/example/project/actions/runs?head_sha='*'&per_page=100 --paginate --slurp') /bin/cat workflow;;
-  'api repos/example/project/actions/runs/50/artifacts?'*) printf '%s' '[{"artifacts":[]}]';;
-  'api repos/example/project/actions/runs/51/artifacts?'*) printf '%s' '[{"artifacts":[{"id":51,"name":"report","expired":false}]}]';;
+  'api repos/example/project/actions/runs/50/artifacts?'*) printf '%s' '[{"total_count":0,"artifacts":[]}]';;
+  'api repos/example/project/actions/runs/51/artifacts?'*) printf '%s' '[{"total_count":1,"artifacts":[{"id":51,"name":"report","expired":false}]}]';;
   'api repos/example/project/actions/runs/52/artifacts?'*) printf 'transient failure' >&2; exit 1;;
+  'api repos/example/project/actions/runs/53/artifacts?'*) printf '%s' '[{"total_count":1,"artifacts":[]}]';;
+  'api repos/example/project/actions/runs/54/artifacts?'*) printf '%s' '[{"total_count":1,"artifacts":[{"id":54,"name":"report","expired":false}]}]';;
   'api repos/example/project/actions/artifacts/51/zip') printf 'downloaded';;
   *) exit 90;;
 esac"#,
@@ -258,10 +261,13 @@ esac"#,
     }
     for (ids, total, expected) in [
         (vec![vec![]], 0, ArtifactStatus::Pending),
+        (vec![vec![54]], 2, ArtifactStatus::Pending),
         (vec![vec![50]], 2, ArtifactStatus::Missing),
         (vec![vec![50]], 3, ArtifactStatus::Pending),
         (vec![vec![52]], 2, ArtifactStatus::Pending),
-        (vec![vec![50], vec![51]], 3, ArtifactStatus::Ok),
+        (vec![vec![53]], 2, ArtifactStatus::Pending),
+        (vec![vec![54, 50]], 3, ArtifactStatus::Pending),
+        (vec![vec![54, 50], vec![51]], 4, ArtifactStatus::Ok),
     ] {
         let pages: Vec<_> = ids
             .into_iter()
@@ -271,11 +277,15 @@ esac"#,
                 if index == 0 && total != 0 {
                     runs.push(json!({"id":999,"head_sha":"b".repeat(40)}));
                 }
-                runs.extend(ids.into_iter().map(|id| json!({"id":id,"head_sha":commit})));
+                runs.extend(ids.into_iter().map(|id| {
+                    let status = if id == 54 { "in_progress" } else { "completed" };
+                    json!({"id":id,"head_sha":commit,"status":status})
+                }));
                 json!({"workflow_runs":runs,"total_count":total})
             })
             .collect();
         fs::write(fake.path("workflow"), json!(pages).to_string()).unwrap();
+        let before = fake.calls().len();
         assert_eq!(
             run(fake.gh.download_artifact(
                 "example/project",
@@ -290,6 +300,12 @@ esac"#,
             fake.path("artifact").exists(),
             expected == ArtifactStatus::Ok
         );
+        let calls = fake.calls();
+        assert_eq!(
+            calls[before..].contains("/zip"),
+            expected == ArtifactStatus::Ok
+        );
+        assert!(!calls[before..].contains("runs/54/artifacts"));
     }
     let calls = fake.calls();
     assert!(!calls.contains("check-runs/9/"));

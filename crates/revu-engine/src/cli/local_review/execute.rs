@@ -951,12 +951,9 @@ pub(super) async fn review(
             config_syntax: checks["config_syntax"].as_bool(),
             secrets: checks["secrets"].as_bool(),
             osv_packages: &strings(&checks["osv_packages"]),
-            osv_transport: None,
-            vcs: None,
-            repo_slug: None,
-            process: None,
             temp_root: Some(opts.tmp),
             cancel: Some(run.cancel),
+            ..Default::default()
         },
     )
     .await
@@ -966,7 +963,7 @@ pub(super) async fn review(
     {
         diagnostic(&note);
     }
-    let static_checks = project_static_checks(&static_results);
+    let static_checks = project_static_checks(&static_results, &[]);
     progress("static", "end");
     events.stage("static", "completed", None)?;
     let classes = selected

@@ -111,6 +111,12 @@ impl Gh {
         })
     }
 
+    #[cfg(feature = "test-support")]
+    pub fn with_test_artifact_zip_limit(mut self, limit: usize) -> Self {
+        self.test_artifact_zip_limit = Some(limit);
+        self
+    }
+
     /// Download the matching non-expired artifact as a ZIP to a caller-owned file.
     pub async fn download_artifact(
         &self,
@@ -133,7 +139,8 @@ impl Gh {
             ))
             .await?;
         let pages = slurp(&raw)?;
-        let mut missing = false;
+        let mut completed = false;
+        let mut uncertain = false;
         let mut seen = 0u64;
         let mut total = 0u64;
         for page in &pages {
@@ -146,11 +153,19 @@ impl Gh {
                     .ok_or(GhError::Malformed("workflow runs count"))?,
             );
             seen += runs.len() as u64;
-            for run in runs.iter().filter(|run| {
-                run["head_sha"]
-                    .as_str()
-                    .is_some_and(|head| head.eq_ignore_ascii_case(commit))
-            }) {
+            for run in runs {
+                let Some(head) = run["head_sha"].as_str() else {
+                    uncertain = true;
+                    continue;
+                };
+                if !head.eq_ignore_ascii_case(commit) {
+                    continue;
+                }
+                if run["status"].as_str() != Some("completed") {
+                    uncertain = true;
+                    continue;
+                }
+                completed = true;
                 let id = rest_id(&run["id"])?;
                 let raw = match self
                     .exec(Request::new(
@@ -165,16 +180,30 @@ impl Gh {
                     .await
                 {
                     Ok(raw) => raw,
-                    Err(_) => return Ok(ArtifactStatus::Pending),
+                    Err(_) => {
+                        uncertain = true;
+                        continue;
+                    }
                 };
+                let (mut listed, mut expected) = (0, None);
                 for page in slurp(&raw)? {
                     let artifacts = page["artifacts"]
                         .as_array()
                         .ok_or(GhError::Malformed("workflow artifacts"))?;
-                    for artifact in artifacts.iter().filter(|artifact| {
-                        artifact["name"].as_str() == Some(name)
-                            && artifact["expired"].as_bool() == Some(false)
-                    }) {
+                    let count = page["total_count"].as_u64();
+                    uncertain |= count.is_none();
+                    expected = expected.max(count);
+                    listed += artifacts.len() as u64;
+                    for artifact in artifacts {
+                        match (artifact["name"].as_str(), artifact["expired"].as_bool()) {
+                            (Some(n), Some(false)) if n == name => {}
+                            (Some(n), _) if n != name => continue,
+                            (_, Some(true)) => continue,
+                            _ => {
+                                uncertain = true;
+                                continue;
+                            }
+                        }
                         let id = rest_id(&artifact["id"])?;
                         // gh api follows the storage redirect without forwarding its
                         // auth header to the storage host, and streams binary stdout.
@@ -183,6 +212,10 @@ impl Gh {
                         let args = ["api", &endpoint];
                         let mut request = Request::new(&args, Some(&repo));
                         request.output_limit = Some(ARTIFACT_ZIP_LIMIT);
+                        #[cfg(feature = "test-support")]
+                        if let Some(limit) = self.test_artifact_zip_limit {
+                            request.output_limit = Some(limit);
+                        }
                         let bytes = match self.exec_bytes(request).await {
                             Ok(bytes) => bytes,
                             Err(GhError::Exit { detail, .. })
@@ -195,7 +228,7 @@ impl Gh {
                                 continue;
                             }
                             Err(GhError::OutputLimit) => {
-                                return Err(GhError::Failed("artifact ZIP exceeds 50 MiB"));
+                                return Err(GhError::Malformed("artifact ZIP exceeds 50 MiB"));
                             }
                             // A failed redirect may contain a signed storage URL.
                             Err(GhError::Exit { .. }) => {
@@ -208,11 +241,11 @@ impl Gh {
                         return Ok(ArtifactStatus::Ok);
                     }
                 }
-                missing = true;
+                uncertain |= expected.is_none_or(|count| listed < count);
             }
         }
         // GitHub can cap filtered run results; incomplete enumeration is not a miss.
-        Ok(if missing && seen >= total {
+        Ok(if completed && !uncertain && seen >= total {
             ArtifactStatus::Missing
         } else {
             ArtifactStatus::Pending

@@ -13,7 +13,10 @@ use rusqlite::types::Value;
 use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, params, params_from_iter};
 use serde::{Deserialize, Serialize};
 
-use super::StateDb;
+use super::{
+    StateDb,
+    fixcheck::{LeaseKind, PullLease},
+};
 use crate::input::git::is_git_object_id;
 
 #[derive(Debug, thiserror::Error)]
@@ -196,6 +199,10 @@ pub struct PrState {
     pub updated_at: String,
     pub static_pending: bool,
     pub summary_markdown: Option<String>,
+    #[serde(skip)]
+    pub summary_run_id: Option<String>,
+    #[serde(skip)]
+    pub summary_head_sha: Option<String>,
     pub last_reviewed_tree: Option<String>,
     pub last_reviewed_profile: Option<String>,
     pub last_reviewed_base_sha: Option<String>,
@@ -421,13 +428,29 @@ impl StateDb {
 
     pub fn update_static_summary(
         &self,
-        repository: &str,
-        number: i64,
+        lease: PullLease<'_>,
+        prior: &PrState,
         markdown: &str,
-        clear_pending: bool,
-    ) -> Result<(), TransactionError> {
-        self.conn.execute("UPDATE prs SET summary_markdown = ?, static_pending = ?, updated_at = ? WHERE repo = ? AND number = ?", params![markdown, !clear_pending, now(), repo(repository)?, pr_number(number)?])?;
-        Ok(())
+        pending: bool,
+    ) -> Result<bool, TransactionError> {
+        let repository = repo(lease.repo)?;
+        let pr = pr_number(lease.pr)?;
+        if !matches!(lease.kind, LeaseKind::Review)
+            || prior.repo != repository
+            || prior.number != pr
+        {
+            return Ok(false);
+        }
+        Ok(self.conn.execute(
+            "UPDATE prs SET summary_markdown = ?1, static_pending = ?2, updated_at = ?3
+             WHERE repo = ?4 AND number = ?5 AND last_reviewed_sha IS ?6 AND summary_comment_id = ?7
+               AND summary_markdown = ?8 AND static_pending = ?9
+               AND EXISTS (SELECT 1 FROM pr_review_leases WHERE repo = ?4 AND pr = ?5 AND owner = ?10)
+               AND summary_run_id IS ?11 AND summary_head_sha IS ?12",
+            params![markdown, pending, now(), repository, pr, prior.last_reviewed_sha,
+                prior.summary_comment_id, prior.summary_markdown, prior.static_pending,
+                provider_id(lease.owner, "lease owner")?, prior.summary_run_id, prior.summary_head_sha],
+        )? == 1)
     }
 
     pub fn mark_polled(
@@ -520,6 +543,8 @@ impl StateDb {
                 summary_id: Some(provider_id(input.summary_comment_id, "summary_comment_id")?),
                 static_pending: Some(input.static_pending),
                 markdown: input.summary_markdown,
+                summary_run_id: input.summary_markdown.map(|_| input.run_id),
+                summary_head_sha: input.summary_markdown.map(|_| head.as_str()),
                 ..PrUpdate::default()
             },
         )?;
@@ -643,6 +668,8 @@ struct PrUpdate<'a> {
     polled_sha: Option<&'a str>,
     static_pending: Option<bool>,
     markdown: Option<&'a str>,
+    summary_run_id: Option<&'a str>,
+    summary_head_sha: Option<&'a str>,
 }
 
 fn upsert_pr(
@@ -651,14 +678,29 @@ fn upsert_pr(
     number: i64,
     update: PrUpdate<'_>,
 ) -> Result<(), TransactionError> {
-    conn.execute("INSERT INTO prs(repo, number, last_reviewed_sha, summary_comment_id, last_polled_sha, updated_at, static_pending, summary_markdown) VALUES (?, ?, ?, ?, ?, ?, COALESCE(?, 0), ?)\n        ON CONFLICT(repo, number) DO UPDATE SET last_reviewed_sha = COALESCE(excluded.last_reviewed_sha, prs.last_reviewed_sha), summary_comment_id = COALESCE(excluded.summary_comment_id, prs.summary_comment_id), last_polled_sha = COALESCE(excluded.last_polled_sha, prs.last_polled_sha), updated_at = excluded.updated_at, static_pending = COALESCE(?, prs.static_pending), summary_markdown = COALESCE(excluded.summary_markdown, prs.summary_markdown)",
-        params![repo, number, update.reviewed_sha, update.summary_id, update.polled_sha, now(), update.static_pending, update.markdown, update.static_pending])?;
+    conn.execute("INSERT INTO prs(repo, number, last_reviewed_sha, summary_comment_id, last_polled_sha, updated_at, static_pending, summary_markdown, summary_run_id, summary_head_sha)
+        VALUES (?1, ?2, ?3, ?4, ?5, ?6, COALESCE(?7, 0), ?8, ?9, ?10)
+        ON CONFLICT(repo, number) DO UPDATE SET
+            last_reviewed_sha = COALESCE(excluded.last_reviewed_sha, prs.last_reviewed_sha),
+            summary_comment_id = COALESCE(excluded.summary_comment_id, prs.summary_comment_id),
+            last_polled_sha = COALESCE(excluded.last_polled_sha, prs.last_polled_sha),
+            updated_at = excluded.updated_at, static_pending = COALESCE(?7, prs.static_pending),
+            summary_markdown = COALESCE(excluded.summary_markdown, prs.summary_markdown),
+            summary_run_id = COALESCE(excluded.summary_run_id, prs.summary_run_id),
+            summary_head_sha = COALESCE(excluded.summary_head_sha, prs.summary_head_sha)",
+        params![repo, number, update.reviewed_sha, update.summary_id, update.polled_sha, now(), update.static_pending, update.markdown, update.summary_run_id, update.summary_head_sha])?;
     Ok(())
 }
 
 macro_rules! from_row {
-    ($row:ident, $struct:ident, $($field:ident),+ $(,)?) => {
-        Ok::<_, rusqlite::Error>($struct { $($field: $row.get(stringify!($field))?,)+ })
+    ($row:ident, $struct:ident, $($field:ident),+ $(,)? $(; $($additive:ident),+)?) => {
+        Ok::<_, rusqlite::Error>($struct {
+            $($field: $row.get(stringify!($field))?,)+
+            $($($additive: match $row.get(stringify!($additive)) {
+                Err(rusqlite::Error::InvalidColumnName(_)) => None,
+                other => other?,
+            },)+)?
+        })
     }
 }
 
@@ -683,7 +725,8 @@ fn pr_row(r: &Row<'_>) -> rusqlite::Result<PrState> {
         ignored_at,
         commands_since,
         commands_since_id,
-        commands_after_id
+        commands_after_id;
+        summary_run_id, summary_head_sha
     )
 }
 

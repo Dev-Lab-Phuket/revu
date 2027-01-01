@@ -914,7 +914,7 @@ case "$*" in
   'api user --jq .login') printf 'ordinary-user\n';;
   --version|'auth status') printf ok;;
   'api repos/'*'/actions/runs?'*) /bin/cat workflow;;
-  'api repos/'*'/actions/runs/44/artifacts?'*) printf '%s' '[{"artifacts":[{"id":45,"name":"report","expired":false}]}]';;
+  'api repos/'*'/actions/runs/44/artifacts?'*) printf '%s' '[{"total_count":1,"artifacts":[{"id":45,"name":"report","expired":false}]}]';;
   'api repos/'*'/actions/artifacts/45/zip'*) printf artifact;;
   'api graphql '*) /bin/cat >/dev/null; printf '%s' '{"data":{"resolveReviewThread":{"thread":{"isResolved":true}}}}';;
   *) printf '%s' '{"permission":"read"}';;
@@ -953,7 +953,8 @@ esac"#;
     let sha = "1".repeat(40);
     fs::write(
         fake.path("workflow"),
-        json!([{"total_count":1,"workflow_runs":[{"id":44,"head_sha":sha}]}]).to_string(),
+        json!([{"total_count":1,"workflow_runs":[{"id":44,"head_sha":sha,"status":"completed"}]}])
+            .to_string(),
     )
     .unwrap();
     std::thread::scope(|scope| {

@@ -52,7 +52,7 @@ head=$(git rev-parse HEAD)
 fi
 printf '{"number":7,"baseRefName":"main","baseRefOid":"%s","headRefName":"topic","headRefOid":"%s","author":{"login":"fixture-author"},"headRepository":{"name":"repo","nameWithOwner":"owner/repo"},"headRepositoryOwner":{"login":"owner"},"isCrossRepository":false,"isDraft":false,"state":"OPEN"}\n' "$base" "$head" > "$HOME/pr.json"
 printf 'dirty caller contents\n' > source.txt
-case "$scenario" in post|post-dry|no-op|fresh|partial-post|cancel-post|continuity-race|stable-suggestion|head-race|unverified-post|trivial-static|early-fix-refusal|late-fix-refusal|hostile) touch "$HOME/allow-post" ;; esac
+case "$scenario" in post|post-dry|no-op|fresh|partial-post|cancel-post|continuity-race|ci-summary-race|non-ci-summary-race|stable-suggestion|head-race|unverified-post|trivial-static|early-fix-refusal|late-fix-refusal|hostile) touch "$HOME/allow-post" ;; esac
 case "$scenario" in
   partial-post) touch "$HOME/fail-sticky" ;;
   cancel-post) touch "$HOME/cancel-post" ;;
@@ -94,7 +94,7 @@ base_url = "http://127.0.0.1:$port/v1"
 "fixture/override" = "fixture"
 EOF
 case "$scenario" in
-  trivial-static)
+  trivial-static|ci-summary-race|non-ci-summary-race)
     printf '\n[[repos]]\npath = "%s"\n[[repos.static]]\nname = "fixture-ci"\nrunner = "ci"\nsource = "annotations"\ncheck = "fixture-ci"\n' "$(pwd -P)" >> "$HOME/config.toml" ;;
   unsafe-static)
     printf '\n[[repos]]\npath = "%s"\n[[repos.static]]\nname = "fixture-local"\nrunner = "host"\ncmd = "./local-lint"\nformat = "sarif"\n' "$(pwd -P)" >> "$HOME/config.toml" ;;
@@ -117,14 +117,17 @@ fi
 if [ "$scenario" = early-fix-refusal ] || [ "$scenario" = late-fix-refusal ] || [ "$scenario" = rejected ]; then
   cp "$assets/../pr_fixcheck/gh" "$HOME/fixcheck-gh"
   touch "$HOME/allow-effects"
-  : > "$HOME/needs-seed"
-  i=0
-  until [ -f "$HOME/seeded" ]; do
-    [ "$i" -lt 300 ] || exit 126
-    sleep 0.05
-    i=$((i + 1))
-  done
 fi
+case "$scenario" in
+  early-fix-refusal|late-fix-refusal|rejected|ci-summary-race|non-ci-summary-race)
+    : > "$HOME/needs-seed"
+    i=0
+    until [ -f "$HOME/seeded" ]; do
+      [ "$i" -lt 300 ] || exit 126
+      sleep 0.05
+      i=$((i + 1))
+    done ;;
+esac
 command=$1
 shift
 if [ "$1" = ts ]; then

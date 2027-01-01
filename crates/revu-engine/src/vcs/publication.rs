@@ -9,6 +9,7 @@ use crate::output::{
 };
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
+use tokio_util::sync::CancellationToken;
 
 const BODY_LIMIT: usize = 60_000;
 const REPLY: &str = "mutation($threadId:ID!,$body:String!,$clientMutationId:String!){addPullRequestReviewThreadReply(input:{pullRequestReviewThreadId:$threadId,body:$body,clientMutationId:$clientMutationId}){clientMutationId}}";
@@ -123,29 +124,10 @@ impl Gh {
             .as_deref()
             .filter(|s| validate_body(s).is_ok())
             .unwrap_or(post.summary);
-        let author = cancellable(options.cancellation, self.current_user())
-            .await
-            .map_err(|error| error.before_dispatch(true))?;
-        let mut markers = self
-            .listed_comments(
-                &repo,
-                &format!("repos/{repo}/issues/{pr}/comments"),
-                options,
-            )
-            .await
-            .map_err(|error| error.before_dispatch(true))?
-            .into_iter()
-            .filter(|comment| {
-                comment
-                    .author
-                    .as_deref()
-                    .is_some_and(|login| login.eq_ignore_ascii_case(&author))
-                    && comment.body.contains(SUMMARY_MARKER)
-            });
-        let existing = markers.next().map(|comment| comment.id);
-        if markers.next().is_some() {
-            return Err(GhError::Failed("multiple revu summary comments found"));
-        }
+        let existing = self
+            .summary_comment(&repo, pr, options)
+            .await?
+            .map(|comment| comment.id);
         let mut ids = BTreeMap::new();
         let mut review_id = None;
         if !comments.is_empty() {
@@ -205,6 +187,88 @@ impl Gh {
             summary_id,
             comment_ids: ids,
         })
+    }
+
+    pub(crate) async fn summary_for_refresh(
+        &self,
+        reference: &PrRef,
+        stored_id: &str,
+        cancel: &CancellationToken,
+    ) -> Result<String, GhError> {
+        let repo = pr_repo(reference)?;
+        let comment = self
+            .summary_comment(
+                &repo,
+                reference.number,
+                WriteOptions {
+                    cancellation: Some(cancel),
+                    ..Default::default()
+                },
+            )
+            .await?
+            .ok_or(GhError::Failed(
+                "stored summary missing or not owned by the current GitHub user",
+            ))?;
+        if comment.id != stored_id {
+            return Err(GhError::Failed(
+                "stored summary ID does not match the GitHub summary",
+            ));
+        }
+        validate_body(&comment.body)?;
+        Ok(comment.body)
+    }
+
+    pub(crate) async fn patch_summary(
+        &self,
+        reference: &PrRef,
+        id: &str,
+        body: &str,
+        options: WriteOptions<'_>,
+    ) -> Result<(), GhError> {
+        let repo = pr_repo(reference)?;
+        rest_id(&Value::String(id.into()))?;
+        validate_body(body)?;
+        let raw = self
+            .mutation(
+                &repo,
+                &format!("repos/{repo}/issues/comments/{id}"),
+                "PATCH",
+                Some(json!({"body":body})),
+                options,
+            )
+            .await?;
+        if response_id(&raw)? != id {
+            return Err(GhError::Malformed("summary PATCH ID mismatch"));
+        }
+        Ok(())
+    }
+
+    async fn summary_comment(
+        &self,
+        repo: &str,
+        pr: u64,
+        options: WriteOptions<'_>,
+    ) -> Result<Option<ListedComment>, GhError> {
+        let author = cancellable(options.cancellation, self.current_user())
+            .await
+            .map_err(|error| error.before_dispatch(true))?;
+        let mut markers = self
+            .listed_comments(repo, &format!("repos/{repo}/issues/{pr}/comments"), options)
+            .await
+            .map_err(|error| error.before_dispatch(true))?
+            .into_iter()
+            .filter(|comment| {
+                comment
+                    .author
+                    .as_deref()
+                    .is_some_and(|login| login.eq_ignore_ascii_case(&author))
+                    && comment.body.contains(SUMMARY_MARKER)
+            });
+        let existing = markers.next();
+        if markers.next().is_some() {
+            return Err(GhError::Failed("multiple revu summary comments found"));
+        }
+        Ok(existing)
     }
 
     async fn listed_comments(

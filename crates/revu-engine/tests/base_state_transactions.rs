@@ -220,6 +220,55 @@ fn base_state_transactions_match_typescript_capture() {
     assert!(db.get_pending_static_prs(REPO).unwrap().is_empty());
 }
 
+#[test]
+fn base_state_static_summary_cas_requires_review_lease_and_exact_snapshot() {
+    use revu_engine::state::db::fixcheck::{LeaseKind, PullLease};
+
+    for change in ["owner", "head", "id", "markdown", "pending", "none"] {
+        let ctx = TestContext::new().unwrap();
+        let mut db = StateDb::open(&ctx.state).unwrap();
+        start(&db, "post", Some(7), 1, None);
+        db.record_successful_post(post("post", &[])).unwrap();
+        let prior = db.get_pr_state(REPO, 7).unwrap().unwrap();
+        let lease = PullLease {
+            repo: REPO,
+            pr: 7,
+            owner: "refresh",
+            kind: LeaseKind::Review,
+        };
+        assert!(db.acquire_pull_lease(lease, Some(AT), AT).unwrap());
+        let sql = match change {
+            "owner" => "UPDATE pr_review_leases SET owner = 'replacement'",
+            "head" => "UPDATE prs SET last_reviewed_sha = ?1",
+            "id" => "UPDATE prs SET summary_comment_id = '22'",
+            "markdown" => "UPDATE prs SET summary_markdown = summary_markdown || ' '",
+            "pending" => "UPDATE prs SET static_pending = 0",
+            _ => "",
+        };
+        match change {
+            "head" => {
+                db.connection().execute(sql, [NEXT]).unwrap();
+            }
+            "none" => {}
+            _ => {
+                db.connection().execute(sql, []).unwrap();
+            }
+        }
+        let before = serde_json::to_value(db.get_pr_state(REPO, 7).unwrap()).unwrap();
+        let matched = db
+            .update_static_summary(lease, &prior, "refreshed", false)
+            .unwrap();
+        assert_eq!(matched, change == "none", "{change}");
+        let row = db.get_pr_state(REPO, 7).unwrap().unwrap();
+        if matched {
+            assert_eq!(row.summary_markdown.as_deref(), Some("refreshed"));
+            assert!(!row.static_pending);
+        } else {
+            assert_eq!(serde_json::to_value(row).unwrap(), before, "{change}");
+        }
+    }
+}
+
 fn finish_with_result(stdout_json: &str) -> FinishRun<'_> {
     FinishRun {
         status: RunStatus::Completed,
