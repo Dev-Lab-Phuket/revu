@@ -1,6 +1,6 @@
 use super::repo_name;
 use crate::input::git::kill_process_group;
-use revu_core::child_env::{ChildEnv, sanitized_git_env};
+use revu_core::child_env::{ChildEnv, checkout_command, sanitized_git_env};
 use serde_json::{Value, json};
 use std::{
     ffi::OsString, future::Future, path::Path, pin::Pin, process::Stdio, sync::Arc, time::Duration,
@@ -314,11 +314,12 @@ impl Gh {
         })
         .await
         .map_err(pre)?;
-        let mut cmd = Command::new(&self.bin);
-        cmd.env_clear()
-            .envs(&self.env)
-            .process_group(0)
-            .kill_on_drop(true);
+        let resolve = |cwd: &Path| checkout_command(&self.bin, &self.env, cwd);
+        let mut cmd = request
+            .cwd
+            .map_or_else(|| resolve(&std::env::current_dir().ok()?), resolve)
+            .map_or_else(|| Command::new(""), Command::from);
+        cmd.process_group(0).kill_on_drop(true);
         if let Some(token) = &token {
             cmd.env("GH_TOKEN", token).env("GITHUB_TOKEN", token);
             // Keep GitHub credentials on github.com even when the checkout or
@@ -344,9 +345,6 @@ impl Gh {
         } else {
             cmd.args(request.args);
         }
-        if let Some(cwd) = request.cwd {
-            cmd.current_dir(cwd);
-        }
         cmd.stdin(if request.input.is_some() {
             Stdio::piped()
         } else {
@@ -365,6 +363,9 @@ impl Gh {
         // Final lifecycle fence: no await or user code between this check and spawn.
         if cancel.is_some_and(Cancellation::is_cancelled) {
             return Err(pre(GhError::Cancelled));
+        }
+        if cmd.as_std().get_program().is_empty() {
+            return Err(pre(GhError::Failed("could not launch gh")));
         }
         let mut child = cmd
             .spawn()

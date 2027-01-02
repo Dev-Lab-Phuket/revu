@@ -2,6 +2,7 @@ use std::collections::BTreeMap;
 use std::ffi::{OsStr, OsString};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 
 pub type ChildEnv = BTreeMap<OsString, OsString>;
 
@@ -18,12 +19,43 @@ pub fn allowlisted_env(
         .collect()
 }
 
+pub fn allowlisted_git_env(value: impl FnMut(&str) -> Option<OsString>) -> ChildEnv {
+    allowlisted_env(value, &["XDG_CONFIG_HOME"])
+        .into_iter()
+        .map(|(key, value)| (key.into(), value))
+        .collect()
+}
+
+fn owning_checkout_root(cwd: &Path) -> Option<&Path> {
+    cwd.ancestors()
+        .find(|p| p.join(".git").symlink_metadata().is_ok())
+}
+
 /// Exclude the owning checkout even when the child runs from a subdirectory.
 pub fn checkout_root(cwd: &Path) -> PathBuf {
     let cwd = cwd.canonicalize().unwrap_or_else(|_| cwd.to_owned());
-    cwd.ancestors()
-        .find(|dir| dir.join(".git").exists())
-        .map_or_else(|| cwd.clone(), Path::to_owned)
+    owning_checkout_root(&cwd).unwrap_or(&cwd).to_owned()
+}
+
+pub fn checkout_command(program: &OsStr, env: &ChildEnv, cwd: &Path) -> Option<Command> {
+    let child_path = env.get(OsStr::new("PATH"));
+    let path = child_path.map_or(OsStr::new("/usr/bin:/bin"), OsString::as_os_str);
+    let canonical = cwd.canonicalize().unwrap_or_else(|_| cwd.to_owned());
+    let root = owning_checkout_root(&canonical);
+    let excluded = root.as_slice();
+    let executable = Path::new(program);
+    let name = executable.file_name()?;
+    let (bin, path) = if executable.is_absolute() {
+        let dir = std::env::join_paths([executable.parent()?]).ok()?;
+        let (bin, dir) = resolve_trusted_program(name, &dir, excluded)?;
+        (bin, trusted_path(path, excluded).unwrap_or(dir))
+    } else {
+        (name == program).then(|| resolve_trusted_program(name, path, excluded))??
+    };
+    let mut child = Command::new(bin);
+    child.env_clear().envs(env).current_dir(cwd);
+    child.envs(child_path.map(|_| ("PATH", path)));
+    Some(child)
 }
 
 pub fn trusted_path(path: &OsStr, excluded: &[&Path]) -> Result<OsString, &'static str> {
@@ -64,6 +96,20 @@ pub fn sanitized_child_env(env: &ChildEnv) -> ChildEnv {
         .filter(|(key, _)| *key != "CONTEXT7_API_KEY")
         .map(|(k, v)| (k.clone(), v.clone()))
         .collect()
+}
+
+pub fn without_model_credentials(env: &ChildEnv, config: &crate::config::Config) -> ChildEnv {
+    let mut env = sanitized_child_env(env);
+    let endpoints = config["engine"]["direct"]["endpoints"].as_object();
+    for endpoint in endpoints
+        .into_iter()
+        .flat_map(|endpoints| endpoints.values())
+    {
+        if let Some(name) = endpoint["api_key_env"].as_str() {
+            env.remove(OsStr::new(name));
+        }
+    }
+    env
 }
 
 pub fn sanitized_git_env(env: &ChildEnv) -> ChildEnv {

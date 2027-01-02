@@ -332,6 +332,10 @@ impl Policy {
                         .collect::<Vec<_>>()
                         .join(" ")
                 };
+                if fetch {
+                    std::mem::swap(&mut child.env, &mut child.remote_env);
+                    child.env.append(&mut child.remote_env);
+                }
                 let mut output = child
                     .raw_output(
                         cwd,

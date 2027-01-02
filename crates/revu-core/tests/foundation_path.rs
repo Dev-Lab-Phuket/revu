@@ -137,4 +137,9 @@ fn foundation_path_canonicalization_git_and_child_env() {
         .unwrap();
     assert!(parse_github_origin("https://example.com/Owner/Repo").is_err());
     assert_eq!(canonical_repo_paths(&paths, home, cwd, &env).len(), 1);
+    env.insert("PATH".into(), fixture.xdg_data.as_os_str().into());
+    assert_eq!(
+        canonical_repo_paths(&paths, home, cwd, &env)[link.to_str().unwrap()],
+        fixture.repo
+    );
 }

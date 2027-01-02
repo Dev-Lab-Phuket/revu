@@ -342,7 +342,7 @@ fn local_scan_hands_persisted_finding_to_github_only_with_host_opt_in() {
     let ctx = setup();
     commit_named_tests(&ctx);
     fs::write(ctx.repo.join(".revu.yaml"), "revu:\n  scan_issues: true\n").unwrap();
-    let gh = ctx.repo.join("gh");
+    let gh = ctx.root().join("gh");
     revu_core::test_support::shell_fixture(&gh, include_str!("golden_local_scan/gh.sh")).unwrap();
     let mut reply: Value = serde_json::from_str(EMPTY_REPLY).unwrap();
     let content = &mut reply["choices"][0]["message"]["content"];
@@ -356,7 +356,7 @@ fn local_scan_hands_persisted_finding_to_github_only_with_host_opt_in() {
         content.as_str().unwrap().strip_suffix("[]").unwrap(),
         finding
     ));
-    let shell = r#"export PATH="$PWD:$PATH" GH_HOST=enterprise.invalid REVU_STATE_PATH="$PWD/fixture-state.db"; exec "$@""#;
+    let shell = r#"export PATH="${PWD%/*}:$PATH" GH_HOST=enterprise.invalid REVU_STATE_PATH="$PWD/fixture-state.db"; exec "$@""#;
     let state = StateDb::open(ctx.repo.join("fixture-state.db")).unwrap();
     for enabled in [false, true] {
         let (output, calls) = offline_server(&reply.to_string(), |endpoint| {
@@ -412,7 +412,7 @@ fn local_scan_hands_persisted_finding_to_github_only_with_host_opt_in() {
         "GET\nPOST\n"
     );
     assert_eq!(
-        fs::read_to_string(ctx.repo.join("gh.body")).unwrap(),
+        fs::read_to_string(gh.with_extension("body")).unwrap(),
         include_str!("golden_local_scan/gh.sh")
     );
     let output = std::process::Command::new(&gh)
@@ -511,16 +511,14 @@ fn local_scan_resolution_uses_the_same_ignore_snapshot_as_review() {
     commit();
 
     // Change the live ignore after runtime config has been read, during pinned selection.
-    let bin = ctx.repo.join("bin");
-    fs::create_dir(&bin).unwrap();
-    let git = bin.join("git");
+    let git = ctx.root().join("git");
     revu_core::test_support::shell_fixture(&git, include_str!("golden_local_scan/scope-git.sh"))
         .unwrap();
     let (output, calls) = offline_server(EMPTY_REPLY, |endpoint| {
         config(&ctx, endpoint, "");
         cli(
             &ctx,
-            r#"export REAL_GIT=$(command -v git) FIXTURE_ROOT="$PWD" PATH="$PWD/bin:$PATH" REVU_STATE_PATH="$PWD/fixture-state.db"; exec "$@""#,
+            r#"export PATH="${PWD%/*}:$PATH" REVU_STATE_PATH="$PWD/fixture-state.db"; exec "$@""#,
             &args,
         )
     });

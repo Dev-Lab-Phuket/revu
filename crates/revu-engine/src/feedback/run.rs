@@ -9,7 +9,7 @@ use std::{
 
 use chrono::{DateTime, Utc};
 use revu_core::{
-    child_env::ChildEnv,
+    child_env::{ChildEnv, without_model_credentials},
     config::Config,
     control::utf16_prefix,
     model_overrides::resolve_effective_models,
@@ -169,7 +169,7 @@ pub async fn run_feedback(opts: FeedbackOptions<'_>) -> Result<FeedbackResult, P
     }
     let mut context = Context {
         lease,
-        git: Git::new(opts.env),
+        git: Git::new(&without_model_credentials(opts.env, opts.config)),
         opts,
         worktree: std::cell::OnceCell::new(),
     };

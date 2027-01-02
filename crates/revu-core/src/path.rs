@@ -1,8 +1,8 @@
-use crate::child_env::{ChildEnv, sanitized_git_env};
+use crate::child_env::{ChildEnv, allowlisted_git_env, checkout_command};
 use crate::control::js_whitespace;
 use std::collections::BTreeMap;
 use std::path::{Component, Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use thiserror::Error;
 
 pub fn is_repo_relative_path(value: &str) -> bool {
@@ -107,18 +107,16 @@ pub fn canonical_repo_paths(
     env: &ChildEnv,
 ) -> BTreeMap<String, PathBuf> {
     let mut aliases = BTreeMap::new();
-    let env = sanitized_git_env(env);
+    let env = allowlisted_git_env(|key| env.get::<std::ffi::OsStr>(key.as_ref()).cloned());
     for path in paths {
         let expanded = expand_path(path, home, cwd);
         let canonical = canonical_path(&expanded.to_string_lossy(), home, cwd);
-        if let Ok(out) = Command::new("git")
-            .args(["config", "--get", "remote.origin.url"])
-            .current_dir(&canonical)
-            .env_clear()
-            .envs(&env)
-            .stdin(Stdio::null())
-            .stderr(Stdio::null())
-            .output()
+        if let Some(mut git) = checkout_command("git".as_ref(), &env, &canonical)
+            && let Ok(out) = git
+                .args(["config", "--get", "remote.origin.url"])
+                .stdin(Stdio::null())
+                .stderr(Stdio::null())
+                .output()
             && out.status.success()
             && let Ok(origin) = parse_github_origin(&String::from_utf8_lossy(&out.stdout))
         {

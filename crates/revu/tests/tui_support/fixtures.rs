@@ -35,7 +35,7 @@ pub(super) fn tool(context: &TestContext, name: &str, script: &str) -> Result<()
 
 pub(super) fn pipe(context: &TestContext, args: &[&str]) -> Result<std::process::Output> {
     // The existing bounded child harness owns the pipes, deadline and process group.
-    let mut command: Vec<_> = ["-c", "export XDG_CACHE_HOME=\"$HOME\" XDG_STATE_HOME=\"$HOME\" PATH=\"$PWD/bin:$PATH\"; exec \"$@\"", "revu-test", BINARY]
+    let mut command: Vec<_> = ["-c", "export XDG_CACHE_HOME=\"$HOME\" XDG_STATE_HOME=\"$HOME\" PATH=\"$PWD/bin:${PWD%/*}/bin:$PATH\"; exec \"$@\"", "revu-test", BINARY]
         .into_iter().map(OsStr::new).collect();
     command.extend(args.iter().map(OsStr::new));
     Ok(context
@@ -1095,9 +1095,10 @@ fn tui_actions_doctor_terminal_progress_clears_before_results_and_stays_off_in_p
     fs::create_dir(context.home.join("qmd"))?;
     fs::write(context.home.join("qmd/index.sqlite"), "")?;
     tool(&context, "qmd", "exec sleep 10")?;
-    tool(
-        &context,
-        "gh",
+    let bin = context.root().join("bin");
+    fs::create_dir(&bin)?;
+    shell_fixture(
+        &bin.join("gh"),
         r#"printf '%s\n' "$@" > doctor-gh.args; test "$*" = 'auth status'"#,
     )?;
     let args = ["--config", config.to_str().unwrap(), "doctor"];

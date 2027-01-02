@@ -344,6 +344,49 @@ fn wait_for(child: &mut TestChild<'_>, marker: &str) {
 }
 
 #[test]
+fn pipeline_pr_fetch_excludes_model_credentials() {
+    let ctx = TestContext::new().unwrap();
+    let config = ctx.root().join("config.toml");
+    let settings = r#"[engine.direct]
+endpoints.active = { transport = 'openai-compatible', base_url = 'http://127.0.0.1:1', api_key_env = 'ACTIVE_KEY' }
+endpoints.unused = { transport = 'openai-compatible', base_url = 'http://127.0.0.1:1', api_key_env = 'UNUSED_KEY' }
+models.'fixture/reviewer' = 'active'
+[models]
+correctness = 'fixture/reviewer'
+verifier = 'fixture/reviewer'
+"#;
+    fs::write(&config, settings).unwrap();
+    let git = r#"case " $* " in
+    *' --version '*) printf 'git version 2.49.0\n';;
+    *' --name-only '*) exit 0;;
+    *' --show-toplevel '*) printf '%s\n' "$PWD";;
+    *' remote.origin.url '*) printf 'https://github.com/owner/repo.git\n';;
+    *' rev-parse --verify '*) exit 128;;
+    *' fetch '* ) /usr/bin/env | /usr/bin/cut -d= -f1 > "$HOME/fetch-env"; exit 37;;
+    *) exit 99;;
+esac"#;
+    let gh = r#"[ "$1:$2" = pr:view ] || exit 99
+printf '%s\n' '{"number":7,"baseRefName":"main","baseRefOid":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","headRefName":"topic","headRefOid":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","author":{"login":"fixture"}}'"#;
+    for (name, body) in [("git", git), ("gh", gh)] {
+        revu_core::test_support::shell_fixture(&ctx.root().join(name), body).unwrap();
+    }
+    let launch = r#"export PATH=${PWD%/*} ACTIVE_KEY=fixture UNUSED_KEY=fixture CONTEXT7_API_KEY=fixture
+exec "$0" --config "$1" pr 7 --dry-run"#;
+    let [flag, script, bin] = ["-c", launch, env!("CARGO_BIN_EXE_revu")].map(OsStr::new);
+    let args = [flag, script, bin, config.as_os_str()];
+    let mut child = ctx
+        .spawn_in("/bin/sh", &args, ChildLimits::default(), &ctx.repo)
+        .unwrap();
+    let output = child.wait_output().unwrap();
+    assert!(!output.status.success());
+    let names = fs::read_to_string(child.root().join("fetch-env"))
+        .unwrap_or_else(|error| panic!("{error}: {}", String::from_utf8_lossy(&output.stderr)));
+    for key in ["ACTIVE_KEY", "UNUSED_KEY", "CONTEXT7_API_KEY"] {
+        assert!(!names.lines().any(|name| name == key), "{key} leaked");
+    }
+}
+
+#[test]
 fn library_claims_incremental_pr_chunk_replay() {
     let mut fixture = Fixture::new();
     let root = fixture.ctx.root();

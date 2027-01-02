@@ -1,4 +1,7 @@
 //! Bounded child I/O, with a supervisor that reaps even when the caller drops its future.
+use revu_core::child_env::{
+    ChildEnv, allowlisted_git_env, checkout_command, sanitized_child_env, sanitized_git_env,
+};
 use std::{ffi::OsStr, io, path::Path, process::Stdio, time::Duration};
 
 use tokio::{
@@ -106,10 +109,7 @@ impl ProcessRunner for SystemProcess {
 pub(super) fn command(executable: impl AsRef<OsStr>, cwd: &Path, git: bool) -> Command {
     let executable = executable.as_ref();
     let mut command = Command::new(executable);
-    if git && executable == OsStr::new("git") {
-        command.args(["-c", "core.hooksPath=/dev/null"]);
-    }
-    use revu_core::child_env::{sanitized_child_env, sanitized_git_env};
+    command.args(hook_override(executable, git));
     let env = std::env::vars_os().collect();
     let env = if git {
         sanitized_git_env(&env)
@@ -165,10 +165,38 @@ pub async fn run_process(
     argv: &[&str],
     options: ProcessOptions<'_>,
 ) -> Result<ProcessResult, ProcessError> {
+    if options.git {
+        let env = allowlisted_git_env(|key| std::env::var_os(key));
+        return run_trusted_process(argv, options, &env).await;
+    }
     let (program, args) = argv.split_first().ok_or(ProcessError::Io)?;
-    let mut command = command(program, options.cwd, options.git);
+    let mut command = command(program, options.cwd, false);
     command.args(args);
     run_command(command, options).await
+}
+
+pub async fn run_trusted_process(
+    argv: &[&str],
+    options: ProcessOptions<'_>,
+    env: &ChildEnv,
+) -> Result<ProcessResult, ProcessError> {
+    let (program, args) = argv.split_first().ok_or(ProcessError::Io)?;
+    if options.cancel.is_cancelled() {
+        return Err(ProcessError::Aborted);
+    }
+    let mut child =
+        checkout_command(program.as_ref(), env, options.cwd).ok_or(ProcessError::Spawn)?;
+    child
+        .args(hook_override(program.as_ref(), options.git))
+        .args(args);
+    run_command(Command::from(child), options).await
+}
+
+fn hook_override(program: &OsStr, git: bool) -> &'static [&'static str] {
+    match (git, program == "git") {
+        (true, true) => &["-c", "core.hooksPath=/dev/null"],
+        _ => &[],
+    }
 }
 
 pub(crate) async fn run_command(

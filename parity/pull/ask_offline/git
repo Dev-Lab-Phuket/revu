@@ -1,12 +1,13 @@
 #!/bin/sh
 set -eu
+fixture=${0%/bin/git}
 # Skip global options added by the bounded Rust Git wrapper.
 for arg do
   case "$arg" in
     fetch|clone|push|submodule)
-      printf '%s\n' "$*" >> "$PULL_FIXTURE/unexpected"
+      printf '%s\n' "$*" >> "$fixture/unexpected"
       exit 125 ;;
-    worktree) printf '%s\n' "$*" >> "$PULL_FIXTURE/worktrees"; break ;;
+    worktree) printf '%s\n' "$*" >> "$fixture/worktrees"; break ;;
   esac
 done
 exec "$(dirname "$0")/git-base" "$@"

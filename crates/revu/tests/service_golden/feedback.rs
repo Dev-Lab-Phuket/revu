@@ -180,7 +180,7 @@ fn service_feedback_cli_classifies_resolves_and_does_not_replay() {
         env!("CARGO_MANIFEST_DIR"),
         "/../../parity/service/service_feedback/thread-fixture.sh"
     );
-    let script = "export REVU_SERVICE_FIXTURE=$PWD; exec /bin/sh \"$1\"";
+    let script = "export REVU_SERVICE_FIXTURE=$PWD; /bin/sh \"$1\" && /bin/mv \"$PWD/bin\" \"${PWD%/*}/bin\"";
     let args = ["-c", script, "feedback-setup", path].map(OsStr::new);
     let output = fixture
         .spawn_in("/bin/sh", &args, ChildLimits::default(), root)
@@ -243,7 +243,7 @@ fn service_feedback_cli_classifies_resolves_and_does_not_replay() {
     state.connection().execute_batch("INSERT INTO prs(repo,number,updated_at) VALUES ('owner/repo',7,'2026-01-01T00:00:00.000Z')").unwrap();
     state.connection().execute("INSERT INTO findings(repo,pr,fingerprint,file,line,severity,comment_id,posted_at) VALUES ('owner/repo',7,?1,'sample.rs',1,'medium','original','2026-01-01T00:00:00.000Z')",[&fp]).unwrap();
     let run = || {
-        let cmd = "export REVU_STATE_PATH=$1 REVU_SERVICE_FIXTURE=$PWD PATH=$PWD/bin:/usr/bin:/bin; shift; exec \"$@\"";
+        let cmd = "export REVU_STATE_PATH=$1 REVU_SERVICE_FIXTURE=$PWD PATH=${PWD%/*}/bin:/usr/bin:/bin; shift; exec \"$@\"";
         let args = [
             OsStr::new("-c"),
             OsStr::new(cmd),
@@ -326,7 +326,7 @@ fn service_feedback_verified_retention_runs_after_committed_cursor() {
     );
     let args = [
         "-c",
-        "export REVU_SERVICE_FIXTURE=$PWD; exec /bin/sh \"$1\"",
+        "export REVU_SERVICE_FIXTURE=$PWD; /bin/sh \"$1\" && /bin/mv \"$PWD/bin\" \"${PWD%/*}/bin\"",
         "feedback-setup",
         script,
     ]
@@ -354,7 +354,7 @@ fn service_feedback_verified_retention_runs_after_committed_cursor() {
     db.connection().execute_batch("INSERT INTO prs(repo,number,updated_at) VALUES ('owner/repo',7,'2026-01-01T00:00:00.000Z');").unwrap();
     let fp = "a".repeat(40);
     db.connection().execute("INSERT INTO findings(repo,pr,fingerprint,file,line,severity,comment_id,posted_at,rule_id) VALUES ('owner/repo',7,?1,'sample.rs',1,'medium','5013553803','2026-01-01T00:00:00.000Z','fixture:original-rule')", [&fp]).unwrap();
-    let gh = root.join("bin/gh");
+    let gh = fixture.root().join("bin/gh");
     let script = fs::read_to_string(&gh).unwrap();
     let user = "api:user) printf 'fixture-cli\\n' ;;\n*) exit 97 ;;";
     let script = script.replace("*) exit 97 ;;", user);
@@ -429,7 +429,7 @@ fn service_feedback_verified_retention_runs_after_committed_cursor() {
         let args = [
             OsStr::new("-c"),
             OsStr::new(
-                "export REVU_STATE_PATH=$1 REVU_SERVICE_FIXTURE=$PWD XDG_CONFIG_HOME=$PWD/config-home PATH=$PWD/bin:/usr/bin:/bin; shift; exec \"$@\"",
+                "export REVU_STATE_PATH=$1 REVU_SERVICE_FIXTURE=$PWD XDG_CONFIG_HOME=$PWD/config-home PATH=${PWD%/*}/bin:/usr/bin:/bin; shift; exec \"$@\"",
             ),
             OsStr::new("feedback-retention-case"),
             fixture.state.as_os_str(),

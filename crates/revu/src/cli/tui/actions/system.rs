@@ -1,7 +1,7 @@
 use super::{Position, selection, visit_history};
+pub(in crate::cli::tui) use revu_core::child_env::without_model_credentials as action_env;
 use revu_core::{
     child_env::{ChildEnv, sanitized_child_env},
-    config::Config,
     path::is_repo_relative_path,
     types::{Finding, Outcome, ReviewInput, ReviewMode, Verdict},
 };
@@ -186,20 +186,6 @@ fn editor(root: &Path, file: &str, line: u64, env: &ChildEnv) -> Result<PathBuf,
         ));
     }
     Ok(path)
-}
-
-/// Remove configured endpoint credentials even when their names do not look secret.
-pub(in crate::cli::tui) fn action_env(env: &ChildEnv, config: &Config) -> ChildEnv {
-    let mut env = env.clone();
-    if let Some(endpoints) = config["engine"]["direct"]["endpoints"].as_object() {
-        for name in endpoints
-            .values()
-            .filter_map(|endpoint| endpoint["api_key_env"].as_str())
-        {
-            env.remove(std::ffi::OsStr::new(name));
-        }
-    }
-    env
 }
 
 fn command(executable: &str, env: &ChildEnv) -> Command {

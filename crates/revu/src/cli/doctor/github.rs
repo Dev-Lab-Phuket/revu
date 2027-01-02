@@ -1,10 +1,11 @@
 use std::{collections::BTreeSet, fs, io::Read, time::Duration};
 
+use revu_core::child_env::without_model_credentials;
 use revu_core::path::{expand_path, parse_github_origin};
 use revu_engine::{
     input::git::{Git, GitOptions},
     state::subscription::unix_ms,
-    tools::process::{ProcessOptions, run_process},
+    tools::process::{ProcessOptions, run_trusted_process},
     vcs::{AppAuth, sign_app_jwt},
 };
 use tokio_util::sync::CancellationToken;
@@ -24,7 +25,8 @@ pub(super) async fn run(
     } else {
         &[gh, "auth", "status"]
     };
-    match run_process(
+    let env = without_model_credentials(&std::env::vars_os().collect(), &loaded.config);
+    match run_trusted_process(
         args,
         ProcessOptions {
             cwd: &loaded.cwd,
@@ -33,6 +35,7 @@ pub(super) async fn run(
             max_output_bytes: 8192,
             cancel: &CancellationToken::new(),
         },
+        &env,
     )
     .await
     {

@@ -56,12 +56,15 @@ case "$mode" in
   bad-origin)
     git init -q
     printf '[[repos]]\npath = "%s"\npoll = true\n' "$sandbox" > "$sandbox/config.toml"
-    cat > "$sandbox/bin/gh" <<'GH'
+    bin=${sandbox%/*}/bin
+    mkdir -p "$bin"
+    export PATH="$bin:/usr/bin:/bin"
+    cat > "$bin/gh" <<'GH'
 #!/bin/sh
 printf '%s\n' "$*" >> "$REVU_SERVICE_FIXTURE/gh.calls"
 printf '%s\n' maintainer
 GH
-    chmod 700 "$sandbox/bin/gh" ;;
+    chmod 700 "$bin/gh" ;;
   launchd-*)
     export REVU_LAUNCHD_FAIL=${mode#launchd-}
     cat > "$sandbox/bin/launchctl" <<'CTL'

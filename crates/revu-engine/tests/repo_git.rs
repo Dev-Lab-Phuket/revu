@@ -603,6 +603,62 @@ fn wrapper(f: &Fixture, body: &str) -> Git {
 }
 
 #[test]
+fn repo_git_child_env_separates_fetch_from_offline_children() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let (checkout, cwd) = (root.join("checkout"), root.join("checkout/nested"));
+    fs::create_dir_all(&cwd).unwrap();
+    fs::write(checkout.join(".git"), "gitdir: fixture\n").unwrap();
+    shell_fixture(&checkout.join("git"), "exit 99").unwrap();
+    shell_fixture(&cwd.join("git"), "exit 99").unwrap();
+    let script = r#"printf '%s\t%s\n' "$*" "$(/usr/bin/env | /usr/bin/cut -d= -f1 | /usr/bin/paste -sd, -)" >> "$HOME/log"
+case " $* " in
+    *' --version '*) printf 'git version 2.49.0\n';;
+    *' --name-only '*) printf 'filter.a=b.required\000';;
+    *' --show-origin '*) printf 'command line:\tfalse\n';;
+esac"#;
+    shell_fixture(&root.join("git"), script).unwrap();
+    let base = "PATH HOME LANG LC_ALL TMPDIR XDG_CONFIG_HOME";
+    let remote = "GH_TOKEN SSH_AUTH_SOCK HTTPS_PROXY INHERITED_SECRET";
+    let mut env: ChildEnv = base
+        .split_whitespace()
+        .chain(remote.split_whitespace())
+        .map(|key| (key.into(), root.into()))
+        .collect();
+    for key in ["LANG", "LC_ALL"] {
+        env.insert(key.into(), "C".into());
+    }
+    let options = GitOptions::default();
+    Git::new(&env).bytes(root, &["version"], options).unwrap();
+    let path = std::env::join_paths([checkout.as_path(), Path::new("."), root]).unwrap();
+    env.insert("PATH".into(), path);
+    let pr_git = Git::new(&env).for_pull_request();
+    pr_git.bytes(&cwd, &["diff"], options).unwrap();
+    pr_git.bytes(&cwd, &["fetch", "origin"], options).unwrap();
+    let log = fs::read_to_string(root.join("log")).unwrap();
+    let sequence = "version --version --name-only --show-origin diff --version --name-only --show-origin fetch";
+    assert_eq!(log.lines().count(), 9);
+    for (index, (line, command)) in log.lines().zip(sequence.split_whitespace()).enumerate() {
+        let (args, names) = line.split_once('\t').unwrap();
+        assert!(args.split_whitespace().any(|arg| arg == command), "{args}");
+        let mut expected: std::collections::BTreeSet<_> = base.split_whitespace().collect();
+        expected.extend((index != 0).then_some("GIT_NO_LAZY_FETCH"));
+        expected.extend((1..=4).contains(&index).then_some("GIT_ALLOW_PROTOCOL"));
+        if matches!(index, 3 | 4 | 7 | 8) {
+            expected.extend("GIT_CONFIG_COUNT GIT_CONFIG_KEY_0 GIT_CONFIG_VALUE_0 GIT_CONFIG_KEY_1 GIT_CONFIG_VALUE_1 GIT_CONFIG_KEY_2 GIT_CONFIG_VALUE_2 GIT_CONFIG_KEY_3 GIT_CONFIG_VALUE_3".split_whitespace());
+        }
+        if command == "fetch" {
+            expected.extend(remote.split_whitespace());
+        }
+        let actual = names
+            .split(',')
+            .filter(|key| !matches!(*key, "PWD" | "SHLVL" | "_"))
+            .collect();
+        assert_eq!(expected, actual, "{args}");
+    }
+}
+
+#[test]
 fn repo_git_checkout_discovery_uses_the_callers_deadline() {
     let f = Fixture::new();
     f.write("nested/file", "base\n");

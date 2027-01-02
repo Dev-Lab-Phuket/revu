@@ -8,7 +8,7 @@ pub use policy::PR_COMPARISON_LIMIT;
 pub(crate) use policy::{SAFE_OBJECT_ARGS, probe_no_lazy_fetch};
 
 use crate::diff::parse::parse_name_status;
-use revu_core::child_env::{ChildEnv, sanitized_git_env};
+use revu_core::child_env::{ChildEnv, allowlisted_git_env, checkout_command, sanitized_git_env};
 use revu_core::control::js_whitespace;
 use revu_core::input::repo_contracts::PreparedChange;
 use sha1::Sha1;
@@ -116,6 +116,7 @@ impl GitOutput {
 #[derive(Clone)]
 pub struct Git {
     env: ChildEnv,
+    remote_env: ChildEnv,
     executable: OsString,
     policy: policy::Policy,
 }
@@ -135,7 +136,8 @@ impl Default for Git {
 impl Git {
     pub fn new(env: &ChildEnv) -> Self {
         Self {
-            env: sanitized_git_env(env),
+            env: allowlisted_git_env(|key| env.get(OsStr::new(key)).cloned()),
+            remote_env: sanitized_git_env(env),
             executable: "git".into(),
             policy: policy::Policy::Local,
         }
@@ -205,7 +207,8 @@ impl Git {
                 command: command(),
             });
         }
-        let mut child = Command::new(&self.executable)
+        let mut child = checkout_command(&self.executable, &self.env, cwd)
+            .ok_or_else(|| io::Error::from_raw_os_error(libc::ENOENT))?
             .args([
                 "-c",
                 "core.quotePath=false",
@@ -215,9 +218,6 @@ impl Git {
                 "diff.noprefix=false",
             ])
             .args(args)
-            .current_dir(cwd)
-            .env_clear()
-            .envs(&self.env)
             .process_group(0)
             .stdin(if options.stdin.is_some() {
                 Stdio::piped()

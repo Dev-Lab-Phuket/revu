@@ -23,9 +23,30 @@ fn check_exec(name: &str) {
     assert_eq!(std::env::var_os("PATH"), parent);
 }
 
-#[test]
-fn providers_vcs_child_path_gh() {
-    check_exec("gh");
+#[tokio::test]
+async fn providers_vcs_child_path_gh() {
+    let sandbox = Sandbox::new();
+    sandbox.fake(
+        "gh",
+        r#"/usr/bin/env | /usr/bin/cut -d= -f1 > "$HOME/gh-env"; printf '7\n'"#,
+    );
+    let keys = "ACTIVE_KEY UNUSED_KEY CONTEXT7_API_KEY GH_TOKEN SSH_AUTH_SOCK HTTPS_PROXY";
+    let mut env = sandbox.env();
+    env.extend(
+        keys.split_whitespace()
+            .map(|key| (key.into(), "fixture".into())),
+    );
+    let fixture = "[engine.direct]\n\
+         endpoints.active = { transport = 'openai-compatible', base_url = 'http://127.0.0.1:1', api_key_env = 'ACTIVE_KEY' }\n\
+         endpoints.unused = { transport = 'openai-compatible', base_url = 'http://127.0.0.1:1', api_key_env = 'UNUSED_KEY' }\n\
+         models.'fixture/reviewer' = 'active'\n";
+    let config = revu_core::config::parse_config(fixture, None, &sandbox.path("home")).unwrap();
+    let gh = revu_engine::vcs::github_provider(&config, "gh", &env, None, None).unwrap();
+    assert_eq!(gh.current_pr_number("/".as_ref(), None).await.unwrap(), 7);
+    let names = std::fs::read_to_string(sandbox.path("home/gh-env")).unwrap();
+    for (i, key) in keys.split_whitespace().enumerate() {
+        assert_eq!(names.lines().any(|name| name == key), i >= 3, "{key}");
+    }
 }
 
 #[test]
