@@ -31,7 +31,7 @@ pub fn ensure_base_commit(
                 "--no-tags",
                 "--no-write-fetch-head",
                 "--quiet",
-                "origin",
+                git.fetch_address(),
                 target,
             ],
             GitOptions {

@@ -8,6 +8,7 @@ pub use policy::PR_COMPARISON_LIMIT;
 pub(crate) use policy::{SAFE_OBJECT_ARGS, probe_no_lazy_fetch};
 
 use crate::diff::parse::parse_name_status;
+use base64::{Engine, engine::general_purpose::STANDARD};
 use revu_core::child_env::{ChildEnv, allowlisted_git_env, checkout_command, sanitized_git_env};
 use revu_core::control::js_whitespace;
 use revu_core::input::repo_contracts::PreparedChange;
@@ -117,6 +118,7 @@ impl GitOutput {
 pub struct Git {
     env: ChildEnv,
     remote_env: ChildEnv,
+    fetch_address: Option<String>,
     executable: OsString,
     policy: policy::Policy,
 }
@@ -138,9 +140,32 @@ impl Git {
         Self {
             env: allowlisted_git_env(|key| env.get(OsStr::new(key)).cloned()),
             remote_env: sanitized_git_env(env),
+            fetch_address: None,
             executable: "git".into(),
             policy: policy::Policy::Local,
         }
+    }
+
+    pub(crate) fn fetch_address(&self) -> &str {
+        self.fetch_address.as_deref().unwrap_or("origin")
+    }
+
+    pub(crate) fn for_app_fetch(&self, env: &ChildEnv, repo: &str, token: &str) -> Self {
+        let mut git = self.clone();
+        git.fetch_address = Some(format!("https://github.com/{repo}.git"));
+        let encoded = STANDARD.encode(format!("x-access-token:{token}"));
+        let header = format!("Authorization: Basic {encoded}");
+        git.remote_env = env.clone();
+        git.remote_env.extend([
+            ("GIT_ASKPASS".into(), "".into()),
+            ("GIT_TERMINAL_PROMPT".into(), "0".into()),
+            ("GIT_ALLOW_PROTOCOL".into(), "https".into()),
+            ("GIT_TRACE2".into(), "0".into()),
+            ("GIT_TRACE2_EVENT".into(), "0".into()),
+            ("GIT_TRACE2_PERF".into(), "0".into()),
+            ("REVU_GIT_AUTH".into(), header.into()),
+        ]);
+        git
     }
 
     pub(crate) fn with_c_locale(&self) -> Self {

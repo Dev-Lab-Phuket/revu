@@ -18,12 +18,34 @@ use revu_engine::input::pr_provider::{PrInfo, PrRef, ProviderError, VcsProvider}
 use revu_engine::input::scan::{
     SCAN_MAX_FILE_BYTES, ScanExclusionReason as Exclusion, prepare_scan_input,
 };
+use revu_engine::vcs::{Gh, GhError, Operation, TokenSource};
 use std::cell::Cell;
 use std::fs;
 use std::io;
 use std::os::unix::fs::symlink;
 use std::path::Path;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
+
+const APP_TOKEN: &str = "fixture-app-token";
+const APP_HEADER: &str = "Authorization: Basic eC1hY2Nlc3MtdG9rZW46Zml4dHVyZS1hcHAtdG9rZW4=";
+const APP_URL: &str = "https://github.com/owner/repo.git";
+
+#[derive(Default)]
+struct AppToken(AtomicUsize, bool);
+
+impl TokenSource for AppToken {
+    fn token<'a>(&'a self, repo: &'a str) -> Operation<'a, String> {
+        Box::pin(async move {
+            assert_eq!(repo, "owner/repo");
+            if self.0.fetch_add(1, Ordering::Relaxed) == 1 && self.1 {
+                return Err(GhError::Failed("fixture token lookup failed"));
+            }
+            Ok(APP_TOKEN.into())
+        })
+    }
+}
 
 struct Fixture {
     test: TestContext,
@@ -611,15 +633,16 @@ fn repo_git_child_env_separates_fetch_from_offline_children() {
     fs::write(checkout.join(".git"), "gitdir: fixture\n").unwrap();
     shell_fixture(&checkout.join("git"), "exit 99").unwrap();
     shell_fixture(&cwd.join("git"), "exit 99").unwrap();
-    let script = r#"printf '%s\t%s\n' "$*" "$(/usr/bin/env | /usr/bin/cut -d= -f1 | /usr/bin/paste -sd, -)" >> "$HOME/log"
+    let script = r#"printf '%s\t%s\t%s\n' "$*" "$(/usr/bin/env | /usr/bin/cut -d= -f1 | /usr/bin/paste -sd, -)" "${REVU_GIT_AUTH-unset}" >> "$HOME/log"
 case " $* " in
     *' --version '*) printf 'git version 2.49.0\n';;
     *' --name-only '*) printf 'filter.a=b.required\000';;
     *' --show-origin '*) printf 'command line:\tfalse\n';;
+    *' fetch '*' https://github.com/'*) printf 'remote: fixture denied\n' >&2; exit 1;;
 esac"#;
     shell_fixture(&root.join("git"), script).unwrap();
     let base = "PATH HOME LANG LC_ALL TMPDIR XDG_CONFIG_HOME";
-    let remote = "GH_TOKEN SSH_AUTH_SOCK HTTPS_PROXY INHERITED_SECRET";
+    let remote = "GH_TOKEN GITHUB_TOKEN SSH_AUTH_SOCK HTTPS_PROXY INHERITED_SECRET";
     let mut env: ChildEnv = base
         .split_whitespace()
         .chain(remote.split_whitespace())
@@ -635,20 +658,56 @@ esac"#;
     let pr_git = Git::new(&env).for_pull_request();
     pr_git.bytes(&cwd, &["diff"], options).unwrap();
     pr_git.bytes(&cwd, &["fetch", "origin"], options).unwrap();
+    let gh = Gh::new(root.join("unused"), &env)
+        .app(Arc::new(AppToken::default()), None)
+        .unwrap();
+    let app_git = gh.fetch_git(&fake("", "").info, &pr_git).unwrap();
+    let result = app_git.bytes(&cwd, &["fetch", APP_URL], options);
+    let error = result.unwrap_err().to_string();
     let log = fs::read_to_string(root.join("log")).unwrap();
-    let sequence = "version --version --name-only --show-origin diff --version --name-only --show-origin fetch";
-    assert_eq!(log.lines().count(), 9);
-    for (index, (line, command)) in log.lines().zip(sequence.split_whitespace()).enumerate() {
-        let (args, names) = line.split_once('\t').unwrap();
+    let lines: Vec<_> = log.lines().collect();
+    assert_eq!(lines.len(), 13);
+    assert_eq!(lines[5..8], lines[9..12]);
+    let git_flags = "-c core.quotePath=false -c diff.mnemonicPrefix=false -c diff.noprefix=false ";
+    let prefix = "-c core.quotePath=false -c diff.mnemonicPrefix=false -c diff.noprefix=false --no-pager --no-optional-locks --no-replace-objects -c core.hooksPath=/dev/null -c core.fsmonitor=false -c core.attributesFile=/dev/null -c submodule.recurse=false -c diff.submodule=short -c fetch.recurseSubmodules=false -c maintenance.auto=false -c gc.auto=0 -c log.showSignature=false -c gpg.program=/dev/null -c gpg.openpgp.program=/dev/null -c gpg.x509.program=/dev/null -c gpg.ssh.program=/dev/null --no-lazy-fetch ";
+    let encoded = APP_HEADER.rsplit_once(' ').unwrap().1;
+    assert!(error.contains("remote: fixture denied"), "{error}");
+    assert!(!error.contains(APP_TOKEN) && !error.contains(encoded));
+    let app_args = format!(
+        "-c credential.helper= -c url.{APP_URL}.insteadOf={APP_URL} -c http.{APP_URL}.extraHeader= --config-env=http.{APP_URL}.extraHeader=REVU_GIT_AUTH fetch --no-recurse-submodules --no-auto-maintenance {APP_URL}"
+    );
+    let sequence = "version --version --name-only --show-origin diff --version --name-only --show-origin fetch --version --name-only --show-origin fetch";
+    for (index, (line, command)) in lines.iter().zip(sequence.split_whitespace()).enumerate() {
+        let (args, rest) = line.split_once('\t').unwrap();
+        let (names, auth) = rest.split_once('\t').unwrap();
+        assert!(!args.contains(APP_TOKEN) && !args.contains(encoded));
+        assert_eq!(auth, if index == 12 { APP_HEADER } else { "unset" });
+        let assert_command = |suffix| assert_eq!(args.strip_prefix(prefix), Some(suffix));
+        match index {
+            5 | 9 => assert_eq!(args, format!("{git_flags}--no-lazy-fetch --version")),
+            6 | 10 => assert_command("config --includes --null --name-only --list"),
+            7 | 11 => assert_command("config --show-origin --get filter.a=b.required"),
+            8 => assert_command("fetch --no-recurse-submodules --no-auto-maintenance origin"),
+            12 => assert_command(&app_args),
+            _ => (),
+        }
         assert!(args.split_whitespace().any(|arg| arg == command), "{args}");
         let mut expected: std::collections::BTreeSet<_> = base.split_whitespace().collect();
         expected.extend((index != 0).then_some("GIT_NO_LAZY_FETCH"));
         expected.extend((1..=4).contains(&index).then_some("GIT_ALLOW_PROTOCOL"));
-        if matches!(index, 3 | 4 | 7 | 8) {
+        if matches!(index, 3 | 4 | 7 | 8 | 11 | 12) {
             expected.extend("GIT_CONFIG_COUNT GIT_CONFIG_KEY_0 GIT_CONFIG_VALUE_0 GIT_CONFIG_KEY_1 GIT_CONFIG_VALUE_1 GIT_CONFIG_KEY_2 GIT_CONFIG_VALUE_2 GIT_CONFIG_KEY_3 GIT_CONFIG_VALUE_3".split_whitespace());
         }
         if command == "fetch" {
             expected.extend(remote.split_whitespace());
+        }
+        if index == 12 {
+            expected.remove("GH_TOKEN");
+            expected.remove("GITHUB_TOKEN");
+            expected.extend(
+                "GIT_ASKPASS GIT_TERMINAL_PROMPT GIT_ALLOW_PROTOCOL REVU_GIT_AUTH GIT_TRACE2 GIT_TRACE2_EVENT GIT_TRACE2_PERF"
+                    .split_whitespace(),
+            );
         }
         let actual = names
             .split(',')
@@ -1594,12 +1653,25 @@ esac"#,
 
 #[test]
 fn repo_git_pr_base_arrives_with_pinned_head() {
+    pr_fetch_fixture(false);
+    pr_fetch_fixture(true);
+}
+
+fn pr_fetch_fixture(app: bool) {
     let f = Fixture::new();
     f.write("a.ts", "original\n");
     let initial = f.commit("original");
-    f.run(&["switch", "-c", "topic"]);
+    f.run(&["switch", "-c", if app { "app-base" } else { "topic" }]);
     f.write("a.ts", "advertised base\n");
     let base = f.commit("advertised base");
+    if app {
+        f.run(&["switch", "-c", "topic", &initial]);
+        let helper = format!(
+            "[credential]\nhelper = !/usr/bin/touch \"$HOME/helper-ran\"\n[trace2]\nnormalTarget = {0}\neventTarget = {0}\nperfTarget = {0}\nenvVars = REVU_GIT_AUTH\n",
+            f.test.root().join("git-trace").display(),
+        );
+        fs::write(f.test.home.join(".gitconfig"), helper).unwrap();
+    }
     f.write("a.ts", "pinned head\n");
     let head = f.commit("PR");
     let source = f.test.root().join("source");
@@ -1643,6 +1715,7 @@ fn repo_git_pr_base_arrives_with_pinned_head() {
             .unwrap(),
         initial
     );
+    let lookup = |oid: &str| f.git.resolve_commit(&source, oid, f.ctx().options);
     for revision in [&base, &head] {
         assert!(
             f.git
@@ -1657,12 +1730,24 @@ fn repo_git_pr_base_arrives_with_pinned_head() {
 case " $* " in
   *' fetch '*)
     test "$PWD" = '{}' || exit 2
-    for target in "$@"; do :; done
+    for arg do address=$target; target=$arg; done
+    if [ '{app}' = true ]; then
+        printf '%s\t%s\t%s\n' "$address" "$target" "$REVU_GIT_AUTH" >> "$TMPDIR/attempts"
+        test "$GIT_ALLOW_PROTOCOL:$GIT_TERMINAL_PROMPT:${{GIT_ASKPASS-unset}}" = https:0: || exit 2
+        set -- "$@" --
+        while [ "$1" != fetch ]; do arg=$1; shift; set -- "$@" "$arg"; done
+        while [ "$1" != -- ]; do shift; done
+        shift
+        printf 'protocol=https\nhost=github.com\n\n' | /usr/bin/git "$@" credential fill >/dev/null 2>&1
+        unset REVU_GIT_AUTH GIT_ALLOW_PROTOCOL
+        exec /usr/bin/git -c protocol.file.allow=always fetch --no-write-fetch-head '{}' "$target"
+    fi
     printf '%s\n' "$target" >> "$TMPDIR/attempts"
     test "$target" = '{head}' || exit 1
     exec /usr/bin/git -c protocol.file.allow=always "$@";;
 esac"#,
-            source.display()
+            source.display(),
+            f.repo().display()
         ),
     );
     let gh = f.test.root().join("gh");
@@ -1671,30 +1756,53 @@ esac"#,
         "headRefName":"topic", "headRefOid":head, "author":{"login":"fixture"}
     });
     shell_fixture(&gh, format!("printf '%s\\n' '{}'", metadata)).unwrap();
-    let provider = revu_engine::vcs::Gh::new(gh, &ChildEnv::default());
-    let pr = prepare_pr_input(
-        PrepareContext {
-            git: &git,
-            ..f.ctx()
-        },
-        &source,
-        PrRequest::Number(7),
-        &provider,
-        &PreparePrOptions::default(),
-    )
-    .unwrap();
+    let config = source.join(".git/config");
+    let before = fs::read(&config).unwrap();
+    let env = ChildEnv::from([("HOME".into(), f.test.home.as_path().into())]);
+    let ctx = PrepareContext {
+        git: &git,
+        ..f.ctx()
+    };
+    let run = |p: &Gh| prepare_pr_input(ctx, &source, PrRequest::Number(7), p, &Default::default());
+    let log = f.test.root().join("attempts");
+    let tokens = Arc::new(AppToken::default());
+    let mut provider = Gh::new(&gh, &env);
+    if app {
+        let denied = Gh::new(&gh, &env)
+            .app(Arc::new(AppToken(AtomicUsize::new(0), true)), None)
+            .unwrap();
+        assert_eq!(
+            run(&denied).unwrap_err().to_string(),
+            "GitHub App token acquisition failed"
+        );
+        assert!(!log.exists());
+        provider = provider.app(tokens.clone(), Some("other/repo")).unwrap();
+    }
+    let pr = run(&provider).unwrap();
     assert_eq!(pr.target_base_sha, base);
-    assert_eq!(pr.prepared.input.base_sha, base);
+    assert_eq!(
+        &pr.prepared.input.base_sha,
+        if app { &initial } else { &base }
+    );
     assert_eq!(pr.prepared.input.head_sha, head);
     assert_eq!(pr.prepared.input.changed_files, ["a.ts"]);
     assert_eq!(
         fs::read_to_string(pr.prepared.cwd().join("a.ts")).unwrap(),
         "pinned head\n"
     );
-    assert_eq!(
-        fs::read_to_string(f.test.root().join("attempts")).unwrap(),
+    let expected = if app {
+        assert_eq!(tokens.0.load(Ordering::Relaxed), 2);
+        assert_eq!(lookup(&base).unwrap(), base);
+        assert_eq!(lookup(&head).unwrap(), head);
+        assert!(!f.test.home.join("helper-ran").exists());
+        let trace = fs::read_to_string(f.test.root().join("git-trace")).unwrap();
+        assert!(!trace.is_empty() && !trace.contains(APP_HEADER));
+        format!("{APP_URL}\t{head}\t{APP_HEADER}\n{APP_URL}\t{base}\t{APP_HEADER}\n")
+    } else {
         format!("{head}\n")
-    );
+    };
+    assert_eq!(fs::read_to_string(log).unwrap(), expected);
+    assert_eq!(fs::read(config).unwrap(), before);
     pr.prepared.cleanup(&f.git).unwrap();
     f.assert_clean();
 }

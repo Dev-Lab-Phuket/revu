@@ -116,8 +116,8 @@ pub struct WriteOptions<'a> {
 
 pub struct Gh {
     bin: OsString,
-    env: ChildEnv,
-    app: Option<Arc<dyn TokenSource>>,
+    pub(super) env: ChildEnv,
+    pub(super) app: Option<Arc<dyn TokenSource>>,
     pub(super) default_repo: Option<String>,
     timeout: Duration,
     user: tokio::sync::OnceCell<String>,
@@ -281,6 +281,18 @@ impl Gh {
         self.exec_with(request, Ok)
     }
 
+    pub(super) async fn app_token(app: &dyn TokenSource, repo: &str) -> Result<String, GhError> {
+        let repo = repo_name(repo)?;
+        let token = app.token(&repo).await.map_err(|error| match error {
+            GhError::AppToken(safe) => safe.into_inner(),
+            // Third-party token suppliers may include credentials in errors.
+            _ => GhError::Failed("GitHub App token acquisition failed"),
+        })?;
+        let valid = !token.trim().is_empty() && !revu_core::control::has_ascii_control(&token);
+        let invalid = GhError::Failed("GitHub App auth token supplier returned an invalid token");
+        valid.then_some(token).ok_or(invalid)
+    }
+
     async fn exec_with<T>(
         &self,
         request: Request<'_, '_>,
@@ -292,20 +304,7 @@ impl Gh {
         let pre = |error: GhError| error.before_dispatch(write);
         let token = cancellable(cancel, async {
             match (&self.app, request.repo) {
-                (Some(app), Some(repo)) => {
-                    let repo = repo_name(repo)?;
-                    let token = app.token(&repo).await.map_err(|error| match error {
-                        GhError::AppToken(safe) => safe.into_inner(),
-                        // Third-party token suppliers may include credentials in errors.
-                        _ => GhError::Failed("GitHub App token acquisition failed"),
-                    })?;
-                    if token.trim().is_empty() || revu_core::control::has_ascii_control(&token) {
-                        return Err(GhError::Failed(
-                            "GitHub App auth token supplier returned an invalid token",
-                        ));
-                    }
-                    Ok(Some(token))
-                }
+                (Some(app), Some(repo)) => Self::app_token(app.as_ref(), repo).await.map(Some),
                 (Some(_), None) if request.args != ["--version"] => Err(GhError::Failed(
                     "GitHub App auth requires a repo for gh transport",
                 )),
