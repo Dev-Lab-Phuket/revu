@@ -3,7 +3,9 @@ use super::{
     transport::Request,
 };
 use crate::diff::parse::safe_tree_path;
-use crate::input::git::{Git, GitOptions};
+use crate::input::git::{Git, GitOptions, check_cancelled, is_git_object_id};
+use crate::input::pr::base_recovery::has_commit;
+use crate::input::pr_provider::FetchResult;
 use revu_core::path::parse_github_origin;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -344,10 +346,22 @@ impl VcsProvider for Gh {
         Ok(Self::run_provider(self.pull_request(reference))?.info)
     }
 
-    fn fetch_git(&self, info: &PrInfo, git: &Git) -> Result<Git, ProviderError> {
+    fn fetch_git(&self, info: &PrInfo, repo: &Path, git: &Git, opt: GitOptions<'_>) -> FetchResult {
         let Some(app) = &self.app else {
             return Ok(git.clone());
         };
+        let mut opt = opt;
+        opt.timeout.get_or_insert(GIT_TIMEOUT);
+        let pr_git = git.for_pull_request();
+        let both_present = [&info.head_sha, &info.base_sha].into_iter().all(|oid| {
+            let oid = oid.to_ascii_lowercase();
+            is_git_object_id(&oid) && matches!(has_commit(&pr_git, repo, &oid, opt), Ok(true))
+        });
+        check_cancelled(opt.cancelled)?;
+        if both_present {
+            // An unexpected fetch must fail rather than use a personal login.
+            return Ok(git.for_app_fetch(&self.env, &info.repo, ""));
+        }
         let token = Self::run_provider(Self::app_token(app.as_ref(), &info.repo))?;
         Ok(git.for_app_fetch(&self.env, &info.repo, &token))
     }

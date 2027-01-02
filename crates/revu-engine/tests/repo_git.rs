@@ -661,7 +661,9 @@ esac"#;
     let gh = Gh::new(root.join("unused"), &env)
         .app(Arc::new(AppToken::default()), None)
         .unwrap();
-    let app_git = gh.fetch_git(&fake("", "").info, &pr_git).unwrap();
+    let app_git = gh
+        .fetch_git(&fake("", "").info, &cwd, &pr_git, options)
+        .unwrap();
     let result = app_git.bytes(&cwd, &["fetch", APP_URL], options);
     let error = result.unwrap_err().to_string();
     let log = fs::read_to_string(root.join("log")).unwrap();
@@ -1801,9 +1803,35 @@ esac"#,
     } else {
         format!("{head}\n")
     };
-    assert_eq!(fs::read_to_string(log).unwrap(), expected);
+    assert_eq!(fs::read_to_string(&log).unwrap(), expected);
     assert_eq!(fs::read(config).unwrap(), before);
     pr.prepared.cleanup(&f.git).unwrap();
+    if app {
+        fs::remove_file(&log).unwrap();
+        let local_tokens = Arc::new(AppToken(AtomicUsize::new(0), true));
+        let local = Gh::new(&gh, &env).app(local_tokens.clone(), None).unwrap();
+        let pr = run(&local).unwrap();
+        // Metadata uses the first token; a second lookup for Git would fail.
+        assert_eq!(local_tokens.0.load(Ordering::Relaxed), 1);
+        assert!(!log.exists());
+        pr.prepared.cleanup(&f.git).unwrap();
+
+        f.run(&["switch", "app-base"]);
+        let missing = f.commit("new advertised base");
+        assert!(lookup(&missing).is_err());
+        let mut metadata = metadata;
+        metadata["baseRefOid"] = serde_json::json!(missing);
+        shell_fixture(&gh, format!("printf '%s\\n' '{}'", metadata)).unwrap();
+        let calls = tokens.0.load(Ordering::Relaxed);
+        let pr = run(&provider).unwrap();
+        assert_eq!(tokens.0.load(Ordering::Relaxed), calls + 2); // Metadata and Git fetch.
+        assert_eq!(pr.target_base_sha, missing);
+        assert_eq!(
+            fs::read_to_string(&log).unwrap(),
+            format!("{APP_URL}\t{missing}\t{APP_HEADER}\n")
+        );
+        pr.prepared.cleanup(&f.git).unwrap();
+    }
     f.assert_clean();
 }
 

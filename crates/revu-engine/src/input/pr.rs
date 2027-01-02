@@ -396,7 +396,7 @@ pub(crate) fn with_pinned_pr<T>(
         )));
     }
     check_cancelled(context.options.cancelled)?;
-    let fetch = provider.fetch_git(&info, context.git);
+    let fetch = provider.fetch_git(&info, &repo, context.git, context.options);
     let fetch = fetch.map_err(PrepareError::Provider)?;
     provider
         .fetch_head(&info, &repo, &fetch, context.options)
