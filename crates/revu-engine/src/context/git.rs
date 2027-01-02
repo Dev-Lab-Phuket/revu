@@ -21,13 +21,13 @@ use crate::{
 };
 use regex::Regex;
 use revu_core::{
-    child_env::{ChildEnv, sanitized_child_env},
+    child_env::{ChildEnv, allowlisted_env, checkout_root, resolve_trusted_program},
     control::locale_cmp,
     types::{HasTest, ReviewInput, RiskEntry, RiskPriority, RiskReport, Status},
 };
 use std::{
     collections::{BTreeMap, BTreeSet, btree_map::Entry},
-    ffi::OsString,
+    ffi::{OsStr, OsString},
     io,
     path::Path,
     process::Command,
@@ -78,7 +78,7 @@ struct RiskCollection {
 
 pub struct GitContextProvider {
     git: Git,
-    env: ChildEnv,
+    env: BTreeMap<&'static str, OsString>,
     rg: OsString,
     // Review pipelines create a provider per run and share it across packing passes.
     fallback_risk: Mutex<Option<FallbackRisk>>,
@@ -94,7 +94,7 @@ impl GitContextProvider {
     pub fn new(env: &ChildEnv) -> Self {
         Self {
             git: Git::new(env),
-            env: sanitized_child_env(env),
+            env: allowlisted_env(|key| env.get(OsStr::new(key)).cloned(), &[]),
             rg: "rg".into(),
             fallback_risk: Mutex::new(None),
         }
@@ -118,12 +118,20 @@ impl GitContextProvider {
         args: &[&str],
         cancelled: process::Cancel<'_>,
     ) -> io::Result<(std::process::ExitStatus, Vec<u8>, bool)> {
+        process::check(cancelled)?;
+        let missing = || io::Error::from(io::ErrorKind::NotFound);
+        let (rg, path) = resolve_trusted_program(
+            &self.rg,
+            self.env.get("PATH").ok_or_else(missing)?,
+            &[&checkout_root(cwd)],
+        )
+        .ok_or_else(missing)?;
         process::capture(
-            Command::new(&self.rg)
+            Command::new(rg)
                 .args(args)
                 .env_clear()
                 .envs(&self.env)
-                .env_remove("RIPGREP_CONFIG_PATH")
+                .env("PATH", path)
                 .current_dir(cwd),
             Duration::from_secs(5),
             PROVIDER_READ_CAP_BYTES,

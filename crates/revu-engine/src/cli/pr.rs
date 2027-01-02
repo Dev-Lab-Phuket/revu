@@ -16,7 +16,7 @@ use std::{
 
 use chrono::Utc;
 use revu_core::{
-    child_env::ChildEnv,
+    child_env::{ChildEnv, without_model_credentials},
     config::{Config, resolve_repo_runtime_config},
     cost::{Prices, UsageCostTotals, aggregate_run_costs},
     cost_guard::CostGuardInput,
@@ -255,7 +255,7 @@ async fn run_pr_with_identity(
         return Err("pr --fix-prompt requires --dry-run".into());
     }
     let env = std::env::vars_os().collect();
-    let git = Git::new(&env).for_pull_request();
+    let git = Git::new(&without_model_credentials(&env, options.config)).for_pull_request();
     let cancelled = || options.cancel.is_cancelled();
     let git_options = GitOptions {
         cancelled: Some(&cancelled),

@@ -1,6 +1,6 @@
 use super::repo_name;
 use crate::input::git::kill_process_group;
-use revu_core::child_env::{ChildEnv, sanitized_git_env};
+use revu_core::child_env::{ChildEnv, checkout_command, sanitized_git_env};
 use serde_json::{Value, json};
 use std::{
     ffi::OsString, future::Future, path::Path, pin::Pin, process::Stdio, sync::Arc, time::Duration,
@@ -116,8 +116,8 @@ pub struct WriteOptions<'a> {
 
 pub struct Gh {
     bin: OsString,
-    env: ChildEnv,
-    app: Option<Arc<dyn TokenSource>>,
+    pub(super) env: ChildEnv,
+    pub(super) app: Option<Arc<dyn TokenSource>>,
     pub(super) default_repo: Option<String>,
     timeout: Duration,
     user: tokio::sync::OnceCell<String>,
@@ -281,6 +281,18 @@ impl Gh {
         self.exec_with(request, Ok)
     }
 
+    pub(super) async fn app_token(app: &dyn TokenSource, repo: &str) -> Result<String, GhError> {
+        let repo = repo_name(repo)?;
+        let token = app.token(&repo).await.map_err(|error| match error {
+            GhError::AppToken(safe) => safe.into_inner(),
+            // Third-party token suppliers may include credentials in errors.
+            _ => GhError::Failed("GitHub App token acquisition failed"),
+        })?;
+        let valid = !token.trim().is_empty() && !revu_core::control::has_ascii_control(&token);
+        let invalid = GhError::Failed("GitHub App auth token supplier returned an invalid token");
+        valid.then_some(token).ok_or(invalid)
+    }
+
     async fn exec_with<T>(
         &self,
         request: Request<'_, '_>,
@@ -292,20 +304,7 @@ impl Gh {
         let pre = |error: GhError| error.before_dispatch(write);
         let token = cancellable(cancel, async {
             match (&self.app, request.repo) {
-                (Some(app), Some(repo)) => {
-                    let repo = repo_name(repo)?;
-                    let token = app.token(&repo).await.map_err(|error| match error {
-                        GhError::AppToken(safe) => safe.into_inner(),
-                        // Third-party token suppliers may include credentials in errors.
-                        _ => GhError::Failed("GitHub App token acquisition failed"),
-                    })?;
-                    if token.trim().is_empty() || revu_core::control::has_ascii_control(&token) {
-                        return Err(GhError::Failed(
-                            "GitHub App auth token supplier returned an invalid token",
-                        ));
-                    }
-                    Ok(Some(token))
-                }
+                (Some(app), Some(repo)) => Self::app_token(app.as_ref(), repo).await.map(Some),
                 (Some(_), None) if request.args != ["--version"] => Err(GhError::Failed(
                     "GitHub App auth requires a repo for gh transport",
                 )),
@@ -314,11 +313,12 @@ impl Gh {
         })
         .await
         .map_err(pre)?;
-        let mut cmd = Command::new(&self.bin);
-        cmd.env_clear()
-            .envs(&self.env)
-            .process_group(0)
-            .kill_on_drop(true);
+        let resolve = |cwd: &Path| checkout_command(&self.bin, &self.env, cwd);
+        let mut cmd = request
+            .cwd
+            .map_or_else(|| resolve(&std::env::current_dir().ok()?), resolve)
+            .map_or_else(|| Command::new(""), Command::from);
+        cmd.process_group(0).kill_on_drop(true);
         if let Some(token) = &token {
             cmd.env("GH_TOKEN", token).env("GITHUB_TOKEN", token);
             // Keep GitHub credentials on github.com even when the checkout or
@@ -344,9 +344,6 @@ impl Gh {
         } else {
             cmd.args(request.args);
         }
-        if let Some(cwd) = request.cwd {
-            cmd.current_dir(cwd);
-        }
         cmd.stdin(if request.input.is_some() {
             Stdio::piped()
         } else {
@@ -365,6 +362,9 @@ impl Gh {
         // Final lifecycle fence: no await or user code between this check and spawn.
         if cancel.is_some_and(Cancellation::is_cancelled) {
             return Err(pre(GhError::Cancelled));
+        }
+        if cmd.as_std().get_program().is_empty() {
+            return Err(pre(GhError::Failed("could not launch gh")));
         }
         let mut child = cmd
             .spawn()

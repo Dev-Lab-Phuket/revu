@@ -20,7 +20,7 @@ use crate::{
     vcs::{Gh, PrRef, ProviderError, PullRequest},
 };
 use revu_core::{
-    child_env::ChildEnv,
+    child_env::{ChildEnv, without_model_credentials},
     config::Config,
     output::wire::OutputFormat,
     types::{Billing, ModelStats},
@@ -346,7 +346,7 @@ impl CommandHost<'_> {
             guards: runner_guards(&ownership, &begin, guards.budget(&spend)),
         };
         let bind_runner = |worktree, policy, tools| runner.bind(worktree, policy, tools);
-        let git = Git::new(self.env);
+        let git = Git::new(&without_model_credentials(self.env, self.config));
         let mode = automated.as_ref().map_or(FixMode::PromptOnly, |auto| {
             FixMode::Automated(Box::new(FixCommandInput {
                 context: PrepareContext {

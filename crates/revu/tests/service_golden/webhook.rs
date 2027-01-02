@@ -800,7 +800,7 @@ async fn ack_worker_recovers_ambiguous_eyes() {
     use tokio_util::sync::CancellationToken;
 
     let case = TestContext::new().unwrap();
-    let script = case.root().join("fake-gh");
+    let script = case.root().join("gh");
     let trace = case.root().join("calls");
     let at = chrono::DateTime::<chrono::Utc>::from(std::time::SystemTime::now())
         .to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
@@ -988,7 +988,7 @@ async fn ack_worker_recovers_reply() {
         (false, true, false),
     ] {
         let case = TestContext::new().unwrap();
-        let script = case.root().join("fake-gh");
+        let script = case.root().join("gh");
         let trace = case.root().join("calls");
         let clock = chrono::DateTime::<chrono::Utc>::from(std::time::SystemTime::now());
         let at = clock.to_rfc3339_opts(chrono::SecondsFormat::Millis, true);

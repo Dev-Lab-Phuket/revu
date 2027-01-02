@@ -3,11 +3,13 @@ use super::{
     transport::Request,
 };
 use crate::diff::parse::safe_tree_path;
-use crate::input::git::{Git, GitOptions};
+use crate::input::git::{Git, GitOptions, check_cancelled, is_git_object_id};
+use crate::input::pr::base_recovery::has_commit;
+use crate::input::pr_provider::FetchResult;
 use revu_core::path::parse_github_origin;
 use serde::Deserialize;
 use serde_json::{Value, json};
-use std::{collections::HashSet, path::Path, time::Duration};
+use std::{collections::HashSet, future::Future, path::Path, time::Duration};
 
 pub(crate) const PR_FIELDS: &str = "number,baseRefName,baseRefOid,headRefName,headRefOid,author,headRepository,headRepositoryOwner,isCrossRepository,isDraft,state";
 const OPEN_PULLS_QUERY: &str = r#"query RevuOpenPulls($owner: String!, $name: String!, $after: String) {
@@ -319,10 +321,10 @@ impl Gh {
         }
         Ok(excerpt)
     }
-}
 
-impl VcsProvider for Gh {
-    fn pr_info(&self, reference: &PrRef) -> Result<PrInfo, ProviderError> {
+    fn run_provider<T: Send>(
+        future: impl Future<Output = Result<T, GhError>> + Send,
+    ) -> Result<T, ProviderError> {
         // This existing preparer seam is synchronous. Do not nest block_on on
         // a caller's runtime; keep the translation isolated in an owned thread.
         std::thread::scope(|scope| {
@@ -331,13 +333,38 @@ impl VcsProvider for Gh {
                     let runtime = tokio::runtime::Builder::new_current_thread()
                         .enable_all()
                         .build()?;
-                    Ok(runtime.block_on(self.pull_request(reference))?.info)
+                    runtime.block_on(future).map_err(Into::into)
                 })
                 .join()
                 .map_err(|_| GhError::Failed("PR provider interrupted"))?
         })
     }
+}
 
+impl VcsProvider for Gh {
+    fn pr_info(&self, reference: &PrRef) -> Result<PrInfo, ProviderError> {
+        Ok(Self::run_provider(self.pull_request(reference))?.info)
+    }
+
+    fn fetch_git(&self, info: &PrInfo, repo: &Path, git: &Git, opt: GitOptions<'_>) -> FetchResult {
+        let Some(app) = &self.app else {
+            return Ok(git.clone());
+        };
+        let mut opt = opt;
+        opt.timeout.get_or_insert(GIT_TIMEOUT);
+        let pr_git = git.for_pull_request();
+        let both_present = [&info.head_sha, &info.base_sha].into_iter().all(|oid| {
+            let oid = oid.to_ascii_lowercase();
+            is_git_object_id(&oid) && matches!(has_commit(&pr_git, repo, &oid, opt), Ok(true))
+        });
+        check_cancelled(opt.cancelled)?;
+        if both_present {
+            // An unexpected fetch must fail rather than use a personal login.
+            return Ok(git.for_app_fetch(&self.env, &info.repo, ""));
+        }
+        let token = Self::run_provider(Self::app_token(app.as_ref(), &info.repo))?;
+        Ok(git.for_app_fetch(&self.env, &info.repo, &token))
+    }
     fn fetch_head(
         &self,
         info: &PrInfo,
@@ -370,7 +397,7 @@ impl VcsProvider for Gh {
                         "--no-tags",
                         "--no-write-fetch-head",
                         "--no-recurse-submodules",
-                        "origin",
+                        git.fetch_address(),
                         target,
                     ],
                     options,

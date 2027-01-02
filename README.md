@@ -451,6 +451,8 @@ Use `revu tui --theme <name>` or `revu staged --tui --theme <name>`. Lookup is u
 
 ## GitHub App auth
 
+In App mode, Revu needs Git 2.31 or newer to download missing pull request commits.
+
 Default auth uses `gh auth status`. To post as `revu[bot]`, create a GitHub App manually:
 
 1. GitHub Settings → Developer settings → GitHub Apps → New GitHub App.

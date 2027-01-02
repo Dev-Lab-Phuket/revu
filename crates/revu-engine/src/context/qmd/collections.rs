@@ -53,10 +53,10 @@ pub fn discover_collections(
 
 fn collection_command(executable: &OsStr, env: &ChildEnv, args: &[&str]) -> Result<String, String> {
     let label = format!("QMD collection {}", args.join(" "));
+    let mut command =
+        host_command(executable, env, None, &[]).ok_or("QMD executable not found on PATH")?;
     let (status, bytes, truncated) = capture(
-        host_command(executable, env, None)
-            .arg("collection")
-            .args(args),
+        command.arg("collection").args(args),
         Duration::from_secs(10),
         1024 * 1024,
         None,

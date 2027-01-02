@@ -31,7 +31,7 @@ pub fn ensure_base_commit(
                 "--no-tags",
                 "--no-write-fetch-head",
                 "--quiet",
-                "origin",
+                git.fetch_address(),
                 target,
             ],
             GitOptions {
@@ -67,7 +67,7 @@ pub fn ensure_base_commit(
     )))
 }
 
-pub(super) fn has_commit(
+pub(crate) fn has_commit(
     git: &Git,
     cwd: &Path,
     oid: &str,

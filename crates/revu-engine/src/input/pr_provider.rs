@@ -19,10 +19,14 @@ pub struct PrInfo {
 }
 
 pub type ProviderError = Box<dyn std::error::Error + Send + Sync>;
+pub type FetchResult = Result<Git, ProviderError>;
 
 pub trait VcsProvider {
     fn pr_info(&self, reference: &PrRef) -> Result<PrInfo, ProviderError>;
 
+    fn fetch_git(&self, _info: &PrInfo, _: &Path, git: &Git, _opts: GitOptions<'_>) -> FetchResult {
+        Ok(git.clone())
+    }
     /// Fetch the pinned head's objects into the trusted source repository.
     /// Providers with objects already present may leave this as a no-op.
     fn fetch_head(

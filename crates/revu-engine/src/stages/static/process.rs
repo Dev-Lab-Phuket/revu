@@ -11,7 +11,10 @@ use std::{
 };
 
 use regex::Regex;
-use revu_core::types::{ReviewInput, ReviewMode, StaticResult, StaticStatus};
+use revu_core::{
+    child_env::{allowlisted_env, checkout_root, resolve_trusted_program},
+    types::{ReviewInput, ReviewMode, StaticResult, StaticStatus},
+};
 use tokio_util::sync::CancellationToken;
 
 use crate::{
@@ -34,7 +37,6 @@ const ARTIFACT_FILE_LIMIT: u64 = 1_000_000;
 const ARTIFACT_TOTAL_LIMIT: u64 = 5_000_000;
 const ARTIFACT_COUNT_LIMIT: usize = 50;
 const ARTIFACT_ENTRY_LIMIT: usize = 5_000;
-const ENV_KEYS: [&str; 5] = ["PATH", "HOME", "LANG", "LC_ALL", "TMPDIR"];
 
 pub struct ProcessSettings {
     pub timeout: Duration,
@@ -48,10 +50,7 @@ impl Default for ProcessSettings {
         Self {
             timeout: PROCESS_TIMEOUT,
             max_output_bytes: OUTPUT_LIMIT,
-            env: ENV_KEYS
-                .iter()
-                .filter_map(|&key| std::env::var_os(key).map(|value| (key, value)))
-                .collect(),
+            env: allowlisted_env(|key| std::env::var_os(key), &[]),
         }
     }
 }
@@ -137,23 +136,34 @@ pub async fn run_configured_process(
     }
     let cwd = Path::new(&input.cwd);
     let program = Path::new(&argv[0]);
+    let mut env = allowlisted_env(
+        |key| settings.env.get(key).filter(|v| !v.is_empty()).cloned(),
+        &[],
+    );
     let program = if argv[0].contains('/') {
         std::path::absolute(cwd.join(program)).unwrap_or_else(|_| cwd.join(program))
     } else {
-        program.to_owned()
+        let excluded = [&*checkout_root(cwd), Path::new(&input.repo)];
+        let Some((program, path)) = env
+            .get("PATH")
+            .and_then(|path| resolve_trusted_program(program.as_os_str(), path, &excluded))
+        else {
+            let detail = if cancel.is_cancelled() {
+                "aborted"
+            } else {
+                "static command failed to start or read output"
+            };
+            return result(&tool.name, StaticStatus::Failed, Some(detail), vec![]);
+        };
+        env.insert("PATH", path);
+        program
     };
     let mut command = tokio::process::Command::new(program);
     command
         .args(&argv[1..])
         .current_dir(cwd)
         .env_clear()
-        .envs(ENV_KEYS.iter().filter_map(|&key| {
-            settings
-                .env
-                .get(key)
-                .filter(|v| !v.is_empty())
-                .map(|v| (key, v))
-        }));
+        .envs(env);
     let output = run_command(
         command,
         ProcessOptions {

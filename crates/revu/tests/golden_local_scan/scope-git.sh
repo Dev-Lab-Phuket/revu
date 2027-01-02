@@ -1,10 +1,12 @@
 #!/bin/sh
 set -eu
+fixture_root=${0%/*}/repo
 case " $* " in
   *" show "*".revu.yaml "*)
-    if [ ! -e "$FIXTURE_ROOT/.revu.yaml" ]; then
-      printf 'revu:\n  ignore: [sample.ts]\n' > "$FIXTURE_ROOT/.revu.yaml"
+    if [ ! -e "$fixture_root/.revu.yaml" ]; then
+      printf 'revu:\n  ignore: [sample.ts]\n' > "$fixture_root/.revu.yaml"
     fi
     ;;
 esac
-exec "$REAL_GIT" "$@"
+export GIT_ALLOW_PROTOCOL=''
+exec /usr/bin/git "$@"

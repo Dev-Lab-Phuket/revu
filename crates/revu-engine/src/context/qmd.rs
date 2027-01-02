@@ -8,7 +8,7 @@ use crate::{
     memory::learnings::clip_utf16,
 };
 use revu_core::{
-    child_env::ChildEnv,
+    child_env::{ChildEnv, allowlisted_env, checkout_root, resolve_trusted_program},
     config::{MAX_QMD_COLLECTIONS, valid_qmd_collection},
     control::js_whitespace,
     path::expand_path,
@@ -366,6 +366,11 @@ fn retrieve(
         report.status = QmdStatus::Unavailable;
     } else {
         let mut raw_left = QMD_RAW_STDOUT_MAX_BYTES;
+        let reviewed = checkout_root(Path::new(&input.cwd));
+        let project = options.scope.project();
+        let project_root = project.map(checkout_root);
+        let mut roots = vec![reviewed.as_path(), Path::new(&input.repo)];
+        roots.extend(project_root.as_deref());
         for topic in queries {
             check(options.cancelled)?;
             let remaining = options.timeout.saturating_sub(start.elapsed());
@@ -378,8 +383,12 @@ fn retrieve(
                 report.status = QmdStatus::Unavailable;
                 break;
             }
-            let mut command =
-                host_command(options.executable, options.env, options.scope.project());
+            report.queries += 1;
+            let Some(mut command) = host_command(options.executable, options.env, project, &roots)
+            else {
+                report.status = QmdStatus::Unavailable;
+                break;
+            };
             command
                 .args(["search", "--json", "-n"])
                 .arg(QMD_RESULT_LIMIT.to_string());
@@ -387,7 +396,6 @@ fn retrieve(
                 command.args(["-c", collection]);
             }
             command.args(["--", &topic.text]);
-            report.queries += 1;
             match capture_streams_observing_spawn(
                 &mut command,
                 remaining,
@@ -431,23 +439,26 @@ fn retrieve(
     Ok(QmdRetrieval { topics, report })
 }
 
-fn host_command(executable: &OsStr, env: &ChildEnv, project: Option<&Path>) -> Command {
+fn host_command(
+    executable: &OsStr,
+    env: &ChildEnv,
+    project: Option<&Path>,
+    roots: &[&Path],
+) -> Option<Command> {
+    let mut env = allowlisted_env(
+        |key| env.get(OsStr::new(key)).cloned(),
+        &["XDG_CONFIG_HOME", "XDG_CACHE_HOME", "QMD_CONFIG_DIR"],
+    );
+    let (executable, path) = resolve_trusted_program(executable, env.get("PATH")?, roots)?;
+    env.insert("PATH", path);
     let mut command = Command::new(executable);
-    command.env_clear().envs(env).env_remove("INDEX_PATH");
+    command.env_clear().envs(env);
     if let Some(dir) = project {
-        // Let QMD discover the project without running a launcher at the checkout root.
         command.current_dir(dir).env_remove("QMD_CONFIG_DIR");
     } else {
         command.current_dir("/").args(["--index", "index"]);
     }
-    if let Some(path) = env.get(OsStr::new("PATH")) {
-        let absolute = std::env::split_paths(path).filter(|dir| dir.is_absolute());
-        let path = std::env::join_paths(absolute)
-            .ok()
-            .filter(|path| !path.is_empty());
-        command.env("PATH", path.unwrap_or_else(|| "/usr/bin:/bin".into()));
-    }
-    command
+    Some(command)
 }
 
 // Match the named index used by host_command without asking QMD to open it:
@@ -477,9 +488,14 @@ pub fn collection_health(options: &QmdOptions<'_>, collection: &str) -> QmdColle
     {
         return Unavailable;
     }
+    let project = options.scope.project();
+    let root = project.map(checkout_root);
+    let roots = root.as_deref();
     let run = |args: &[&str]| {
+        let mut command = host_command(options.executable, options.env, project, roots.as_slice())
+            .ok_or(io::ErrorKind::NotFound)?;
         capture(
-            host_command(options.executable, options.env, options.scope.project()).args(args),
+            command.args(args),
             options.timeout,
             QMD_RAW_STDOUT_MAX_BYTES,
             options.cancelled,

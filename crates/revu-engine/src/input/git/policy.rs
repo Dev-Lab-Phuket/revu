@@ -293,6 +293,17 @@ impl Policy {
                 }
                 let mut comparison_bound = None;
                 secure.extend(global.iter().map(|arg| arg.as_ref().to_owned()));
+                if let Some(address) = child.fetch_address.as_ref().filter(|_| fetch) {
+                    // Match the exact repository address so broader header scopes cannot win.
+                    secure.extend(["-c", "credential.helper="].map(OsString::from));
+                    secure.extend([
+                        "-c".into(),
+                        format!("url.{address}.insteadOf={address}").into(),
+                        "-c".into(),
+                        format!("http.{address}.extraHeader=").into(),
+                        format!("--config-env=http.{address}.extraHeader=REVU_GIT_AUTH").into(),
+                    ]);
+                }
                 secure.push(command.into());
                 match command {
                     "diff" | "diff-tree" | "diff-index" | "diff-files" | "log" | "show" => {
@@ -332,6 +343,10 @@ impl Policy {
                         .collect::<Vec<_>>()
                         .join(" ")
                 };
+                if fetch {
+                    std::mem::swap(&mut child.env, &mut child.remote_env);
+                    child.env.append(&mut child.remote_env);
+                }
                 let mut output = child
                     .raw_output(
                         cwd,

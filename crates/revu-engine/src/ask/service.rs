@@ -3,7 +3,7 @@
 use std::{path::Path, sync::Arc, time::Duration};
 
 use revu_core::{
-    child_env::ChildEnv,
+    child_env::{ChildEnv, without_model_credentials},
     config::Config,
     control::{js_whitespace, plain_text},
     cost::{
@@ -198,7 +198,7 @@ async fn ask_inner(
     let model = models
         .get(&ModelStage::Ask)
         .expect("validated config has verifier fallback");
-    let git = Git::new(options.env);
+    let git = Git::new(&without_model_credentials(options.env, options.config));
     let cancelled = || options.cancel.is_cancelled();
     let context = PrepareContext {
         git: &git,

@@ -23,7 +23,10 @@ use crate::{
     },
     vcs::{Gh, GhError},
 };
-use revu_core::{child_env::ChildEnv, config::Config};
+use revu_core::{
+    child_env::{ChildEnv, without_model_credentials},
+    config::Config,
+};
 use std::{
     ffi::OsString,
     sync::{Arc, Mutex, atomic::AtomicBool},
@@ -39,7 +42,7 @@ pub fn build_github_vcs_provider(
     default_repo: Option<&str>,
     state: Option<Arc<Mutex<StateDb>>>,
 ) -> Result<Gh, GhError> {
-    let gh = Gh::new(bin, env);
+    let gh = Gh::new(bin, &without_model_credentials(env, config));
     if config["github"]["auth"] != "app" {
         return Ok(gh);
     }
